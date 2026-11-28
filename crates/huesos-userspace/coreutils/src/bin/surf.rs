@@ -3538,7 +3538,7 @@ fn run() -> i32 {
     }
     let _ = screen
         .out()
-        .write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+        .write(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
     let _ = screen.out().flush();
 
     let mut app = SurfApp::new(cols, rows, reader_mode, show_images, insecure_tls);
@@ -3547,7 +3547,7 @@ fn run() -> i32 {
 
     let _ = screen
         .out()
-        .write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        .write(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
     let _ = screen.leave_fullscreen();
     0
 }
