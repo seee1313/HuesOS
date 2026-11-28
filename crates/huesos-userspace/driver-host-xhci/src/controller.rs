@@ -735,6 +735,14 @@ impl XhciController {
                 }
                 IntrPipeKind::HidMouse if copy_len >= 3 => {
                     if let Some(m) = HidMouseEvent::decode(&raw[..copy_len]) {
+                        static FIRST_MOUSE_LOGGED: core::sync::atomic::AtomicBool =
+                            core::sync::atomic::AtomicBool::new(false);
+                        if !FIRST_MOUSE_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                            println!(
+                                "[driver-host:xhci] first USB HID mouse report delivered (slot={})",
+                                slot_id
+                            );
+                        }
                         self.hw.borrow_mut().hid_events += 1;
                         sink.on_mouse(m.to_wire());
                     }

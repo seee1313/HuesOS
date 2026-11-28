@@ -76,6 +76,34 @@ impl RenderedLine {
             Self::ImageRow { item_id, .. } => *item_id,
         }
     }
+
+    /// Exact interactive item ID under 0-based character column `col_0` on this line.
+    pub fn item_at_col(&self, col_0: usize) -> Option<usize> {
+        match self {
+            Self::Text(spans) => {
+                let mut cur = 0usize;
+                for sp in spans {
+                    let w = sp.text.chars().count();
+                    if col_0 >= cur && col_0 < cur + w {
+                        return sp.item_id;
+                    }
+                    cur += w;
+                }
+                None
+            }
+            Self::ImageRow {
+                indent,
+                cells,
+                item_id,
+            } => {
+                if col_0 >= *indent && col_0 < *indent + cells.len() {
+                    *item_id
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// Form container metadata extracted from `<form>`.
@@ -255,6 +283,11 @@ pub struct RenderedDocument {
 }
 
 impl RenderedDocument {
+    /// Hit-test interactive item at `(doc_line, content_col_0)` in document coordinates.
+    pub fn hit_test_line_col(&self, doc_line: usize, content_col_0: usize) -> Option<usize> {
+        self.lines.get(doc_line)?.item_at_col(content_col_0)
+    }
+
     /// Build a `GET` or `POST` [`FormSubmission`] for `form_id`.
     pub fn build_form_submission(
         &self,
@@ -696,7 +729,7 @@ impl<'a> LayoutBuilder<'a> {
                                 } else if self.indent == 0 {
                                     String::from(" • ")
                                 } else {
-                                    String::from(" ◦ ")
+                                    String::from(" - ")
                                 };
                                 let m_len = marker.chars().count();
                                 self.push_raw_span(
@@ -1060,7 +1093,7 @@ impl<'a> LayoutBuilder<'a> {
                         value: lbl.clone(),
                     },
                 );
-                let pill = format!(" [ {lbl} ↵ ] ");
+                let pill = format!(" [ {lbl} → ] ");
                 self.push_raw_span(
                     &pill,
                     InlineStyle {
@@ -1293,7 +1326,7 @@ impl<'a> LayoutBuilder<'a> {
             },
         );
         self.push_raw_span(
-            &format!(" [ {lbl} ↵ ] "),
+            &format!(" [ {lbl} → ] "),
             InlineStyle {
                 fg: COL_BTN_FG,
                 bg: Some(COL_BTN_BG),
@@ -1746,7 +1779,7 @@ pub fn layout_document(
             );
             builder.push_wrapped_text(
                 &format!(
-                    "↻ Page redirects to {} — press Enter to follow",
+                    "→ Page redirects to {} — click or press Enter to follow",
                     u.as_string()
                 ),
                 InlineStyle {

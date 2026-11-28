@@ -26,6 +26,7 @@ use huesos_std::error::{Error as StdError, ErrorKind};
 use huesos_std::fs::{self, EntryKind};
 use huesos_std::io::{self, Read, Write};
 use huesos_std::net::{self, TcpStream};
+use huesos_std::time::Duration;
 use huesos_std::tui::{self, ansi, bg_rgb, fg_rgb, FrameBuffer};
 use huesos_tls::crypto::HashAlg;
 use huesos_tls::{TlsClientConfig, TlsError, TlsStream, TlsTransport, TrustStore, VerifyMode};
@@ -64,6 +65,9 @@ const BG_OMNIBOX_EDIT: (u8, u8, u8) = (28, 42, 68);
 const BG_PAGE: (u8, u8, u8) = (11, 14, 20);
 const BG_STATUS: (u8, u8, u8) = (16, 22, 34);
 const BG_FOCUS: (u8, u8, u8) = (32, 74, 112);
+const BG_BTN: (u8, u8, u8) = (25, 36, 56);
+const BG_BTN_ACTIVE: (u8, u8, u8) = (34, 78, 118);
+const BG_HOVER: (u8, u8, u8) = (58, 102, 156);
 const BG_HINT: (u8, u8, u8) = (246, 196, 68);
 const BG_MATCH: (u8, u8, u8) = (112, 78, 20);
 
@@ -76,7 +80,7 @@ const FG_CORAL: (u8, u8, u8) = (250, 108, 118);
 const FG_DARK: (u8, u8, u8) = (12, 16, 24);
 
 // ============================================================================
-// UTF-8 + VT100 Terminal Key Reader
+// UTF-8 + VT100 + SGR 1006 Mouse Input Reader
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,100 +100,298 @@ enum SurfKey {
     PageDown,
     Home,
     End,
+    Mouse {
+        cb: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+    },
 }
 
-fn read_byte<R: Read>(r: &mut R) -> Option<u8> {
-    let mut b = [0u8; 1];
-    match r.read(&mut b) {
-        Ok(1) => Some(b[0]),
-        _ => None,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UiAction {
+    NewTab,
+    Help,
+    Quit,
+    SelectTab(usize),
+    CloseTab(usize),
+    Back,
+    Forward,
+    Reload,
+    Home,
+    ToggleBookmark,
+    ToggleReader,
+    ToggleImages,
+    DownloadPage,
+    FocusOmnibox,
+    SubmitInput,
+    CancelInput,
+    PageScrollUp,
+    PageScrollDown,
+    OpenBookmarks,
+    OpenHistory,
+    ToggleSource,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UiHitZone {
+    row: usize,
+    col_start: usize,
+    col_end: usize,
+    action: UiAction,
+}
+
+struct BarLineBuilder {
+    out: String,
+    row: usize,
+    vis_col: usize,
+    hover_col: Option<usize>,
+}
+
+impl BarLineBuilder {
+    fn new(row: usize, mouse_pos: Option<(usize, usize)>) -> Self {
+        let hover_col = mouse_pos.and_then(|(mc, mr)| if mr == row { Some(mc) } else { None });
+        Self {
+            out: String::new(),
+            row,
+            vis_col: 1,
+            hover_col,
+        }
+    }
+
+    fn push_raw_styled(
+        &mut self,
+        text: &str,
+        fg: (u8, u8, u8),
+        bg: Option<(u8, u8, u8)>,
+        bold: bool,
+    ) {
+        let len = text.chars().count();
+        if len == 0 {
+            return;
+        }
+        if let Some((br, bg_g, bb)) = bg {
+            self.out.push_str(&bg_rgb(br, bg_g, bb));
+        }
+        self.out.push_str(&fg_rgb(fg.0, fg.1, fg.2));
+        if bold {
+            self.out.push_str(ansi::BOLD);
+        }
+        self.out.push_str(text);
+        self.out.push_str(ansi::RESET);
+        self.vis_col += len;
+    }
+
+    fn push_space(&mut self, count: usize) {
+        for _ in 0..count {
+            self.out.push(' ');
+        }
+        self.vis_col += count;
+    }
+
+    fn push_btn(
+        &mut self,
+        hits: &mut Vec<UiHitZone>,
+        label: &str,
+        fg: (u8, u8, u8),
+        bg: Option<(u8, u8, u8)>,
+        bold: bool,
+        action: UiAction,
+    ) {
+        let len = label.chars().count();
+        if len == 0 {
+            return;
+        }
+        let start = self.vis_col;
+        let end = start + len - 1;
+        let hovered = self.hover_col.is_some_and(|hc| hc >= start && hc <= end);
+        let eff_bg = if hovered { Some(BG_HOVER) } else { bg };
+        let eff_fg = if hovered { (255, 255, 255) } else { fg };
+        self.push_raw_styled(label, eff_fg, eff_bg, bold || hovered);
+        hits.push(UiHitZone {
+            row: self.row,
+            col_start: start,
+            col_end: end,
+            action,
+        });
     }
 }
 
-fn read_surf_key<R: Read>(r: &mut R) -> Option<SurfKey> {
-    let b0 = read_byte(r)?;
-    match b0 {
-        b'\r' | b'\n' => Some(SurfKey::Enter),
-        b'\t' => Some(SurfKey::Tab),
-        0x7f | 0x08 => Some(SurfKey::Backspace),
-        0x1b => {
-            let Some(b1) = read_byte(r) else {
-                return Some(SurfKey::Escape);
-            };
-            if b1 != b'[' && b1 != b'O' {
+struct SurfInputReader {
+    stdin: io::Stdin,
+    buf: [u8; 128],
+    pos: usize,
+    len: usize,
+}
+
+impl SurfInputReader {
+    fn new(stdin: io::Stdin) -> Self {
+        Self {
+            stdin,
+            buf: [0u8; 128],
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    fn has_buffered(&self) -> bool {
+        self.pos < self.len
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        if self.pos < self.len {
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            return Some(b);
+        }
+        match self.stdin.read(&mut self.buf) {
+            Ok(n) if n > 0 => {
+                self.pos = 1;
+                self.len = n;
+                Some(self.buf[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn next_byte_timeout(&mut self, ms: u64) -> Option<u8> {
+        if self.pos < self.len {
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            return Some(b);
+        }
+        match self
+            .stdin
+            .read_timeout(&mut self.buf, Duration::from_millis(ms))
+        {
+            Ok(n) if n > 0 => {
+                self.pos = 1;
+                self.len = n;
+                Some(self.buf[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_sgr_mouse(&mut self) -> Option<SurfKey> {
+        let mut nums = [0usize; 3];
+        let mut idx = 0usize;
+        loop {
+            let b = self.next_byte_timeout(20)?;
+            if b.is_ascii_digit() {
+                if idx < 3 {
+                    nums[idx] = nums[idx]
+                        .saturating_mul(10)
+                        .saturating_add((b - b'0') as usize);
+                }
+            } else if b == b';' {
+                idx += 1;
+                if idx >= 3 {
+                    return Some(SurfKey::Escape);
+                }
+            } else if b == b'M' || b == b'm' {
+                return Some(SurfKey::Mouse {
+                    cb: (nums[0] & 0xFF) as u8,
+                    col: nums[1].max(1),
+                    row: nums[2].max(1),
+                    pressed: b == b'M',
+                });
+            } else {
                 return Some(SurfKey::Escape);
             }
-            let b2 = read_byte(r)?;
-            if b1 == b'O' {
-                return match b2 {
+        }
+    }
+
+    fn read_key(&mut self) -> Option<SurfKey> {
+        let b0 = self.next_byte()?;
+        match b0 {
+            b'\r' | b'\n' => Some(SurfKey::Enter),
+            b'\t' => Some(SurfKey::Tab),
+            0x7f | 0x08 => Some(SurfKey::Backspace),
+            0x1b => {
+                let Some(b1) = self.next_byte_timeout(20) else {
+                    return Some(SurfKey::Escape);
+                };
+                if b1 != b'[' && b1 != b'O' {
+                    return Some(SurfKey::Escape);
+                }
+                let Some(b2) = self.next_byte_timeout(20) else {
+                    return Some(SurfKey::Escape);
+                };
+                if b1 == b'O' {
+                    return match b2 {
+                        b'A' => Some(SurfKey::Up),
+                        b'B' => Some(SurfKey::Down),
+                        b'C' => Some(SurfKey::Right),
+                        b'D' => Some(SurfKey::Left),
+                        b'H' => Some(SurfKey::Home),
+                        b'F' => Some(SurfKey::End),
+                        _ => Some(SurfKey::Escape),
+                    };
+                }
+                match b2 {
+                    b'<' => self.parse_sgr_mouse(),
                     b'A' => Some(SurfKey::Up),
                     b'B' => Some(SurfKey::Down),
                     b'C' => Some(SurfKey::Right),
                     b'D' => Some(SurfKey::Left),
                     b'H' => Some(SurfKey::Home),
                     b'F' => Some(SurfKey::End),
-                    _ => Some(SurfKey::Escape),
-                };
-            }
-            match b2 {
-                b'A' => Some(SurfKey::Up),
-                b'B' => Some(SurfKey::Down),
-                b'C' => Some(SurfKey::Right),
-                b'D' => Some(SurfKey::Left),
-                b'H' => Some(SurfKey::Home),
-                b'F' => Some(SurfKey::End),
-                b'Z' => Some(SurfKey::BackTab),
-                b'0'..=b'9' => {
-                    let mut code = (b2 - b'0') as u32;
-                    loop {
-                        let next = read_byte(r)?;
-                        if next.is_ascii_digit() {
-                            code = code.saturating_mul(10).saturating_add((next - b'0') as u32);
-                        } else {
-                            break;
+                    b'Z' => Some(SurfKey::BackTab),
+                    b'0'..=b'9' => {
+                        let mut code = (b2 - b'0') as u32;
+                        loop {
+                            let Some(next) = self.next_byte_timeout(20) else {
+                                break;
+                            };
+                            if next.is_ascii_digit() {
+                                code = code.saturating_mul(10).saturating_add((next - b'0') as u32);
+                            } else {
+                                break;
+                            }
+                        }
+                        match code {
+                            1 | 7 => Some(SurfKey::Home),
+                            4 | 8 => Some(SurfKey::End),
+                            5 => Some(SurfKey::PageUp),
+                            6 => Some(SurfKey::PageDown),
+                            _ => Some(SurfKey::Escape),
                         }
                     }
-                    match code {
-                        1 | 7 => Some(SurfKey::Home),
-                        4 | 8 => Some(SurfKey::End),
-                        5 => Some(SurfKey::PageUp),
-                        6 => Some(SurfKey::PageDown),
-                        _ => Some(SurfKey::Escape),
-                    }
+                    _ => Some(SurfKey::Escape),
                 }
-                _ => Some(SurfKey::Escape),
             }
+            1..=26 => Some(SurfKey::Ctrl(b0)),
+            0x20..=0x7e => Some(SurfKey::Char(char::from(b0))),
+            0xC2..=0xDF => {
+                let b1 = self.next_byte_timeout(20)?;
+                let raw = [b0, b1];
+                core::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map(SurfKey::Char)
+            }
+            0xE0..=0xEF => {
+                let b1 = self.next_byte_timeout(20)?;
+                let b2 = self.next_byte_timeout(20)?;
+                let raw = [b0, b1, b2];
+                core::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map(SurfKey::Char)
+            }
+            0xF0..=0xF4 => {
+                let b1 = self.next_byte_timeout(20)?;
+                let b2 = self.next_byte_timeout(20)?;
+                let b3 = self.next_byte_timeout(20)?;
+                let raw = [b0, b1, b2, b3];
+                core::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map(SurfKey::Char)
+            }
+            _ => None,
         }
-        1..=26 => Some(SurfKey::Ctrl(b0)),
-        0x20..=0x7e => Some(SurfKey::Char(char::from(b0))),
-        0xC2..=0xDF => {
-            let b1 = read_byte(r)?;
-            let raw = [b0, b1];
-            core::str::from_utf8(&raw)
-                .ok()
-                .and_then(|s| s.chars().next())
-                .map(SurfKey::Char)
-        }
-        0xE0..=0xEF => {
-            let b1 = read_byte(r)?;
-            let b2 = read_byte(r)?;
-            let raw = [b0, b1, b2];
-            core::str::from_utf8(&raw)
-                .ok()
-                .and_then(|s| s.chars().next())
-                .map(SurfKey::Char)
-        }
-        0xF0..=0xF4 => {
-            let b1 = read_byte(r)?;
-            let b2 = read_byte(r)?;
-            let b3 = read_byte(r)?;
-            let raw = [b0, b1, b2, b3];
-            core::str::from_utf8(&raw)
-                .ok()
-                .and_then(|s| s.chars().next())
-                .map(SurfKey::Char)
-        }
-        _ => None,
     }
 }
 
@@ -643,6 +845,9 @@ struct SurfApp {
     mode: InputMode,
     search_query: String,
     status_msg: String,
+    flash_msg: Option<String>,
+    mouse_pos: Option<(usize, usize)>,
+    ui_hits: Vec<UiHitZone>,
 }
 
 impl SurfApp {
@@ -704,9 +909,17 @@ impl SurfApp {
             mode: InputMode::Normal,
             search_query: String::new(),
             status_msg: String::from(
-                "Готово · f:Метки ссылок · o:URL/Поиск · r:Reader · ?:Справка",
+                "Готово · Кликайте мышью по ссылкам/кнопкам или нажмите f:Метки · o:URL · ?:Справка",
             ),
+            flash_msg: None,
+            mouse_pos: None,
+            ui_hits: Vec::new(),
         }
+    }
+
+    fn set_flash(&mut self, msg: String) {
+        self.status_msg = msg.clone();
+        self.flash_msg = Some(msg);
     }
 
     fn viewport_height(&self) -> usize {
@@ -800,15 +1013,16 @@ impl SurfApp {
         if let Some(idx) = self.bookmarks.iter().position(|(bu, _)| *bu == u) {
             let _ = self.bookmarks.remove(idx);
             let _ = save_tsv_pairs(BOOKMARKS_PATH, &self.bookmarks);
-            self.status_msg = format!("Закладка удалена: {u}");
+            self.set_flash(format!("☆ Закладка удалена: {u}"));
         } else {
             self.bookmarks.push((u.clone(), title));
             let saved = save_tsv_pairs(BOOKMARKS_PATH, &self.bookmarks);
-            self.status_msg = if saved {
+            let msg = if saved {
                 format!("★ Сохранено в {BOOKMARKS_PATH}")
             } else {
                 String::from("★ Закладка добавлена в память сессии")
             };
+            self.set_flash(msg);
         }
     }
 
@@ -854,7 +1068,9 @@ impl SurfApp {
             self.draw(screen);
 
             let bytes_opt = match img_url.scheme {
-                UrlScheme::File => fs::read(&img_url.path).ok(),
+                UrlScheme::File => fs::read(&img_url.path)
+                    .ok()
+                    .or_else(|| read_bootfs_file(&img_url.path)),
                 UrlScheme::Http | UrlScheme::Https => {
                     self.ensure_trust_store_for(img_url.scheme);
                     fetch_with_redirects(
@@ -991,31 +1207,77 @@ impl SurfApp {
                             let fname = res.final_url.suggested_filename();
                             match save_download_file(&fname, &res.body) {
                                 Ok(saved_path) => {
-                                    self.status_msg = format!(
-                                        "⬇ Файл скачан: {saved_path} ({} байт)",
+                                    self.set_flash(format!(
+                                        "↓ Файл скачан: {saved_path} ({} байт)",
                                         res.body.len()
-                                    );
+                                    ));
                                 }
                                 Err(e) => {
-                                    self.status_msg = e;
+                                    self.set_flash(e);
                                 }
                             }
                         } else {
-                            let decoded_txt = decode_text_body(&res.body, Some(&res.content_type));
-                            let html = if ct_low.contains("html")
+                            let mut cur_res = res;
+                            for _ in 0..3 {
+                                let probe_txt =
+                                    decode_text_body(&cur_res.body, Some(&cur_res.content_type));
+                                if cur_res.content_type.to_ascii_lowercase().contains("html")
+                                    || probe_txt.trim_start().starts_with('<')
+                                {
+                                    let probe_dom = parse_html(&probe_txt);
+                                    if let Some(ref_str) = &probe_dom.meta_refresh {
+                                        if let Some(next_u) =
+                                            resolve_url(&cur_res.final_url, ref_str)
+                                        {
+                                            if next_u.without_fragment()
+                                                != cur_res.final_url.without_fragment()
+                                                && matches!(
+                                                    next_u.scheme,
+                                                    UrlScheme::Http | UrlScheme::Https
+                                                )
+                                            {
+                                                self.ensure_trust_store_for(next_u.scheme);
+                                                if let Ok(next_res) = fetch_with_redirects(
+                                                    &next_u,
+                                                    false,
+                                                    None,
+                                                    &mut self.cookies,
+                                                    self.insecure_tls,
+                                                    self.trust_store.as_ref(),
+                                                    8_000,
+                                                    4 * 1024 * 1024,
+                                                ) {
+                                                    cur_res = next_res;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+
+                            let ct_cur = cur_res.content_type.to_ascii_lowercase();
+                            let path_cur = cur_res.final_url.path.to_ascii_lowercase();
+                            let decoded_txt =
+                                decode_text_body(&cur_res.body, Some(&cur_res.content_type));
+                            let html = if ct_cur.contains("html")
                                 || decoded_txt.trim_start().starts_with('<')
                             {
                                 decoded_txt
-                            } else if path_low.ends_with(".md") {
+                            } else if path_cur.ends_with(".md") {
                                 markdown_to_html(&decoded_txt)
                             } else {
-                                wrap_plain_text_as_html(&res.final_url.as_string(), &decoded_txt)
+                                wrap_plain_text_as_html(
+                                    &cur_res.final_url.as_string(),
+                                    &decoded_txt,
+                                )
                             };
-                            let final_u = res.final_url.clone();
-                            let status = res.status_code;
-                            let comp = res.was_compressed;
-                            let bytes = res.body;
-                            let hdrs = res.raw_headers;
+                            let final_u = cur_res.final_url.clone();
+                            let status = cur_res.status_code;
+                            let comp = cur_res.was_compressed;
+                            let bytes = cur_res.body;
+                            let hdrs = cur_res.raw_headers;
                             self.install_html_document(
                                 final_u.clone(),
                                 status,
@@ -1056,7 +1318,7 @@ impl SurfApp {
                             &[],
                             err_html,
                         );
-                        self.status_msg = err_msg;
+                        self.set_flash(err_msg);
                     }
                 }
             }
@@ -1064,92 +1326,124 @@ impl SurfApp {
     }
 
     fn load_local_file(&mut self, target: WebUrl) {
-        let path = target.path.clone();
-        if let Ok(entries) = fs::list(&path) {
-            let mut html = format!(
-                "<!DOCTYPE html><html><head><title>Каталог {p}</title></head><body>\
-                 <h1>Локальный каталог {p}</h1><ul>",
-                p = escape_html(&path)
-            );
-            if path != "/" {
-                let parent = parent_dir(&path);
-                html.push_str(&format!(
-                    "<li><a href=\"file://{parent}\">📁 .. (вверх)</a></li>"
-                ));
+        let mut cur_target = target;
+        for _ in 0..4 {
+            let path = cur_target.path.clone();
+            let dir_items: Option<Vec<(String, EntryKind, Option<u64>)>> = match fs::list(&path) {
+                Ok(entries) => Some(
+                    entries
+                        .into_iter()
+                        .map(|e| (e.name, e.kind, e.size))
+                        .collect(),
+                ),
+                Err(_) => list_bootfs_dir(&path),
+            };
+            if let Some(entries) = dir_items {
+                let mut html = format!(
+                    "<!DOCTYPE html><html><head><title>Каталог {p}</title></head><body>\
+                     <h1>Локальный каталог {p}</h1><ul>",
+                    p = escape_html(&path)
+                );
+                if path != "/" {
+                    let parent = parent_dir(&path);
+                    html.push_str(&format!(
+                        "<li>▸ <a href=\"file://{parent}\">[..] (вверх)</a></li>"
+                    ));
+                }
+                for (name, kind, size) in entries {
+                    let child = if path == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{}/{name}", path.trim_end_matches('/'))
+                    };
+                    let icon = if kind == EntryKind::Dir {
+                        "[ПАПКА]"
+                    } else {
+                        "•"
+                    };
+                    let sz = size
+                        .map(|s| format!(" <small>({})</small>", format_bytes(s as usize)))
+                        .unwrap_or_default();
+                    html.push_str(&format!(
+                        "<li>{icon} <a href=\"file://{}\">{}</a>{sz}</li>",
+                        escape_html(&child),
+                        escape_html(&name)
+                    ));
+                }
+                html.push_str("</ul></body></html>");
+                self.install_html_document(
+                    cur_target,
+                    200,
+                    false,
+                    html.as_bytes().to_vec(),
+                    &[],
+                    html,
+                );
+                self.status_msg = format!("Открыт каталог {path}");
+                return;
             }
-            for e in entries {
-                let child = if path == "/" {
-                    format!("/{}", e.name)
-                } else {
-                    format!("{}/{}", path.trim_end_matches('/'), e.name)
-                };
-                let icon = if e.kind == EntryKind::Dir {
-                    "📁"
-                } else {
-                    "📄"
-                };
-                let sz = e
-                    .size
-                    .map(|s| format!(" <small>({})</small>", format_bytes(s as usize)))
-                    .unwrap_or_default();
-                html.push_str(&format!(
-                    "<li>{icon} <a href=\"file://{}\">{}</a>{sz}</li>",
-                    escape_html(&child),
-                    escape_html(&e.name)
-                ));
-            }
-            html.push_str("</ul></body></html>");
-            self.install_html_document(target, 200, false, html.as_bytes().to_vec(), &[], html);
-            self.status_msg = format!("Открыт каталог {path}");
-            return;
-        }
 
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let low = path.to_ascii_lowercase();
-                if low.ends_with(".png")
-                    || low.ends_with(".jpg")
-                    || low.ends_with(".jpeg")
-                    || low.ends_with(".bmp")
-                    || low.ends_with(".gif")
-                {
-                    self.install_standalone_image(FetchedResource {
-                        final_url: target,
-                        status_code: 200,
-                        content_type: String::from("image/octet-stream"),
-                        was_compressed: false,
-                        raw_headers: Vec::new(),
-                        body: bytes,
-                    });
+            let file_res = fs::read(&path).or_else(|e| read_bootfs_file(&path).ok_or(e));
+            match file_res {
+                Ok(bytes) => {
+                    let low = path.to_ascii_lowercase();
+                    if low.ends_with(".png")
+                        || low.ends_with(".jpg")
+                        || low.ends_with(".jpeg")
+                        || low.ends_with(".bmp")
+                        || low.ends_with(".gif")
+                    {
+                        self.install_standalone_image(FetchedResource {
+                            final_url: cur_target,
+                            status_code: 200,
+                            content_type: String::from("image/octet-stream"),
+                            was_compressed: false,
+                            raw_headers: Vec::new(),
+                            body: bytes,
+                        });
+                        return;
+                    }
+                    let txt = decode_text_body(&bytes, None);
+                    let html = if low.ends_with(".html") || low.ends_with(".htm") {
+                        let probe_dom = parse_html(&txt);
+                        if let Some(ref_str) = &probe_dom.meta_refresh {
+                            if let Some(next_u) = resolve_url(&cur_target, ref_str) {
+                                if next_u.scheme == UrlScheme::File
+                                    && next_u.without_fragment() != cur_target.without_fragment()
+                                {
+                                    cur_target = next_u;
+                                    continue;
+                                }
+                            }
+                        }
+                        txt
+                    } else if low.ends_with(".md") {
+                        markdown_to_html(&txt)
+                    } else {
+                        wrap_plain_text_as_html(&path, &txt)
+                    };
+                    self.install_html_document(cur_target, 200, false, bytes, &[], html);
+                    self.status_msg = format!("Открыт локальный файл {path}");
                     return;
                 }
-                let txt = decode_text_body(&bytes, None);
-                let html = if low.ends_with(".html") || low.ends_with(".htm") {
-                    txt
-                } else if low.ends_with(".md") {
-                    markdown_to_html(&txt)
-                } else {
-                    wrap_plain_text_as_html(&path, &txt)
-                };
-                self.install_html_document(target, 200, false, bytes, &[], html);
-                self.status_msg = format!("Открыт локальный файл {path}");
-            }
-            Err(err) => {
-                let err_html = format!(
-                    "<html><body><h1>Файл не найден</h1><p><code>{}</code>: {}</p>\
-                     <p><a href=\"about:home\">На стартовую</a></p></body></html>",
-                    escape_html(&path),
-                    err
-                );
-                self.install_html_document(
-                    target,
-                    404,
-                    false,
-                    err_html.as_bytes().to_vec(),
-                    &[],
-                    err_html,
-                );
-                self.status_msg = format!("Ошибка чтения {path}: {err}");
+                Err(err) => {
+                    let err_html = format!(
+                        "<html><body><h1>Файл не найден</h1><p><code>{}</code>: {}</p>\
+                         <p><a href=\"about:home\">На стартовую</a></p></body></html>",
+                        escape_html(&path),
+                        err
+                    );
+                    self.install_html_document(
+                        cur_target,
+                        404,
+                        false,
+                        err_html.as_bytes().to_vec(),
+                        &[],
+                        err_html,
+                    );
+                    self.set_flash(format!("Ошибка чтения {path}: {err}"));
+                    return;
+                }
             }
         }
     }
@@ -1515,6 +1809,23 @@ impl SurfApp {
         self.navigate(target, false, None, false, screen);
     }
 
+    fn save_current_page(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let fname = tab.url.suggested_filename();
+        let bytes = tab.raw_download_bytes.clone();
+        match save_download_file(&fname, &bytes) {
+            Ok(p) => {
+                self.set_flash(format!(
+                    "↓ Текущая страница сохранена в {p} ({})",
+                    format_bytes(bytes.len())
+                ));
+            }
+            Err(e) => self.set_flash(e),
+        }
+    }
+
     fn download_focused_or_current<W: Write>(&mut self, screen: &mut tui::Screen<W>) {
         let focused_url = self.tabs.get(self.active_tab).and_then(|tab| {
             let sel = tab.selected_item?;
@@ -1547,34 +1858,33 @@ impl SurfApp {
                 Ok(res) => match save_download_file(&res.final_url.suggested_filename(), &res.body)
                 {
                     Ok(p) => {
-                        self.status_msg =
-                            format!("⬇ Сохранено в {p} ({})", format_bytes(res.body.len()));
+                        self.set_flash(format!(
+                            "↓ Сохранено в {p} ({})",
+                            format_bytes(res.body.len())
+                        ));
                     }
-                    Err(e) => self.status_msg = e,
+                    Err(e) => self.set_flash(e),
                 },
-                Err(e) => self.status_msg = e,
+                Err(e) => self.set_flash(e),
             }
-        } else if let Some(tab) = self.tabs.get(self.active_tab) {
-            let fname = tab.url.suggested_filename();
-            match save_download_file(&fname, &tab.raw_download_bytes) {
-                Ok(p) => {
-                    self.status_msg = format!(
-                        "⬇ Текущая страница сохранена в {p} ({})",
-                        format_bytes(tab.raw_download_bytes.len())
-                    );
-                }
-                Err(e) => self.status_msg = e,
-            }
+        } else {
+            self.save_current_page();
         }
     }
 
     // ========================================================================
-    // Full-Screen TrueColor Renderer
+    // Full-Screen TrueColor Renderer + Mouse Hit-Zone Builder
     // ========================================================================
 
-    fn draw<W: Write>(&self, screen: &mut tui::Screen<W>) {
+    fn draw<W: Write>(&mut self, screen: &mut tui::Screen<W>) {
+        let mut hits: Vec<UiHitZone> = Vec::with_capacity(32);
+        let tab_bar = self.render_tab_bar(&mut hits);
+        let omnibox_bar = self.render_omnibox_bar(&mut hits);
+        let status_bar = self.render_status_bar(&mut hits);
+        self.ui_hits = hits;
+
         let mut fb = FrameBuffer::new(self.cols, self.rows);
-        fb.put_bar_row(1, BG_TABBAR, &self.render_tab_bar());
+        fb.put_bar_row(1, BG_TABBAR, &tab_bar);
         fb.put_bar_row(
             2,
             if matches!(self.mode, InputMode::Normal | InputMode::Hints { .. }) {
@@ -1582,7 +1892,7 @@ impl SurfApp {
             } else {
                 BG_OMNIBOX_EDIT
             },
-            &self.render_omnibox_bar(),
+            &omnibox_bar,
         );
 
         let vh = self.viewport_height();
@@ -1602,90 +1912,159 @@ impl SurfApp {
                     let empty_row = format!(
                         "{}{pad}{}{scroll_glyph}",
                         fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
-                        fg_rgb(44, 58, 82)
+                        fg_rgb(76, 108, 152)
                     );
                     fb.put_bar_row(screen_row, BG_PAGE, &empty_row);
                 }
             }
         }
 
-        fb.put_bar_row(self.rows, BG_STATUS, &self.render_status_bar());
+        fb.put_bar_row(self.rows, BG_STATUS, &status_bar);
         let _ = fb.flush_to(screen.out());
     }
 
-    fn render_tab_bar(&self) -> String {
-        let mut s = format!(
-            " {}{}◆ Surf{} ",
-            ansi::BOLD,
-            fg_rgb(FG_TITLE.0, FG_TITLE.1, FG_TITLE.2),
-            ansi::RESET
+    fn render_tab_bar(&self, hits: &mut Vec<UiHitZone>) -> String {
+        let mut b = BarLineBuilder::new(1, self.mouse_pos);
+        // Fixed left-anchored window controls:
+        // " ● Surf " (cols 1..=8), "[+ Вкл]" (9..=15), "[? Спр]" (17..=23), "[× Вых]" (25..=31)
+        b.push_raw_styled(" ● Surf ", FG_TITLE, None, true);
+        b.push_btn(
+            hits,
+            "[+ Вкл]",
+            FG_CYAN,
+            Some(BG_BTN),
+            true,
+            UiAction::NewTab,
         );
+        b.push_space(1);
+        b.push_btn(
+            hits,
+            "[? Спр]",
+            FG_TEXT,
+            Some(BG_BTN),
+            false,
+            UiAction::Help,
+        );
+        b.push_space(1);
+        b.push_btn(
+            hits,
+            "[× Вых]",
+            FG_CORAL,
+            Some(BG_BTN),
+            true,
+            UiAction::Quit,
+        );
+        b.push_space(1);
+
+        let multi = self.tabs.len() > 1;
         for (i, tab) in self.tabs.iter().enumerate() {
-            let short_title = truncate_str(&tab.rendered.title, 18);
-            if i == self.active_tab {
-                s.push_str(&format!(
-                    "{}{}{} {}: {} {} ",
-                    bg_rgb(30, 48, 76),
-                    fg_rgb(240, 248, 255),
-                    ansi::BOLD,
-                    i + 1,
-                    short_title,
-                    ansi::RESET
-                ));
-            } else {
-                s.push_str(&format!(
-                    "{}[{}: {}]{} ",
-                    fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
-                    i + 1,
-                    short_title,
-                    ansi::RESET
-                ));
+            if b.vis_col + 12 > self.cols {
+                break;
             }
+            let short_title = truncate_str(&tab.rendered.title, 15);
+            if i == self.active_tab {
+                let lbl = format!(" {}: {short_title} ", i + 1);
+                b.push_btn(
+                    hits,
+                    &lbl,
+                    (240, 248, 255),
+                    Some(BG_BTN_ACTIVE),
+                    true,
+                    UiAction::SelectTab(i),
+                );
+                if multi {
+                    b.push_btn(
+                        hits,
+                        "× ",
+                        FG_CORAL,
+                        Some(BG_BTN_ACTIVE),
+                        true,
+                        UiAction::CloseTab(i),
+                    );
+                }
+            } else {
+                let lbl = if multi {
+                    format!("[{}: {short_title} ", i + 1)
+                } else {
+                    format!("[{}: {short_title}]", i + 1)
+                };
+                b.push_btn(
+                    hits,
+                    &lbl,
+                    FG_MUTED,
+                    Some(BG_BTN),
+                    false,
+                    UiAction::SelectTab(i),
+                );
+                if multi {
+                    b.push_btn(
+                        hits,
+                        "×]",
+                        FG_MUTED,
+                        Some(BG_BTN),
+                        false,
+                        UiAction::CloseTab(i),
+                    );
+                }
+            }
+            b.push_space(1);
         }
 
-        if self.reader_mode {
-            s.push_str(&format!(
-                " {}{}[READER]{}",
-                fg_rgb(FG_AMBER.0, FG_AMBER.1, FG_AMBER.2),
-                ansi::BOLD,
-                ansi::RESET
-            ));
+        if self.insecure_tls && b.vis_col + 14 <= self.cols {
+            b.push_raw_styled("[TLS:INSECURE]", FG_CORAL, None, true);
         }
-        if self.show_images {
-            s.push_str(&format!(
-                " {}[IMG:▀]{}",
-                fg_rgb(FG_CYAN.0, FG_CYAN.1, FG_CYAN.2),
-                ansi::RESET
-            ));
-        }
-        if self.insecure_tls {
-            s.push_str(&format!(
-                " {}[TLS:INSECURE]{}",
-                fg_rgb(FG_CORAL.0, FG_CORAL.1, FG_CORAL.2),
-                ansi::RESET
-            ));
-        }
-        s
+        b.out
     }
 
-    fn render_omnibox_bar(&self) -> String {
+    fn render_omnibox_bar(&self, hits: &mut Vec<UiHitZone>) -> String {
+        let mut b = BarLineBuilder::new(2, self.mouse_pos);
         match &self.mode {
-            InputMode::Omnibox { buf } => format!(
-                " {}{}URL / Поиск ▸{} {}{buf}█{}",
-                ansi::BOLD,
-                fg_rgb(FG_CYAN.0, FG_CYAN.1, FG_CYAN.2),
-                ansi::RESET,
-                fg_rgb(255, 255, 255),
-                ansi::RESET
-            ),
-            InputMode::Search { buf } => format!(
-                " {}{}Поиск на странице / ▸{} {}{buf}█{}",
-                ansi::BOLD,
-                fg_rgb(FG_AMBER.0, FG_AMBER.1, FG_AMBER.2),
-                ansi::RESET,
-                fg_rgb(255, 255, 255),
-                ansi::RESET
-            ),
+            InputMode::Omnibox { buf } => {
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[× Отм]",
+                    FG_CORAL,
+                    Some(BG_BTN),
+                    true,
+                    UiAction::CancelInput,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[Перейти →]",
+                    FG_TITLE,
+                    Some(BG_BTN_ACTIVE),
+                    true,
+                    UiAction::SubmitInput,
+                );
+                b.push_raw_styled(" URL/Поиск ▸ ", FG_CYAN, None, true);
+                b.push_raw_styled(&format!("{buf}█"), (255, 255, 255), None, false);
+                b.out
+            }
+            InputMode::Search { buf } => {
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[× Отм]",
+                    FG_CORAL,
+                    Some(BG_BTN),
+                    true,
+                    UiAction::CancelInput,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[Найти →]",
+                    FG_AMBER,
+                    Some(BG_BTN_ACTIVE),
+                    true,
+                    UiAction::SubmitInput,
+                );
+                b.push_raw_styled(" Поиск / ▸ ", FG_AMBER, None, true);
+                b.push_raw_styled(&format!("{buf}█"), (255, 255, 255), None, false);
+                b.out
+            }
             InputMode::FormInput {
                 name,
                 password,
@@ -1697,24 +2076,47 @@ impl SurfApp {
                 } else {
                     buf.clone()
                 };
-                format!(
-                    " {}{}Поле [{name}] (Enter=Отправить, Tab=Готово) ▸{} {}{shown}█{}",
-                    ansi::BOLD,
-                    fg_rgb(FG_TITLE.0, FG_TITLE.1, FG_TITLE.2),
-                    ansi::RESET,
-                    fg_rgb(255, 255, 255),
-                    ansi::RESET
-                )
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[× Отм]",
+                    FG_CORAL,
+                    Some(BG_BTN),
+                    true,
+                    UiAction::CancelInput,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[Отпр →]",
+                    FG_TITLE,
+                    Some(BG_BTN_ACTIVE),
+                    true,
+                    UiAction::SubmitInput,
+                );
+                b.push_raw_styled(&format!(" Поле [{name}] ▸ "), FG_TITLE, None, true);
+                b.push_raw_styled(&format!("{shown}█"), (255, 255, 255), None, false);
+                b.out
             }
-            InputMode::Hints { typed, targets } => format!(
-                " {}{}МЕТКИ ССЫЛОК [f]{} · Введите буквы метки ({} на экране): {}{typed}█{} (Esc — отмена)",
-                ansi::BOLD,
-                fg_rgb(FG_AMBER.0, FG_AMBER.1, FG_AMBER.2),
-                ansi::RESET,
-                targets.len(),
-                fg_rgb(255, 255, 255),
-                ansi::RESET
-            ),
+            InputMode::Hints { typed, targets } => {
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[× Отм]",
+                    FG_CORAL,
+                    Some(BG_BTN),
+                    true,
+                    UiAction::CancelInput,
+                );
+                b.push_raw_styled(
+                    &format!(" МЕТКИ [f] ({} на экране): ", targets.len()),
+                    FG_AMBER,
+                    None,
+                    true,
+                );
+                b.push_raw_styled(&format!("{typed}█"), (255, 255, 255), None, true);
+                b.out
+            }
             InputMode::Normal => {
                 let Some(tab) = self.tabs.get(self.active_tab) else {
                     return String::new();
@@ -1729,53 +2131,130 @@ impl SurfApp {
                 } else {
                     FG_TEXT
                 };
-                let scheme_badge = match tab.url.scheme {
-                    UrlScheme::Https => format!(
-                        "{}TLS1.3{}",
-                        fg_rgb(FG_TITLE.0, FG_TITLE.1, FG_TITLE.2),
-                        ansi::RESET
-                    ),
-                    UrlScheme::Http => format!(
-                        "{}HTTP{}",
-                        fg_rgb(FG_AMBER.0, FG_AMBER.1, FG_AMBER.2),
-                        ansi::RESET
-                    ),
-                    UrlScheme::File => format!(
-                        "{}FILE{}",
-                        fg_rgb(FG_CYAN.0, FG_CYAN.1, FG_CYAN.2),
-                        ansi::RESET
-                    ),
-                    UrlScheme::About => format!(
-                        "{}SURF{}",
-                        fg_rgb(FG_CYAN.0, FG_CYAN.1, FG_CYAN.2),
-                        ansi::RESET
-                    ),
+                let is_starred = self.is_bookmarked(&tab.url.as_string());
+
+                // Fixed left-anchored toolbar buttons:
+                // [←](2..=4) [→](6..=8) [Обн](10..=14) [Дом](16..=20)
+                // [★/☆](22..=24) [Чит](26..=30) [Карт](32..=37) [Скач](39..=44)
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[←]",
+                    back_fg,
+                    Some(BG_BTN),
+                    !tab.back_stack.is_empty(),
+                    UiAction::Back,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[→]",
+                    fwd_fg,
+                    Some(BG_BTN),
+                    !tab.forward_stack.is_empty(),
+                    UiAction::Forward,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[Обн]",
+                    FG_TEXT,
+                    Some(BG_BTN),
+                    false,
+                    UiAction::Reload,
+                );
+                b.push_space(1);
+                b.push_btn(hits, "[Дом]", FG_TITLE, Some(BG_BTN), false, UiAction::Home);
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    if is_starred { "[★]" } else { "[☆]" },
+                    if is_starred { FG_AMBER } else { FG_TEXT },
+                    Some(if is_starred { BG_BTN_ACTIVE } else { BG_BTN }),
+                    is_starred,
+                    UiAction::ToggleBookmark,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[Чит]",
+                    if self.reader_mode { FG_AMBER } else { FG_TEXT },
+                    Some(if self.reader_mode {
+                        BG_BTN_ACTIVE
+                    } else {
+                        BG_BTN
+                    }),
+                    self.reader_mode,
+                    UiAction::ToggleReader,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[Карт]",
+                    if self.show_images { FG_CYAN } else { FG_MUTED },
+                    Some(if self.show_images {
+                        BG_BTN_ACTIVE
+                    } else {
+                        BG_BTN
+                    }),
+                    self.show_images,
+                    UiAction::ToggleImages,
+                );
+                b.push_space(1);
+                b.push_btn(
+                    hits,
+                    "[Скач]",
+                    FG_CYAN,
+                    Some(BG_BTN),
+                    false,
+                    UiAction::DownloadPage,
+                );
+                b.push_raw_styled(" │ ", FG_MUTED, None, false);
+
+                let (scheme_txt, scheme_fg) = match tab.url.scheme {
+                    UrlScheme::Https => ("TLS1.3 ", FG_TITLE),
+                    UrlScheme::Http => ("HTTP ", FG_AMBER),
+                    UrlScheme::File => ("FILE ", FG_CYAN),
+                    UrlScheme::About => ("SURF ", FG_CYAN),
                 };
-                let star = if self.is_bookmarked(&tab.url.as_string()) {
-                    format!(" {}★{}", fg_rgb(FG_AMBER.0, FG_AMBER.1, FG_AMBER.2), ansi::RESET)
-                } else {
-                    String::new()
-                };
+                let url_zone_start = b.vis_col;
+                b.push_raw_styled(scheme_txt, scheme_fg, None, true);
+
                 let gz = if tab.was_compressed { "·GZ" } else { "" };
                 let code_part = if tab.status_code > 0 && tab.status_code != 200 {
                     format!("{}·", tab.status_code)
                 } else {
                     String::new()
                 };
-                let max_url_w = self.cols.saturating_sub(34).max(20);
-                let shown_url = truncate_str(&tab.url.as_string(), max_url_w);
-                format!(
-                    " {}←{} {}→{} │ {scheme_badge} {}{shown_url}{}{star} {}({code_part}{}{gz}){}",
-                    fg_rgb(back_fg.0, back_fg.1, back_fg.2),
-                    ansi::RESET,
-                    fg_rgb(fwd_fg.0, fwd_fg.1, fwd_fg.2),
-                    ansi::RESET,
-                    fg_rgb(FG_TEXT.0, FG_TEXT.1, FG_TEXT.2),
-                    ansi::RESET,
-                    fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
-                    format_bytes(tab.byte_size),
-                    ansi::RESET
-                )
+                let meta_suffix = format!(" ({code_part}{}{gz})", format_bytes(tab.byte_size));
+                let remain = self.cols.saturating_sub(b.vis_col);
+                let url_budget = remain
+                    .saturating_sub(meta_suffix.chars().count() + 1)
+                    .max(8);
+                let shown_url = truncate_str(&tab.url.as_string(), url_budget);
+                let hovered_url = b
+                    .hover_col
+                    .is_some_and(|hc| hc >= url_zone_start && hc <= self.cols);
+                b.push_raw_styled(
+                    &shown_url,
+                    if hovered_url {
+                        (255, 255, 255)
+                    } else {
+                        FG_TEXT
+                    },
+                    if hovered_url { Some(BG_HOVER) } else { None },
+                    hovered_url,
+                );
+                if b.vis_col + meta_suffix.chars().count() <= self.cols {
+                    b.push_raw_styled(&meta_suffix, FG_MUTED, None, false);
+                }
+                hits.push(UiHitZone {
+                    row: 2,
+                    col_start: url_zone_start,
+                    col_end: self.cols.max(url_zone_start),
+                    action: UiAction::FocusOmnibox,
+                });
+                b.out
             }
         }
     }
@@ -1912,7 +2391,7 @@ impl SurfApp {
         out
     }
 
-    fn render_status_bar(&self) -> String {
+    fn render_status_bar(&self, hits: &mut Vec<UiHitZone>) -> String {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return String::new();
         };
@@ -1924,57 +2403,417 @@ impl SurfApp {
             ((tab.scroll + vh) * 100) / total
         };
 
-        let left_info = if let Some(sel) = tab.selected_item {
+        let (left_info, left_fg) = if let Some(flash) = &self.flash_msg {
+            (flash.clone(), FG_AMBER)
+        } else if let Some(sel) = tab.selected_item {
             if let Some(it) = tab.rendered.items.get(sel) {
-                match &it.kind {
+                let s = match &it.kind {
                     InteractiveKind::Link { target } => format!("→ {}", target.as_string()),
-                    InteractiveKind::Image { src, .. } => format!("🖼 {}", src.as_string()),
+                    InteractiveKind::Image { src, .. } => format!("[IMG] {}", src.as_string()),
                     InteractiveKind::TextInput { name, .. } => {
-                        format!("✎ Поле [{name}] — Enter для ввода")
+                        format!("▸ Поле [{name}] — клик или Enter для ввода")
                     }
                     InteractiveKind::Submit { value, .. } => {
-                        format!("↵ Отправить форму [{value}]")
+                        format!("→ Отправить форму [{value}]")
                     }
                     InteractiveKind::Select { name, .. } => {
-                        format!("▾ Выбор [{name}] — Enter для переключения")
+                        format!("▾ Выбор [{name}] — клик или Enter")
                     }
                     InteractiveKind::Checkbox { name, .. }
                     | InteractiveKind::Radio { name, .. } => {
-                        format!("✓ Переключатель [{name}] — Enter")
+                        format!("✓ Переключатель [{name}] — клик или Enter")
                     }
-                }
+                };
+                (s, FG_CYAN)
             } else {
-                self.status_msg.clone()
+                (self.status_msg.clone(), FG_CYAN)
             }
         } else {
-            self.status_msg.clone()
+            (self.status_msg.clone(), FG_CYAN)
         };
 
-        let right_keys =
-            format!(" {pct:>3}% │ f:Метки o:URL r:Reader i:Img d:Скачать ?:Спр q:Выход ");
-        let right_len = right_keys.chars().count();
-        let left_budget = self.cols.saturating_sub(right_len + 2).max(12);
+        // Right-side clickable status widgets:
+        // " [↑] [↓] [Закл] [Ист] [Код] 100% " (33 chars)
+        let right_reserved = 34usize;
+        let left_budget = self.cols.saturating_sub(right_reserved + 2).max(10);
         let fitted_left = truncate_str(&left_info, left_budget);
         let pad_len = left_budget.saturating_sub(fitted_left.chars().count());
-        let pad: String = core::iter::repeat_n(' ', pad_len).collect();
 
-        format!(
-            " {}{fitted_left}{pad}{}{}{right_keys}{}",
-            fg_rgb(FG_CYAN.0, FG_CYAN.1, FG_CYAN.2),
-            ansi::RESET,
-            fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
-            ansi::RESET
-        )
+        let mut b = BarLineBuilder::new(self.rows, self.mouse_pos);
+        b.push_space(1);
+        b.push_raw_styled(&fitted_left, left_fg, None, self.flash_msg.is_some());
+        b.push_space(pad_len + 1);
+
+        if b.vis_col + 31 <= self.cols {
+            b.push_btn(
+                hits,
+                "[↑]",
+                FG_TEXT,
+                Some(BG_BTN),
+                false,
+                UiAction::PageScrollUp,
+            );
+            b.push_space(1);
+            b.push_btn(
+                hits,
+                "[↓]",
+                FG_TEXT,
+                Some(BG_BTN),
+                false,
+                UiAction::PageScrollDown,
+            );
+            b.push_space(1);
+            b.push_btn(
+                hits,
+                "[Закл]",
+                FG_AMBER,
+                Some(BG_BTN),
+                false,
+                UiAction::OpenBookmarks,
+            );
+            b.push_space(1);
+            b.push_btn(
+                hits,
+                "[Ист]",
+                FG_TEXT,
+                Some(BG_BTN),
+                false,
+                UiAction::OpenHistory,
+            );
+            b.push_space(1);
+            b.push_btn(
+                hits,
+                "[Код]",
+                if tab.source_mode { FG_TITLE } else { FG_MUTED },
+                Some(if tab.source_mode {
+                    BG_BTN_ACTIVE
+                } else {
+                    BG_BTN
+                }),
+                tab.source_mode,
+                UiAction::ToggleSource,
+            );
+            b.push_raw_styled(&format!(" {pct:>3}%"), FG_MUTED, None, false);
+        }
+        b.out
+    }
+
+    fn close_tab_at(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
+        }
+        if self.tabs.len() <= 1 {
+            return true;
+        }
+        let _ = self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        self.relayout_active_tab();
+        self.set_flash(String::from("Вкладка закрыта"));
+        false
+    }
+
+    fn submit_current_modal<W: Write>(&mut self, screen: &mut tui::Screen<W>) {
+        match self.mode.clone() {
+            InputMode::Omnibox { buf } => {
+                self.mode = InputMode::Normal;
+                if !buf.trim().is_empty() {
+                    let target = parse_omnibox(&buf);
+                    self.navigate(target, false, None, true, screen);
+                }
+            }
+            InputMode::Search { buf } => {
+                self.search_query = buf;
+                self.mode = InputMode::Normal;
+                self.jump_search(true);
+            }
+            InputMode::FormInput {
+                form_id, name, buf, ..
+            } => {
+                let sub_opt = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.forms_state.set_text(form_id, &name, buf);
+                    tab.rendered
+                        .build_form_submission(form_id, &tab.forms_state, None)
+                } else {
+                    None
+                };
+                self.mode = InputMode::Normal;
+                self.relayout_active_tab();
+                if let Some(sub) = sub_opt {
+                    self.navigate(
+                        sub.url,
+                        sub.method_post,
+                        sub.post_body.as_deref(),
+                        true,
+                        screen,
+                    );
+                }
+            }
+            _ => {
+                self.mode = InputMode::Normal;
+            }
+        }
+    }
+
+    fn trigger_ui_action<W: Write>(
+        &mut self,
+        action: UiAction,
+        screen: &mut tui::Screen<W>,
+    ) -> bool {
+        let vh = self.viewport_height();
+        match action {
+            UiAction::Quit => return true,
+            UiAction::NewTab => {
+                self.mode = InputMode::Normal;
+                self.open_new_tab_with(parse_omnibox("about:home"), screen);
+            }
+            UiAction::Help => {
+                self.mode = InputMode::Normal;
+                self.navigate(parse_omnibox("about:help"), false, None, true, screen);
+            }
+            UiAction::SelectTab(i) => {
+                if i < self.tabs.len() {
+                    self.mode = InputMode::Normal;
+                    self.active_tab = i;
+                    self.relayout_active_tab();
+                }
+            }
+            UiAction::CloseTab(i) => {
+                self.mode = InputMode::Normal;
+                if self.close_tab_at(i) {
+                    return true;
+                }
+            }
+            UiAction::Back => {
+                self.mode = InputMode::Normal;
+                self.go_back(screen);
+            }
+            UiAction::Forward => {
+                self.mode = InputMode::Normal;
+                self.go_forward(screen);
+            }
+            UiAction::Reload => {
+                self.mode = InputMode::Normal;
+                if let Some(u) = self.tabs.get(self.active_tab).map(|t| t.url.clone()) {
+                    self.navigate(u, false, None, false, screen);
+                }
+            }
+            UiAction::Home => {
+                self.mode = InputMode::Normal;
+                self.navigate(parse_omnibox("about:home"), false, None, true, screen);
+            }
+            UiAction::ToggleBookmark => {
+                self.toggle_bookmark_current();
+            }
+            UiAction::ToggleReader => {
+                self.reader_mode = !self.reader_mode;
+                self.relayout_active_tab();
+                self.set_flash(if self.reader_mode {
+                    String::from("Включён Reader Mode (чистый текст статьи)")
+                } else {
+                    String::from("Полный режим вёрстки страницы")
+                });
+            }
+            UiAction::ToggleImages => {
+                self.show_images = !self.show_images;
+                if self.show_images {
+                    self.fetch_inline_images_for_active(screen);
+                    self.relayout_active_tab();
+                    self.set_flash(String::from("TrueColor ▀ изображения включены"));
+                } else {
+                    self.relayout_active_tab();
+                    self.set_flash(String::from("Встроенные изображения скрыты"));
+                }
+            }
+            UiAction::DownloadPage => {
+                self.save_current_page();
+            }
+            UiAction::FocusOmnibox => {
+                self.mode = InputMode::Omnibox { buf: String::new() };
+            }
+            UiAction::SubmitInput => {
+                self.submit_current_modal(screen);
+            }
+            UiAction::CancelInput => {
+                self.mode = InputMode::Normal;
+            }
+            UiAction::PageScrollUp => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.scroll = tab.scroll.saturating_sub(vh.saturating_sub(2).max(1));
+                }
+            }
+            UiAction::PageScrollDown => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let max_s = tab.rendered.lines.len().saturating_sub(1);
+                    tab.scroll = (tab.scroll + vh.saturating_sub(2).max(1)).min(max_s);
+                }
+            }
+            UiAction::OpenBookmarks => {
+                self.mode = InputMode::Normal;
+                self.navigate(parse_omnibox("about:bookmarks"), false, None, true, screen);
+            }
+            UiAction::OpenHistory => {
+                self.mode = InputMode::Normal;
+                self.navigate(parse_omnibox("about:history"), false, None, true, screen);
+            }
+            UiAction::ToggleSource => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.source_mode = !tab.source_mode;
+                    tab.scroll = 0;
+                }
+                self.relayout_active_tab();
+                let is_src = self.tabs[self.active_tab].source_mode;
+                self.set_flash(if is_src {
+                    String::from("Просмотр HTTP-заголовков и исходного HTML")
+                } else {
+                    String::from("Возврат к отрендеренной странице")
+                });
+            }
+        }
+        false
+    }
+
+    fn scroll_to_scrollbar_row(&mut self, row: usize) {
+        let vh = self.viewport_height();
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let total = tab.rendered.lines.len();
+        if total <= vh || vh <= 1 {
+            tab.scroll = 0;
+            return;
+        }
+        let max_s = total.saturating_sub(vh);
+        let row_off = row.saturating_sub(3).min(vh - 1);
+        tab.scroll = (row_off * max_s) / (vh - 1);
+    }
+
+    fn hit_test_viewport_item(&self, col: usize, row: usize) -> Option<usize> {
+        if row < 3 || row >= self.rows || col >= self.cols.saturating_sub(1) {
+            return None;
+        }
+        let tab = self.tabs.get(self.active_tab)?;
+        let doc_line = tab.scroll + (row - 3);
+        let col0 = col.saturating_sub(2);
+        tab.rendered.hit_test_line_col(doc_line, col0)
+    }
+
+    fn handle_mouse_event<W: Write>(
+        &mut self,
+        cb: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+        screen: &mut tui::Screen<W>,
+    ) -> bool {
+        self.mouse_pos = Some((col, row));
+
+        // Wheel up (`64`) / Wheel down (`65`)
+        if cb == 64 {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.scroll = tab.scroll.saturating_sub(3);
+            }
+            return false;
+        }
+        if cb == 65 {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                let max_s = tab.rendered.lines.len().saturating_sub(1);
+                tab.scroll = (tab.scroll + 3).min(max_s);
+            }
+            return false;
+        }
+
+        // Motion (`35` = passive hover, `32` = left-drag)
+        if cb >= 32 {
+            if cb == 32 && row >= 3 && row < self.rows && col >= self.cols.saturating_sub(1) {
+                self.scroll_to_scrollbar_row(row);
+            } else if let Some(iid) = self.hit_test_viewport_item(col, row) {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.selected_item = Some(iid);
+                }
+            }
+            return false;
+        }
+
+        if !pressed {
+            return false;
+        }
+
+        let btn = cb & 0x03;
+        self.flash_msg = None;
+
+        // Right click (`btn == 2`): cancel modal or navigate Back
+        if btn == 2 {
+            if !matches!(self.mode, InputMode::Normal) {
+                self.mode = InputMode::Normal;
+            } else {
+                self.go_back(screen);
+            }
+            return false;
+        }
+
+        // Middle click (`btn == 1`): close tab on Row 1, or open link in new tab
+        if btn == 1 {
+            if let Some(hit) = self
+                .ui_hits
+                .iter()
+                .copied()
+                .find(|z| z.row == row && col >= z.col_start && col <= z.col_end)
+            {
+                match hit.action {
+                    UiAction::SelectTab(i) | UiAction::CloseTab(i) => {
+                        if self.close_tab_at(i) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            if let Some(iid) = self.hit_test_viewport_item(col, row) {
+                self.mode = InputMode::Normal;
+                self.activate_item(iid, true, screen);
+            }
+            return false;
+        }
+
+        // Left click (`btn == 0`)
+        if let Some(hit) = self
+            .ui_hits
+            .iter()
+            .copied()
+            .find(|z| z.row == row && col >= z.col_start && col <= z.col_end)
+        {
+            return self.trigger_ui_action(hit.action, screen);
+        }
+
+        if row >= 3 && row < self.rows {
+            if !matches!(self.mode, InputMode::Normal | InputMode::Hints { .. }) {
+                self.mode = InputMode::Normal;
+            }
+            if col >= self.cols.saturating_sub(1) {
+                self.scroll_to_scrollbar_row(row);
+                return false;
+            }
+            if let Some(iid) = self.hit_test_viewport_item(col, row) {
+                self.mode = InputMode::Normal;
+                self.activate_item(iid, false, screen);
+            }
+        }
+        false
     }
 
     // ========================================================================
     // Main Event Loop
     // ========================================================================
 
-    fn event_loop<W: Write, R: Read>(
+    fn event_loop<W: Write>(
         &mut self,
         screen: &mut tui::Screen<W>,
-        input: &mut R,
+        reader: &mut SurfInputReader,
         start_url: WebUrl,
     ) {
         self.navigate(start_url, false, None, false, screen);
@@ -1989,9 +2828,44 @@ impl SurfApp {
 
             self.draw(screen);
 
-            let Some(key) = read_surf_key(input) else {
+            let Some(mut key) = reader.read_key() else {
                 break;
             };
+
+            // Coalesce burst of queued passive mouse-motion events before redrawing
+            loop {
+                if let SurfKey::Mouse {
+                    cb,
+                    col,
+                    row,
+                    pressed,
+                } = key
+                {
+                    if cb >= 32 && reader.has_buffered() {
+                        let _ = self.handle_mouse_event(cb, col, row, pressed, screen);
+                        if let Some(next_k) = reader.read_key() {
+                            key = next_k;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if let SurfKey::Mouse {
+                cb,
+                col,
+                row,
+                pressed,
+            } = key
+            {
+                if self.handle_mouse_event(cb, col, row, pressed, screen) {
+                    break;
+                }
+                continue;
+            }
+
+            self.flash_msg = None;
 
             match self.mode.clone() {
                 InputMode::Omnibox { mut buf } => match key {
@@ -2250,21 +3124,21 @@ impl SurfApp {
             SurfKey::Char('r') => {
                 self.reader_mode = !self.reader_mode;
                 self.relayout_active_tab();
-                self.status_msg = if self.reader_mode {
+                self.set_flash(if self.reader_mode {
                     String::from("Включён Reader Mode (чистый текст статьи)")
                 } else {
                     String::from("Полный режим вёрстки страницы")
-                };
+                });
             }
             SurfKey::Char('i') => {
                 self.show_images = !self.show_images;
                 if self.show_images {
                     self.fetch_inline_images_for_active(screen);
                     self.relayout_active_tab();
-                    self.status_msg = String::from("TrueColor ▀ изображения включены");
+                    self.set_flash(String::from("TrueColor ▀ изображения включены"));
                 } else {
                     self.relayout_active_tab();
-                    self.status_msg = String::from("Встроенные изображения скрыты");
+                    self.set_flash(String::from("Встроенные изображения скрыты"));
                 }
             }
             SurfKey::Char('v') => {
@@ -2273,19 +3147,20 @@ impl SurfApp {
                     tab.scroll = 0;
                 }
                 self.relayout_active_tab();
-                self.status_msg = if self.tabs[self.active_tab].source_mode {
+                let is_src = self.tabs[self.active_tab].source_mode;
+                self.set_flash(if is_src {
                     String::from("Просмотр HTTP-заголовков и исходного HTML (v — назад)")
                 } else {
                     String::from("Возврат к отрендеренной странице")
-                };
+                });
             }
             SurfKey::Char('K') => {
                 self.insecure_tls = !self.insecure_tls;
-                self.status_msg = if self.insecure_tls {
+                self.set_flash(if self.insecure_tls {
                     String::from("Внимание: проверка TLS-сертификатов отключена (-k)")
                 } else {
                     String::from("Строгая проверка TLS-сертификатов X.509v3 включена")
-                };
+                });
             }
 
             // Bookmarks, History, Downloads, Help
@@ -2306,14 +3181,7 @@ impl SurfApp {
                 self.open_new_tab_with(parse_omnibox("about:home"), screen);
             }
             SurfKey::Char('w') => {
-                if self.tabs.len() > 1 {
-                    let _ = self.tabs.remove(self.active_tab);
-                    if self.active_tab >= self.tabs.len() {
-                        self.active_tab = self.tabs.len() - 1;
-                    }
-                    self.relayout_active_tab();
-                    self.status_msg = String::from("Вкладка закрыта");
-                } else {
+                if self.close_tab_at(self.active_tab) {
                     return true;
                 }
             }
@@ -2372,7 +3240,7 @@ fn scrollbar_cell(row_off: usize, vh: usize, scroll: usize, total: usize) -> cha
     let max_scroll = total.saturating_sub(vh).max(1);
     let thumb_top = (scroll.min(max_scroll) * (vh - thumb_h)) / max_scroll;
     if row_off >= thumb_top && row_off < thumb_top + thumb_h {
-        '┃'
+        '█'
     } else {
         '│'
     }
@@ -2486,60 +3354,82 @@ fn usage() {
 
 fn run_dump_mode(target: &WebUrl, reader_mode: bool, insecure_tls: bool) -> i32 {
     let mut cookies = CookieJar::new();
-    let html = match target.scheme {
-        UrlScheme::About => {
-            let bm = load_tsv_pairs(BOOKMARKS_PATH);
-            let hi = load_tsv_pairs(HISTORY_PATH);
-            huesos_web::builtin_about_html(&target.path, &bm, &hi)
-        }
-        UrlScheme::File => match fs::read(&target.path) {
-            Ok(bytes) => {
-                let txt = decode_text_body(&bytes, None);
-                if target.path.to_ascii_lowercase().ends_with(".md") {
-                    markdown_to_html(&txt)
-                } else if target.path.to_ascii_lowercase().ends_with(".html")
-                    || target.path.to_ascii_lowercase().ends_with(".htm")
+    let mut cur_url = target.clone();
+    let mut html = String::new();
+
+    for _ in 0..4 {
+        html = match cur_url.scheme {
+            UrlScheme::About => {
+                let bm = load_tsv_pairs(BOOKMARKS_PATH);
+                let hi = load_tsv_pairs(HISTORY_PATH);
+                huesos_web::builtin_about_html(&cur_url.path, &bm, &hi)
+            }
+            UrlScheme::File => {
+                match fs::read(&cur_url.path).or_else(|e| read_bootfs_file(&cur_url.path).ok_or(e))
                 {
-                    txt
-                } else {
-                    wrap_plain_text_as_html(&target.path, &txt)
+                    Ok(bytes) => {
+                        let txt = decode_text_body(&bytes, None);
+                        if cur_url.path.to_ascii_lowercase().ends_with(".md") {
+                            markdown_to_html(&txt)
+                        } else if cur_url.path.to_ascii_lowercase().ends_with(".html")
+                            || cur_url.path.to_ascii_lowercase().ends_with(".htm")
+                        {
+                            txt
+                        } else {
+                            wrap_plain_text_as_html(&cur_url.path, &txt)
+                        }
+                    }
+                    Err(e) => {
+                        cu::errln(&format!("surf: {}: {e}", cur_url.path));
+                        return 1;
+                    }
                 }
             }
-            Err(e) => {
-                cu::errln(&format!("surf: {}: {e}", target.path));
-                return 1;
+            UrlScheme::Http | UrlScheme::Https => {
+                let trust = if cur_url.scheme == UrlScheme::Https && !insecure_tls {
+                    load_trust_store()
+                } else {
+                    None
+                };
+                match fetch_with_redirects(
+                    &cur_url,
+                    false,
+                    None,
+                    &mut cookies,
+                    insecure_tls,
+                    trust.as_ref(),
+                    8_000,
+                    4 * 1024 * 1024,
+                ) {
+                    Ok(res) => {
+                        cur_url = res.final_url;
+                        decode_text_body(&res.body, Some(&res.content_type))
+                    }
+                    Err(e) => {
+                        cu::errln(&format!("surf: {e}"));
+                        return 1;
+                    }
+                }
             }
-        },
-        UrlScheme::Http | UrlScheme::Https => {
-            let trust = if target.scheme == UrlScheme::Https && !insecure_tls {
-                load_trust_store()
-            } else {
-                None
-            };
-            match fetch_with_redirects(
-                target,
-                false,
-                None,
-                &mut cookies,
-                insecure_tls,
-                trust.as_ref(),
-                8_000,
-                4 * 1024 * 1024,
-            ) {
-                Ok(res) => decode_text_body(&res.body, Some(&res.content_type)),
-                Err(e) => {
-                    cu::errln(&format!("surf: {e}"));
-                    return 1;
+        };
+
+        let probe = parse_html(&html);
+        if let Some(ref_str) = &probe.meta_refresh {
+            if let Some(next_u) = resolve_url(&cur_url, ref_str) {
+                if next_u.without_fragment() != cur_url.without_fragment() {
+                    cur_url = next_u;
+                    continue;
                 }
             }
         }
-    };
+        break;
+    }
 
     let dom = parse_html(&html);
     let mut fstate = FormState::default();
     let rendered = layout_document(
         &dom,
-        target,
+        &cur_url,
         LayoutOptions {
             width: 88,
             reader_mode,
@@ -2590,11 +3480,18 @@ fn run() -> i32 {
         cu::errln("surf: не удалось инициализировать полноэкранный терминал");
         return 1;
     }
+    let _ = screen
+        .out()
+        .write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+    let _ = screen.out().flush();
 
     let mut app = SurfApp::new(cols, rows, reader_mode, show_images, insecure_tls);
-    let mut stdin = io::stdin();
-    app.event_loop(&mut screen, &mut stdin, start_url);
+    let mut reader = SurfInputReader::new(io::stdin());
+    app.event_loop(&mut screen, &mut reader, start_url);
 
+    let _ = screen
+        .out()
+        .write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
     let _ = screen.leave_fullscreen();
     0
 }

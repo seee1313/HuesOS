@@ -146,6 +146,8 @@ pub struct DriverManager {
     active_keyboard_tx: Option<Channel>,
     ps2_kbd_rx: Option<Channel>,
     usb_kbd_rx: Option<Channel>,
+    active_mouse_tx: Option<Channel>,
+    usb_mouse_rx: Option<Channel>,
     net_wlan_bridged: bool,
     wlan_hxfs_attached: bool,
     xhci_btl_bridged: bool,
@@ -552,6 +554,8 @@ impl DriverManager {
             active_keyboard_tx: None,
             ps2_kbd_rx: None,
             usb_kbd_rx: None,
+            active_mouse_tx: None,
+            usb_mouse_rx: None,
             net_wlan_bridged: false,
             wlan_hxfs_attached: false,
             xhci_btl_bridged: false,
@@ -1055,6 +1059,7 @@ impl DriverManager {
             self.poll_xhci_host();
             self.poll_snd_host();
             self.poll_keyboard_mux();
+            self.poll_mouse_mux();
             self.poll_nvme_host();
             self.poll_hxfs_service();
             self.poll_net_service();
@@ -1104,6 +1109,7 @@ impl DriverManager {
         push_ch(self.snd_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.ps2_kbd_rx.as_ref());
         push_ch(self.usb_kbd_rx.as_ref());
+        push_ch(self.usb_mouse_rx.as_ref());
         push_ch(self.hxfs_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.net_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.wlan_service.as_ref().map(|h| &h.bootstrap));
@@ -1423,6 +1429,9 @@ impl DriverManager {
         if self.active_keyboard_tx.is_some() {
             self.attach_usb_keyboard_stream();
         }
+        if self.active_mouse_tx.is_some() {
+            self.attach_usb_mouse_stream();
+        }
         self.maybe_bridge_xhci_and_btl();
     }
 
@@ -1714,6 +1723,26 @@ impl DriverManager {
         {
             self.usb_kbd_rx = Some(usb_rx);
             println!("[driver-manager] attached USB HID keyboard stream to mux");
+        }
+    }
+
+    fn attach_usb_mouse_stream(&mut self) {
+        let Some(xhci) = self.xhci_host.as_ref() else {
+            return;
+        };
+        let Ok((usb_rx, usb_tx)) = Channel::pair() else {
+            return;
+        };
+        if xhci
+            .bootstrap
+            .write_handle(
+                protocol::ATTACH_MOUSE_CLIENT.as_bytes(),
+                usb_tx.into_handle(),
+            )
+            .is_ok()
+        {
+            self.usb_mouse_rx = Some(usb_rx);
+            println!("[driver-manager] attached USB HID mouse stream to mux");
         }
     }
 
@@ -4161,28 +4190,50 @@ impl DriverManager {
         let Some(registry) = self.registry_channel.as_ref() else {
             return;
         };
-        let Some(xhci) = self.xhci_host.as_ref() else {
+        let Ok((app_tx, client_end)) = Channel::pair() else {
             let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
             return;
         };
-        match Channel::pair() {
-            Ok((client_end, driver_end)) => {
-                if xhci
-                    .bootstrap
-                    .write_handle(
-                        protocol::ATTACH_MOUSE_CLIENT.as_bytes(),
-                        driver_end.into_handle(),
-                    )
-                    .is_err()
-                {
-                    let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
-                    return;
+        if self.xhci_host.is_some() && self.usb_mouse_rx.is_none() {
+            self.attach_usb_mouse_stream();
+        }
+        let Some(registry) = self.registry_channel.as_ref() else {
+            return;
+        };
+        if registry
+            .write_handle(protocol::MOUSE_CHANNEL.as_bytes(), client_end.into_handle())
+            .is_ok()
+        {
+            self.active_mouse_tx = Some(app_tx);
+            println!("[driver-manager] opened multiplexed USB HID mouse channel");
+        }
+    }
+
+    fn poll_mouse_mux(&mut self) {
+        let mut buf = [0u8; 32];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            budget = match budget.checked_sub(1) {
+                Some(rem) => rem,
+                None => break,
+            };
+            let Some(rx) = self.usb_mouse_rx.as_ref() else {
+                break;
+            };
+            match rx.read_into(&mut buf) {
+                Ok(n) if n >= 5 && buf[0] == b'm' => {
+                    if let Some(tx) = self.active_mouse_tx.as_ref() {
+                        if tx.write(&buf[..5]) == Err(ErrorCode::PeerClosed) {
+                            self.active_mouse_tx = None;
+                        }
+                    }
                 }
-                let _ = registry
-                    .write_handle(protocol::MOUSE_CHANNEL.as_bytes(), client_end.into_handle());
-            }
-            Err(_) => {
-                let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) => break,
+                Err(_) => {
+                    self.usb_mouse_rx = None;
+                    break;
+                }
             }
         }
     }

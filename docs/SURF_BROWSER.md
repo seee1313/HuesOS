@@ -16,6 +16,17 @@ Untrusted network payloads (HTTP headers, compressed `gzip`/`deflate` streams, H
    - Uses `net-service` (`net::resolve_host`, `TcpStream`) and `huesos-tls` (`TlsClient` TLS 1.3 + `/etc/ssl/certs.pem` X.509v3 verification from `CapKind::BootfsRo`) for network transport.
    - Persists bookmarks (`/etc/web/bookmarks.tsv`), browsing history (`/etc/web/history.tsv`), and downloads (`/var/downloads/<filename>`) through `hxfs-service` capabilities; respects `@caps net=none` and `@caps fs=ro` attenuation cleanly.
    - Renders into the terminal emulator via 24-bit ANSI TrueColor (`\x1b[38;2;...;48;2;...m`) and Cozette `6x13` Cyrillic + typographic + half-block (`U+2580` `▀`) bitmap glyphs in `libcanvas` and `huesos-fb`.
+   - Supports full **USB HID Mouse** navigation end-to-end (`driver-host-xhci` -> `driver-manager` persistent mouse mux -> `terminal` `12×18` pixel arrow cursor + SGR 1006 `\x1b[<cb;col;rowM`/`m` -> `hsh` -> `/bin/surf.elf`), enabling complete mouse-only operation without memorizing TUI shortcuts.
+
+## USB Mouse Controls
+
+| Mouse Input | Action |
+| :--- | :--- |
+| **Move / Hover** | Highlights toolbar/tab buttons (`BG_HOVER`), focuses hovered links/form controls, and previews target URLs in the status bar |
+| **Left Click** | Follows links, edits `<input>` / toggles `<select>` / submits `<form>`, switches tabs, clicks `[+ Вкл]` / `[? Спр]` / `[× Вых]`, clicks Row-2 toolbar (`[←]`, `[→]`, `[Обн]`, `[Дом]`, `[★]`, `[Чит]`, `[Карт]`, `[Скач]`) or Omnibox URL bar, and clicks status-bar quick actions (`[↑]`, `[↓]`, `[Закл]`, `[Ист]`, `[Код]`) |
+| **Middle Click** | Opens hovered link in a new tab, or closes the clicked tab on Row 1 |
+| **Right Click** | Cancels modal input or navigates **Back** in tab history |
+| **Wheel / Scrollbar** | Scrolls viewport smoothly (`WheelUp` / `WheelDown`) or jumps/drags proportionally along the right-edge `█`/`│` scrollbar |
 
 ## Keybindings Summary
 
