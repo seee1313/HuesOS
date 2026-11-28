@@ -459,6 +459,62 @@ fn read_bootfs_file(path: &str) -> Option<Vec<u8>> {
     None
 }
 
+fn list_bootfs_dir(dir_path: &str) -> Option<Vec<(String, EntryKind, Option<u64>)>> {
+    let vmo = bootfs_vmo()?;
+    let mut header = [0u8; BOOTFS_HEADER_SIZE as usize];
+    if vmo.read(0, &mut header).ok()? != header.len() || &header[..8] != BOOTFS_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let norm = if dir_path.is_empty() || dir_path == "/" {
+        String::from("/")
+    } else {
+        format!("{}/", dir_path.trim_end_matches('/'))
+    };
+    let mut out: Vec<(String, EntryKind, Option<u64>)> = Vec::new();
+    let mut raw = [0u8; BOOTFS_ENTRY_SIZE as usize];
+    for index in 0..count {
+        let entry_off = BOOTFS_HEADER_SIZE + u64::from(index) * BOOTFS_ENTRY_SIZE;
+        if vmo.read(entry_off, &mut raw).ok()? != raw.len() {
+            break;
+        }
+        let path_len = raw[..BOOTFS_PATH_SIZE]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(BOOTFS_PATH_SIZE);
+        let Ok(entry_path) = core::str::from_utf8(&raw[..path_len]) else {
+            continue;
+        };
+        if !entry_path.starts_with(&norm) {
+            continue;
+        }
+        let rest = &entry_path[norm.len()..];
+        if rest.is_empty() {
+            continue;
+        }
+        let meta = &raw[BOOTFS_PATH_SIZE..];
+        let len = u64::from_le_bytes([
+            meta[8], meta[9], meta[10], meta[11], meta[12], meta[13], meta[14], meta[15],
+        ]);
+        if let Some(slash) = rest.find('/') {
+            let sub = String::from(&rest[..slash]);
+            if !sub.is_empty() && !out.iter().any(|(n, _, _)| *n == sub) {
+                out.push((sub, EntryKind::Dir, None));
+            }
+        } else {
+            let name = String::from(rest);
+            if !out.iter().any(|(n, _, _)| *n == name) {
+                out.push((name, EntryKind::File, Some(len)));
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn load_trust_store() -> Option<TrustStore> {
     let pem_bytes = match fs::read(DEFAULT_CA_BUNDLE) {
         Ok(b) => b,
