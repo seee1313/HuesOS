@@ -605,10 +605,7 @@ enum TextCharset {
 }
 
 fn parse_charset_label(label: &str) -> Option<TextCharset> {
-    let l = label
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .to_ascii_lowercase();
+    let l = label.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
     if l.contains("1251") {
         Some(TextCharset::Windows1251)
     } else if l.contains("koi8") {

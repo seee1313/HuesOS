@@ -7,6 +7,13 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::collapsible_match
+)]
 
 extern crate alloc;
 
@@ -15,13 +22,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use huesos_coreutils as cu;
-use huesos_std::error::ErrorKind;
+use huesos_std::error::{Error as StdError, ErrorKind};
 use huesos_std::fs::{self, EntryKind};
 use huesos_std::io::{self, Read, Write};
 use huesos_std::net::{self, TcpStream};
-use huesos_std::sys;
 use huesos_std::tui::{self, ansi, bg_rgb, fg_rgb, FrameBuffer};
-use huesos_tls::{TlsClientConfig, TlsError, TlsIo, TlsStream, TrustStore, VerifyMode};
+use huesos_tls::crypto::HashAlg;
+use huesos_tls::{TlsClientConfig, TlsError, TlsStream, TlsTransport, TrustStore, VerifyMode};
 use huesos_web::dom::{markdown_to_html, parse_html, DomDocument};
 use huesos_web::http::{decode_body_encoding, decode_text_body, parse_http_response, CookieJar};
 use huesos_web::image::{decode_image, HalfBlockCell, HalfBlockImage};
@@ -30,11 +37,15 @@ use huesos_web::render::{
     RenderedDocument, RenderedLine,
 };
 use huesos_web::url::{parse_omnibox, resolve_url, UrlScheme, WebUrl};
-use libcanvas::stdio::{peek_cap_handle, CapKind};
+use libcanvas::stdio::{take_cap_handle, CapKind};
 use libcanvas::Vmo;
 
 cu::coreutil_entry!(run);
 
+const BOOTFS_HEADER_SIZE: u64 = 16;
+const BOOTFS_ENTRY_SIZE: u64 = 216;
+const BOOTFS_PATH_SIZE: usize = 192;
+const BOOTFS_MAGIC: &[u8; 8] = b"HBOOTFS1";
 const DEFAULT_CA_BUNDLE: &str = "/etc/ssl/certs.pem";
 const WEB_DIR: &str = "/etc/web";
 const BOOKMARKS_PATH: &str = "/etc/web/bookmarks.tsv";
@@ -188,67 +199,59 @@ fn read_surf_key<R: Read>(r: &mut R) -> Option<SurfKey> {
 
 struct TcpTlsAdapter(TcpStream);
 
-impl TlsIo for TcpTlsAdapter {
-    type Error = huesos_std::error::Error;
+impl TlsTransport for TcpTlsAdapter {
+    type Error = StdError;
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         Read::read(&mut self.0, buf)
     }
 
-    fn write_all(&mut self, mut buf: &[u8]) -> Result<(), Self::Error> {
-        while !buf.is_empty() {
-            let n = Write::write(&mut self.0, buf)?;
-            if n == 0 {
-                return Err(huesos_std::error::Error::new(ErrorKind::BrokenPipe));
-            }
-            buf = &buf[n..];
-        }
-        Write::flush(&mut self.0)
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+        self.0.write_all(buf)
     }
 }
 
 fn bootfs_vmo() -> Option<&'static Vmo> {
     static BOOTFS: spin::Once<Option<Vmo>> = spin::Once::new();
     BOOTFS
-        .call_once(|| peek_cap_handle(CapKind::BootfsRo).map(Vmo::from_handle))
+        .call_once(|| take_cap_handle(CapKind::BootfsRo).map(Vmo::from_handle))
         .as_ref()
 }
 
 fn read_bootfs_file(path: &str) -> Option<Vec<u8>> {
     let vmo = bootfs_vmo()?;
-    let rel = path.trim_start_matches('/');
-    let mut header = [0u8; 64];
-    vmo.read(0, &mut header).ok()?;
-    if &header[0..4] != b"BFS\0" {
+    let mut header = [0u8; BOOTFS_HEADER_SIZE as usize];
+    if vmo.read(0, &mut header).ok()? != header.len() || &header[..8] != BOOTFS_MAGIC {
         return None;
     }
-    let count = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    if count > 512 {
-        return None;
-    }
-    for idx in 0..count {
-        let entry_off = 16 + idx * 64;
-        let mut entry = [0u8; 64];
-        vmo.read(entry_off, &mut entry).ok()?;
-        let name_end = entry[..48].iter().position(|&b| b == 0).unwrap_or(48);
-        let Ok(entry_name) = core::str::from_utf8(&entry[..name_end]) else {
-            continue;
-        };
-        if entry_name == rel {
-            let data_off = u64::from_le_bytes([
-                entry[48], entry[49], entry[50], entry[51], entry[52], entry[53], entry[54],
-                entry[55],
-            ]) as usize;
-            let data_len = u64::from_le_bytes([
-                entry[56], entry[57], entry[58], entry[59], entry[60], entry[61], entry[62],
-                entry[63],
-            ]) as usize;
-            if data_len > 2 * 1024 * 1024 {
+    let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let wanted = path.as_bytes();
+    let mut raw = [0u8; BOOTFS_ENTRY_SIZE as usize];
+    for index in 0..count {
+        let entry_off = BOOTFS_HEADER_SIZE + u64::from(index) * BOOTFS_ENTRY_SIZE;
+        if vmo.read(entry_off, &mut raw).ok()? != raw.len() {
+            return None;
+        }
+        let path_len = raw[..BOOTFS_PATH_SIZE]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(BOOTFS_PATH_SIZE);
+        if &raw[..path_len] == wanted {
+            let meta = &raw[BOOTFS_PATH_SIZE..];
+            let offset = u64::from_le_bytes([
+                meta[0], meta[1], meta[2], meta[3], meta[4], meta[5], meta[6], meta[7],
+            ]);
+            let len = u64::from_le_bytes([
+                meta[8], meta[9], meta[10], meta[11], meta[12], meta[13], meta[14], meta[15],
+            ]);
+            if len == 0 || len > 4 * 1024 * 1024 {
                 return None;
             }
-            let mut out = alloc::vec![0u8; data_len];
-            vmo.read(data_off, &mut out).ok()?;
-            return Some(out);
+            let mut out = alloc::vec![0u8; len as usize];
+            if vmo.read(offset, &mut out).ok()? == out.len() {
+                return Some(out);
+            }
+            return None;
         }
     }
     None
@@ -259,35 +262,28 @@ fn load_trust_store() -> Option<TrustStore> {
         Ok(b) => b,
         Err(_) => read_bootfs_file(DEFAULT_CA_BUNDLE)?,
     };
-    let pem_text = core::str::from_utf8(&pem_bytes).ok()?;
-    let mut store = TrustStore::new();
-    if store.add_pem_bundle(pem_text).ok()? == 0 {
-        return None;
-    }
-    Some(store)
+    TrustStore::from_pem_bytes(&pem_bytes).ok()
 }
 
-fn generate_tls_entropy(salt: u64) -> [u8; 64] {
-    let mut seed = [0u8; 96];
-    let t0 = sys::uptime().as_nanos() as u64;
-    let pid = sys::current_pid().unwrap_or(0);
-    let stack_addr = (&seed as *const _ as usize) as u64;
-    seed[0..8].copy_from_slice(&t0.to_le_bytes());
-    seed[8..16].copy_from_slice(&pid.to_le_bytes());
-    seed[16..24].copy_from_slice(&stack_addr.to_le_bytes());
-    seed[24..32].copy_from_slice(&salt.to_le_bytes());
-    seed[32..48].copy_from_slice(b"HuesOS-surf-tls3");
-    let t1 = sys::uptime().as_nanos() as u64;
-    seed[48..56].copy_from_slice(&t1.to_le_bytes());
-
-    let mut out = [0u8; 64];
-    let h0 = huesos_tls::crypto::sha256(&seed);
-    seed[56..88].copy_from_slice(&h0);
-    let t2 = sys::uptime().as_nanos() as u64;
-    seed[88..96].copy_from_slice(&t2.to_le_bytes());
-    let h1 = huesos_tls::crypto::sha256(&seed);
-    out[0..32].copy_from_slice(&h0);
-    out[32..64].copy_from_slice(&h1);
+fn generate_tls_entropy(counter: u64) -> [u8; 128] {
+    let mut seed_material = Vec::with_capacity(160);
+    seed_material.extend_from_slice(&counter.to_le_bytes());
+    let ticks = libcanvas::system::monotonic_ticks().unwrap_or(0x9E37_79B9_7F4A_7C15);
+    seed_material.extend_from_slice(&ticks.to_le_bytes());
+    for i in 0..16u64 {
+        let r = libcanvas::memory::random_u64()
+            .unwrap_or_else(|_| ticks.wrapping_mul(6364136223846793005).wrapping_add(i));
+        seed_material.extend_from_slice(&r.to_le_bytes());
+    }
+    let mut out = [0u8; 128];
+    for block in 0..4u32 {
+        let mut blk_in = Vec::with_capacity(seed_material.len() + 4);
+        blk_in.extend_from_slice(&seed_material);
+        blk_in.extend_from_slice(&block.to_be_bytes());
+        let digest = HashAlg::Sha256.digest(&blk_in);
+        let off = (block as usize) * 32;
+        out[off..off + 32].copy_from_slice(&digest);
+    }
     out
 }
 
@@ -311,7 +307,7 @@ fn fetch_http_single(
     cookies: &CookieJar,
     insecure_tls: bool,
     trust_store: Option<&TrustStore>,
-    timeout_ms: u64,
+    timeout_ms: u32,
     salt: u64,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
@@ -330,7 +326,7 @@ fn fetch_http_single(
             target.host, ip[0], ip[1], ip[2], ip[3], target.port, err
         )
     })?;
-    let _ = stream.set_read_timeout(Some(timeout_ms));
+    stream.set_read_timeout_ms(timeout_ms);
 
     let verb = if is_post { "POST" } else { "GET" };
     let host_hdr = target.host_header();
@@ -448,7 +444,7 @@ fn fetch_with_redirects(
     cookies: &mut CookieJar,
     insecure_tls: bool,
     trust_store: Option<&TrustStore>,
-    timeout_ms: u64,
+    timeout_ms: u32,
     max_bytes: usize,
 ) -> Result<FetchedResource, String> {
     let mut current = initial.clone();

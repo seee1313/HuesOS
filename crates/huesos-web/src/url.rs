@@ -194,7 +194,7 @@ pub fn parse_url(raw: &str) -> Result<WebUrl, &'static str> {
         return Err("unsupported URL scheme");
     };
 
-    let (authority, path) = match rest.find(|c| c == '/' || c == '?') {
+    let (authority, path) = match rest.find(['/', '?']) {
         Some(idx) => {
             if rest.as_bytes()[idx] == b'?' {
                 (&rest[..idx], format!("/{}", &rest[idx..]))

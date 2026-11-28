@@ -126,14 +126,13 @@ fn sample_box(
             count += 1;
         }
     }
-    if count == 0 {
-        matte
-    } else {
-        (
-            (r_acc / count) as u8,
-            (g_acc / count) as u8,
-            (b_acc / count) as u8,
-        )
+    match (
+        r_acc.checked_div(count),
+        g_acc.checked_div(count),
+        b_acc.checked_div(count),
+    ) {
+        (Some(r), Some(g), Some(b)) => (r as u8, g as u8, b as u8),
+        _ => matte,
     }
 }
 

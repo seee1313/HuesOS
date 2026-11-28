@@ -435,9 +435,7 @@ fn read_raw_until_close<'a>(html: &'a str, start: usize, tag: &str) -> (&'a str,
 fn extract_meta_refresh_url(content: &str) -> Option<String> {
     let lower = content.to_ascii_lowercase();
     let idx = lower.find("url=")?;
-    let raw = content[idx + 4..]
-        .trim()
-        .trim_matches(|c| c == '\'' || c == '"');
+    let raw = content[idx + 4..].trim().trim_matches(['\'', '"']);
     if raw.is_empty() {
         None
     } else {
