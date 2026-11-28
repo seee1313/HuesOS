@@ -1537,6 +1537,10 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
             data: read_build_input(&inputs.coreutils_dir.join("aplay"), "aplay ELF"),
         },
         BootFsFile {
+            path: "/bin/surf.elf",
+            data: read_build_input(&inputs.coreutils_dir.join("surf"), "surf ELF"),
+        },
+        BootFsFile {
             path: "/lib/ld-huesos.so",
             data: read_build_input(inputs.ld_huesos, "ld-huesos.so"),
         },

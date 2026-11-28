@@ -792,15 +792,21 @@ impl Screen {
 
     /// Place one character in the grid.
     ///
-    /// The font covers ASCII plus the generated box/block/Braille glyphs; a
-    /// character outside that set is drawn as `?`, so a program can never
-    /// scribble an unrenderable codepoint into the framebuffer.
+    /// Covers ASCII, Cyrillic (`U+0400..=U+045F`, `Ґ`/`ґ`), common web
+    /// typography (`«»—–…•№©®™€₽`), box/block/half-block glyphs, and Braille.
+    /// Zero-width formatting characters (`U+00AD`, `U+200B..=U+200D`, `U+FEFF`)
+    /// are ignored; any unsupported codepoint is drawn as `?`.
     pub fn write_char(&mut self, ch: char) {
         let code = ch as u32;
-        let supported = (0x20..=0x7e).contains(&code)
-            || (0x2500..=0x2593).contains(&code)
-            || (0x2800..=0x28ff).contains(&code);
-        let glyph = if supported { ch } else { '?' };
+        if code == 0x00AD || (0x200B..=0x200D).contains(&code) || code == 0xFEFF {
+            return;
+        }
+        let ch = if code == 0x00A0 { ' ' } else { ch };
+        let glyph = if libcanvas::framebuffer::has_glyph(ch) {
+            ch
+        } else {
+            '?'
+        };
         self.write_printable(glyph);
     }
 

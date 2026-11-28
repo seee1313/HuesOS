@@ -314,7 +314,15 @@ fn command_uses_net_service(resolved: &str) -> bool {
     let stem = strip_exec_ext(base);
     matches!(
         stem,
-        "ping" | "curl" | "netctl" | "wlanctl" | "btop" | "hsh" | "std_smoke" | "std-smoke"
+        "ping"
+            | "curl"
+            | "surf"
+            | "netctl"
+            | "wlanctl"
+            | "btop"
+            | "hsh"
+            | "std_smoke"
+            | "std-smoke"
     )
 }
 
@@ -986,6 +994,8 @@ impl HshHost {
             "dirname",
             "ping",
             "curl",
+            "surf",
+            "web",
             "netctl",
             "wlanctl",
             "btctl",
@@ -2865,12 +2875,13 @@ impl ShellHost for HshHost {
                 "  jobs:  command & | jobs | fg [%job] | wait [%job|koid] | kill <%job|koid>\n",
                 "  lang:  let x = ...; x = $((x + 1)); if/elif/else; while ... { break; continue }; for x in [...]; fn f(a) { ... }\n",
                 "  caps:  @caps(hxfs=none|ro|rw, bootfs=ro|none, fb=none|ro, net=none|ro|rw, wlan=none|ro|admin, btl=none|ro|rw|admin, audio=none|ro|rw|admin, dir=/sub:ro) <cmd>\n",
-                "  apps:  doom | snake [hard] | btop | wlanctl | btctl | audioctl | aplay <wav> | nano <file> | font <cozette|tty|compact> | shutdown\n",
+                "  apps:  surf [url] | doom | snake [hard] | btop | wlanctl | btctl | audioctl | aplay <wav> | nano <file> | font <cozette|tty|compact> | shutdown\n",
                 "external /bin/*.{elf,exe} utilities:\n",
                 "  ls | cat | stat | touch | mkdir | rm | mv | cp | ln | chmod | readlink | write | find | grep | head | tail | wc | sort | uniq\n",
                 "  seq | tee | basename | dirname | sha256sum | tar | hexdump | dd | df | du | lsblk | fdisk | mkfs | fsck | hxfs | ps | schedctl | pci | acpi | sleep\n",
-                "  ping | curl | netctl | wlanctl | btctl | audioctl | aplay"
+                "  ping | curl | surf | netctl | wlanctl | btctl | audioctl | aplay"
             )),
+            "web" => self.exec_command_ex(caps, "surf", args, stdin, capture_output, separate_stderr),
             "pwd" => ExecOutcome::ok_text(self.pwd.clone()),
             "cd" => {
                 let target = args.first().map(String::as_str).unwrap_or("/");

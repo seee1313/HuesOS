@@ -106,6 +106,8 @@ const KNOWN_COMMANDS: &[&str] = &[
     "schedctl",
     "ping",
     "curl",
+    "surf",
+    "web",
     "netctl",
     "wlanctl",
     "btctl",
@@ -1483,6 +1485,23 @@ impl InteractiveShell {
             println!("[hsh] @caps(btl=ro,audio=ro) enforcement OK");
         } else {
             println!("[hsh] @caps(btl=ro,audio=ro) enforcement FAILED");
+        }
+
+        // 10c-surf: End-to-end `/bin/surf.elf` HTML + table + form + Cyrillic layout smoke.
+        match smoke_env.eval_script("surf --dump about:home", &mut self.host) {
+            Ok(res)
+                if res.status == 0
+                    && res.render_text().contains("HuesOS Surf")
+                    && res.render_text().contains("DuckDuckGo") =>
+            {
+                println!("[hsh] surf browser engine smoke OK");
+            }
+            Ok(res) => println!(
+                "[hsh] surf browser engine smoke FAILED status={} out={}",
+                res.status,
+                res.render_text()
+            ),
+            Err(e) => println!("[hsh] surf browser engine smoke ERROR: {e}"),
         }
 
         // 10d. `/bin/df.elf` is the smallest of the new disk utilities: it
