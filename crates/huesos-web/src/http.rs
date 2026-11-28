@@ -479,9 +479,7 @@ pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, &'static str> {
     let body = if content_encoding.contains("gzip") {
         decompress_gzip(&unchunked, MAX_DECOMPRESSED_BYTES).unwrap_or(unchunked)
     } else if content_encoding.contains("deflate") {
-        decompress_zlib(&unchunked, MAX_DECOMPRESSED_BYTES)
-            .or_else(|_| decompress_deflate(&unchunked, MAX_DECOMPRESSED_BYTES))
-            .unwrap_or(unchunked)
+        decompress_zlib(&unchunked, MAX_DECOMPRESSED_BYTES).unwrap_or(unchunked)
     } else if unchunked.len() >= 3
         && unchunked[0] == 0x1F
         && unchunked[1] == 0x8B
