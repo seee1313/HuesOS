@@ -30,7 +30,7 @@ use huesos_std::tui::{self, ansi, bg_rgb, fg_rgb, FrameBuffer};
 use huesos_tls::crypto::HashAlg;
 use huesos_tls::{TlsClientConfig, TlsError, TlsStream, TlsTransport, TrustStore, VerifyMode};
 use huesos_web::dom::{markdown_to_html, parse_html, DomDocument};
-use huesos_web::http::{decode_body_encoding, decode_text_body, parse_http_response, CookieJar};
+use huesos_web::http::{decode_text_body, parse_http_response, CookieJar};
 use huesos_web::image::{decode_image, HalfBlockCell, HalfBlockImage};
 use huesos_web::render::{
     generate_hint_labels, layout_document, FormState, InteractiveKind, LayoutOptions,
@@ -329,7 +329,16 @@ fn fetch_http_single(
     stream.set_read_timeout_ms(timeout_ms);
 
     let verb = if is_post { "POST" } else { "GET" };
-    let host_hdr = target.host_header();
+    let default_port = if target.scheme == UrlScheme::Https {
+        443
+    } else {
+        80
+    };
+    let host_hdr = if target.port == default_port || target.port == 0 {
+        target.host.clone()
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
     let req_path = if target.path.is_empty() {
         "/"
     } else {
@@ -487,12 +496,11 @@ fn fetch_with_redirects(
             }
         }
 
-        let was_compressed = parsed.content_encoding.as_deref().is_some_and(|e| {
-            let t = e.trim();
-            !t.is_empty() && !t.eq_ignore_ascii_case("identity")
+        let was_compressed = parsed.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-encoding")
+                && !v.trim().is_empty()
+                && !v.trim().eq_ignore_ascii_case("identity")
         });
-        let decoded_body = decode_body_encoding(&parsed.body, parsed.content_encoding.as_deref())
-            .unwrap_or(parsed.body);
 
         return Ok(FetchedResource {
             final_url: current,
@@ -500,7 +508,7 @@ fn fetch_with_redirects(
             content_type: parsed.content_type.unwrap_or_default(),
             was_compressed,
             raw_headers: parsed.headers,
-            body: decoded_body,
+            body: parsed.body,
         });
     }
 
@@ -890,7 +898,9 @@ impl SurfApp {
         // Same-document `#fragment` jump without network round-trip!
         if !is_post {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                if tab.url.same_document(&target) && target.fragment.is_some() {
+                if tab.url.without_fragment() == target.without_fragment()
+                    && target.fragment.is_some()
+                {
                     if push_history {
                         tab.back_stack.push(NavHistoryItem {
                             url: tab.url.clone(),
