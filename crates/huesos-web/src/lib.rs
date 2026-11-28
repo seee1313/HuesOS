@@ -89,6 +89,15 @@ pub fn builtin_about_html(
             "<!DOCTYPE html><html><head><title>Справка — HuesOS Surf</title></head><body>\
              <h1>Справка по управлению HuesOS Surf</h1>\
              <p><a href=\"about:home\">← Вернуться на стартовую</a></p>\
+             <h2>Управление мышью (USB HID)</h2>\
+             <table>\
+               <tr><th>Действие мыши</th><th>Результат</th></tr>\
+               <tr><td><b>Левый клик</b></td><td>Переход по ссылке, нажатие кнопок панели (<code>[←]</code> <code>[→]</code> <code>[Обн]</code> <code>[Дом]</code> <code>[★]</code> <code>[Чит]</code> <code>[Карт]</code> <code>[Скач]</code>), выбор вкладки, ввод в адресную строку и редактирование форм</td></tr>\
+               <tr><td><b>Средний клик</b> (колёсико)</td><td>Открыть ссылку в новой вкладке или закрыть вкладку</td></tr>\
+               <tr><td><b>Правый клик</b></td><td>Назад по истории страницы</td></tr>\
+               <tr><td><b>Колёсико / скроллбар справа</b></td><td>Прокрутка страницы вверх/вниз или прыжок к нужной позиции</td></tr>\
+             </table>\
+             <h2>Клавиатурные сокращения</h2>\
              <table>\
                <tr><th>Клавиши</th><th>Действие</th></tr>\
                <tr><td><code>f</code></td><td>Быстрые буквенные метки ссылок [a][s][d] (Vimium / Chawan)</td></tr>\
@@ -139,7 +148,7 @@ pub fn builtin_about_html(
                      <td><a href=\"about:help\">? Все горячие клавиши</a></td>\
                    </tr>\
                  </table>\
-                 <blockquote>Подсказка: нажмите <code>f</code> для мгновенного перехода по буквенным меткам <code>[a]</code>, <code>o</code> для ввода адреса/запроса, <code>r</code> для режима чтения, <code>i</code> для картинок.</blockquote>\
+                 <blockquote>Управление мышью и клавиатурой: кликайте по ссылкам, вкладкам, кнопкам панели и адресной строке, крутите колёсико (ПКМ — назад, СКМ — новая вкладка), или нажмите <code>f</code> для меток <code>[a]</code> и <code>o</code> для ввода адреса.</blockquote>\
                  </body></html>",
                 bookmarks.len(),
                 history.len(),
@@ -359,5 +368,67 @@ mod tests {
         let home_txt = home_doc.to_plain_text();
         assert!(home_txt.contains("HuesOS Surf"));
         assert!(home_txt.contains("DuckDuckGo"));
+
+        // Verify exact character-level hit testing across 2D multi-column table links
+        let mut found_hits = 0usize;
+        for (line_idx, line) in home_doc.lines.iter().enumerate() {
+            let width = line.plain_text().chars().count();
+            for col in 0..width {
+                if home_doc.hit_test_line_col(line_idx, col).is_some() {
+                    found_hits += 1;
+                }
+            }
+        }
+        assert!(found_hits >= 40);
+    }
+
+    #[test]
+    fn test_raw_deflate_and_cookie_security_boundaries() {
+        // Raw RFC 1951 deflate stream (gzip payload stripped of 10-byte header and 8-byte trailer)
+        let raw_deflate: [u8; 15] = [
+            0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xf0, 0x28, 0x4d, 0x2d, 0xf6, 0x0f, 0x56, 0x04,
+            0x00,
+        ];
+        let mut pkt = Vec::from(
+            &b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Type: text/plain\r\n\r\n"[..],
+        );
+        pkt.extend_from_slice(&raw_deflate);
+        let parsed = parse_http_response(&pkt);
+        assert!(parsed.is_ok());
+        if let Ok(resp) = parsed {
+            assert_eq!(resp.body.as_slice(), b"Hello HuesOS!");
+        }
+
+        let mut jar = CookieJar::new();
+        let https_admin = parse_omnibox("https://example.com/admin/panel");
+        let https_other = parse_omnibox("https://example.com/administrator");
+        let http_admin = parse_omnibox("http://example.com/admin/panel");
+        jar.store_from_url(
+            &https_admin,
+            &[
+                alloc::string::String::from("tok=sec1; Path=/admin; Secure"),
+                alloc::string::String::from("pub=ok1; Path=/admin"),
+            ],
+        );
+        assert_eq!(
+            jar.header_value_for(&https_admin).as_deref(),
+            Some("tok=sec1; pub=ok1")
+        );
+        // Must NOT match `/administrator` (RFC 6265 path boundary)
+        assert_eq!(jar.header_value_for(&https_other), None);
+        // `Secure` cookie must NOT leak over plain HTTP
+        assert_eq!(
+            jar.header_value_for(&http_admin).as_deref(),
+            Some("pub=ok1")
+        );
+
+        // `Max-Age=0` deletes the cookie
+        jar.store_from_url(
+            &https_admin,
+            &[alloc::string::String::from(
+                "pub=deleted; Path=/admin; Max-Age=0",
+            )],
+        );
+        assert_eq!(jar.header_value_for(&http_admin), None);
     }
 }

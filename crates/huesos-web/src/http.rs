@@ -513,6 +513,18 @@ struct CookieEntry {
     path: String,
     name: String,
     value: String,
+    secure: bool,
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    let rp = if req_path.is_empty() { "/" } else { req_path };
+    if rp == cookie_path {
+        return true;
+    }
+    if rp.starts_with(cookie_path) {
+        return cookie_path.ends_with('/') || rp.as_bytes().get(cookie_path.len()) == Some(&b'/');
+    }
+    false
 }
 
 impl CookieJar {
@@ -542,19 +554,42 @@ impl CookieJar {
             }
             let mut domain = url.host.clone();
             let mut path = String::from("/");
+            let mut secure = false;
+            let mut delete_cookie = false;
             for attr in segs {
-                if let Some((ak, av)) = attr.split_once('=') {
+                let trimmed = attr.trim();
+                if trimmed.eq_ignore_ascii_case("secure") {
+                    secure = true;
+                    continue;
+                }
+                if let Some((ak, av)) = trimmed.split_once('=') {
                     let ak = ak.trim();
-                    let av = av.trim().trim_start_matches('.');
+                    let av_raw = av.trim();
+                    let av = av_raw.trim_start_matches('.');
                     if ak.eq_ignore_ascii_case("domain") && !av.is_empty() {
                         domain = av.to_ascii_lowercase();
-                    } else if ak.eq_ignore_ascii_case("path") && av.starts_with('/') {
-                        path = String::from(av);
+                    } else if ak.eq_ignore_ascii_case("path") && av_raw.starts_with('/') {
+                        path = String::from(av_raw);
+                    } else if ak.eq_ignore_ascii_case("max-age") {
+                        if let Ok(secs) = av_raw.parse::<i64>() {
+                            if secs <= 0 {
+                                delete_cookie = true;
+                            }
+                        }
                     }
                 }
             }
-            // Security check: domain must match or be a parent suffix of url.host
+            // Security check: domain must match or be a parent suffix of url.host,
+            // and Secure cookies cannot be set over plain HTTP.
             if url.host != domain && !url.host.ends_with(&format!(".{domain}")) {
+                continue;
+            }
+            if secure && url.scheme != crate::url::UrlScheme::Https {
+                continue;
+            }
+            if delete_cookie {
+                self.entries
+                    .retain(|e| !(e.domain == domain && e.path == path && e.name == name));
                 continue;
             }
             if let Some(existing) = self
@@ -563,12 +598,14 @@ impl CookieJar {
                 .find(|e| e.domain == domain && e.path == path && e.name == name)
             {
                 existing.value = value;
+                existing.secure = secure;
             } else if self.entries.len() < 128 {
                 self.entries.push(CookieEntry {
                     domain,
                     path,
                     name,
                     value,
+                    secure,
                 });
             }
         }
@@ -577,9 +614,13 @@ impl CookieJar {
     /// Build a `Cookie: a=1; b=2` value for `url`, if any cookies match.
     pub fn header_value_for(&self, url: &WebUrl) -> Option<String> {
         let mut pairs = Vec::new();
+        let is_https = url.scheme == crate::url::UrlScheme::Https;
         for e in &self.entries {
+            if e.secure && !is_https {
+                continue;
+            }
             let domain_ok = url.host == e.domain || url.host.ends_with(&format!(".{}", e.domain));
-            let path_ok = url.path.starts_with(&e.path);
+            let path_ok = cookie_path_matches(&url.path, &e.path);
             if domain_ok && path_ok {
                 pairs.push(format!("{}={}", e.name, e.value));
             }

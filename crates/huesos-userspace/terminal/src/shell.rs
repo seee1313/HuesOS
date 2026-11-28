@@ -35,10 +35,13 @@ const COL_GHOST: Color = (95, 115, 145);
 
 const KEY_WAIT_KEY: u64 = 1;
 const HSH_WAIT_KEY: u64 = 2;
+const MOUSE_WAIT_KEY: u64 = 3;
 
 pub struct TerminalSession {
     screen: Screen,
     keyboard: Channel,
+    mouse: Option<Channel>,
+    mouse_buttons: u8,
     supervisor: Channel,
     registry: Channel,
     bootfs: Option<Vmo>,
@@ -54,6 +57,7 @@ pub struct TerminalSession {
 impl TerminalSession {
     pub fn new(
         keyboard: Channel,
+        mouse: Option<Channel>,
         registry: Channel,
         bootfs: Option<Vmo>,
         supervisor: Channel,
@@ -70,6 +74,8 @@ impl TerminalSession {
         let mut sess = Self {
             screen,
             keyboard,
+            mouse,
+            mouse_buttons: 0,
             supervisor,
             registry,
             bootfs,
@@ -221,30 +227,31 @@ impl TerminalSession {
             }
 
             let wait_ticks = self.next_blink_tick.saturating_sub(now).max(1);
-            let items_both;
-            let items_key;
-            let wait_slice: &[WaitItem] = if let Some(hsh_out) = self.hsh_out.as_ref() {
-                items_both = [
-                    WaitItem::new(
-                        self.keyboard.handle().raw(),
-                        Signals::READABLE,
-                        KEY_WAIT_KEY,
-                    ),
-                    WaitItem::new(
-                        hsh_out.handle().raw(),
-                        Signals::READABLE | Signals::PEER_CLOSED,
-                        HSH_WAIT_KEY,
-                    ),
-                ];
-                &items_both
-            } else {
-                items_key = [WaitItem::new(
-                    self.keyboard.handle().raw(),
-                    Signals::READABLE,
-                    KEY_WAIT_KEY,
-                )];
-                &items_key
-            };
+            let mut items = [WaitItem::new(0, Signals::NONE, 0); 3];
+            let mut item_count = 0usize;
+            items[item_count] = WaitItem::new(
+                self.keyboard.handle().raw(),
+                Signals::READABLE,
+                KEY_WAIT_KEY,
+            );
+            item_count += 1;
+            if let Some(hsh_out) = self.hsh_out.as_ref() {
+                items[item_count] = WaitItem::new(
+                    hsh_out.handle().raw(),
+                    Signals::READABLE | Signals::PEER_CLOSED,
+                    HSH_WAIT_KEY,
+                );
+                item_count += 1;
+            }
+            if let Some(mouse_ch) = self.mouse.as_ref() {
+                items[item_count] = WaitItem::new(
+                    mouse_ch.handle().raw(),
+                    Signals::READABLE | Signals::PEER_CLOSED,
+                    MOUSE_WAIT_KEY,
+                );
+                item_count += 1;
+            }
+            let wait_slice = &items[..item_count];
 
             match wait_any(wait_slice, wait_ticks) {
                 Ok(outcome) => {
@@ -259,6 +266,13 @@ impl TerminalSession {
                             }
                             HSH_WAIT_KEY => {
                                 self.drain_hsh_out();
+                            }
+                            MOUSE_WAIT_KEY => {
+                                #[cfg(feature = "soak-shutdown")]
+                                {
+                                    idle_blinks = 0;
+                                }
+                                self.drain_mouse();
                             }
                             _ => {}
                         }
@@ -294,15 +308,19 @@ impl TerminalSession {
                     self.next_blink_tick = now.saturating_add(BLINK_TICKS);
 
                     // Local terminal scrollback hotkeys: PageUp (0x87) / PageDown (0x88)
-                    if buf[..n] == [b'k', 1, 0x87] {
-                        self.screen.scroll_up(12);
-                        self.screen.render();
-                        continue;
-                    }
-                    if buf[..n] == [b'k', 1, 0x88] {
-                        self.screen.scroll_down(12);
-                        self.screen.render();
-                        continue;
+                    // Only intercept at the shell prompt; fullscreen apps (`surf`, `nano`, `less`)
+                    // need PageUp/PageDown forwarded as VT100 `\x1b[5~` / `\x1b[6~`.
+                    if !self.screen.is_app_fullscreen() {
+                        if buf[..n] == [b'k', 1, 0x87] {
+                            self.screen.scroll_up(12);
+                            self.screen.render();
+                            continue;
+                        }
+                        if buf[..n] == [b'k', 1, 0x88] {
+                            self.screen.scroll_down(12);
+                            self.screen.render();
+                            continue;
+                        }
                     }
 
                     self.screen.reset_scrollback();
@@ -314,6 +332,102 @@ impl TerminalSession {
                     self.send_to_hsh(&pkt[..2 + klen]);
                 }
             }
+        }
+    }
+
+    fn send_sgr_mouse(&self, cb: u8, col: usize, row: usize, pressed: bool) {
+        let suffix = if pressed { 'M' } else { 'm' };
+        let seq = alloc::format!("\x1b[<{cb};{col};{row}{suffix}");
+        let bytes = seq.as_bytes();
+        if bytes.len() > 26 {
+            return;
+        }
+        let mut pkt = [0u8; 30];
+        pkt[0] = term_to_hsh::TAG_KEY_EVENT;
+        pkt[1] = (1 + bytes.len()) as u8;
+        pkt[2] = b'm';
+        pkt[3..3 + bytes.len()].copy_from_slice(bytes);
+        self.send_to_hsh(&pkt[..3 + bytes.len()]);
+    }
+
+    fn drain_mouse(&mut self) {
+        let mut buf = [0u8; 16];
+        let mut moved_px = false;
+        let mut prev_cell = self.screen.mouse_cell();
+
+        while let Some(read_res) = self.mouse.as_ref().map(|ch| ch.read_into(&mut buf)) {
+            match read_res {
+                Ok(0) | Err(ErrorCode::ShouldWait) => break,
+                Err(ErrorCode::PeerClosed) => {
+                    self.mouse = None;
+                    break;
+                }
+                Err(_) => break,
+                Ok(n) => {
+                    if n < 5 || buf[0] != b'm' {
+                        continue;
+                    }
+                    let buttons = buf[1] & 0x07;
+                    let dx = i32::from(buf[2] as i8);
+                    let dy = i32::from(buf[3] as i8);
+                    let wheel = buf[4] as i8;
+
+                    if dx != 0 || dy != 0 {
+                        let _ = self.screen.move_mouse(dx, dy);
+                        moved_px = true;
+                    } else {
+                        // Ensure pointer becomes visible on click/wheel even before motion
+                        let _ = self.screen.move_mouse(0, 0);
+                        moved_px = true;
+                    }
+
+                    let (col, row) = self.screen.mouse_cell();
+                    let old_btns = self.mouse_buttons;
+                    self.mouse_buttons = buttons;
+
+                    if self.screen.mouse_tracking_enabled() {
+                        // Button transitions: HID bit0=Left(0), bit2=Middle(1), bit1=Right(2)
+                        const MAP: [(u8, u8); 3] = [(0x01, 0), (0x04, 1), (0x02, 2)];
+                        for (mask, sgr_btn) in MAP {
+                            let was = (old_btns & mask) != 0;
+                            let now = (buttons & mask) != 0;
+                            if !was && now {
+                                self.send_sgr_mouse(sgr_btn, col, row, true);
+                            } else if was && !now {
+                                self.send_sgr_mouse(sgr_btn, col, row, false);
+                            }
+                        }
+                        if wheel > 0 {
+                            self.send_sgr_mouse(64, col, row, true);
+                        } else if wheel < 0 {
+                            self.send_sgr_mouse(65, col, row, true);
+                        } else if (col, row) != prev_cell && buttons == old_btns {
+                            let motion_cb = if (buttons & 0x01) != 0 {
+                                32
+                            } else if (buttons & 0x04) != 0 {
+                                33
+                            } else if (buttons & 0x02) != 0 {
+                                34
+                            } else {
+                                35
+                            };
+                            self.send_sgr_mouse(motion_cb, col, row, true);
+                        }
+                    } else if wheel > 0 {
+                        self.screen.scroll_up(3);
+                        self.screen.render();
+                    } else if wheel < 0 {
+                        self.screen.scroll_down(3);
+                        self.screen.render();
+                    }
+
+                    prev_cell = (col, row);
+                }
+            }
+        }
+
+        if moved_px {
+            self.screen.render_mouse_only();
         }
     }
 

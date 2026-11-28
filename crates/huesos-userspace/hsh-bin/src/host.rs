@@ -188,7 +188,7 @@ fn packet_is_ctrl_c(packet: &[u8]) -> bool {
 }
 
 /// Translate a terminal key packet into VT100 stdin bytes for a foreground child.
-fn packet_to_vt100(packet: &[u8]) -> Option<&'static [u8]> {
+fn packet_to_vt100(packet: &[u8]) -> Option<&[u8]> {
     if packet.first() != Some(&term_to_hsh::TAG_KEY_EVENT) || packet.len() < 2 {
         return None;
     }
@@ -205,6 +205,7 @@ fn packet_to_vt100(packet: &[u8]) -> Option<&'static [u8]> {
         [b'k', 1, 0x86] => Some(b"\x1b[3~"),
         [b'k', 1, 0x87] => Some(b"\x1b[5~"),
         [b'k', 1, 0x88] => Some(b"\x1b[6~"),
+        [b'm', rest @ ..] if !rest.is_empty() => Some(rest),
         b"enter" => Some(b"\r"),
         b"backspace" => Some(b"\x08"),
         _ => None,
@@ -1597,10 +1598,16 @@ impl HshHost {
 
         if stream_direct {
             if interrupted {
-                self.forward_stream_bytes(None, b"\x1b[?25h\x1b[0m");
+                self.forward_stream_bytes(
+                    None,
+                    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m",
+                );
                 self.forward_stream_bytes(Some((255, 110, 110)), b"\n^C\n");
             } else {
-                self.forward_stream_bytes(None, b"\x1b[?25h\x1b[0m");
+                self.forward_stream_bytes(
+                    None,
+                    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m",
+                );
                 if streamed_any && last_stream_byte != b'\n' {
                     self.forward_stream_bytes(None, b"\n");
                 }
@@ -2739,7 +2746,7 @@ impl HshHost {
                 } else if let Some(byte) = packet_single_byte(&packet) {
                     let _ = stdin_w.write(&[byte]);
                 }
-            } else {
+            } else if packet.get(2) != Some(&b'm') {
                 self.pending_packets.push(packet);
             }
         }
