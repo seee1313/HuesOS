@@ -1178,7 +1178,7 @@ impl<'a> LayoutBuilder<'a> {
                         placeholder: placeholder.clone(),
                     },
                 );
-                let field_w = 28usize.min(self.opts.width.saturating_sub(12)).max(12);
+                let field_w = 36usize.min(self.opts.width.saturating_sub(12)).max(12);
                 let shown = if !cur_val.is_empty() {
                     if password {
                         core::iter::repeat_n('•', cur_val.chars().count().min(field_w)).collect()

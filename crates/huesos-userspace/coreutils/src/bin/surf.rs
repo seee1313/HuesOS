@@ -634,6 +634,7 @@ struct SurfApp {
     reader_mode: bool,
     show_images: bool,
     insecure_tls: bool,
+    trust_store_loaded: bool,
     trust_store: Option<TrustStore>,
     cookies: CookieJar,
     image_cache: Vec<(String, HalfBlockImage)>,
@@ -652,7 +653,6 @@ impl SurfApp {
         show_images: bool,
         insecure_tls: bool,
     ) -> Self {
-        let trust_store = load_trust_store();
         let bookmarks = load_tsv_pairs(BOOKMARKS_PATH);
         let history = load_tsv_pairs(HISTORY_PATH);
         let placeholder_url = parse_omnibox("about:home");
@@ -695,7 +695,8 @@ impl SurfApp {
             reader_mode,
             show_images,
             insecure_tls,
-            trust_store,
+            trust_store_loaded: false,
+            trust_store: None,
             cookies: CookieJar::new(),
             image_cache: Vec::new(),
             bookmarks,
@@ -710,6 +711,13 @@ impl SurfApp {
 
     fn viewport_height(&self) -> usize {
         self.rows.saturating_sub(3).max(6)
+    }
+
+    fn ensure_trust_store_for(&mut self, scheme: UrlScheme) {
+        if scheme == UrlScheme::Https && !self.insecure_tls && !self.trust_store_loaded {
+            self.trust_store_loaded = true;
+            self.trust_store = load_trust_store();
+        }
     }
 
     fn layout_width(&self) -> usize {
@@ -847,19 +855,22 @@ impl SurfApp {
 
             let bytes_opt = match img_url.scheme {
                 UrlScheme::File => fs::read(&img_url.path).ok(),
-                UrlScheme::Http | UrlScheme::Https => fetch_with_redirects(
-                    &img_url,
-                    false,
-                    None,
-                    &mut self.cookies,
-                    self.insecure_tls,
-                    self.trust_store.as_ref(),
-                    3_500,
-                    MAX_IMAGE_FETCH_BYTES,
-                )
-                .ok()
-                .filter(|r| r.status_code < 400)
-                .map(|r| r.body),
+                UrlScheme::Http | UrlScheme::Https => {
+                    self.ensure_trust_store_for(img_url.scheme);
+                    fetch_with_redirects(
+                        &img_url,
+                        false,
+                        None,
+                        &mut self.cookies,
+                        self.insecure_tls,
+                        self.trust_store.as_ref(),
+                        3_500,
+                        MAX_IMAGE_FETCH_BYTES,
+                    )
+                    .ok()
+                    .filter(|r| r.status_code < 400)
+                    .map(|r| r.body)
+                }
                 UrlScheme::About => None,
             };
 
@@ -953,6 +964,7 @@ impl SurfApp {
                 self.load_local_file(target);
             }
             UrlScheme::Http | UrlScheme::Https => {
+                self.ensure_trust_store_for(target.scheme);
                 match fetch_with_redirects(
                     &target,
                     is_post,
@@ -1521,6 +1533,7 @@ impl SurfApp {
         if let Some(dl_url) = focused_url {
             self.status_msg = format!("Скачивание {} …", dl_url.as_string());
             self.draw(screen);
+            self.ensure_trust_store_for(dl_url.scheme);
             match fetch_with_redirects(
                 &dl_url,
                 false,
@@ -2472,7 +2485,6 @@ fn usage() {
 }
 
 fn run_dump_mode(target: &WebUrl, reader_mode: bool, insecure_tls: bool) -> i32 {
-    let trust = load_trust_store();
     let mut cookies = CookieJar::new();
     let html = match target.scheme {
         UrlScheme::About => {
@@ -2498,22 +2510,29 @@ fn run_dump_mode(target: &WebUrl, reader_mode: bool, insecure_tls: bool) -> i32 
                 return 1;
             }
         },
-        UrlScheme::Http | UrlScheme::Https => match fetch_with_redirects(
-            target,
-            false,
-            None,
-            &mut cookies,
-            insecure_tls,
-            trust.as_ref(),
-            8_000,
-            4 * 1024 * 1024,
-        ) {
-            Ok(res) => decode_text_body(&res.body, Some(&res.content_type)),
-            Err(e) => {
-                cu::errln(&format!("surf: {e}"));
-                return 1;
+        UrlScheme::Http | UrlScheme::Https => {
+            let trust = if target.scheme == UrlScheme::Https && !insecure_tls {
+                load_trust_store()
+            } else {
+                None
+            };
+            match fetch_with_redirects(
+                target,
+                false,
+                None,
+                &mut cookies,
+                insecure_tls,
+                trust.as_ref(),
+                8_000,
+                4 * 1024 * 1024,
+            ) {
+                Ok(res) => decode_text_body(&res.body, Some(&res.content_type)),
+                Err(e) => {
+                    cu::errln(&format!("surf: {e}"));
+                    return 1;
+                }
             }
-        },
+        }
     };
 
     let dom = parse_html(&html);
@@ -2529,7 +2548,7 @@ fn run_dump_mode(target: &WebUrl, reader_mode: bool, insecure_tls: bool) -> i32 
         &mut fstate,
         &[],
     );
-    let _ = io::write_all(&mut io::stdout(), rendered.to_plain_text().as_bytes());
+    cu::out(&rendered.to_plain_text());
     0
 }
 

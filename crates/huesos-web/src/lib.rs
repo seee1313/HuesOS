@@ -129,8 +129,8 @@ pub fn builtin_about_html(
                      <td><a href=\"http://192.168.0.1/\">Роутер 192.168.0.1</a></td>\
                    </tr>\
                    <tr>\
+                     <td><a href=\"https://html.duckduckgo.com/html/\">DuckDuckGo Lite</a></td>\
                      <td><a href=\"https://news.ycombinator.com/\">Hacker News</a></td>\
-                     <td><a href=\"https://lobste.rs/\">Lobsters</a></td>\
                      <td><a href=\"http://example.com/\">example.com (HTTP тест)</a></td>\
                    </tr>\
                    <tr>\
@@ -341,5 +341,23 @@ mod tests {
             let hb = HalfBlockImage::from_decoded(&img, 20, 10, (11, 14, 20));
             assert!(hb.is_some());
         }
+
+        let home_html = super::builtin_about_html("home", &[], &[]);
+        let home_dom = parse_html(&home_html);
+        let mut home_fs = FormState::default();
+        let home_doc = layout_document(
+            &home_dom,
+            &parse_omnibox("about:home"),
+            LayoutOptions {
+                width: 88,
+                reader_mode: false,
+                show_images: false,
+            },
+            &mut home_fs,
+            &[],
+        );
+        let home_txt = home_doc.to_plain_text();
+        assert!(home_txt.contains("HuesOS Surf"));
+        assert!(home_txt.contains("DuckDuckGo"));
     }
 }
