@@ -78,6 +78,11 @@ impl TextFont {
     }
 }
 
+/// Returns `true` when the built-in bitmap fonts contain a glyph for `ch`.
+pub fn has_glyph(ch: char) -> bool {
+    crate::font6x13::glyph(ch).is_some()
+}
+
 /// An off-screen drawing surface, backed by a VMO, matching the real
 /// framebuffer's pixel format. Draw into it with `set_pixel`/`fill_rect`/
 /// `draw_text`, then call [`Canvas::present`] to blit it to the screen.

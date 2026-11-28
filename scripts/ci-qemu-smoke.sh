@@ -254,6 +254,7 @@ required+=(
     '[hsh] btctl SSP + SDP + btsnoop OK'
     '[hsh] audioctl A2DP + HARB VMO aplay OK'
     '[hsh] @caps(btl=ro,audio=ro) enforcement OK'
+    '[hsh] surf browser engine smoke OK'
     '[hsh] df usage OK'
     '[terminal] keyboard service online, starting /bin/hsh.elf session'
     '[init] FrameDraw duplicate self-check OK'

@@ -203,6 +203,10 @@ path = "src/bin/audioctl.rs"
 name = "aplay"
 path = "src/bin/aplay.rs"
 
+[[bin]]
+name = "surf"
+path = "src/bin/surf.rs"
+
 [dependencies]
 libcanvas = { path = "../libcanvas", default-features = false, features = ["dyn-client"] }
 huesos-abi = { path = "../../huesos-abi" }
@@ -211,6 +215,7 @@ huesos-fat = { path = "../../huesos-fat" }
 huesos-gpt = { path = "../../huesos-gpt" }
 huesos-hxfs = { path = "../../huesos-hxfs", features = ["writer"] }
 huesos-tls = { path = "../../huesos-tls" }
+huesos-web = { path = "../../huesos-web" }
 spin = "0.9.9"
 
 [profile.release]

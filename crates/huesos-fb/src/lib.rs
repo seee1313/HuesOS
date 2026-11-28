@@ -510,9 +510,16 @@ mod tests {
         assert!(font8x8::glyph('A').is_some());
         assert!(font8x8::glyph('~').is_some());
         assert!(font8x8::glyph(' ').is_some());
+        assert!(font8x8::glyph('А').is_some());
+        assert!(font8x8::glyph('ё').is_some());
+        assert!(font8x8::glyph('№').is_some());
+        assert!(font8x8::glyph('▀').is_some());
+        assert!(font6x13::glyph('Д').is_some());
+        assert!(font6x13::glyph('«').is_some());
+        assert!(font6x13::glyph('▀').is_some());
         assert!(
             font8x8::glyph('\u{1F600}').is_none(),
-            "non-ASCII must return None"
+            "unsupported emoji must return None"
         );
     }
 
