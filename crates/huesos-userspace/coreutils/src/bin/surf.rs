@@ -476,7 +476,7 @@ fn fetch_with_redirects(
             .map_err(|e| format!("Некорректный HTTP-ответ от {}: {e}", current.host))?;
         cookies.store_from_url(&current, &parsed.set_cookies);
 
-        if matches!(parsed.status_code, 301 | 302 | 303 | 307 | 308) {
+        if matches!(parsed.status_code, 301..=303 | 307 | 308) {
             if let Some(loc) = &parsed.location {
                 if hop == MAX_REDIRECTS {
                     return Err(String::from("Слишком много перенаправлений (HTTP 3xx)"));
@@ -487,7 +487,7 @@ fn fetch_with_redirects(
                 if next_url.fragment.is_none() && current.fragment.is_some() {
                     next_url.fragment = current.fragment.clone();
                 }
-                if matches!(parsed.status_code, 301 | 302 | 303) {
+                if matches!(parsed.status_code, 301..=303) {
                     is_post = false;
                     body_opt = None;
                 }

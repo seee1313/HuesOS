@@ -290,9 +290,11 @@ pub fn parse_html(html: &str) -> DomDocument {
             }
         }
 
-        // Plain text slice up to next `<`
-        let next_lt = html[pos + 1..]
-            .find('<')
+        // Plain text slice up to next `<` (scan raw bytes so multi-byte UTF-8
+        // at `pos` never splits a codepoint at `pos + 1`).
+        let next_lt = bytes[pos + 1..]
+            .iter()
+            .position(|&b| b == b'<')
             .map(|r| pos + 1 + r)
             .unwrap_or(bytes.len());
         let raw_slice = &html[pos..next_lt];
@@ -475,7 +477,7 @@ pub fn decode_html_entities(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'&' {
             let max_scan = (i + 16).min(bytes.len());
-            if let Some(semi_rel) = input[i + 1..max_scan].find(';') {
+            if let Some(semi_rel) = bytes[i + 1..max_scan].iter().position(|&b| b == b';') {
                 let ent = &input[i + 1..i + 1 + semi_rel];
                 if let Some(decoded) = resolve_entity(ent) {
                     out.push_str(decoded);
