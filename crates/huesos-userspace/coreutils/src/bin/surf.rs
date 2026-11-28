@@ -340,10 +340,7 @@ impl SurfInputReader {
                     b'Z' => Some(SurfKey::BackTab),
                     b'0'..=b'9' => {
                         let mut code = (b2 - b'0') as u32;
-                        loop {
-                            let Some(next) = self.next_byte_timeout(20) else {
-                                break;
-                            };
+                        while let Some(next) = self.next_byte_timeout(20) {
                             if next.is_ascii_digit() {
                                 code = code.saturating_mul(10).saturating_add((next - b'0') as u32);
                             } else {

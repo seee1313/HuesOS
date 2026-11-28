@@ -355,11 +355,7 @@ impl TerminalSession {
         let mut moved_px = false;
         let mut prev_cell = self.screen.mouse_cell();
 
-        loop {
-            let read_res = match self.mouse.as_ref() {
-                Some(ch) => ch.read_into(&mut buf),
-                None => break,
-            };
+        while let Some(read_res) = self.mouse.as_ref().map(|ch| ch.read_into(&mut buf)) {
             match read_res {
                 Ok(0) | Err(ErrorCode::ShouldWait) => break,
                 Err(ErrorCode::PeerClosed) => {
