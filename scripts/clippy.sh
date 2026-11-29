@@ -165,8 +165,8 @@ run_clippy_suite() {
 
     (
         cd hsh
-        cargo clippy --workspace --lib --bins -- -D warnings
-        RUSTFLAGS="-D warnings" cargo check --workspace --tests
+        cargo clippy --workspace --lib --bins --target x86_64-unknown-linux-gnu -- -D warnings
+        RUSTFLAGS="-D warnings" cargo check --workspace --tests --target x86_64-unknown-linux-gnu
     ) || suite_rc=1
 
     return "$suite_rc"

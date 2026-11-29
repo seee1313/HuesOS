@@ -85,7 +85,7 @@ run_host_tests() {
 
     (
         cd "$ROOT/hsh"
-        cargo test --workspace --no-fail-fast
+        cargo test --workspace --no-fail-fast --target x86_64-unknown-linux-gnu
     )
 }
 
