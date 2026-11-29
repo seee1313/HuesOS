@@ -244,7 +244,7 @@ impl MonitorApp {
         let Some(ch) = self.query_ch.as_ref() else {
             return;
         };
-        let mut stale = [0u8; 512];
+        let mut stale = [0u8; 1024];
         for _ in 0..4 {
             match ch.read_into(&mut stale) {
                 Ok(0) | Err(_) => break,

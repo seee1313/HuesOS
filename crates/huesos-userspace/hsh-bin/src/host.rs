@@ -992,6 +992,8 @@ impl HshHost {
             "pci",
             "lsusb",
             "acpi",
+            "poweroff",
+            "reboot",
             "ps",
             "sleep",
             "schedctl",

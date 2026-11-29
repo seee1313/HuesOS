@@ -77,7 +77,7 @@ pub fn power_transition(
     slp_typa: u8,
     slp_typb: u8,
 ) -> ! {
-    use crate::boot::acpi_policy::{fadt_power_regs, FadtRegTarget};
+    use crate::boot::acpi_policy::fadt_power_regs;
     use huesos_abi::power::PowerTransitionAction;
 
     if action == PowerTransitionAction::Halt {
