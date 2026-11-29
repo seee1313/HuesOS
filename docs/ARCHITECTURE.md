@@ -14,7 +14,8 @@ an Ed25519-signed **HBI v2.2** boot image module.
 
 1. **Minimal Kernel** — Firmware AML execution (`acpi-manager`), PCI/PCIe
    enumeration and BAR/IRQ allocation (`pci-manager`), storage (`driver-host-nvme`,
-   `hxfs-service`, `key-broker`), USB 3.x (`driver-host-xhci`), networking
+   `hxfs-service`, `key-broker`), USB 3.x (`driver-host-xhci`), audio &
+   Bluetooth (`driver-host-snd`, `audio-service`, `btl-service`), networking
    (`net-service`, `wlan-service`), dynamic linkers (`ld-huesos`, `ld-pe`), and
    the shell (`hsh`) all run in isolated Ring-3 processes. Only memory
    management, scheduling, IPC, IRQ/GSI routing, hardware IOMMU page tables,
@@ -33,7 +34,8 @@ an Ed25519-signed **HBI v2.2** boot image module.
    `huesos-pci`, `huesos-iommu`, `huesos-usb`, `huesos-fat`, `huesos-lifecycle`,
    `huesos-proclife`, `huesos-handlemove`, `huesos-waitset`, `huesos-extable`,
    `huesos-ioapic`, `huesos-quota`, `huesos-net`, `huesos-tls`,
-   `huesos-ieee80211`, `huesos-wpa`, `huesos-rtw88`, `huesos-pe`, `huesos-hsh`)
+   `huesos-ieee80211`, `huesos-wpa`, `huesos-rtw88`, `huesos-bt`,
+   `huesos-audio`, `huesos-web`, `huesos-pe`, `huesos-hsh`)
    are standalone `#![no_std]`, `#![forbid(unsafe_code)]` host-tested crates.
 
 ## Crate Structure
@@ -48,16 +50,17 @@ sched/policy:  huesos-sched, huesos-lifecycle, huesos-proclife,
 acpi/pci/hw:   huesos-uacpi, huesos-pci, huesos-usb, huesos-tpm, huesos-nvme
 storage:       huesos-hxfs, huesos-hxfs-proto, huesos-blobfs,
                huesos-gpt, huesos-fat
-net/wlan/tls:  huesos-net, huesos-tls, huesos-ieee80211,
-               huesos-wpa, huesos-rtw88
+net/bt/web:    huesos-net, huesos-tls, huesos-ieee80211,
+               huesos-wpa, huesos-rtw88, huesos-bt, huesos-audio, huesos-web
 loaders/shell: huesos-elf, huesos-pe, huesos-scudo, huesos-hsh
 fuzzing:       huesos-decoder-fuzz, huesos-scudo-fuzz
 userspace:     libcanvas, huesos-std, init, driver-manager,
                acpi-manager, uacpi-runtime, pci-manager, pci-hotplug-test,
                driver-host-input, driver-host-nvme, driver-host-xhci,
-               hxfs-service, key-broker, shutdown-broker,
-               net-service, wlan-service, ld-huesos, ld-pe, win64-runtime,
-               terminal, hsh-bin, coreutils (46 binaries), fdisk, doom,
+               driver-host-snd, hxfs-service, key-broker, shutdown-broker,
+               net-service, wlan-service, btl-service, audio-service,
+               ld-huesos, ld-pe, win64-runtime,
+               terminal, hsh-bin, coreutils (50 binaries), fdisk, doom,
                fault-probe
 ```
 

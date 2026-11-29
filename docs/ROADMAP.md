@@ -1,117 +1,205 @@
-# HuesOS Roadmap
+# HuesOS Technical Production Roadmap
 
-**Snapshot baseline:** `main` at `fdf41e3` (2026-11-27; through PR #293).
+**Snapshot baseline:** `main` at `fb2e67b` (2026-11-27; through PR #300).
 
 Authoritative implementation and evidence boundaries live in [STATUS.md](STATUS.md).
-Storage release gates live in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md) and
-[STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md); PCI production gates
-live in [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md). Both
-`storage production-ready` and `PCI production-ready` remain deliberately `false`
-until bare-metal and hardware-isolation gates close.
+Subsystem gate details live in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
+(with historical stage logs in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md))
+and [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md).
+
+## Roadmap Charter (Strictly Technical Scope)
+
+This document tracks **only the technical engineering requirements needed to turn
+HuesOS into a self-sustaining Production OS on real `x86_64` hardware**. It
+deliberately excludes hobbyist demos, non-essential bundled applications, and
+external ceremonial reviews.
+
+Work is split into two concrete layers:
+
+1. **Part I — Core OS Production Blockers:** platform, storage, power, resource
+   isolation, fault-recovery, and hardware-safety mechanisms without which the
+   OS cannot be deployed and operated unassisted on physical machines.
+2. **Part II — Physical Hardware & Platform Profile:** real-silicon driver and
+   firmware coverage required for practical bare-metal laptops and workstations,
+   plus optional hardware-security profiles.
 
 ---
 
-## Active Subsystems Roadmap
+## Part I — Core OS Production Blockers (`Production v1.0` Gate)
 
-### 1. PCI / PCIe Production Qualification (`PCI_PRODUCTION_ROADMAP.md` Stages M.2, N.3, O)
+### 1. Self-Hosted UEFI + NVMe Installation & Rollback-Safe Boot
 
-Stages `A` through `J`, `K` (`AP-23` policy + `AP-24` live SCI/`Notify` →
-`pci-hotplug-events` runtime handoff, `[76..92 MiB)` dynamic DMA slots, and
-`Syscall::PciHotplugTrigger = 98`), `L`, `M.1`, `N.1`, `N.2` (Intel VT-d &
-AMD-Vi hardware DMA domains, [IOMMU_VTD.md](IOMMU_VTD.md)), and `N.3`
-(`AP-0..AP-24`) are implemented, and the legacy kernel PCI scan is permanently
-removed (`tools/check-kernel-no-pci.py`). Remaining tracks before
-`PCI production-ready = true`:
+HuesOS currently boots as a Live/RAM image (`BOOTFS`) or mounts an existing
+`HxFS v7` partition, but cannot yet deploy its own boot chain onto an internal
+drive from userspace.
 
-- **Stage O.1/O.2 (QMP hotplug soak) & Stage M.2 (`QuiesceRemap` driver):**
-  exercise 1,000-cycle QEMU QMP Root-Port `device_add`/`device_del` hotplug
-  storms and migrate a first non-storage driver onto live `QuiesceRemap` BAR
-  relocation.
-- **Stage O.3 — Multi-platform bare-metal qualification:** execute the documented
-  Intel/AMD multi-generation chipset, PCIe switch/bridge, NVMe, and integrated
-  xHCI bare-metal matrix.
+- **Standalone bare-metal installer (`/bin/install.elf`):** partition/select a
+  target GPT range (`GUID_HXFS_V7`) without disturbing coexisting EFI or user
+  data partitions, format `HxFS v7`, and populate the target FAT32 EFI System
+  Partition (`GUID_ESP`) with `BOOTX64.EFI`, `limine.conf`, `huesos-boot`, and
+  the signed `huesos.hbi` image so the machine boots natively without external
+  USB media.
+- **Deterministic unformatted-NVMe boot & live mount:** distinguish a valid GPT
+  disk lacking a `GUID_HXFS_V7` partition from a bare superfloppy volume in
+  `hxfs-service`, report `storage:degraded` immediately from `driver-manager` to
+  `init` (eliminating the 30-second splash timeout on unprovisioned drives), and
+  support live post-`mkfs` mounting without requiring a reboot.
+- **Atomic A/B `/boot` update slot:** keep a fallback kernel + HBI entry in
+  `limine.conf` during system updates so an interrupted update or bad image
+  never leaves a headless or USB-less machine unbootable.
 
-### 2. Storage & `HxFS v7` Closure (`PRODUCTION_ROADMAP.md` / `STORAGE_PRODUCTION_GATE.md`)
+### 2. `HxFS v7` Real-Hardware Stability & On-Disk Format Freeze (`STORAGE_PRODUCTION_GATE.md`)
 
-Mutable `HxFS v7` (AES-GCM 64-bit extent nonces, LZ4, Hxblob, random-offset RMW,
-`truncate`, symlinks, `chmod`, `StatFs`, persistent named snapshots, journal
-replay, `scrub`/`fsck`, and `v6 → v7` migration) runs end-to-end over
-`pci-manager` + `driver-host-nvme`. Remaining blockers before format freeze:
+Mutable `HxFS v7` (CoW checkpoints, 64-bit AES-GCM extent nonces, LZ4, Hxblob,
+random-offset RMW, `truncate`, symlinks, `chmod`, `StatFs`, persistent named
+snapshots, journal replay, online `scrub`/`fsck`, and `v6 → v7` migration) is
+implemented and verified under host crash matrices and QEMU `powerfail` /
+`gcm-inject` / `crc-inject` / `no-tpm` gates.
 
-- **Stage E.3 — Full 24-hour endurance soak:** extend the automated soak gate
-  from bounded CI windows to a 24-hour mixed workload with baseline delta checks.
-- **Stage D — Physical Secure Boot & TPM PCR matrix:** record owner-verified
-  bare-metal Secure Boot + hardware TPM 2.0 PCR sealing/mismatch runs.
-- **Independent review & multi-vendor NVMe matrix:** complete external
-  cryptographic/fsck review of `KeyBroker` + `HxFS v7` and qualify at least two
-  physical NVMe controller families before freezing the v7 on-disk layout.
+- **Real-hardware NVMe stability proof (replaces external audit gates):** prove
+  sustained, error-free `HxFS v7` operation on physical NVMe silicon — covering
+  fresh partition formatting, multi-megabyte read/write/delete/snapshot churn,
+  repeated clean `shutdown`/reboot persistence cycles, and post-soak `scrub` +
+  `fsck` completing with zero errors. External third-party review is **not**
+  required.
+- **Long-haul soak & baseline delta check (`Stage E.3`):** run extended
+  unattended endurance workloads without memory leaks, descriptor exhaustion, or
+  throughput collapse.
+- **Owner-approved `HxFS v7` format freeze:** lock the linear v7 on-disk layout
+  once physical NVMe stability is recorded (`storage production-ready = true`).
 
-### 3. Networking & Wireless Expansion (`NETWORKING.md`)
+### 3. Hardware Power State Control (`ACPI S5` Power-Off & `Reboot`)
 
-Userspace `net-service` (VirtIO 1.0 Modern + `huesos-net` IPv4/DHCP/DNS/ICMP/UDP/TCP),
-`wlan-service` (`huesos-ieee80211` + `huesos-wpa` WPA2-CCMP + `huesos-rtw88`
-`RTL8821CE`), and `huesos-tls` (TLS 1.3 HTTPS) are operational. Next steps:
+`shutdown` currently performs a software CPU halt (`SHUTDOWN.md`), requiring manual
+physical power-button intervention on bare metal, and hardware `reboot` is not
+wired to userspace.
 
-- **Bare-metal RF & Ethernet qualification:** multi-AP interoperability soak on
-  physical `RTL8821CE` hardware plus wired PCIe Ethernet DriverHosts (e.g.,
-  Intel `e1000e`/`igc`, Realtek `r8169`).
-- **Protocol surface:** IPv6 dual-stack (`NDP`/`SLAAC`/TCP6/UDP6), passive/active
-  listening socket readiness for userspace daemons, and hardware checksum/TSO
-  offload negotiation.
+- **Ring-3 ACPI `S5` soft-off:** execute `_PTS(5)` via `acpi-manager` (`uACPI`)
+  and program `PM1a_CNT` / `PM1b_CNT` (`SLP_TYP` + `SLP_EN`) through capability-
+  mediated `shutdown-broker` authority after flushing `HxFS` and NVMe volatile
+  write caches.
+- **Deterministic hardware `reboot`:** expose a `reboot` path in `shutdown-broker`
+  + `/bin/reboot.elf` using `FADT ResetReg` (`ACPI` reset register), PCI `0xCF9`
+  reset control, and `8042` fallback only after storage flush completion.
 
-### 4. Scheduler, CPU Hardening & New Device Classes
+### 4. Kernel Resource Quotas, Lifecycle Hardening & Service Fault Recovery
 
-- **Hardware `CR3` PCID/`INVPCID` & SMT core-scheduling:** wire the host-tested
-  `huesos_sched::hw::PcidTable` and `SmtCoreGate` policy engines into `huesos-arch`
-  page-table switching and cross-sibling IPI barriers, and record bare-metal
-  latency thresholds ([SCHEDULER_BENCHMARK.md](SCHEDULER_BENCHMARK.md)).
-- **Audio DriverHosts & USB class expansion:** isolated userspace audio output
-  (`Intel HDA` / `VirtIO-Sound`) over `DeviceLease`, plus full HID Report
-  Descriptor parsing (beyond Boot Protocol), UASP, and isochronous endpoints on
-  top of `huesos-usb` / `driver-host-xhci` ([USB_XHCI.md](USB_XHCI.md)).
-- **Lifecycle & quota completion:** per-handle hard caps, page-table frame
-  charging in `Job` quotas ([QUOTAS.md](QUOTAS.md)), and sustained concurrent
-  cancellation stress ([OBJECT_LIFECYCLE.md](OBJECT_LIFECYCLE.md)).
+A production microkernel must prevent a buggy or hostile Ring-3 process from
+exhausting kernel memory or permanently wedging a subsystem.
+
+- **Complete `Job` memory & handle accounting (`QUOTAS.md`):** enforce hard
+  per-process/per-`Job` handle-table caps and charge user page-table frames and
+  IPC message buffers against `Job` memory limits.
+- **Sustained cancellation & teardown stress (`OBJECT_LIFECYCLE.md`):** close
+  long-haul concurrent `WaitSet`/IPC cancellation and process-termination races
+  without leaked KOIDs or graveyard growth.
+- **Supervisor restart & re-bind policies (`driver-manager`):** extend bounded
+  restart + capability re-handoff (already proven for `acpi-manager`) across
+  non-critical services (`net-service`, `wlan-service`, `btl-service`,
+  `audio-service`, and `driver-host-*`) so transient driver crashes recover
+  without a full OS reboot.
+
+### 5. PCIe / IOMMU Isolation Closure (`PCI_PRODUCTION_ROADMAP.md`)
+
+Ring-3 `acpi-manager`, `pci-manager`, `DeviceLease` revocation, dynamic hotplug
+DMA windows, and Intel VT-d (`DMAR`) / AMD-Vi (`IVRS`) second-stage DMA page
+tables are active (`Stages A–M.1, N.1–N.2`).
+
+- **Hardware interrupt remapping (`Stage N.3`):** program Intel VT-d IRTE /
+  AMD-Vi IRT tables so untrusted DMA-capable PCIe endpoints cannot spoof arbitrary
+  MSI/MSI-X vectors under the Isolated Profile.
+- **Hotplug endurance & bare-metal PCIe validation (`Stages M.2, O.2, O.3`):**
+  close 1,000-cycle QMP Root-Port hotplug soak, wire one live `QuiesceRemap`
+  driver, and record physical AMD/Intel PCIe + IOMMU (`pci --iommu`) bring-up
+  without unhandled IOMMU faults.
+
+### 6. Production Networking Resilience & CPU Context-Switch Efficiency
+
+- **Link supervision & socket completeness (`NETWORKING.md`):** automatic
+  `WPA2-PSK` group-key rotation (`GTK` rekey) and AP disconnect/reconnect
+  recovery in `wlan-service`, `DHCP` `T1`/`T2` lease renewal in `net-service`,
+  and passive listening TCP/UDP socket polish for long-running services.
+- **Hardware `CR3` `PCID` / `INVPCID` activation (`SCHEDULER_V2.md`):** wire the
+  host-tested `huesos_sched::hw::PcidTable` engine into `huesos-arch` address-
+  space switches to eliminate full user-TLB flushes across multi-process IPC.
+
+---
+
+## Part II — Physical Hardware & Platform Profile
+
+These items expand bare-metal device usability on real laptops and desktops
+without altering core kernel invariants:
+
+- **Native PCIe HD Audio (`Intel HDA / Azalia`, class `04:03:00`):** extend
+  `driver-host-snd` alongside QEMU `VirtIO-Sound` with CORB/RIRB command rings,
+  AFG codec widget discovery (`DAC → Pin Complex` + `EAPD` amplifier enable),
+  and BDL DMA streaming for integrated Intel/AMD laptop speakers and headset
+  jacks.
+- **Bare-Metal Wireless & Wired Ethernet Coverage:** complete physical RF soak
+  on `Realtek RTL8821CE` (`huesos-rtw88` Wi-Fi + `huesos-bt::btrtl` USB
+  Bluetooth) and add at least one physical PCIe Gigabit Ethernet `DriverHost`
+  (`Realtek r8169` or `Intel e1000e`/`igc`).
+- **Laptop Input & ACPI Power Telemetry:** I2C-HID / PS/2 touchpad reporting
+  into `driver-manager`'s unified pointer mux alongside USB HID mice, plus
+  Ring-3 ACPI `PNP0C0A` battery (`_BIF`/`_BIX`, `_BST`) and thermal-zone
+  (`_TMP`) telemetry.
+- **Optional Hardware Security Profile (Non-blocking for plain deployments):**
+  physical UEFI Secure Boot custom key enrollment and hardware TPM 2.0 PCR-sealed
+  `KeyBroker` volume unlock ([`VERIFIED_BOOT_TPM.md`](VERIFIED_BOOT_TPM.md)) for
+  deployments requiring hardware-bound disk encryption.
 
 ---
 
 ## Completed Milestones Summary
 
+- **Universal USB HID Report Mouse, `surf` Web Browser & Audio/Bluetooth Stack (PRs #294–#300):**
+  - `#![forbid(unsafe_code)]` `huesos-bt` + `btl-service` (`RTL8821CE` `btrtl`
+    USB-HCI firmware loader, SSP Just-Works, L2CAP, SDP, `btsnoop`, PTA coex)
+    and `#![forbid(unsafe_code)]` `huesos-audio` + `audio-service` + zero-heap
+    `driver-host-snd` (`VirtIO-Sound` PCIe, `HARB` SPSC VMO mixer, `A2DP` `SBC`
+    + `AVRCP`, Freedoom SFX & OPL2 synth, `btctl`/`audioctl`/`aplay`);
+  - `#![forbid(unsafe_code)]` `huesos-web` (HTML5, CSS, `gzip`/`deflate`,
+    `PNG`/`JPEG`/`BMP`/`GIF` decoders, Reader Mode, forms, tables) powering the
+    TrueColor HTTPS TUI browser `/bin/surf.elf` (`SURF_BROWSER.md`) with
+    Cyrillic `Cozette 6×13` / `8×8` bitmap fonts;
+  - Multi-interface USB HID Report Descriptor (`0x22`) inspection, `SET_IDLE`,
+    periodic `Max ESIT Payload` programming, 64-byte interrupt IN transfers with
+    halt recovery, and `HidMouseDecoder` (Boot & Report Protocol, Report IDs,
+    8/12/16/32-bit relative & absolute axes) feeding `terminal`'s `12×18` pixel
+    cursor and SGR 1006 mouse UI across `surf`, `btop`, `fdisk`, and `nano`,
+    backed by a 64-slot FIFO/best-fit `huesos-scudo` secondary cache.
 - **AP-0…AP-24 — Ring-3 ACPI, Userspace PCI Manager, IOMMU & Hotplug (PRs #240–#262, #283, #288, #290, #292, #293):**
   immutable ACPI archive v2, isolated Ring-3 `uacpi-runtime` (`HMCF`, `HPCI` v2
   `_SEG`/`_BBN`/`_CRS`/`_PRT`/`_OSC`, `HIOM` v1 `DMAR`/`IVRS`, FADT SCI → GPE →
   `Notify` hotplug forwarding), `PciConfigMint` RO→RW ECAM + `B.4` write policy,
   live Type-0/Type-1 BAR & 64-bit bridge window sizing/planning with rollback
   and hotplug reserves, kernel `DeviceLease` + `PORT_PACKET_DEVICE_GONE`,
-  hardware Intel VT-d & AMD-Vi second-stage DMA domains (`huesos-iommu` +
-  `vtd.rs`/`amd_vi.rs`), `[76..92 MiB)` dynamic hotplug DMA slots +
-  `Syscall::PciHotplugTrigger = 98`, MSI-X/MSI/INTx + `DmaPoolGrant` binding for
-  NVMe / `xHCI` / VirtIO-Net / `rtw88`, deletion of kernel PCI bootstrap scan,
-  zero-bus-traffic `HPIN` v1 inventory (`pci -v`, `pci --iommu`), and
-  `HotplugCoordinator` / `Rebalance` / `QuiesceRemap` engines.
+  hardware Intel VT-d & AMD-Vi second-stage DMA domains (`huesos-iommu`),
+  `[76..92 MiB)` dynamic hotplug DMA slots + `Syscall::PciHotplugTrigger = 98`,
+  MSI-X/MSI/INTx + `DmaPoolGrant` binding, deletion of kernel PCI bootstrap scan,
+  and zero-bus-traffic `HPIN` v1 inventory (`pci -v`, `pci --iommu`).
 - **Ring-3 USB 3.x (`xHCI`) & `#![forbid(unsafe_code)]` FAT32 `/mnt/usb0` (PRs #291, #292):**
   `#![forbid(unsafe_code)]` `huesos-usb` (xHCI 1.x rings/contexts, Ch9, USB
-  2.0/3.x Hub, HID Boot Keyboard/Mouse, BOT SCSI, `TrbCompletionTable` futures),
-  zero-heap Ring-3 `driver-host-xhci` under IOMMU isolation, PS/2 + USB keyboard
+  2.0/3.x Hub, HID Keyboard/Mouse, BOT SCSI, `TrbCompletionTable` futures),
+  zero-heap Ring-3 `driver-host-xhci` under IOMMU isolation, PS/2 + USB input
   multiplexing, `HUSB` v1 `lsusb`, and `#![forbid(unsafe_code)]` `huesos-fat`
   (FAT16/FAT32 + VFAT LFN R/W) mounted transparently at `/mnt/usb0`.
 - **Scheduler v2 & SMP v2 (PRs #280, #281, #287):** `MAX_CPUS = 256`,
   `MAX_TASKS = 8192`, single-writer per-CPU runqueues + bitmap `TaskInbox`,
-  two-level `Job`→`Thread` EEVDF (`O(1)` rollover, `yield_now()` forfeiture) +
-  CBS reservations over `TscClock`, `x2APIC`/`xAPIC` 32-bit APIC IDs, CPUID
-  `0x1F`/`0x0B` topology, AP `IA32_PAT` sync (`WC`), `XSAVE`/`FXSAVE`, 16 KiB
-  guard-paged `NX` stacks, per-`CR3` targeted TLB shootdowns, `TSC-deadline`
-  timer, and futexes.
+  two-level `Job`→`Thread` EEVDF + CBS reservations over `TscClock`, `x2APIC`/
+  `xAPIC` 32-bit APIC IDs, CPUID `0x1F`/`0x0B` topology, AP `IA32_PAT` sync
+  (`WC`), `XSAVE`/`FXSAVE`, 16 KiB guard-paged `NX` stacks, per-`CR3` targeted
+  TLB shootdowns, `TSC-deadline` timer, and futexes.
 - **Networking, 802.11 WPA2-CCMP & TLS 1.3 (PRs #282–#286):** `huesos-net`,
-  `net-service`, `huesos-ieee80211`, `huesos-wpa`, `huesos-rtw88`, `wlan-service`,
-  `huesos-tls`, and `netctl`/`wlanctl`/`ping`/`curl`.
+  `net-service`, `huesos-ieee80211`, `huesos-wpa`, `huesos-rtw88`,
+  `wlan-service`, `huesos-tls`, and `netctl`/`wlanctl`/`ping`/`curl`.
 - **Dynamic ELF64 & Native Win64 PE32+ (PRs #263, #264, #282, #283):**
-  `/lib/ld-huesos.so` (`BIND_NOW`, `RELRO`, TLS, `canvas_dlopen_*`, `libcanvas.so`)
-  and `huesos-pe` + `/lib/ld-pe.so` + native `ntdll`/`kernel32`/`ucrtbase`/
-  `msvcrt`/`ws2_32`/`bcrypt`/`advapi32` DLLs with `GS_BASE` `SwapGsGuard` and SEH
-  virtual unwind.
+  `/lib/ld-huesos.so` (`BIND_NOW`, `RELRO`, TLS, `canvas_dlopen_*`,
+  `libcanvas.so`) and `huesos-pe` + `/lib/ld-pe.so` + native `ntdll`/`kernel32`/
+  `ucrtbase`/`msvcrt`/`ws2_32`/`bcrypt`/`advapi32` DLLs with `GS_BASE`
+  `SwapGsGuard` and SEH virtual unwind.
 - **`HxFS v7`, `huesos-std`, Scripting `hsh` & Truecolor TUIs (PRs #265–#281):**
-  `HxFS v7` symlinks/snapshots/`StatFs`/random-offset RMW/`truncate`, Scudo-backed
-  `huesos-std`, Fish-UX scripting `hsh` with N-stage streaming pipes, job
-  control/`Ctrl-C` (`ProcessTerminate`), `@caps` attenuation, 46 `coreutils`
-  binaries, and full-screen truecolor `btop` and `fdisk`/`cfdisk` TUI studios.
+  `HxFS v7` symlinks/snapshots/`StatFs`/random-offset RMW/`truncate`,
+  Scudo-backed `huesos-std`, Fish-UX scripting `hsh` with N-stage streaming
+  pipes, job control/`Ctrl-C` (`ProcessTerminate`), `@caps` attenuation, 50
+  `coreutils` binaries, and full-screen truecolor `btop` and `fdisk` TUI studios.

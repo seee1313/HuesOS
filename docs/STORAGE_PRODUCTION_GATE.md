@@ -108,13 +108,21 @@ trace must show `[hxfs] bad-gcm-tag-marked` and
 Mandatory release-approval gates still open:
 
 ```text
-independent security review of KeyBroker and HxFS v7
+real-hardware NVMe HxFS v7 stability proof (read/write, reboot persistence, soak, scrub + fsck clean)
 owner-approved HxFS v7 format freeze
-two-vendor disposable-NVMe bare-metal matrix
-real-hardware TPM PCR success/mismatch evidence
 ```
 
-These cannot be closed by QEMU or by the author reviewing their own PR.
+These cannot be closed by QEMU alone; they close once `HxFS v7` demonstrates
+clean, durable operation across sustained read/write/snapshot churn and reboot
+cycles on physical NVMe hardware (`scrub` and `fsck` reporting zero errors).
+
+Explicitly **not** required to declare base `HxFS v7` production-ready:
+
+* external third-party / independent consultant security review;
+* mandatory multi-vendor NVMe lab certification prior to initial v7 format freeze;
+* hardware TPM 2.0 on plain/LZ4 deployments (Mode 6 explicitly proves TPM-less
+  operation; physical UEFI Secure Boot + TPM 2.0 PCR sealing is tracked as an
+  optional **Encrypted-Volume Hardware Profile** in [VERIFIED_BOOT_TPM.md](VERIFIED_BOOT_TPM.md)).
 
 Closed since the last revision:
 

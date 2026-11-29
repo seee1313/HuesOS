@@ -4,13 +4,16 @@
 Rust, inspired by Google Zircon (Fuchsia). It boots exclusively via UEFI
 (Limine base revision 3) and runs isolated Ring-3 services, drivers, dynamic
 ELF64 and native Win64 PE32+ executables, an interactive shell (`hsh`), storage
-(`HxFS v7` over NVMe and `FAT16/FAT32` over USB 3.x `xHCI`), and networking
-(`TCP/IPv4`, `802.11 WPA2-CCMP`, `TLS 1.3`) strictly over capability-checked IPC
-and hardware IOMMU DMA domains.
+(`HxFS v7` over NVMe and `FAT16/FAT32` over USB 3.x `xHCI`), networking
+(`TCP/IPv4`, `802.11 WPA2-CCMP`, `TLS 1.3`, and the `surf` TrueColor web
+browser), and Bluetooth Classic + PCIe audio (`RTL8821CE` `btrtl` `A2DP` +
+`VirtIO-Sound`) strictly over capability-checked IPC and hardware IOMMU DMA
+domains.
 
 ## Status: Active Development (Not Production-Ready)
 
 Current implementation/evidence map: [docs/STATUS.md](docs/STATUS.md).
+Technical production blockers: [docs/ROADMAP.md](docs/ROADMAP.md).
 Reading guide: [docs/INDEX.md](docs/INDEX.md). Workflow definitions and roadmap
 ledgers are not substitutes for verification on a specific commit or physical
 machine.
@@ -51,10 +54,13 @@ machine.
   (`O_NOFOLLOW`), POSIX modes (`chmod`), `StatFs`, persistent named snapshots,
   journal replay, power-fail recovery, online `scrub`/`fsck`, and explicit
   `v6 → v7` migration (`tools/hxfs-migrate`).
-- ✅ **Zero-Heap Ring-3 USB 3.x (`xHCI`) & FAT32 `/mnt/usb0`**: `#![forbid(unsafe_code)]`
-  `huesos-usb` (xHCI 1.x rings/contexts, USB 2.0/3.x Hub, HID Boot Keyboard/Mouse,
-  BOT SCSI, `TrbCompletionTable` futures) + zero-heap `driver-host-xhci` under
-  hardware IOMMU isolation, PS/2 + USB keyboard multiplexing in `driver-manager`,
+- ✅ **Zero-Heap Ring-3 USB 3.x (`xHCI`), HID Report Mice & FAT32 `/mnt/usb0`**:
+  `#![forbid(unsafe_code)]` `huesos-usb` (xHCI 1.x rings/contexts, periodic
+  `Max ESIT Payload`, USB 2.0/3.x Hub, HID Boot Keyboard, multi-interface HID
+  Report Descriptor `0x22` `HidMouseDecoder` supporting Report IDs and
+  8/12/16/32-bit relative & absolute axes, BOT SCSI, USB Bluetooth HCI, and
+  `TrbCompletionTable` futures) + zero-heap `driver-host-xhci` under hardware
+  IOMMU isolation, PS/2 + USB keyboard/mouse multiplexing in `driver-manager`,
   zero-bus-traffic `HUSB` v1 inventory (`lsusb`), and `#![forbid(unsafe_code)]`
   `huesos-fat` (FAT16/FAT32 + VFAT LFN R/W) transparently mounted at `/mnt/usb0`.
 - ✅ **Dynamic ELF64 & Native Win64 PE32+ loaders**: `/lib/ld-huesos.so`
@@ -63,48 +69,62 @@ machine.
   `kernel32.dll`, `ucrtbase.dll`, `msvcrt.dll`, `ws2_32.dll`, `bcrypt.dll`,
   `advapi32.dll`) with Ring-3 `GS_BASE` (`TEB`/`PEB`) and `.pdata`/`.xdata` SEH
   unwinding (`huesos-pe`).
-- ✅ **Userspace Networking, Wi-Fi & TLS 1.3**: `#![forbid(unsafe_code)]`
-  `huesos-net` (`Ethernet`/`ARP`/`IPv4`/`ICMP`/`UDP`/`DHCP`/`DNS`/`TCP`) inside
-  `net-service` (VirtIO 1.0 Modern PCIe NIC + `wlan-service` dual-uplink),
-  `huesos-ieee80211` + `huesos-wpa` (`WPA2-PSK` / `AES-128-CCMP`) + `huesos-rtw88`
-  (`RTL8821CE` PCIe HAL), and pure-Rust `huesos-tls` (TLS 1.3 + X.509v3 CA
-  verification powering `/bin/curl.elf`).
-- ✅ **Interactive userland (`terminal`, `hsh`, `huesos-std`, 46 `coreutils` binaries)**:
-  buffered dirty-row truecolor terminal (`Cozette 6×13` default), `hsh` with
-  Fish-style highlighting/completion, scripting, N-stage streaming Channel
-  pipelines, job control/`Ctrl-C` (`ProcessTerminate`), `@caps(...)` capability
-  attenuation, Scudo-hardened `huesos-std`, full-screen truecolor `btop` and
-  `fdisk`/`cfdisk` TUI studios, `nano`, Snake, and Freedoom (`doomgeneric`).
+- ✅ **Userspace Networking, Wi-Fi, TLS 1.3 & `surf` Web Browser**:
+  `#![forbid(unsafe_code)]` `huesos-net` (`Ethernet`/`ARP`/`IPv4`/`ICMP`/`UDP`/
+  `DHCP`/`DNS`/`TCP`) inside `net-service` (VirtIO 1.0 Modern PCIe NIC +
+  `wlan-service` dual-uplink), `huesos-ieee80211` + `huesos-wpa` (`WPA2-PSK` /
+  `AES-128-CCMP`) + `huesos-rtw88` (`RTL8821CE` PCIe HAL), pure-Rust `huesos-tls`
+  (TLS 1.3 + X.509v3 CA verification powering `/bin/curl.elf`), and
+  `#![forbid(unsafe_code)]` `huesos-web` powering `/bin/surf.elf` (HTML5/CSS,
+  `gzip`/`deflate`, inline `PNG`/`JPEG`/`BMP`/`GIF` TrueColor images, Reader
+  Mode, forms, and full USB mouse navigation).
+- ✅ **Bluetooth Classic (`RTL8821CE`) & Userspace Audio (`VirtIO-Sound` / `A2DP`)**:
+  `#![forbid(unsafe_code)]` `huesos-bt` + `btl-service` (`btrtl` USB-HCI
+  firmware loader, SSP Just-Works, L2CAP, SDP, `btsnoop`, PTA coex) and
+  `#![forbid(unsafe_code)]` `huesos-audio` + `audio-service` + zero-heap
+  `driver-host-snd` (`HARB` SPSC VMO mixer, `A2DP` `SBC` + `AVRCP`, `aplay`,
+  `audioctl`, `btctl`, and Freedoom SFX + OPL2 music).
+- ✅ **Interactive userland & cross-platform `hsh` (`terminal`, `hsh/`, `huesos-std`, 50 `coreutils` binaries)**:
+  buffered dirty-row truecolor terminal (`Cozette 6×13` & `8×8` ASCII + Cyrillic
+  + box-drawing glyphs, `12×18` pixel mouse cursor, SGR 1006 mouse tracking),
+  cross-platform `hsh` (`hsh/crates/hsh-core` + `hsh/crates/hsh-linux` + `/bin/hsh.elf`)
+  with Fish-style highlighting/completion, scripting, structured `Table`
+  converters (`from-json`, `from-tsv`, `from-csv`, `from-cols`, `to-json`, `to-csv`),
+  N-stage streaming pipelines, job control/`Ctrl-C`, and unified `@caps(...)`
+  capability attenuation (HuesOS capability handles + fail-closed Linux Landlock LSM
+  & Seccomp-BPF; `cargo install --path hsh/crates/hsh-linux`), 64-slot cached
+  Scudo-hardened `huesos-std`, full-screen truecolor `btop`, `fdisk`, `surf`,
+  and `nano` TUI studios, Snake, and Freedoom.
 
-## Known Limitations & Open Gates
+## Known Limitations & Open Production Gates
 
-- **Storage & PCI production gates remain `false`:** `HxFS v7` format freeze,
-  independent cryptographic review, 24-hour hardware soak, and multi-vendor
-  bare-metal matrices remain open ([docs/STORAGE_PRODUCTION_GATE.md](docs/STORAGE_PRODUCTION_GATE.md),
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the complete technical Production OS
+checklist:
+
+- **Self-hosted installation & power control:** HuesOS does not yet ship an
+  automated bare-metal UEFI/NVMe installer (`/bin/install.elf`) or ACPI `S5`
+  power-off / hardware `reboot` (`docs/SHUTDOWN.md`).
+- **Storage & PCI production gates remain `false`:** `HxFS v7` format freeze
+  awaits proven stability on physical NVMe hardware (read/write, reboot
+  persistence, soak, and clean `scrub`/`fsck`; external third-party review is
+  not required — see [docs/STORAGE_PRODUCTION_GATE.md](docs/STORAGE_PRODUCTION_GATE.md)).
+  PCI/IOMMU production readiness awaits interrupt remapping (`Stage N.3`), QMP
+  hotplug soak (`Stage O.2`), and bare-metal qualification (`Stage O.3` in
   [docs/PCI_PRODUCTION_ROADMAP.md](docs/PCI_PRODUCTION_ROADMAP.md)). Bare-metal
-  first boots should still use `STORAGE_OFF=1` unless testing disposable media.
-- **PCI / IOMMU remaining tracks (`Stages M.2, N.3, O`):** per-lease Intel VT-d
-  (`DMAR`) and AMD-Vi (`IVRS`) second-stage DMA page tables are active in Ring 0
-  ([docs/IOMMU_VTD.md](docs/IOMMU_VTD.md), falling back fail-closed to `Trusted`
-  when absent), while hardware interrupt remapping (`Stage N.3`), the first live
-  `QuiesceRemap` driver (`Stage M.2`), 1,000-cycle QMP Root-Port hotplug soak
-  (`Stage O.2`), and bare-metal qualification (`Stage O.3`) remain open.
-- **USB class coverage:** USB 2.0/3.x Hubs, HID Boot Keyboard/Mouse, and BOT
-  mass-storage drives work end-to-end ([docs/USB_XHCI.md](docs/USB_XHCI.md));
-  isochronous endpoints, arbitrary HID Report Descriptors beyond Boot Protocol,
-  and UASP remain open.
-- **Scheduler/CPU hardware features:** `PcidTable` and `SmtCoreGate` policy
-  models live in `huesos-sched`, while hardware `CR3` PCID/`INVPCID` activation
-  and cross-SMT core-scheduling barriers remain future work.
-- **Networking scope:** IPv4 client networking (`DHCP`/`DNS`/`ICMP`/`UDP`/`TCP`/
-  `TLS 1.3`) is implemented; IPv6 and broad physical Ethernet/Wi-Fi chipset
-  coverage remain open.
-- **Quotas & lifecycle:** Job memory/CPU/IPC queue accounting and generation-safe
-  process/task reaping are wired; per-handle hard caps, page-table metadata
-  charging, and long-haul cancellation stress remain open ([docs/QUOTAS.md](docs/QUOTAS.md),
-  [docs/OBJECT_LIFECYCLE.md](docs/OBJECT_LIFECYCLE.md)).
-- **Framebuffer text:** bitmap ASCII/box-drawing glyphs only (no Unicode
-  complex-script shaping or GPU 3D acceleration).
+  first boots on machines holding another OS should use `STORAGE_OFF=1` first.
+- **Physical audio & NIC coverage:** PCIe audio currently drives `VirtIO-Sound`
+  (plus Bluetooth `A2DP`); native `Intel HDA / Azalia` (`04:03:00`) for physical
+  laptop speakers and wired PCIe Ethernet `DriverHost`s remain open.
+- **USB class coverage:** USB 2.0/3.x Hubs, HID Boot Keyboards, Report-Protocol
+  & Boot-Protocol HID Mice (`0x22` Report Descriptors), Bluetooth USB-HCI, and
+  BOT mass-storage drives work end-to-end ([docs/USB_XHCI.md](docs/USB_XHCI.md));
+  isochronous endpoints and UASP remain open.
+- **Scheduler, quotas & networking polish:** hardware `CR3` `PCID`/`INVPCID`
+  activation, per-handle hard caps & page-table frame charging in `Job` quotas
+  ([docs/QUOTAS.md](docs/QUOTAS.md)), supervisor service restart policies, and
+  Wi-Fi/DHCP reconnect resilience remain active production work.
+- **Display model:** bitmap ASCII/Cyrillic/box-drawing terminal glyphs and 24-bit
+  TrueColor cell blits only (no GPU 3D acceleration or window compositor).
 
 ## Quick Start
 
@@ -143,10 +163,13 @@ Start at [docs/INDEX.md](docs/INDEX.md) and [docs/STATUS.md](docs/STATUS.md):
   [docs/USB_XHCI.md](docs/USB_XHCI.md),
   [docs/NVME.md](docs/NVME.md), [docs/HXFS_DESIGN.md](docs/HXFS_DESIGN.md),
   [docs/STORAGE_PRODUCTION_GATE.md](docs/STORAGE_PRODUCTION_GATE.md).
-- **Userspace, loaders & networking:** [docs/USERSPACE.md](docs/USERSPACE.md),
+- **Userspace, loaders, audio/BT & web:** [docs/USERSPACE.md](docs/USERSPACE.md),
   [docs/SHELL_AND_STD.md](docs/SHELL_AND_STD.md),
   [docs/EXECUTABLE_LOADERS.md](docs/EXECUTABLE_LOADERS.md),
-  [docs/NETWORKING.md](docs/NETWORKING.md), [docs/OPERATIONS.md](docs/OPERATIONS.md).
+  [docs/NETWORKING.md](docs/NETWORKING.md),
+  [docs/AUDIO_AND_BTL.md](docs/AUDIO_AND_BTL.md),
+  [docs/SURF_BROWSER.md](docs/SURF_BROWSER.md),
+  [docs/OPERATIONS.md](docs/OPERATIONS.md).
 - **Hardware & roadmap:** [docs/HARDWARE.md](docs/HARDWARE.md),
   [docs/ROADMAP.md](docs/ROADMAP.md), [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md).
 
@@ -161,20 +184,21 @@ HuesOS/
 │   │   huesos-waitset, huesos-extable, huesos-ioapic, huesos-iommu, huesos-quota, hues-async
 │   ├── huesos-uacpi, huesos-pci, huesos-usb, huesos-tpm, huesos-nvme, huesos-gpt, huesos-fat
 │   ├── huesos-hxfs, huesos-hxfs-proto, huesos-blobfs
-│   ├── huesos-net, huesos-tls, huesos-ieee80211, huesos-wpa, huesos-rtw88
+│   ├── huesos-net, huesos-tls, huesos-ieee80211, huesos-wpa, huesos-rtw88,
+│   │   huesos-bt, huesos-audio, huesos-web
 │   ├── huesos-elf, huesos-pe, huesos-scudo, huesos-hsh
 │   ├── huesos-decoder-fuzz, huesos-scudo-fuzz
 │   └── huesos-userspace/
 │       ├── libcanvas, huesos-std
 │       ├── init, driver-manager, acpi-manager, pci-manager, uacpi-runtime
-│       ├── driver-host-input, driver-host-nvme, driver-host-xhci,
+│       ├── driver-host-input, driver-host-nvme, driver-host-xhci, driver-host-snd,
 │       │   hxfs-service, key-broker, shutdown-broker, pci-hotplug-test
-│       ├── net-service, wlan-service
+│       ├── net-service, wlan-service, btl-service, audio-service
 │       ├── ld-huesos, ld-pe, win64-runtime (ntdll, kernel32, ucrtbase, msvcrt, ws2_32, ...)
-│       └── terminal, hsh-bin, coreutils (46 binaries), fdisk, doom, fault-probe
+│       └── terminal, hsh-bin, coreutils (50 binaries), fdisk, doom, fault-probe
 ├── scripts/               # QEMU CI gates, ISO/HBI builders, dev-env bootstrap
 ├── tools/                 # Safety/lock/policy gates, hbi-gen, hxfs-migrate, benchmarks
-├── third_party/           # Vendored Limine, OVMF, uACPI, DoomGeneric, Freedoom, CA bundle
+├── third_party/           # Vendored Limine, OVMF, uACPI, RTL8821C FW, DoomGeneric, Freedoom, CA bundle
 ├── docs/                  # Subsystem contracts, status map, and production gates
 └── Makefile
 ```
@@ -187,4 +211,6 @@ and verification rules (`make audit-check` must never regress).
 First-party HuesOS Rust code is MIT-licensed (`LICENSE`). Third-party vendored
 components retain their upstream licenses: DoomGeneric (`GPL-2.0-only`, isolated
 userspace binary), Freedoom (`BSD-3-Clause`), Limine (`BSD-2-Clause`), OVMF/edk2
-(`BSD-2-Clause-Patent`), uACPI (`MIT`), and Mozilla root certificates (`MPL-2.0`).
+(`BSD-2-Clause-Patent`), uACPI (`MIT`), Linux/Realtek `rtw88`/`rtl_bt`
+redistributable firmware (`LICENCE.rtlwifi_firmware.txt`), and Mozilla root
+certificates (`MPL-2.0`).

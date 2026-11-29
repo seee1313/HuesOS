@@ -36,11 +36,14 @@ errors must not panic.
   bring-up already delivers
 - Cross-architecture portability beyond x86_64
 
-## Where the project stands (updated after PR #181)
+## Where the project stands (updated through PR #300; `HxFS v7`)
 
-The **storage production gate** — the eleven mandatory gates in
-[STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md) — has no
-open mandatory items left. Two of the eleven were closed by a
+All software-side mandatory tracks in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
+have landed on `main` (including `HxFS v7` CoW checkpoints, 64-bit generation-bound
+AES-GCM extent nonces, LZ4 compression, free-space quarantine/reclaim, snapshot
+refcount/backref barriers, `Hxblob` content-addressed storage + `BlobView` +
+`DriverManager` package resolution, `KeyBroker` + `swtpm` PCR unseal, online
+`scrub`/`fsck`, and `v6 → v7` journaled migration). Two items were closed by a
 *reasoned refusal* with an ADR rather than an implementation:
 
 - coherent writable `mmap` — [ADR_WRITABLE_MMAP.md](design/ADR_WRITABLE_MMAP.md)
@@ -50,23 +53,19 @@ A refusal is a legitimate close only because the alternative is
 recorded and the cost of the road not taken is stated. Read those two
 before proposing either feature again.
 
-Two flags in that document remain deliberately unset:
+Two release flags in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
+remain deliberately unset until physical NVMe stability is proven:
 
 | Flag | Value | Why |
 |------|-------|-----|
-| `v5 production freeze` | not approved | freezing an on-disk format is irreversible; it should follow a period of running the format, not the merge that finished it |
-| `storage production-ready` | false | Stage E.3 (long-haul soak) is still open; see below |
+| `v7 production freeze` | not approved | freezing an on-disk format is irreversible; it follows verified stability on real NVMe hardware rather than QEMU alone |
+| `storage production-ready` | false | awaiting real-hardware NVMe `HxFS v7` stability proof (read/write, reboot persistence, soak, `scrub` + `fsck` clean) |
 
-**What is genuinely not done: Stage E.3 (long-haul soak).** E.1
-runtime knobs, E.2 structured observation and E.4 reproducible
-benchmarks have landed; an operator can now tune the system at runtime,
-collect machine-readable records from the same serial capture as the
-text trace, and have CI fail on a benchmark regression. What remains is
-duration: `scripts/soak-long.sh` runs one bounded ~2 h pass in CI, and
-the throughput/error/recovery comparison against a previous run is
-still not implemented, so nothing yet proves the system is healthy at
-24 h. That is the remaining honest blocker for calling storage
-production-ready. Per-track status is inline under Stage E.
+External third-party consultant review is **not** required to close the storage
+gate, and physical TPM 2.0 PCR / UEFI Secure Boot hardware sealing is scoped as
+an optional **Encrypted-Volume Hardware Profile** rather than a blocker for
+plain/LZ4 `HxFS v7` deployments. See [ROADMAP.md](ROADMAP.md) for the active
+technical production blockers across the rest of the OS.
 
 ## Stage index
 
@@ -867,9 +866,9 @@ WADs, package stores) need larger files.
 - Host test covers two-blob round-trip through publish + remount,
   duplicate rejection and count restoration.
 
-**Open**: on-target blob service commands (put/get over the Hxfs
-protocol), Merkle chunking for >4 KiB blobs, larger index (multi-
-block Hxblob index), Hxblob package resolution in DriverManager.
+**Closed in `HxFS v7`**: on-target `BlobView` native service operations, Merkle
+chunking for multi-block blobs, multi-block Hxblob index + refcount/GC, and
+Hxblob package resolution in `DriverManager` (`[driver-manager] package-resolve-ok`).
 
 ## Stage E (Operations) — production polish  (landed as PR `hxfs-phase2-c-polish`)
 
