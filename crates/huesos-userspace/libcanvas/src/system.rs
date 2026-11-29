@@ -386,10 +386,9 @@ fn sched_stats_into(buffer: &mut [u8]) -> crate::Result<usize> {
 /// Sample architectural CPU thermal MSRs (Intel DTS / PTM) via the kernel.
 pub fn cpu_thermal() -> crate::Result<huesos_abi::power::CpuThermalInfo> {
     let mut out = huesos_abi::power::CpuThermalInfo::default();
-    let ret = raw::syscall2(
+    let ret = raw::syscall1(
         Syscall::SystemCpuThermal,
         &mut out as *mut huesos_abi::power::CpuThermalInfo as u64,
-        core::mem::size_of::<huesos_abi::power::CpuThermalInfo>() as u64,
     );
     raw::decode(ret)?;
     Ok(out)

@@ -259,13 +259,8 @@ pub fn power_transition(
     slp_typa: u8,
     slp_typb: u8,
 ) -> ! {
-    let detail = huesos_abi::power::pack_s5_detail(s5_valid, slp_typa, slp_typb);
-    let ret = raw::syscall3(
-        Syscall::PowerTransition,
-        power_control.raw() as u64,
-        action as u64,
-        u64::from(detail),
-    );
+    let packed = huesos_abi::power::pack_power_transition(action, s5_valid, slp_typa, slp_typb);
+    let ret = raw::syscall2(Syscall::PowerTransition, power_control.raw() as u64, packed);
     let _ = raw::decode(ret);
     hard_halt(power_control);
 }
