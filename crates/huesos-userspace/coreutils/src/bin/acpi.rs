@@ -99,8 +99,8 @@ fn run() -> i32 {
         let tcount = usize::from(snap.thermal_count).min(snap.thermals.len());
         for tz in snap.thermals.iter().take(tcount) {
             let src = match tz.source {
-                ThermalSource::AmdZenSmn => "amd-smn",
-                ThermalSource::IntelDts => "intel-dts",
+                ThermalSource::CpuAmdZenSmn => "amd-smn",
+                ThermalSource::CpuIntelDts => "intel-dts",
                 ThermalSource::AcpiThermalZone => "acpi-tz",
                 ThermalSource::None => "none",
             };
@@ -218,8 +218,8 @@ fn run() -> i32 {
         for (idx, tz) in snap.thermals.iter().take(tcount).enumerate() {
             printed_any = true;
             let src = match tz.source {
-                ThermalSource::AmdZenSmn => "AMD SMN",
-                ThermalSource::IntelDts => "Intel DTS",
+                ThermalSource::CpuAmdZenSmn => "AMD SMN",
+                ThermalSource::CpuIntelDts => "Intel DTS",
                 ThermalSource::AcpiThermalZone => "ACPI TZ",
                 ThermalSource::None => "Sensor",
             };

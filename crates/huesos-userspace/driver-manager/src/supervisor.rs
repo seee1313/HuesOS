@@ -3981,7 +3981,7 @@ impl DriverManager {
                 let mut label = [0u8; 12];
                 label[..8].copy_from_slice(b"CPU Tctl");
                 merged[count] = ThermalRecord {
-                    source: ThermalSource::AmdZenSmn,
+                    source: ThermalSource::CpuAmdZenSmn,
                     flags: 0,
                     temp_mc: amd_mc,
                     crit_mc: 100_000,
@@ -3994,13 +3994,13 @@ impl DriverManager {
         }
 
         if let Ok(dts) = libcanvas::system::cpu_thermal() {
-            if dts.valid != 0 && count < MAX_THERMAL_ZONES {
+            if dts.valid != 0 && dts.temp_mc > 0 && count < MAX_THERMAL_ZONES {
                 let mut label = [0u8; 12];
                 label[..7].copy_from_slice(b"CPU Pkg");
                 merged[count] = ThermalRecord {
-                    source: ThermalSource::IntelDts,
-                    flags: (dts.flags & 0xFF) as u8,
-                    temp_mc: dts.package_or_core_mc,
+                    source: ThermalSource::CpuIntelDts,
+                    flags: 0,
+                    temp_mc: dts.temp_mc,
                     crit_mc: dts.tjmax_mc,
                     hot_mc: 0,
                     psv_mc: 0,

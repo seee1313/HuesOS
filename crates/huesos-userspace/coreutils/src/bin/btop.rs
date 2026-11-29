@@ -1498,8 +1498,8 @@ fn build_power_thermal_box(power: Option<&PowerSnapshot>, width: usize) -> Vec<S
             let tz = &ps.thermals[slot];
             let col = temp_color(tz.temp_mc);
             let src = match tz.source {
-                ThermalSource::AmdZenSmn => "SMN",
-                ThermalSource::IntelDts => "DTS",
+                ThermalSource::CpuAmdZenSmn => "SMN",
+                ThermalSource::CpuIntelDts => "DTS",
                 ThermalSource::AcpiThermalZone => "ACPI",
                 ThermalSource::None => "THM",
             };

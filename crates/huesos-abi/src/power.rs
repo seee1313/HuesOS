@@ -81,6 +81,11 @@ impl BatteryState {
             Self::Critical => "Critical",
         }
     }
+
+    /// Alias for [`Self::as_str`] matching other ABI enums.
+    pub const fn label(self) -> &'static str {
+        self.as_str()
+    }
 }
 
 /// Origin of a [`ThermalRecord`] temperature sample.
@@ -117,6 +122,11 @@ impl ThermalSource {
             Self::CpuAmdZenSmn => "amd-smn",
             Self::CpuIntelDts => "intel-dts",
         }
+    }
+
+    /// Alias for [`Self::as_str`] matching other ABI enums.
+    pub const fn label(self) -> &'static str {
+        self.as_str()
     }
 }
 
@@ -256,6 +266,33 @@ impl Default for PowerSnapshot {
             batteries: [BatteryRecord::default(); MAX_BATTERIES],
             thermals: [ThermalRecord::default(); MAX_THERMAL_ZONES],
         }
+    }
+}
+
+impl PowerSnapshot {
+    /// True when an `ACPI0003` AC adapter object was found in firmware.
+    pub const fn ac_present(&self) -> bool {
+        (self.flags & FLAG_AC_PRESENT) != 0
+    }
+
+    /// True when AC external power is currently online (`_PSR == 1`).
+    pub const fn ac_online(&self) -> bool {
+        (self.flags & FLAG_AC_ONLINE) != 0
+    }
+
+    /// True when `\_S5_` sleep package decoded valid `SLP_TYPa` / `SLP_TYPb`.
+    pub const fn s5_available(&self) -> bool {
+        (self.flags & FLAG_S5_AVAILABLE) != 0
+    }
+
+    /// True when FADT advertises a usable hardware `RESET_REG`.
+    pub const fn reset_reg_available(&self) -> bool {
+        (self.flags & FLAG_RESET_REG_AVAILABLE) != 0
+    }
+
+    /// True when the ACPI Embedded Controller (`PNP0C09` / `ECDT`) OpRegion is active.
+    pub const fn ec_active(&self) -> bool {
+        (self.flags & FLAG_EC_ACTIVE) != 0
     }
 }
 
