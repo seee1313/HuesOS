@@ -1,10 +1,74 @@
-//! Abstract syntax tree for `hsh`.
+//! Abstract syntax tree and cross-platform `@caps(...)` specification for `hsh`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use huesos_abi::auxv::caps_mask;
 
-/// HxFS capability access level.
+/// Canonical 64-bit capability mask bits shared with HuesOS `AT_HUESOS_CAPS_MASK`.
+pub mod caps_bits {
+    /// Read access to immutable system/boot image paths (`/boot`, `/usr`, `/bin`, `/lib`).
+    pub const BOOTFS_RO: u64 = 1 << 0;
+    /// Read access to the mutable filesystem.
+    pub const HXFS_RO: u64 = 1 << 1;
+    /// Cross-platform alias for [`HXFS_RO`].
+    pub const FS_RO: u64 = HXFS_RO;
+    /// Write/mutate access to the filesystem.
+    pub const HXFS_RW: u64 = 1 << 2;
+    /// Cross-platform alias for [`HXFS_RW`].
+    pub const FS_RW: u64 = HXFS_RW;
+    /// Framebuffer / display surface access.
+    pub const FB_RO: u64 = 1 << 3;
+    /// Raw block-device read access.
+    pub const BLOCK_RO: u64 = 1 << 4;
+    /// Raw block-device write access.
+    pub const BLOCK_RW: u64 = 1 << 5;
+    /// Filesystem access is confined to a single directory subtree (`dir=...`).
+    pub const HXFS_DIR_SCOPED: u64 = 1 << 6;
+    /// Cross-platform alias for [`HXFS_DIR_SCOPED`].
+    pub const DIR_SCOPED: u64 = HXFS_DIR_SCOPED;
+    /// Read-only system/hardware query access.
+    pub const QUERY_RO: u64 = 1 << 7;
+    /// Read-only network telemetry and DNS lookup access.
+    pub const NET_RO: u64 = 1 << 8;
+    /// Active TCP/UDP/ICMP socket access.
+    pub const NET_RW: u64 = 1 << 9;
+    /// Read-only wireless status access.
+    pub const WLAN_RO: u64 = 1 << 10;
+    /// Wireless scan/connect/admin access.
+    pub const WLAN_ADMIN: u64 = 1 << 11;
+    /// Read-only Bluetooth status/SDP inspection access.
+    pub const BTL_RO: u64 = 1 << 12;
+    /// Bluetooth L2CAP/data channel access.
+    pub const BTL_RW: u64 = 1 << 13;
+    /// Bluetooth scan/pair/radio admin access.
+    pub const BTL_ADMIN: u64 = 1 << 14;
+    /// Read-only audio telemetry access.
+    pub const AUDIO_RO: u64 = 1 << 15;
+    /// Audio playback stream access.
+    pub const AUDIO_RW: u64 = 1 << 16;
+    /// Audio mixer/route admin access.
+    pub const AUDIO_ADMIN: u64 = 1 << 17;
+
+    /// Full default interactive shell capability set.
+    pub const ALL_DEFAULT: u64 = BOOTFS_RO
+        | HXFS_RO
+        | HXFS_RW
+        | FB_RO
+        | BLOCK_RO
+        | BLOCK_RW
+        | QUERY_RO
+        | NET_RO
+        | NET_RW
+        | WLAN_RO
+        | WLAN_ADMIN
+        | BTL_RO
+        | BTL_RW
+        | BTL_ADMIN
+        | AUDIO_RO
+        | AUDIO_RW
+        | AUDIO_ADMIN;
+}
+
+/// Filesystem capability access level (`@caps(fs=none|ro|rw)` / `hxfs=...`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HxfsAccess {
     None,
@@ -12,14 +76,17 @@ pub enum HxfsAccess {
     ReadWrite,
 }
 
-/// BOOTFS capability access level.
+/// Cross-platform alias for [`HxfsAccess`].
+pub type FsAccess = HxfsAccess;
+
+/// System/boot image capability access level (`@caps(bootfs=none|ro)` / `sys=...`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootfsAccess {
     None,
     ReadOnly,
 }
 
-/// Framebuffer capability access level.
+/// Framebuffer / display capability access level (`@caps(fb=none|ro)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FbAccess {
     None,
@@ -42,7 +109,7 @@ pub enum WlanAccess {
     Admin,
 }
 
-/// `/net/btl` Bluetooth transport capability access level (`@caps(btl=none|ro|rw|admin)`).
+/// Bluetooth transport capability access level (`@caps(btl=none|ro|rw|admin)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BtlAccess {
     None,
@@ -51,7 +118,7 @@ pub enum BtlAccess {
     Admin,
 }
 
-/// `/dev/audio` service capability access level (`@caps(audio=none|ro|rw|admin)`).
+/// Audio service capability access level (`@caps(audio=none|ro|rw|admin)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioAccess {
     None,
@@ -60,14 +127,14 @@ pub enum AudioAccess {
     Admin,
 }
 
-/// Scoped HxFS directory grant (`@caps(dir=/subpath:ro)`).
+/// Scoped directory grant (`@caps(dir=/subpath:ro)` or `@caps(dir=./work:rw)`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirGrant {
     pub path: String,
     pub read_only: bool,
 }
 
-/// Capability attenuation specification parsed from `@caps(...)`.
+/// Cross-platform capability attenuation specification parsed from `@caps(...)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CapsSpec {
     pub hxfs: HxfsAccess,
@@ -98,63 +165,123 @@ impl Default for CapsSpec {
 }
 
 impl CapsSpec {
-    /// Convert this specification into the kernel/rtld `AT_HUESOS_CAPS_MASK` bitmask.
+    /// Cross-platform accessor for the filesystem access level (`fs=...`).
+    pub const fn fs(&self) -> FsAccess {
+        self.hxfs
+    }
+
+    /// True if no capability was attenuated away from [`Self::default`].
+    pub fn is_unrestricted(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Convert this specification into the 64-bit capability bitmask.
     pub fn to_caps_mask(&self) -> u64 {
         let mut mask = 0u64;
         match self.hxfs {
             HxfsAccess::None => {}
-            HxfsAccess::ReadOnly => mask |= caps_mask::HXFS_RO,
-            HxfsAccess::ReadWrite => mask |= caps_mask::HXFS_RO | caps_mask::HXFS_RW,
+            HxfsAccess::ReadOnly => mask |= caps_bits::HXFS_RO,
+            HxfsAccess::ReadWrite => mask |= caps_bits::HXFS_RO | caps_bits::HXFS_RW,
         }
         if matches!(self.bootfs, BootfsAccess::ReadOnly) {
-            mask |= caps_mask::BOOTFS_RO;
+            mask |= caps_bits::BOOTFS_RO;
         }
         if matches!(self.fb, FbAccess::ReadOnly) {
-            mask |= caps_mask::FB_RO;
+            mask |= caps_bits::FB_RO;
         }
         if self.block_rw && !matches!(self.hxfs, HxfsAccess::None) {
-            // Note: block writes follow hxfs=ro/none attenuation unless explicitly kept.
-            mask |= caps_mask::BLOCK_RW;
+            mask |= caps_bits::BLOCK_RW;
         }
         if matches!(self.hxfs, HxfsAccess::ReadOnly) {
-            mask &= !caps_mask::BLOCK_RW;
+            mask &= !caps_bits::BLOCK_RW;
         }
         if let Some(dir) = &self.dir {
-            mask |= caps_mask::HXFS_RO;
+            mask |= caps_bits::HXFS_RO;
             if dir.read_only {
-                mask &= !caps_mask::HXFS_RW;
+                mask &= !caps_bits::HXFS_RW;
             }
         }
         match self.net {
             NetAccess::None => {}
-            NetAccess::ReadOnly => mask |= caps_mask::NET_RO,
-            NetAccess::ReadWrite => mask |= caps_mask::NET_RO | caps_mask::NET_RW,
+            NetAccess::ReadOnly => mask |= caps_bits::NET_RO,
+            NetAccess::ReadWrite => mask |= caps_bits::NET_RO | caps_bits::NET_RW,
         }
         match self.wlan {
             WlanAccess::None => {}
-            WlanAccess::ReadOnly => mask |= caps_mask::WLAN_RO,
-            WlanAccess::Admin => mask |= caps_mask::WLAN_RO | caps_mask::WLAN_ADMIN,
+            WlanAccess::ReadOnly => mask |= caps_bits::WLAN_RO,
+            WlanAccess::Admin => mask |= caps_bits::WLAN_RO | caps_bits::WLAN_ADMIN,
         }
         match self.btl {
             BtlAccess::None => {}
-            BtlAccess::ReadOnly => mask |= caps_mask::BTL_RO,
-            BtlAccess::ReadWrite => mask |= caps_mask::BTL_RO | caps_mask::BTL_RW,
+            BtlAccess::ReadOnly => mask |= caps_bits::BTL_RO,
+            BtlAccess::ReadWrite => mask |= caps_bits::BTL_RO | caps_bits::BTL_RW,
             BtlAccess::Admin => {
-                mask |= caps_mask::BTL_RO | caps_mask::BTL_RW | caps_mask::BTL_ADMIN
+                mask |= caps_bits::BTL_RO | caps_bits::BTL_RW | caps_bits::BTL_ADMIN
             }
         }
         match self.audio {
             AudioAccess::None => {}
-            AudioAccess::ReadOnly => mask |= caps_mask::AUDIO_RO,
-            AudioAccess::ReadWrite => mask |= caps_mask::AUDIO_RO | caps_mask::AUDIO_RW,
+            AudioAccess::ReadOnly => mask |= caps_bits::AUDIO_RO,
+            AudioAccess::ReadWrite => mask |= caps_bits::AUDIO_RO | caps_bits::AUDIO_RW,
             AudioAccess::Admin => {
-                mask |= caps_mask::AUDIO_RO | caps_mask::AUDIO_RW | caps_mask::AUDIO_ADMIN
+                mask |= caps_bits::AUDIO_RO | caps_bits::AUDIO_RW | caps_bits::AUDIO_ADMIN
             }
         }
         mask
     }
 
-    /// Parse the inner text of `@caps(...)` (e.g. `hxfs=ro, bootfs=none, dir=/tmp:ro`).
+    /// Format using canonical cross-platform `@caps(...)` syntax.
+    pub fn format_canonical(&self) -> String {
+        let mut parts = Vec::new();
+        let fs_s = match self.hxfs {
+            HxfsAccess::None => "fs=none",
+            HxfsAccess::ReadOnly => "fs=ro",
+            HxfsAccess::ReadWrite => "fs=rw",
+        };
+        parts.push(String::from(fs_s));
+        if let Some(dir) = &self.dir {
+            let mode = if dir.read_only { "ro" } else { "rw" };
+            parts.push(alloc::format!("dir={}:{mode}", dir.path));
+        }
+        if matches!(self.bootfs, BootfsAccess::None) {
+            parts.push(String::from("bootfs=none"));
+        }
+        if !self.block_rw && matches!(self.hxfs, HxfsAccess::ReadWrite) {
+            parts.push(String::from("block=ro"));
+        }
+        match self.net {
+            NetAccess::None => parts.push(String::from("net=none")),
+            NetAccess::ReadOnly => parts.push(String::from("net=ro")),
+            NetAccess::ReadWrite => {}
+        }
+        match self.wlan {
+            WlanAccess::None => parts.push(String::from("wlan=none")),
+            WlanAccess::ReadOnly => parts.push(String::from("wlan=ro")),
+            WlanAccess::Admin => {}
+        }
+        match self.btl {
+            BtlAccess::None => parts.push(String::from("btl=none")),
+            BtlAccess::ReadOnly => parts.push(String::from("btl=ro")),
+            BtlAccess::ReadWrite => parts.push(String::from("btl=rw")),
+            BtlAccess::Admin => {}
+        }
+        match self.audio {
+            AudioAccess::None => parts.push(String::from("audio=none")),
+            AudioAccess::ReadOnly => parts.push(String::from("audio=ro")),
+            AudioAccess::ReadWrite => parts.push(String::from("audio=rw")),
+            AudioAccess::Admin => {}
+        }
+        if matches!(self.fb, FbAccess::None) {
+            parts.push(String::from("fb=none"));
+        }
+        alloc::format!("@caps({})", parts.join(", "))
+    }
+
+    /// Parse the inner text of `@caps(...)` (e.g. `fs=ro, net=none, dir=./work:rw`).
+    ///
+    /// Canonical cross-platform keys (`fs`, `dir`, `net`, `wlan`, `btl`, `audio`,
+    /// `fb`, `block`, `bootfs`/`sys`) and HuesOS aliases (`hxfs`) map onto the
+    /// exact same [`CapsSpec`] representation.
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut out = Self::default();
         let trimmed = spec.trim();
@@ -172,7 +299,7 @@ impl CapsSpec {
             let key = key.trim();
             let val = val.trim();
             match key {
-                "hxfs" => {
+                "fs" | "hxfs" => {
                     out.hxfs = match val {
                         "none" => {
                             out.block_rw = false;
@@ -186,20 +313,27 @@ impl CapsSpec {
                             out.block_rw = true;
                             HxfsAccess::ReadWrite
                         }
-                        _ => return Err(alloc::format!("invalid hxfs cap '{val}'")),
+                        _ => return Err(alloc::format!("invalid {key} cap '{val}'")),
                     };
                 }
-                "bootfs" => {
+                "bootfs" | "sys" => {
                     out.bootfs = match val {
                         "none" => BootfsAccess::None,
                         "ro" => BootfsAccess::ReadOnly,
-                        _ => return Err(alloc::format!("invalid bootfs cap '{val}'")),
+                        _ => return Err(alloc::format!("invalid {key} cap '{val}'")),
+                    };
+                }
+                "block" => {
+                    out.block_rw = match val {
+                        "none" | "ro" => false,
+                        "rw" => true,
+                        _ => return Err(alloc::format!("invalid block cap '{val}'")),
                     };
                 }
                 "fb" => {
                     out.fb = match val {
                         "none" => FbAccess::None,
-                        "ro" => FbAccess::ReadOnly,
+                        "ro" | "rw" => FbAccess::ReadOnly,
                         _ => return Err(alloc::format!("invalid fb cap '{val}'")),
                     };
                 }
@@ -247,8 +381,8 @@ impl CapsSpec {
                     } else {
                         (val, false)
                     };
-                    if !path.starts_with('/') {
-                        return Err(alloc::format!("dir path must be absolute: '{path}'"));
+                    if path.is_empty() || path.contains('\0') {
+                        return Err(alloc::format!("invalid dir path '{path}'"));
                     }
                     out.dir = Some(DirGrant {
                         path: String::from(path),
@@ -318,7 +452,7 @@ pub enum Cond {
     Or(alloc::boxed::Box<Cond>, alloc::boxed::Box<Cond>),
 }
 
-/// Output redirection to an HxFS file.
+/// Output redirection to a file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Redirect {
     Truncate(ArgExpr),

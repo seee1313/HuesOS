@@ -48,7 +48,7 @@ members = [
     "crates/huesos-web",
 ]
 resolver = "2"
-exclude = ["tools"]
+exclude = ["tools", "hsh"]
 default-members = ["crates/huesos-kernel"]
 
 # NOTE: crates/huesos-userspace/init is intentionally NOT a member of this

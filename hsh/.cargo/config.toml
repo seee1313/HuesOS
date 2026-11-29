@@ -1,0 +1,5 @@
+# Override the parent HuesOS kernel repo `.cargo/config.toml` (`x86_64-huesos.json`)
+# so `cargo build`, `cargo test`, and `cargo install --path hsh/crates/hsh-linux`
+# build directly for the Linux host without requiring manual `--target` flags.
+[build]
+target = "x86_64-unknown-linux-gnu"

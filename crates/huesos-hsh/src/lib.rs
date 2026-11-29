@@ -10,22 +10,32 @@
 
 extern crate alloc;
 
-pub mod ast;
-pub mod eval;
-pub mod lexer;
-pub mod parser;
-pub mod value;
+pub use hsh_core::*;
 
-pub use ast::{
-    AudioAccess, BootfsAccess, BtlAccess, CapsSpec, ChainOp, CmpOp, DirGrant, FbAccess, HxfsAccess,
-    NetAccess, Stmt, WlanAccess,
+// Compile-time guarantee that `hsh-core::caps_bits` stays bit-identical to
+// `huesos-abi::auxv::caps_mask`.
+const _: () = {
+    use huesos_abi::auxv::caps_mask;
+    assert!(caps_bits::BOOTFS_RO == caps_mask::BOOTFS_RO);
+    assert!(caps_bits::HXFS_RO == caps_mask::HXFS_RO);
+    assert!(caps_bits::HXFS_RW == caps_mask::HXFS_RW);
+    assert!(caps_bits::FB_RO == caps_mask::FB_RO);
+    assert!(caps_bits::BLOCK_RO == caps_mask::BLOCK_RO);
+    assert!(caps_bits::BLOCK_RW == caps_mask::BLOCK_RW);
+    assert!(caps_bits::HXFS_DIR_SCOPED == caps_mask::HXFS_DIR_SCOPED);
+    assert!(caps_bits::QUERY_RO == caps_mask::QUERY_RO);
+    assert!(caps_bits::NET_RO == caps_mask::NET_RO);
+    assert!(caps_bits::NET_RW == caps_mask::NET_RW);
+    assert!(caps_bits::WLAN_RO == caps_mask::WLAN_RO);
+    assert!(caps_bits::WLAN_ADMIN == caps_mask::WLAN_ADMIN);
+    assert!(caps_bits::BTL_RO == caps_mask::BTL_RO);
+    assert!(caps_bits::BTL_RW == caps_mask::BTL_RW);
+    assert!(caps_bits::BTL_ADMIN == caps_mask::BTL_ADMIN);
+    assert!(caps_bits::AUDIO_RO == caps_mask::AUDIO_RO);
+    assert!(caps_bits::AUDIO_RW == caps_mask::AUDIO_RW);
+    assert!(caps_bits::AUDIO_ADMIN == caps_mask::AUDIO_ADMIN);
+    assert!(caps_bits::ALL_DEFAULT == caps_mask::ALL_DEFAULT);
 };
-pub use eval::{
-    EvalAction, EvalResult, ExecOutcome, HostPathKind, PipelineCommand, ShellEnv, ShellHost,
-};
-pub use lexer::{highlight_line, HighlightKind, HighlightSpan};
-pub use parser::{parse_script, ParseError};
-pub use value::{Table, Value};
 
 #[cfg(test)]
 mod tests {

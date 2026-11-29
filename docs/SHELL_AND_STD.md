@@ -1,9 +1,10 @@
 # Shell (`hsh`), `huesos-std`, and Userspace Utilities
 
 - **Status:** implemented and verified in host suites (`huesos-hsh`) and QEMU
-  (`hsh`, `/bin/std-smoke.elf`, 46 `coreutils` binaries, `fdisk`/`btop` TUIs)
+  (`hsh`, `/bin/std-smoke.elf`, 50 `coreutils` binaries, `surf`/`fdisk`/`btop`/`nano` TUIs)
 - **Related:** [USERSPACE.md](USERSPACE.md), [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md),
-  [NETWORKING.md](NETWORKING.md), [TERMINAL_RENDERING.md](TERMINAL_RENDERING.md)
+  [NETWORKING.md](NETWORKING.md), [AUDIO_AND_BTL.md](AUDIO_AND_BTL.md),
+  [SURF_BROWSER.md](SURF_BROWSER.md), [TERMINAL_RENDERING.md](TERMINAL_RENDERING.md)
 
 HuesOS splits interactive userspace into three clean layers:
 
@@ -65,42 +66,59 @@ Live verification runs in QEMU via `/bin/std-smoke.elf` (`scripts/ci-qemu-smoke.
 - **N-stage streaming IPC pipelines:** `cmd1 | cmd2 | cmd3` connects sibling
   processes directly with kernel `Channel` pairs so multi-megabyte streams flow
   concurrently without buffering whole outputs in the shell.
-- **Structured `Table` builtins:** `where`, `select`, `sort`, `head`, `tail`,
-  `count`, and `grep` can filter structured command records as well as byte
-  streams (for example `pci | count`).
+- **Structured `Table` builtins & converters:** `where`, `select`, `sort`,
+  `head`, `tail`, `count`, and `grep` filter structured command records alongside
+  format converters (`from-json`, `from-tsv`, `from-csv`, `from-cols`, `to-json`,
+  `to-tsv`, `to-csv`).
 
-### 2.3 `@caps(...)` capability attenuation
+### 2.3 Cross-platform `@caps(...)` capability attenuation (HuesOS & Linux)
 
-Every external command launched by `hsh` can have its capability set narrowed at
-spawn time:
+`hsh`'s `#![no_std]` `#![forbid(unsafe_code)]` engine lives in the self-contained
+`hsh/crates/hsh-core` crate, shared directly by HuesOS (`crates/huesos-hsh` +
+`/bin/hsh.elf`) and the native zero-dependency Linux binary (`hsh/crates/hsh-linux`,
+installable standalone via `cargo install --path hsh/crates/hsh-linux` or
+exportable via `git subtree split --prefix=hsh`).
+
+Every external command or pipeline stage can narrow its capability set at spawn time:
 
 ```text
-@caps(fs=ro, net=none, wlan=none, fb=none) /bin/curl.elf https://example.com
-@caps(dir=/tmp:rw) /bin/tar.elf -xf archive.tar
+@caps(fs=ro, net=none, wlan=none, fb=none) curl https://example.com
+@caps(fs=none, dir=./out:rw, net=none) tar -xf archive.tar -C ./out
 ```
 
-Supported clauses cover `hxfs` (`rw`/`ro`/`none`), confined `dir` (`DirectoryHandle`
-subtree grants that reject `..` or symlink escapes), `bootfs`, `net`, `wlan`,
-and `fb`. Denied handles are never transferred into the child's handle table.
+Supported clauses cover canonical `fs` (`none|ro|rw`, alias `hxfs`), confined
+`dir` (`/path:ro|rw`), `bootfs` (`none|ro`, alias `sys`), `net` (`none|ro|rw`),
+`wlan` (`none|ro|admin`), `btl` (`none|ro|admin`), `audio` (`none|ro|rw`), `fb`
+(`none|rw`), and `block` (`none|ro|rw`):
+
+- **On HuesOS:** Denied capability handles are never transferred into the child's
+  handle table; `dir=` grants a confined `DirectoryHandle` subtree.
+- **On Linux (`hsh-linux`):** Unprivileged child `pre_exec` enforces `fs=`,
+  `dir=`, `bootfs=`, `/dev/snd`, `/dev/dri`, and raw block nodes via **Linux
+  Landlock LSM** (`ABI v1..v5+`) and enforces `net=`, `wlan=` (`nl80211`), and
+  `btl=` (`AF_BLUETOOTH`) via **Seccomp-BPF** (`AUDIT_ARCH`-verified). Enforcement
+  is strictly **fail-closed** (`exit 126` if the host kernel cannot apply a
+  requested restriction). See [`hsh/README.md`](../hsh/README.md).
 
 ---
 
 ## 3. Standalone utilities (`coreutils` & `fdisk`)
 
-All utilities live under `/bin/*.elf` in `BOOTFS` (46 binaries in
-`crates/huesos-userspace/coreutils/src/bin/` — 45 user-facing `/bin` tools plus
+All utilities live under `/bin/*.elf` in `BOOTFS` (50 binaries in
+`crates/huesos-userspace/coreutils/src/bin/` — 49 user-facing `/bin` tools plus
 `boot-selftest` `/bin/std-smoke.elf` — alongside `/bin/fdisk.elf`):
 
 - **Filesystem & archives:** `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `ln`,
   `readlink`, `chmod`, `touch`, `write`, `stat`, `find`, `du`, `df`, `dd`,
-  `tar`, `sha256sum`, `hexdump`, `nano` (interactive text editor).
+  `tar`, `sha256sum`, `hexdump`, `nano` (interactive text editor with SGR 1006
+  mouse support).
 - **Text & pipelines:** `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `seq`,
   `tee`, `basename`, `dirname`, `sleep`.
 - **Storage & partitioning:**
   - `fdisk` (`/bin/fdisk.elf`, backed by `huesos-gpt`) — CLI (`list`, `inspect`,
-    `verify`, `gpt-init`) plus full-screen truecolor `cfdisk` TUI studio;
-    recognizes bare `HxFS v7` superfloppy volumes and refuses destructive GPT
-    initialization without `--force`;
+    `verify`, `gpt-init`, `add`, `del`, `resize`) plus full-screen truecolor
+    `cfdisk` TUI studio; recognizes bare `HxFS v7` superfloppy volumes and
+    refuses destructive GPT initialization without `--force`;
   - `lsblk`, `mkfs`, `fsck`, `hxfs` (snapshots, scrub, volume inspection).
 - **System, scheduler & hardware observability:**
   - `btop` — full-screen truecolor system studio showing live per-CPU EEVDF/CBS
@@ -110,5 +128,10 @@ All utilities live under `/bin/*.elf` in `BOOTFS` (46 binaries in
     `pci` (default TSV + `-v` / `--bars` / `--iommu` over read-only `HPIN` v1 VMO),
     `lsusb` (default TSV + `-v` over read-only `HUSB` v1 VMO + `--bot-smoke`),
     `acpi`.
-- **Networking & wireless:** `netctl`, `wlanctl`, `ping`, `curl` (HTTP/1.1 +
-  TLS 1.3 HTTPS).
+- **Networking, wireless & web:** `netctl`, `wlanctl`, `ping`, `curl`
+  (HTTP/1.1 + TLS 1.3 HTTPS), and `surf` (full-screen TrueColor HTTPS TUI web
+  browser backed by `huesos-web` — see [SURF_BROWSER.md](SURF_BROWSER.md)).
+- **Bluetooth & audio:** `btctl` (Bluetooth Classic `RTL8821CE` scan, SSP
+  pairing, A2DP sink connect, AVRCP controls), `audioctl` (mixer volume, route
+  selection, test tone), and `aplay` (WAV PCM playback over `HARB` SPSC VMO —
+  see [AUDIO_AND_BTL.md](AUDIO_AND_BTL.md)).

@@ -18,22 +18,28 @@ Following the microkernel policy-crate architecture enforced by
      port-range decoding, `portsc_preserve_rw` RW1C-safe port masks, 16-byte
      `Trb` codecs, zero-shadow `ProducerRing` (`enqueue` -> `EnqueuedTrb` with
      `ToggleCycle` Link TRBs) and `EventRingConsumer` (`try_consume` with
-     Consumer Cycle State tracking), and `SlotContext` / `EndpointContext` /
-     `InputControlContext` builders.
+     Consumer Cycle State tracking), and `SlotContext` / `EndpointContext`
+     (including `Max ESIT Payload Lo` programming on periodic interrupt
+     endpoints) / `InputControlContext` builders.
    - **`ch9`**: USB 2.0/3.x standard `SetupPacket`, Device/Configuration/Interface/
-     Endpoint/SS-Companion/String UTF-16LE descriptor walkers (`walk_configuration`).
+     HID (`0x21` / `0x22` Report Descriptor)/Endpoint/SS-Companion/String UTF-16LE
+     descriptor walkers (`walk_configuration`).
    - **`hub`**: USB 2.0 (`0x29`) & SuperSpeed (`0x2A`) Hub descriptors,
      downstream port status/change decoders, and 20-bit xHCI `Route String` +
      High-Speed Transaction Translator (`TT`) propagation.
    - **`hid`**: HID Boot Keyboard 8-byte report diffing (`HidKeyboardState` ->
-     HuesOS `[b'k', pressed, key]` events) and Boot Mouse report decoding
-     (`[b'm', buttons, dx, dy, wheel]`).
+     HuesOS `[b'k', pressed, key]` events) and universal `HidMouseDecoder`
+     parsing `GET_DESCRIPTOR(0x22)` HID Report Descriptors (Boot & Report
+     Protocol, composite multi-interface mice, Report IDs, 8/12/16/32-bit signed
+     relative & logical-min..max scaled absolute `X`/`Y`/`Wheel` fields ->
+     `[b'm', buttons, dx, dy, wheel]`).
    - **`bot`**: USB Mass Storage Bulk-Only Transport (`CBW` `USBC`, `CSW` `USBS`)
      and SCSI `INQUIRY`, `TEST UNIT READY`, `REQUEST SENSE`, `READ CAPACITY(10)`,
      `READ(10)`, `WRITE(10)`, and `SYNCHRONIZE CACHE(10)` CDB builders.
-   - **`async_io`**: `TrbCompletionTable<N>` + `TrbWaitFuture` providing
-     allocation-free `core::future::Future` waker registration and RAII drop
-     cancellation over `hues-async`.
+   - **`async_io`**: `(slot_id, dci)`-scoped `TrbCompletionTable<N>` +
+     `TrbWaitFuture` providing allocation-free `core::future::Future` waker
+     registration, completion residual/error code propagation (`ShortPacket`,
+     `StallError`), and RAII drop cancellation over `hues-async`.
 
 2. **`crates/huesos-userspace/driver-host-xhci` (`#![no_std]`, `NoHeapAllocator`)**
    owns the isolated Ring-3 hardware runtime:
@@ -76,9 +82,13 @@ Following the microkernel policy-crate architecture enforced by
   (PS/2 `IRQ1`) and `driver-host-xhci` (USB HID Boot Keyboard, including
   hot-attached keyboards behind USB Hubs) into the active `terminal` / `doom` /
   `snake` client channel.
-- **Mouse & Block Services**: `open:mouse` streams 5-byte `[b'm', buttons, dx, dy, wheel]`
-  packets; `open:block:usb` and DevFS `OPEN /dev/block/usb0` expose standard
-  `AsyncBlockRequest` (`Info`, `Read`, `Write`, `Flush`) backed by SCSI BOT.
+- **Mouse, Bluetooth HCI & Block Services**: `open:mouse` streams 5-byte
+  `[b'm', buttons, dx, dy, wheel]` packets from Boot- and Report-Protocol HID
+  mice (64-byte interrupt IN buffers with periodic/EP0 stall recovery);
+  `open:usb:bt-hci` bridges USB Bluetooth HCI Control/Interrupt/Bulk endpoints
+  to `btl-service` (`RTL8821CE` `btrtl`); `open:block:usb` and DevFS
+  `OPEN /dev/block/usb0` expose standard `AsyncBlockRequest` (`Info`, `Read`,
+  `Write`, `Flush`) backed by SCSI BOT.
 - **`/bin/lsusb.elf`**:
   - `lsusb`: queries `driver-manager` (`query:usb`) for an aligned TSV summary
     compatible with `hsh` structured pipelines (`lsusb | count`).
@@ -92,8 +102,10 @@ Following the microkernel policy-crate architecture enforced by
   under AddressSanitizer in `.github/workflows/sanitizers.yml`).
 - **Live QEMU VT-d + Hub + HID + BOT gate**: `scripts/ci-qemu-usb-xhci-smoke.sh`
   boots Q35 with `intel-iommu,intremap=off,caching-mode=on`, `qemu-xhci`, a
-  downstream `usb-hub` hosting both `usb-kbd` and `usb-mouse`, plus a root-port
-  `usb-storage` disk, injects `lsusb -v --bot-smoke --log-serial` via QMP
-  `input-send-event` exclusively into the Hub-attached `usb-kbd`, and verifies
-  `HUSB v1` `iommu=isolated`, all 4 USB slots (`usb-hub`, `hid-kbd`, `hid-mouse`,
-  `usb-bot`), live `USB_BOT_SMOKE_OK` sector readback, and zero IOMMU faults.
+  downstream `usb-hub` hosting both `usb-kbd` and Report-Protocol `usb-mouse`,
+  plus a root-port `usb-storage` disk, injects commands via QMP
+  `input-send-event` into the Hub-attached `usb-kbd` plus live pointer motion,
+  button click, and wheel events into `usb-mouse`, and verifies `HUSB v1`
+  `iommu=isolated`, all 4 USB slots (`usb-hub`, `hid-kbd`, `hid-mouse`,
+  `usb-bot`), end-to-end SGR 1006 terminal mouse delivery, live
+  `USB_BOT_SMOKE_OK` + FAT32 `/mnt/usb0` R/W persistence, and zero IOMMU faults.

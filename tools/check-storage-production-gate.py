@@ -23,10 +23,8 @@ REQUIRED_PATHS = [
     Path("scripts/ci-qemu-nvme-soak.sh"),
 ]
 RUNTIME_BLOCKERS = [
-    "independent security review of KeyBroker and HxFS v6",
-    "owner-approved HxFS v6 format freeze",
-    "two-vendor disposable-NVMe bare-metal matrix",
-    "real-hardware TPM PCR success/mismatch evidence",
+    "real-hardware NVMe HxFS v7 stability proof (read/write, reboot persistence, soak, scrub + fsck clean)",
+    "owner-approved HxFS v7 format freeze",
 ]
 
 

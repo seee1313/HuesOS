@@ -142,6 +142,15 @@ pub trait ShellHost {
     fn list_dir(&mut self, _dir: &str) -> Vec<String> {
         Vec::new()
     }
+
+    /// Synchronize an `export KEY=VALUE` assignment with the host process environment.
+    fn set_exported_var(&mut self, _key: &str, _val: &str) {}
+
+    /// Return `true` when `name` with `args` produces a structured [`Value::Table`]
+    /// in-process rather than spawning an external OS binary in a byte stream pipeline.
+    fn is_structured_command(&self, _name: &str, _args: &[String]) -> bool {
+        false
+    }
 }
 
 /// Ordered side-effect produced by evaluating an `hsh` script.
@@ -659,6 +668,7 @@ impl ShellEnv {
             };
 
             let is_shell_command = self.functions.contains_key(&name)
+                || host.is_structured_command(&name, &args)
                 || (stage.caps.is_none()
                     && matches!(
                         name.as_str(),
@@ -683,6 +693,7 @@ impl ShellEnv {
                             | "wait"
                             | "kill"
                             | "caps"
+                            | "caps-status"
                             | "font"
                             | "doom"
                             | "snake"
@@ -690,6 +701,14 @@ impl ShellEnv {
                             | "where"
                             | "select"
                             | "count"
+                            | "from-tsv"
+                            | "from-csv"
+                            | "from-cols"
+                            | "from-ssv"
+                            | "from-json"
+                            | "to-tsv"
+                            | "to-csv"
+                            | "to-json"
                     ));
             if is_shell_command {
                 if pipe.background {
@@ -1018,15 +1037,31 @@ impl ShellEnv {
                     return Ok(eval_test_builtin(&cmd_name, &final_args, host));
                 }
                 "export" => {
-                    for item in &final_args {
-                        if let Some((k, v)) = item.split_once('=') {
-                            self.vars
-                                .insert(String::from(k), Value::Text(String::from(v)));
+                    let mut idx = 0usize;
+                    while idx < final_args.len() {
+                        let item = &final_args[idx];
+                        if final_args.get(idx + 1).map(String::as_str) == Some("=") {
+                            let val = final_args.get(idx + 2).cloned().unwrap_or_default();
+                            self.vars.insert(item.clone(), Value::Text(val.clone()));
+                            host.set_exported_var(item, &val);
+                            idx += if idx + 2 < final_args.len() { 3 } else { 2 };
+                        } else if let Some((k, v)) = item.split_once('=') {
+                            if !k.is_empty() {
+                                self.vars
+                                    .insert(String::from(k), Value::Text(String::from(v)));
+                                host.set_exported_var(k, v);
+                            }
+                            idx += 1;
+                        } else {
+                            if let Some(existing) = self.vars.get(item) {
+                                host.set_exported_var(item, &existing.into_text());
+                            }
+                            idx += 1;
                         }
                     }
                     return Ok(ExecOutcome::ok(Value::Empty));
                 }
-                "env" => {
+                "env" if !host.is_structured_command("env", &final_args) => {
                     let mut out = String::new();
                     for (k, v) in &self.vars {
                         out.push_str(&format!("{k}={}\n", v.into_text()));

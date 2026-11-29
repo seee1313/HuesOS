@@ -11,6 +11,11 @@ rustflags = [
     "--cfg", "polyval_force_soft",
 ]
 
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+]
+
 [unstable]
 # Kernel build commands pass `-Z build-std=core,compiler_builtins,alloc`
 # explicitly. Keeping that setting global breaks host tools and libFuzzer by

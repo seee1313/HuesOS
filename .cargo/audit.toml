@@ -1,0 +1,12 @@
+# Cargo Audit configuration for HuesOS (`cargo audit --deny warnings`).
+#
+# RUSTSEC-2026-0620 affects ONLY the AVX-512 backend of `curve25519-dalek`
+# (`1.1.0..=5.0.0`, patched in `>= 5.1.0`, which requires semver-major
+# `ed25519-dalek 3.x` / `digest 0.11`). HuesOS explicitly forces the unaffected
+# `serial` backend (`--cfg curve25519_dalek_backend="serial"`) per the upstream
+# advisory workaround in `.cargo/config.toml`,
+# `crates/huesos-userspace/coreutils/.cargo/config.toml`, and
+# `tools/hbi-gen/.cargo/config.toml`.
+
+[advisories]
+ignore = ["RUSTSEC-2026-0620"]
