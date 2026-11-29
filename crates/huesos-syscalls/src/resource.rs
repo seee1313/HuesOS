@@ -28,10 +28,22 @@ use crate::SyscallResult;
 pub type HardHaltFn = fn() -> !;
 static HARD_HALT_FN: spin::Mutex<Option<HardHaltFn>> = spin::Mutex::new(None);
 
+/// Kernel-installed capability-gated power transition (halt, ACPI `S5`
+/// soft-off, or hardware reboot). Diverges on valid execution.
+pub type PowerTransitionFn = fn(huesos_abi::power::PowerTransitionAction, bool, u8, u8) -> !;
+static POWER_TRANSITION_FN: spin::Mutex<Option<PowerTransitionFn>> = spin::Mutex::new(None);
+
 /// Install the kernel-side atomic halt implementation. Called once
 /// from `huesos_kernel::init::syscall_init`.
 pub fn set_hard_halt_fn(f: HardHaltFn) {
     *HARD_HALT_FN.lock() = Some(f);
+}
+
+/// Install the kernel-side power transition implementation (ACPI `S5`
+/// power-off and hardware platform reset). Called once from
+/// `huesos_kernel::init::syscall_init`.
+pub fn set_power_transition_fn(f: PowerTransitionFn) {
+    *POWER_TRANSITION_FN.lock() = Some(f);
 }
 
 /// Kernel-configurable predicate: is `caller_koid` the root userspace
@@ -234,6 +246,18 @@ pub(crate) fn sys_hard_halt(resource_handle: HandleValue) -> SyscallResult {
     // loop that would otherwise reap the whole registry.
     drop(guard);
     halt();
+}
+
+pub(crate) fn sys_power_transition(
+    resource_handle: HandleValue,
+    packed_action: u64,
+) -> SyscallResult {
+    let (action, s5_valid, slp_typa, slp_typb) =
+        huesos_abi::power::unpack_power_transition(packed_action).ok_or(ErrorCode::InvalidArgs)?;
+    let guard = require_resource_of_kind(resource_handle, ResourceKind::PowerControl)?;
+    let transition = (*POWER_TRANSITION_FN.lock()).ok_or(ErrorCode::NotSupported)?;
+    drop(guard);
+    transition(action, s5_valid, slp_typa, slp_typb);
 }
 
 pub(crate) fn sys_ioport_write8(

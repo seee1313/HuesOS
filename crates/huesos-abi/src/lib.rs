@@ -28,6 +28,8 @@ pub mod acpi_broker;
 pub mod acpi_manager;
 /// Pure, fail-closed checks for independently derived ACPI region grants.
 pub mod acpi_region_policy;
+/// Laptop power, battery (`BAT0`/AC), thermal zone, and power-transition wire contracts (`HPWR`).
+pub mod power;
 
 /// Async BlockDevice wire protocol.
 pub mod block;
@@ -684,6 +686,15 @@ pub enum Syscall {
     /// capability inside the argument is the only authority to deliver the
     /// event to `pci-manager` (Stage M.2).
     PciHotplugTrigger = 98,
+    /// Capability-gated system power transition (`a1` is a `PowerControl`
+    /// [`Resource`] handle, `a2` is a packed [`power::PowerTransitionAction`]
+    /// word produced by [`power::pack_power_transition`]). Supports atomic
+    /// halt (`0`), ACPI `S5` soft power-off (`1`), and hardware platform
+    /// reset (`2`). Diverges on valid arguments.
+    PowerTransition = 99,
+    /// Unprivileged read-only query of bare-metal CPU Digital Thermal Sensor
+    /// telemetry (`a1` points to a writable [`power::CpuThermalInfo`]).
+    SystemCpuThermal = 100,
 }
 
 /// Userspace execution personality tracked per [`Process`] and published in
@@ -1141,6 +1152,8 @@ impl Syscall {
             96 => Self::DeviceLeaseAttachDma,
             97 => Self::SystemIommuStatus,
             98 => Self::PciHotplugTrigger,
+            99 => Self::PowerTransition,
+            100 => Self::SystemCpuThermal,
             _ => return None,
         })
     }
@@ -2189,7 +2202,9 @@ mod tests {
         assert_eq!(Syscall::from_raw(96), Some(Syscall::DeviceLeaseAttachDma));
         assert_eq!(Syscall::from_raw(97), Some(Syscall::SystemIommuStatus));
         assert_eq!(Syscall::from_raw(98), Some(Syscall::PciHotplugTrigger));
-        assert_eq!(Syscall::from_raw(99), None);
+        assert_eq!(Syscall::from_raw(99), Some(Syscall::PowerTransition));
+        assert_eq!(Syscall::from_raw(100), Some(Syscall::SystemCpuThermal));
+        assert_eq!(Syscall::from_raw(101), None);
         assert_eq!(Syscall::from_raw(28), Some(Syscall::VmoCreateEx));
         assert_eq!(Syscall::from_raw(30), Some(Syscall::VmarProtect));
         assert_eq!(Syscall::from_raw(31), Some(Syscall::ChannelPeek));

@@ -27,6 +27,9 @@ pub(crate) static SCHED_SET_POLICY_FN: Mutex<Option<SchedSetPolicyFn>> = Mutex::
 /// Live kernel IOMMU status snapshot callback (Stage N.2).
 pub type IommuStatusFn = fn() -> huesos_abi::pci_iommu::KernelIommuStatus;
 pub(crate) static IOMMU_STATUS_FN: Mutex<Option<IommuStatusFn>> = Mutex::new(None);
+/// Live bare-metal CPU Digital Thermal Sensor callback.
+pub type CpuThermalFn = fn() -> huesos_abi::power::CpuThermalInfo;
+pub(crate) static CPU_THERMAL_FN: Mutex<Option<CpuThermalFn>> = Mutex::new(None);
 /// Global online-CPU mask callback.
 type CpuCountFn = fn() -> usize;
 type CpuOnlineFn = fn(usize) -> bool;
@@ -156,6 +159,11 @@ pub fn set_sched_set_policy_fn(f: SchedSetPolicyFn) {
 /// Set the live kernel IOMMU status snapshot callback. Called once by kernel init.
 pub fn set_iommu_status_fn(f: IommuStatusFn) {
     *IOMMU_STATUS_FN.lock() = Some(f);
+}
+
+/// Set the bare-metal CPU thermal telemetry callback. Called once by kernel init.
+pub fn set_cpu_thermal_fn(f: CpuThermalFn) {
+    *CPU_THERMAL_FN.lock() = Some(f);
 }
 
 /// Set the online CPU mask callback. Called once by kernel init.

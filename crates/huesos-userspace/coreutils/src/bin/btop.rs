@@ -33,6 +33,9 @@ use core::cmp::Ordering;
 
 use huesos_abi::hxfs::HxfsStatFsInfo;
 use huesos_abi::net::NetStatusSnapshot;
+use huesos_abi::power::{
+    BatteryState, PowerSnapshot, ThermalSource, BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN,
+};
 use huesos_abi::wlan::{WlanStateCode, WlanStatusSnapshot};
 use huesos_abi::TaskRecord;
 use huesos_coreutils as cu;
@@ -151,6 +154,7 @@ struct MonitorApp {
     fs_stats: Option<HxfsStatFsInfo>,
     net_stats: Option<NetStatusSnapshot>,
     wlan_stats: Option<WlanStatusSnapshot>,
+    power_stats: Option<PowerSnapshot>,
     cpu_brand: String,
     nvme_ident: Option<String>,
     tick_counter: u64,
@@ -194,6 +198,7 @@ impl MonitorApp {
             fs_stats: None,
             net_stats: None,
             wlan_stats: None,
+            power_stats: None,
             cpu_brand,
             nvme_ident,
             tick_counter: 0,
@@ -224,14 +229,31 @@ impl MonitorApp {
     }
 
     fn refresh_side_telemetry(&mut self) {
-        // Refresh storage, net/wlan, & service state every 4th frame (and frame 0) so IPC stays featherweight.
+        // Refresh storage, net/wlan, power/thermal, & service state every 4th frame (and frame 0) so IPC stays featherweight.
         if self.tick_counter.is_multiple_of(4) {
             self.fs_stats = fs::stat_fs().ok();
             self.net_stats = net::status().ok();
             self.wlan_stats = net::wlan_status().ok();
             self.poll_services();
+            self.poll_power();
         }
         self.tick_counter = self.tick_counter.wrapping_add(1);
+    }
+
+    fn poll_power(&mut self) {
+        let Some(ch) = self.query_ch.as_ref() else {
+            return;
+        };
+        let mut stale = [0u8; 512];
+        for _ in 0..4 {
+            match ch.read_into(&mut stale) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        if let Ok(snap) = libcanvas::system::query_power(ch) {
+            self.power_stats = Some(snap);
+        }
     }
 
     fn poll_services(&mut self) {
@@ -657,8 +679,9 @@ fn render_dashboard(
         String::new()
     };
 
+    let power_hdr_pill = format_header_power_pill(app.power_stats.as_ref());
     let left_hdr = format!(
-        " {}{}HuesOS monitor{} {}// btop{}   {}{}{} online CPU(s)   {}uptime {}{}{}",
+        " {}{}HuesOS monitor{} {}// btop{}   {}{}{} online CPU(s)   {}uptime {}{}{}{}",
         fg_rgb(110, 245, 195),
         ansi::BOLD,
         ansi::RESET,
@@ -670,6 +693,7 @@ fn render_dashboard(
         fg_rgb(150, 175, 208),
         fg_rgb(95, 222, 245),
         uptime_str,
+        power_hdr_pill,
         filter_pill
     );
     let right_hdr = format!(
@@ -702,12 +726,27 @@ fn render_dashboard(
     let ipi_s = rates.per_second(rates.resched_ipis);
     let inbox_s = rates.per_second(rates.inbox_drains);
 
+    let temp_suffix = if let Some(ps) = app.power_stats.as_ref() {
+        let tc = usize::from(ps.thermal_count).min(ps.thermals.len());
+        if tc > 0 && ps.thermals[0].temp_mc > 0 {
+            format!(
+                " | temp {}.{}C",
+                ps.thermals[0].temp_mc / 1000,
+                (ps.thermals[0].temp_mc.abs() % 1000) / 100
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     let cpu_title = format!(
-        "CPU [{}] & EEVDF/CBS  [admitted {} | runq {} | tasks {}]",
-        tui::fit(&app.cpu_brand, 34),
+        "CPU [{}] & EEVDF/CBS  [admitted {} | runq {} | tasks {}{}]",
+        tui::fit(&app.cpu_brand, 32),
         format_ppm(snapshot.summary.admitted_ppm),
         snapshot.runnable(),
-        snapshot.tasks()
+        snapshot.tasks(),
+        temp_suffix
     );
     fb.put_row(cur_row, &box_top(&cpu_title, cols, FG_BORDER_HI, FG_TITLE));
     cur_row += 1;
@@ -875,19 +914,41 @@ fn render_dashboard(
     cur_row += 1;
     let _ = cpu_box_rows;
 
-    // 3. Optional middle boxes (Storage HxFS + Net/802.11 Wi-Fi + System/Services) when rows >= 34
+    // 3. Optional middle boxes (Storage HxFS + Power/Thermal + Net/802.11 Wi-Fi + System/Services) when rows >= 34
     if rows.saturating_sub(cur_row) >= 18 {
-        if cols >= 132 {
+        if cols >= 156 {
+            let w1 = cols / 4;
+            let w2 = cols / 4;
+            let w3 = cols / 4;
+            let w4 = cols - w1 - w2 - w3;
+            let storage_lines =
+                build_storage_box(app.fs_stats.as_ref(), app.nvme_ident.as_deref(), w1);
+            let power_lines = build_power_thermal_box(app.power_stats.as_ref(), w2);
+            let net_lines = build_net_wlan_box(app.net_stats.as_ref(), app.wlan_stats.as_ref(), w3);
+            let summary_lines = build_summary_box(all_tasks, &app.services, w4);
+            for (((l, p), m), r) in storage_lines
+                .iter()
+                .zip(power_lines.iter())
+                .zip(net_lines.iter())
+                .zip(summary_lines.iter())
+            {
+                if cur_row >= rows.saturating_sub(8) {
+                    break;
+                }
+                fb.put_row(cur_row, &format!("{l}{p}{m}{r}"));
+                cur_row += 1;
+            }
+        } else if cols >= 120 {
             let w1 = cols / 3;
             let w2 = cols / 3;
             let w3 = cols - w1 - w2;
             let storage_lines =
                 build_storage_box(app.fs_stats.as_ref(), app.nvme_ident.as_deref(), w1);
-            let net_lines = build_net_wlan_box(app.net_stats.as_ref(), app.wlan_stats.as_ref(), w2);
+            let power_lines = build_power_thermal_box(app.power_stats.as_ref(), w2);
             let summary_lines = build_summary_box(all_tasks, &app.services, w3);
             for ((l, m), r) in storage_lines
                 .iter()
-                .zip(net_lines.iter())
+                .zip(power_lines.iter())
                 .zip(summary_lines.iter())
             {
                 if cur_row >= rows.saturating_sub(8) {
@@ -1238,6 +1299,245 @@ fn build_net_wlan_box(
             FG_BORDER,
         ));
         out.push(box_line("", width, FG_BORDER));
+    }
+    out.push(box_bottom(width, FG_BORDER));
+    out
+}
+
+fn temp_color(temp_mc: i32) -> (u8, u8, u8) {
+    if temp_mc >= 85_000 {
+        FG_CORAL
+    } else if temp_mc >= 65_000 {
+        FG_AMBER
+    } else {
+        FG_MINT
+    }
+}
+
+fn format_header_power_pill(power: Option<&PowerSnapshot>) -> String {
+    let Some(ps) = power else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let tcount = usize::from(ps.thermal_count).min(ps.thermals.len());
+    if tcount > 0 && ps.thermals[0].temp_mc > 0 {
+        let tc = ps.thermals[0].temp_mc;
+        let col = temp_color(tc);
+        out.push_str(&format!(
+            "   {}temp{} {}{}.{}C{}",
+            fg_rgb(150, 175, 208),
+            ansi::RESET,
+            fg_rgb(col.0, col.1, col.2),
+            tc / 1000,
+            (tc.abs() % 1000) / 100,
+            ansi::RESET
+        ));
+    }
+    let bcount = usize::from(ps.battery_count).min(ps.batteries.len());
+    if let Some(bat) = ps.batteries[..bcount].iter().find(|b| b.present) {
+        let pct = if bat.capacity_pct != BATTERY_PCT_UNKNOWN {
+            bat.capacity_pct
+        } else {
+            0
+        };
+        let col = if pct <= 15 {
+            FG_CORAL
+        } else if pct <= 35 {
+            FG_AMBER
+        } else {
+            FG_MINT
+        };
+        let sign = match bat.state {
+            BatteryState::Charging => "+",
+            BatteryState::Discharging | BatteryState::Critical => "-",
+            _ => "",
+        };
+        let rate_txt = if bat.present_rate_mw >= 100 && !sign.is_empty() {
+            format!(
+                " {}{}.{}W",
+                sign,
+                bat.present_rate_mw / 1000,
+                (bat.present_rate_mw % 1000) / 100
+            )
+        } else if ps.ac_online() {
+            String::from(" AC")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "   {}{} {}{}%{}{}",
+            fg_rgb(150, 175, 208),
+            bat.name_str(),
+            fg_rgb(col.0, col.1, col.2),
+            pct,
+            rate_txt,
+            ansi::RESET
+        ));
+    }
+    out
+}
+
+fn build_power_thermal_box(power: Option<&PowerSnapshot>, width: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(6);
+    out.push(box_top("Power & Thermal", width, FG_BORDER, FG_TITLE));
+    let Some(ps) = power else {
+        out.push(box_line(
+            &format!(
+                " {}power:{} query:power unavailable",
+                fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                ansi::RESET
+            ),
+            width,
+            FG_BORDER,
+        ));
+        out.push(box_line("", width, FG_BORDER));
+        out.push(box_line("", width, FG_BORDER));
+        out.push(box_line("", width, FG_BORDER));
+        out.push(box_bottom(width, FG_BORDER));
+        return out;
+    };
+
+    let bcount = usize::from(ps.battery_count).min(ps.batteries.len());
+    if let Some(bat) = ps.batteries[..bcount].iter().find(|b| b.present) {
+        let pct = if bat.capacity_pct != BATTERY_PCT_UNKNOWN {
+            u64::from(bat.capacity_pct)
+        } else {
+            0
+        };
+        let bcol = if pct <= 15 {
+            FG_CORAL
+        } else if pct <= 35 {
+            FG_AMBER
+        } else {
+            FG_MINT
+        };
+        let bar = tui::smooth_bar(pct, 100, 10, bcol, FG_TRACK);
+        let eta = if bat.eta_minutes != BATTERY_ETA_UNKNOWN && bat.eta_minutes > 0 {
+            format!(" {}h{:02}m", bat.eta_minutes / 60, bat.eta_minutes % 60)
+        } else {
+            String::new()
+        };
+        out.push(box_line(
+            &format!(
+                " {}{}:{} [{}] {}{:>3}%{} {}{}",
+                fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                bat.name_str(),
+                ansi::RESET,
+                bar,
+                fg_rgb(bcol.0, bcol.1, bcol.2),
+                pct,
+                ansi::RESET,
+                bat.state.label(),
+                eta
+            ),
+            width,
+            FG_BORDER,
+        ));
+        out.push(box_line(
+            &format!(
+                " {}draw:{} {}{}.{:02}W{}  {}.{:01}/{}.{:01}Wh  {}.{:02}V",
+                fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                ansi::RESET,
+                fg_rgb(FG_CYAN.0, FG_CYAN.1, FG_CYAN.2),
+                bat.present_rate_mw / 1000,
+                (bat.present_rate_mw % 1000) / 10,
+                ansi::RESET,
+                bat.remaining_capacity_mwh / 1000,
+                (bat.remaining_capacity_mwh % 1000) / 100,
+                bat.full_charge_capacity_mwh / 1000,
+                (bat.full_charge_capacity_mwh % 1000) / 100,
+                bat.present_voltage_mv / 1000,
+                (bat.present_voltage_mv % 1000) / 10,
+            ),
+            width,
+            FG_BORDER,
+        ));
+    } else {
+        let ac_txt = if ps.ac_present() {
+            if ps.ac_online() {
+                "AC on-line (no BAT0)"
+            } else {
+                "AC off-line"
+            }
+        } else {
+            "desktop / virtual PSU"
+        };
+        out.push(box_line(
+            &format!(
+                " {}PSU:{} {}{}{}",
+                fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                ansi::RESET,
+                fg_rgb(FG_MINT.0, FG_MINT.1, FG_MINT.2),
+                ac_txt,
+                ansi::RESET
+            ),
+            width,
+            FG_BORDER,
+        ));
+        out.push(box_line(
+            &format!(
+                " {}caps:{} S5={}  RESET_REG={}  EC={}",
+                fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                ansi::RESET,
+                if ps.s5_available() { "yes" } else { "no" },
+                if ps.reset_reg_available() {
+                    "yes"
+                } else {
+                    "no"
+                },
+                if ps.ec_active() { "yes" } else { "no" }
+            ),
+            width,
+            FG_BORDER,
+        ));
+    }
+
+    let tcount = usize::from(ps.thermal_count).min(ps.thermals.len());
+    for slot in 0..2usize {
+        if slot < tcount {
+            let tz = &ps.thermals[slot];
+            let col = temp_color(tz.temp_mc);
+            let src = match tz.source {
+                ThermalSource::AmdZenSmn => "SMN",
+                ThermalSource::IntelDts => "DTS",
+                ThermalSource::AcpiThermalZone => "ACPI",
+                ThermalSource::None => "THM",
+            };
+            let crit = if tz.crit_mc > 0 {
+                format!(" (crit {}C)", tz.crit_mc / 1000)
+            } else {
+                String::new()
+            };
+            out.push(box_line(
+                &format!(
+                    " {}{}:{} {}{}.{} C{} [{}{}]{}",
+                    fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                    tui::fit(tz.label_str(), 9),
+                    ansi::RESET,
+                    fg_rgb(col.0, col.1, col.2),
+                    tz.temp_mc / 1000,
+                    (tz.temp_mc.abs() % 1000) / 100,
+                    ansi::RESET,
+                    src,
+                    "",
+                    crit
+                ),
+                width,
+                FG_BORDER,
+            ));
+        } else if slot == 0 {
+            out.push(box_line(
+                &format!(
+                    " {}therm:{} no CPU/ACPI sensor exposed",
+                    fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                    ansi::RESET
+                ),
+                width,
+                FG_BORDER,
+            ));
+        } else {
+            out.push(box_line("", width, FG_BORDER));
+        }
     }
     out.push(box_bottom(width, FG_BORDER));
     out

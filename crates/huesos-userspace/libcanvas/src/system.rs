@@ -382,3 +382,26 @@ fn sched_stats_into(buffer: &mut [u8]) -> crate::Result<usize> {
     );
     raw::decode(written).map(|bytes| bytes as usize)
 }
+
+/// Sample architectural CPU thermal MSRs (Intel DTS / PTM) via the kernel.
+pub fn cpu_thermal() -> crate::Result<huesos_abi::power::CpuThermalInfo> {
+    let mut out = huesos_abi::power::CpuThermalInfo::default();
+    let ret = raw::syscall2(
+        Syscall::SystemCpuThermal,
+        &mut out as *mut huesos_abi::power::CpuThermalInfo as u64,
+        core::mem::size_of::<huesos_abi::power::CpuThermalInfo>() as u64,
+    );
+    raw::decode(ret)?;
+    Ok(out)
+}
+
+/// Query the merged `HPWR` v1 power, battery, AC adapter, and thermal snapshot
+/// over a `DriverManager` query channel (`query:power`).
+pub fn query_power(
+    query_channel: &crate::Channel,
+) -> crate::Result<huesos_abi::power::PowerSnapshot> {
+    query_channel.write(b"query:power")?;
+    let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES + 32];
+    let len = query_channel.read_into_timeout(&mut buf, 1_500)?;
+    huesos_abi::power::decode_snapshot(&buf[..len]).ok_or(crate::ErrorCode::InvalidArgs)
+}

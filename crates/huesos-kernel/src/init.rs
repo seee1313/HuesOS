@@ -245,6 +245,8 @@ pub fn syscall_init() {
     // syscall only checks the caller's PowerControl capability; the
     // actual arch-specific stop-CPUs-and-hlt sequence lives here.
     huesos_syscalls::resource::set_hard_halt_fn(crate::shutdown::hard_halt);
+    huesos_syscalls::resource::set_power_transition_fn(crate::shutdown::power_transition);
+    huesos_syscalls::set_cpu_thermal_fn(huesos_arch::cpu::sample_cpu_thermal);
     huesos_syscalls::set_vmar_map_fn(crate::process::map_vmo_into_vmar);
     huesos_syscalls::set_vmar_unmap_fn(crate::process::unmap_vmar_mapping);
     huesos_syscalls::set_vmar_protect_fn(crate::process::protect_vmar_mapping);

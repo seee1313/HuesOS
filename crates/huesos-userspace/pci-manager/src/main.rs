@@ -166,6 +166,7 @@ pub extern "C" fn _start() -> ! {
                     detail: 0,
                 },
             );
+            emit_amd_zen_thermal_if_available(&bootstrap, &authority, hello.manager_generation);
             last_heartbeat = now;
         }
         if did_work {
@@ -2663,6 +2664,7 @@ fn finish_write_authority(
                 bootstrap,
                 Message::write_authority_ready(manager_generation, 1),
             );
+            emit_amd_zen_thermal_if_available(bootstrap, authority, manager_generation);
             drain_deferred_hotplug(bootstrap, authority, manager_generation);
         } else {
             authority.writable = false;
@@ -2721,6 +2723,7 @@ fn finish_write_authority(
                 bootstrap,
                 Message::write_authority_ready(manager_generation, mapped as u32),
             );
+            emit_amd_zen_thermal_if_available(bootstrap, authority, manager_generation);
             drain_deferred_hotplug(bootstrap, authority, manager_generation);
         } else {
             authority.writable = false;
@@ -5604,4 +5607,105 @@ fn write_raw_width(
         ConfigWidth::Dword => libcanvas::channel::mmio_store::<u32>(address, value),
     }
     true
+}
+
+fn emit_amd_zen_thermal_if_available(
+    bootstrap: &Channel,
+    authority: &ConfigAuthority,
+    manager_generation: u64,
+) {
+    if let Some(mc) = sample_amd_zen_temp_mc(authority) {
+        let _ = send(
+            bootstrap,
+            Message {
+                opcode: Opcode::ThermalSample,
+                manager_generation,
+                status: Status::Ok,
+                detail: mc as u32,
+            },
+        );
+    }
+}
+
+fn sample_amd_zen_temp_mc(authority: &ConfigAuthority) -> Option<i32> {
+    if !authority.authorized || !authority.writable || authority.write_upgrading {
+        return None;
+    }
+    let id = read_raw_u32(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x00,
+    )?;
+    let vendor = (id & 0xFFFF) as u16;
+    let device = ((id >> 16) & 0xFFFF) as u16;
+    if vendor != 0x1022 {
+        return None;
+    }
+    let class_rev = read_raw_u32(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x08,
+    )?;
+    if ((class_rev >> 16) & 0xFFFF) != 0x0600 {
+        return None;
+    }
+    // AMD Zen Family 17h / 19h (including Ryzen 5 7430U Barcelo-R 0x1630) / 1Ah Root Complexes.
+    let is_zen_root = matches!(
+        device,
+        0x1450 | 0x15d0 | 0x1480 | 0x1630 | 0x14b5 | 0x14d8 | 0x14e8 | 0x14a4 | 0x1122
+    );
+    if !is_zen_root {
+        return None;
+    }
+
+    // Program SMN_INDEX (0x60) = ZEN_REPORTED_TEMP_CTRL_BASE (0x00059800) and read SMN_DATA (0x64).
+    if !write_raw_width(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x60,
+        ConfigWidth::Dword,
+        0x0005_9800,
+    ) {
+        return None;
+    }
+    let regval = read_raw_u32(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x64,
+    )?;
+    if regval == 0 || regval == 0xFFFF_FFFF {
+        return None;
+    }
+    let mut temp_mc = ((regval >> 21) as i32) * 125;
+    if (regval & (1 << 19)) != 0 || (regval & 0x0003_0000) == 0x0003_0000 {
+        temp_mc -= 49_000;
+    }
+    if !(1_000..=150_000).contains(&temp_mc) {
+        return None;
+    }
+    Some(temp_mc)
 }

@@ -153,6 +153,14 @@ pub const PCI_INVENTORY_VMO_REPLY: &str = "service:pci:inventory-vmo";
 pub const PCI_INVENTORY_UNAVAILABLE: &str = "err:pci-inventory-unavailable";
 /// Client queries ACPI archive/manager summary as TSV text.
 pub const QUERY_ACPI: &str = "query:acpi";
+/// Client queries merged `HPWR` v1 power, battery, AC, and thermal snapshot.
+pub const QUERY_POWER: &str = "query:power";
+/// Supervisor (`init`) requests HxFS checkpoint + ACPI `_PTS(5)` before power-off.
+pub const SYSTEM_QUIESCE_POWEROFF: &str = "system:quiesce:poweroff";
+/// Supervisor (`init`) requests HxFS checkpoint before hardware reboot.
+pub const SYSTEM_QUIESCE_REBOOT: &str = "system:quiesce:reboot";
+/// Prefix of DriverManager's quiesce reply (`quiesce:ok:<s5_valid><typa><typb>`).
+pub const QUIESCE_OK_PREFIX: &[u8] = b"quiesce:ok:";
 /// Client queries DriverManager-supervised processes and services as TSV text.
 pub const QUERY_PS: &str = "query:ps";
 /// Client requests a dedicated read-only query channel (`query:pci`/`acpi`/`ps`).

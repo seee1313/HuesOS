@@ -133,6 +133,9 @@ pub enum Opcode {
     /// PCI Manager completed H.3 manifest driver binding and Stage I narrow
     /// lease-bound resource minting (`detail` carries bound device count) (AP-21).
     DriverBindingPublished = 13,
+    /// PCI Manager sampled AMD Zen SMN `THM_TCON_CUR_TMP` (`0x00059800`) on
+    /// `00:00.0` (`detail` carries `temp_mc as u32` in millidegrees Celsius).
+    ThermalSample = 14,
 }
 
 impl Opcode {
@@ -151,6 +154,7 @@ impl Opcode {
             11 => Some(Self::WriteAuthorityComplete),
             12 => Some(Self::WriteAuthorityReady),
             13 => Some(Self::DriverBindingPublished),
+            14 => Some(Self::ThermalSample),
             _ => None,
         }
     }

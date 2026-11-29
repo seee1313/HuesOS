@@ -31,6 +31,10 @@ pub const HPCI_VMO_LABEL: &[u8] = b"acpi-hpci-vmo";
 /// `acpi-manager` transfers the validated `HIOM` IOMMU firmware discovery
 /// snapshot (`DMAR`/`IVRS`) with this label (`READ | DUPLICATE | TRANSFER`).
 pub const IOMMU_VMO_LABEL: &[u8] = b"acpi-iommu-vmo";
+/// `acpi-manager` transfers a read-only (`READ | DUPLICATE | TRANSFER`)
+/// duplicate of its live `HPWR` laptop power/battery/thermal VMO with this
+/// label while retaining its writable origin for seqlock updates.
+pub const POWER_VMO_LABEL: &[u8] = b"acpi-power-vmo";
 /// Test-only hello detail: generation one exits before readiness.
 pub const HELLO_FLAG_INJECT_PRE_READY_EXIT: u32 = 1 << 0;
 /// Test-only hello detail: the second generation exits right after readiness
@@ -63,6 +67,10 @@ pub enum Opcode {
     Failed = 4,
     /// ACPI Manager completed AP-14 `_PIC` + `_STA`/`_INI`/`_REG` init.
     NamespaceInitialized = 5,
+    /// DriverManager requests bounded ACPI `S5` preparation (`_PTS(5)` + `_SST(0)`).
+    PreparePowerOff = 6,
+    /// ACPI Manager completed bounded `S5` preparation (`detail` carries `pack_s5_detail`).
+    PowerOffPrepared = 7,
 }
 
 impl Opcode {
@@ -73,6 +81,8 @@ impl Opcode {
             3 => Some(Self::Heartbeat),
             4 => Some(Self::Failed),
             5 => Some(Self::NamespaceInitialized),
+            6 => Some(Self::PreparePowerOff),
+            7 => Some(Self::PowerOffPrepared),
             _ => None,
         }
     }

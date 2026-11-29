@@ -244,6 +244,12 @@ pub struct DriverManager {
     /// Validated `HIOM` IOMMU discovery snapshot received from the current
     /// ACPI manager generation (Stages N.1 & N.3).
     hiom: Option<Vmo>,
+    /// Live `HPWR` v1 power, battery, AC, and thermal snapshot VMO published
+    /// by the current ACPI manager generation.
+    hpwr: Option<Vmo>,
+    /// Latest AMD Zen SMN `THM_TCON_CUR_TMP` temperature in millidegrees C
+    /// reported by PCI Manager (`Opcode::ThermalSample`).
+    amd_zen_temp_mc: Option<i32>,
     /// Validated `HPIN` read-only PCI inventory VMO published by PCI Manager
     /// for zero-bus-traffic `pci` CLI inspection (Stage D.3).
     pci_inventory_vmo: Option<Vmo>,
@@ -603,6 +609,8 @@ impl DriverManager {
             hmcf: None,
             hpci: None,
             hiom: None,
+            hpwr: None,
+            amd_zen_temp_mc: None,
             pci_inventory_vmo: None,
             config_mint: None,
             device_lease_authority: None,
@@ -2319,6 +2327,7 @@ impl DriverManager {
                 self.acpi_manager_generation
             );
         }
+        let _ = self.hpwr.take();
         self.notify_pci_acpi_frozen(false);
         self.acpi_authority_settled = false;
         self.acpi_availability.record_runtime_failure();
@@ -2668,6 +2677,12 @@ impl DriverManager {
                     self.mark_driver_grants_ready(driver);
                     self.try_start_pending_hosts();
                 }
+                Ok((n, None)) if &buf[..n] == protocol::SYSTEM_QUIESCE_POWEROFF.as_bytes() => {
+                    self.handle_quiesce_request(init_bootstrap, true);
+                }
+                Ok((n, None)) if &buf[..n] == protocol::SYSTEM_QUIESCE_REBOOT.as_bytes() => {
+                    self.handle_quiesce_request(init_bootstrap, false);
+                }
                 Ok((n, None)) => println!(
                     "[driver-manager] unrecognised init control message ({} B)",
                     n
@@ -2771,6 +2786,11 @@ impl DriverManager {
                 Ok(n) if &buf[..n] == protocol::QUERY_ACPI.as_bytes() => {
                     if let Some(reg) = self.registry_channel.as_ref() {
                         self.reply_query_acpi_on(reg);
+                    }
+                }
+                Ok(n) if &buf[..n] == protocol::QUERY_POWER.as_bytes() => {
+                    if let Some(reg) = self.registry_channel.as_ref() {
+                        self.reply_query_power_on(reg);
                     }
                 }
                 Ok(n) if &buf[..n] == protocol::QUERY_PS.as_bytes() => {
@@ -3545,6 +3565,10 @@ impl DriverManager {
                             self.reply_query_acpi_on(ch);
                             served = true;
                         }
+                        Ok(n) if &buf[..n] == protocol::QUERY_POWER.as_bytes() => {
+                            self.reply_query_power_on(ch);
+                            served = true;
+                        }
                         Ok(n) if &buf[..n] == protocol::QUERY_PS.as_bytes() => {
                             self.reply_query_ps_on(ch);
                             served = true;
@@ -3909,6 +3933,197 @@ impl DriverManager {
             }
         }
         let _ = registry.write(out.as_bytes());
+    }
+
+    fn retain_hpwr(&mut self, handle: Handle) {
+        let vmo = Vmo::from_handle(handle);
+        let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES];
+        if vmo.read(0, &mut buf) == Ok(huesos_abi::power::PAYLOAD_BYTES) {
+            if let Some(snap) = huesos_abi::power::decode_snapshot(&buf) {
+                println!(
+                    "[driver-manager] retained HPWR: batteries={}, thermals={}, s5={}, ec={}, gen {}",
+                    snap.battery_count,
+                    snap.thermal_count,
+                    snap.s5_available(),
+                    snap.ec_active(),
+                    self.acpi_manager_generation
+                );
+            }
+        }
+        self.hpwr = Some(vmo);
+    }
+
+    fn read_hpwr_snapshot(&self) -> huesos_abi::power::PowerSnapshot {
+        if let Some(vmo) = self.hpwr.as_ref() {
+            let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES];
+            for _ in 0..4 {
+                if vmo.read(0, &mut buf) == Ok(huesos_abi::power::PAYLOAD_BYTES) {
+                    if let Some(snap) = huesos_abi::power::decode_snapshot(&buf) {
+                        return snap;
+                    }
+                }
+                libcanvas::process::yield_now();
+            }
+        }
+        huesos_abi::power::PowerSnapshot::default()
+    }
+
+    fn reply_query_power_on(&self, channel: &Channel) {
+        use huesos_abi::power::{
+            encode_snapshot, ThermalRecord, ThermalSource, MAX_THERMAL_ZONES, PAYLOAD_BYTES,
+        };
+        let mut snap = self.read_hpwr_snapshot();
+        let mut merged = [ThermalRecord::default(); MAX_THERMAL_ZONES];
+        let mut count = 0usize;
+
+        if let Some(amd_mc) = self.amd_zen_temp_mc {
+            if count < MAX_THERMAL_ZONES {
+                let mut label = [0u8; 12];
+                label[..8].copy_from_slice(b"CPU Tctl");
+                merged[count] = ThermalRecord {
+                    source: ThermalSource::AmdZenSmn,
+                    flags: 0,
+                    temp_mc: amd_mc,
+                    crit_mc: 100_000,
+                    hot_mc: 95_000,
+                    psv_mc: 0,
+                    label,
+                };
+                count += 1;
+            }
+        }
+
+        if let Ok(dts) = libcanvas::system::cpu_thermal() {
+            if dts.valid != 0 && count < MAX_THERMAL_ZONES {
+                let mut label = [0u8; 12];
+                label[..7].copy_from_slice(b"CPU Pkg");
+                merged[count] = ThermalRecord {
+                    source: ThermalSource::IntelDts,
+                    flags: (dts.flags & 0xFF) as u8,
+                    temp_mc: dts.package_or_core_mc,
+                    crit_mc: dts.tjmax_mc,
+                    hot_mc: 0,
+                    psv_mc: 0,
+                    label,
+                };
+                count += 1;
+            }
+        }
+
+        let acpi_count = usize::from(snap.thermal_count).min(MAX_THERMAL_ZONES);
+        for rec in snap.thermals.iter().take(acpi_count) {
+            if count >= MAX_THERMAL_ZONES {
+                break;
+            }
+            merged[count] = *rec;
+            count += 1;
+        }
+        snap.thermals = merged;
+        snap.thermal_count = count as u8;
+
+        let seq = snap.seq.max(2) & !1;
+        let mut out = [0u8; PAYLOAD_BYTES];
+        if encode_snapshot(&snap, seq, &mut out).is_some() {
+            let _ = channel.write(&out);
+        }
+    }
+
+    fn handle_quiesce_request(&mut self, init_bootstrap: &Channel, is_poweroff: bool) {
+        if self.hxfs_ready {
+            if let Some(hxfs) = self.hxfs_service.as_ref() {
+                if let Ok((client_end, server_end)) = Channel::pair() {
+                    if hxfs
+                        .bootstrap
+                        .write_handle(
+                            protocol::ATTACH_HXFS_CLIENT.as_bytes(),
+                            server_end.into_handle(),
+                        )
+                        .is_ok()
+                    {
+                        let req = huesos_abi::hxfs::HxfsRequest {
+                            version: huesos_abi::hxfs::HXFS_PROTOCOL_VERSION,
+                            reserved0: 0,
+                            op: huesos_abi::hxfs::HxfsOp::Checkpoint,
+                            flags: 0,
+                            request_id: 1,
+                            handle_id: 0,
+                            handle_kind: huesos_abi::hxfs::HxfsHandleKind::Volume,
+                            rights: 0,
+                            arg0: 0,
+                            arg1: 0,
+                            payload_len: 0,
+                            reserved1: 0,
+                        }
+                        .encode();
+                        if client_end.write(&req).is_ok() {
+                            let mut resp = [0u8; huesos_abi::hxfs::HXFS_RESPONSE_BYTES];
+                            if client_end.read_into_timeout(&mut resp, 2_000).is_ok() {
+                                println!(
+                                    "[driver-manager] HxFS checkpoint flushed before power transition"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let cached = self.read_hpwr_snapshot();
+        let mut s5_valid = cached.s5_available();
+        let mut typa = cached.s5_slp_typa & 0x7;
+        let mut typb = cached.s5_slp_typb & 0x7;
+
+        if is_poweroff && self.acpi_namespace_initialized {
+            if let Some(acpi) = self.acpi_manager.as_ref() {
+                let msg = acpi_manager::Message {
+                    opcode: acpi_manager::Opcode::PreparePowerOff,
+                    manager_generation: self.acpi_manager_generation,
+                    status: acpi_manager::Status::Ok,
+                    detail: 0,
+                }
+                .encode();
+                if acpi.bootstrap.write(&msg).is_ok() {
+                    let awaited = libcanvas::Signals::READABLE | libcanvas::Signals::PEER_CLOSED;
+                    let items = [libcanvas::WaitItem::new(
+                        acpi.bootstrap.handle().raw(),
+                        awaited,
+                        0,
+                    )];
+                    let mut buf = [0u8; 64];
+                    for _ in 0..8 {
+                        let _ = libcanvas::wait_any(&items, 15);
+                        match acpi.bootstrap.read_optional_handle(&mut buf) {
+                            Ok((len, Some(h))) => drop(h),
+                            Ok((len, None)) => {
+                                if let Some(reply) = acpi_manager::decode(&buf[..len]) {
+                                    if reply.manager_generation == self.acpi_manager_generation
+                                        && reply.opcode == acpi_manager::Opcode::PowerOffPrepared
+                                    {
+                                        let (v, a, b) =
+                                            huesos_abi::power::unpack_s5_detail(reply.detail);
+                                        if v {
+                                            s5_valid = true;
+                                            typa = a;
+                                            typb = b;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut reply = [0u8; 14];
+        reply[..11].copy_from_slice(protocol::QUIESCE_OK_PREFIX);
+        reply[11] = u8::from(s5_valid);
+        reply[12] = typa & 0x7;
+        reply[13] = typb & 0x7;
+        let _ = init_bootstrap.write(&reply);
     }
 
     fn reply_query_ps_on(&self, registry: &Channel) {
@@ -5585,6 +5800,12 @@ impl DriverManager {
                             self.try_start_pending_hosts();
                         }
                         (pci_manager::Opcode::Heartbeat, _) => {}
+                        (pci_manager::Opcode::ThermalSample, pci_manager::Status::Ok) => {
+                            let mc = message.detail as i32;
+                            if (1_000..=150_000).contains(&mc) {
+                                self.amd_zen_temp_mc = Some(mc);
+                            }
+                        }
                         _ => println!("[driver-manager] unexpected PCI manager control message"),
                     }
                 }
@@ -6439,6 +6660,10 @@ impl DriverManager {
                     self.retain_hiom(handle);
                     continue;
                 }
+                Ok((length, Some(handle))) if &bytes[..length] == acpi_manager::POWER_VMO_LABEL => {
+                    self.retain_hpwr(handle);
+                    continue;
+                }
                 Ok((_length, Some(handle))) => {
                     println!("[driver-manager] unexpected ACPI manager handle message");
                     drop(handle);
@@ -6505,6 +6730,7 @@ impl DriverManager {
                         (acpi_manager::Opcode::Heartbeat, acpi_manager::Status::Ok) => {
                             self.acpi_heartbeat_count = self.acpi_heartbeat_count.wrapping_add(1);
                         }
+                        (acpi_manager::Opcode::PowerOffPrepared, _) => {}
                         (acpi_manager::Opcode::Failed, status) => {
                             println!(
                                 "[driver-manager] ACPI manager reported failure status {} detail {}",

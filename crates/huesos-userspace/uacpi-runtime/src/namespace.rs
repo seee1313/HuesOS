@@ -15,6 +15,7 @@ const PHASE_LOAD: u32 = 0;
 const PHASE_INITIALIZE: u32 = 1;
 const PHASE_DISPATCH_SCI: u32 = 2;
 const PHASE_INSTALL_HOTPLUG_NOTIFY: u32 = 3;
+const PHASE_PREPARE_S5: u32 = 4;
 
 extern "C" {
     fn hues_uacpi_namespace_phase(phase: u32, loop_timeout_secs: u32, max_stack_depth: u32) -> i64;
@@ -95,6 +96,20 @@ pub fn dispatch_sci() -> Result<(), NamespaceLoadError> {
     } else {
         Err(NamespaceLoadError::UacpiStatus(status))
     }
+}
+
+/// Evaluate `_PTS(5)`, `_SST(0)`, and `\_S5_` in preparation for ACPI `S5`
+/// soft power-off. Returns `(s5_valid, slp_typa, slp_typb)`.
+pub fn prepare_s5_poweroff() -> (bool, u8, u8) {
+    let packed = run_shim_phase(PHASE_PREPARE_S5);
+    if packed <= 0 {
+        return (false, 0, 0);
+    }
+    let raw = packed as u32;
+    let valid = ((raw >> 16) & 1) != 0;
+    let typa = (raw & 0x7) as u8;
+    let typb = ((raw >> 8) & 0x7) as u8;
+    (valid, typa, typb)
 }
 
 /// Load the namespace and retain the existing AP-13 readiness contract.
