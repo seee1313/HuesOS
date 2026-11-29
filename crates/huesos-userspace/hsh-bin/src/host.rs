@@ -1258,13 +1258,14 @@ impl HshHost {
 
         if let Some(spec) = caps {
             if let Some(dir_grant) = &spec.dir {
+                let norm_dir = self.normalize_path(&dir_grant.path);
                 if let Some(hxfs) = self.hxfs.as_ref() {
                     let rights = if dir_grant.read_only {
                         hxfs_rights::READ
                     } else {
                         hxfs_rights::ALL
                     };
-                    if let Ok(d) = hxfs.open_dir_with_rights(&dir_grant.path, rights) {
+                    if let Ok(d) = hxfs.open_dir_with_rights(&norm_dir, rights) {
                         dir_holder = Some(d);
                     }
                 }

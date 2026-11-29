@@ -233,6 +233,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hsh-core"
+version = "0.1.0"
+
+[[package]]
 name = "hues-async"
 version = "0.1.0"
 
@@ -334,6 +338,7 @@ version = "0.1.0"
 name = "huesos-hsh"
 version = "0.1.0"
 dependencies = [
+ "hsh-core",
  "huesos-abi",
 ]
 

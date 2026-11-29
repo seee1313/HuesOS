@@ -82,6 +82,11 @@ run_host_tests() {
         -p huesos-audio \
         -p huesos-web \
         --target x86_64-unknown-linux-gnu
+
+    (
+        cd "$ROOT/hsh"
+        cargo test --workspace --no-fail-fast
+    )
 }
 
 if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then

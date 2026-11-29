@@ -1,0 +1,9 @@
+[package]
+name = "hsh-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Capability-first, structured-pipeline shell engine (#![no_std], #![forbid(unsafe_code)]) shared by HuesOS and Linux"
+
+[dependencies]

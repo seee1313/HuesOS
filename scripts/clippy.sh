@@ -163,6 +163,12 @@ run_clippy_suite() {
         cargo clippy --release --features boot-selftest -- -D warnings
     ) || suite_rc=1
 
+    (
+        cd hsh
+        cargo clippy --workspace --lib --bins -- -D warnings
+        RUSTFLAGS="-D warnings" cargo check --workspace --tests
+    ) || suite_rc=1
+
     return "$suite_rc"
 }
 
