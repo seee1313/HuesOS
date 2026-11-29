@@ -885,7 +885,18 @@ pub fn set_input_endpoint_context(
         | (u32::from(params.max_packet_size) << 16);
     let dw2 = params.tr_dequeue_ptr_with_dcs as u32;
     let dw3 = (params.tr_dequeue_ptr_with_dcs >> 32) as u32;
-    let dw4 = u32::from(params.avg_trb_len);
+    let is_periodic = matches!(
+        params.ep_type,
+        XhciEndpointType::InterruptOut | XhciEndpointType::InterruptIn
+    );
+    let max_esit_lo = if is_periodic {
+        u32::from(params.max_packet_size)
+            .saturating_mul(u32::from(params.max_burst) + 1)
+            .min(0xFFFF)
+    } else {
+        0
+    };
+    let dw4 = u32::from(params.avg_trb_len) | (max_esit_lo << 16);
 
     buf[off..off + 4].copy_from_slice(&dw0.to_le_bytes());
     buf[off + 4..off + 8].copy_from_slice(&dw1.to_le_bytes());

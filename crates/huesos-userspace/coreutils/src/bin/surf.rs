@@ -901,6 +901,7 @@ struct SurfApp {
     flash_msg: Option<String>,
     mouse_pos: Option<(usize, usize)>,
     ui_hits: Vec<UiHitZone>,
+    frame_buf: FrameBuffer,
 }
 
 impl SurfApp {
@@ -967,6 +968,7 @@ impl SurfApp {
             flash_msg: None,
             mouse_pos: None,
             ui_hits: Vec::new(),
+            frame_buf: FrameBuffer::new(cols, rows),
         }
     }
 
@@ -1936,7 +1938,8 @@ impl SurfApp {
         let status_bar = self.render_status_bar(&mut hits);
         self.ui_hits = hits;
 
-        let mut fb = FrameBuffer::new(self.cols, self.rows);
+        let mut fb = core::mem::replace(&mut self.frame_buf, FrameBuffer::empty());
+        fb.reset(self.cols, self.rows);
         fb.put_bar_row(1, BG_TABBAR, &tab_bar);
         fb.put_bar_row(
             2,
@@ -1974,6 +1977,7 @@ impl SurfApp {
 
         fb.put_bar_row(self.rows, BG_STATUS, &status_bar);
         let _ = fb.flush_to(screen.out());
+        self.frame_buf = fb;
     }
 
     fn render_tab_bar(&self, hits: &mut Vec<UiHitZone>) -> String {

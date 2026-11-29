@@ -47,7 +47,11 @@ impl HalfBlockImage {
         }
         let src_w = img.width as usize;
         let src_h = img.height as usize;
-        if src_w.saturating_mul(src_h) * 4 > img.rgba.len() {
+        if src_w
+            .checked_mul(src_h)
+            .and_then(|px| px.checked_mul(4))
+            .is_none_or(|need| need > img.rgba.len())
+        {
             return None;
         }
 
@@ -101,10 +105,19 @@ fn sample_box(
 ) -> (u8, u8, u8) {
     let sw = img.width as usize;
     let sh = img.height as usize;
-    let x0 = (dst_x * sw) / dst_w;
-    let x1 = (((dst_x + 1) * sw).div_ceil(dst_w)).clamp(x0 + 1, sw);
-    let y0 = (dst_y * sh) / dst_h;
-    let y1 = (((dst_y + 1) * sh).div_ceil(dst_h)).clamp(y0 + 1, sh);
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 {
+        return matte;
+    }
+    let x0 = ((dst_x as u64 * sw as u64) / dst_w as u64) as usize;
+    let x0 = x0.min(sw - 1);
+    let x1 = (((dst_x as u64 + 1) * sw as u64).div_ceil(dst_w as u64) as usize)
+        .max(x0 + 1)
+        .min(sw);
+    let y0 = ((dst_y as u64 * sh as u64) / dst_h as u64) as usize;
+    let y0 = y0.min(sh - 1);
+    let y1 = (((dst_y as u64 + 1) * sh as u64).div_ceil(dst_h as u64) as usize)
+        .max(y0 + 1)
+        .min(sh);
 
     let mut r_acc = 0u64;
     let mut g_acc = 0u64;

@@ -664,7 +664,7 @@ impl<'a> LayoutBuilder<'a> {
                         self.flush_line();
                         if let Some(uch) = underline_ch {
                             if self.lines.len() > start_line {
-                                let uw = last_w.clamp(8, self.opts.width.saturating_sub(2));
+                                let uw = heading_rule_width(last_w, self.opts.width);
                                 let rule: String = core::iter::repeat_n(uch, uw).collect();
                                 self.push_raw_span(
                                     &rule,
@@ -1746,7 +1746,7 @@ pub fn layout_document(
                 ..Default::default()
             },
         );
-        let w = builder.cur_col.clamp(8, opts.width.saturating_sub(2));
+        let w = heading_rule_width(builder.cur_col, opts.width);
         builder.flush_line();
         let rule: String = core::iter::repeat_n('═', w).collect();
         builder.push_raw_span(
@@ -1853,4 +1853,10 @@ pub fn generate_hint_labels(count: usize) -> Vec<String> {
         }
     }
     out
+}
+
+fn heading_rule_width(text_cols: usize, avail_width: usize) -> usize {
+    let max_w = avail_width.saturating_sub(2).max(1);
+    let min_w = 8usize.min(max_w);
+    text_cols.clamp(min_w, max_w)
 }

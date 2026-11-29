@@ -513,6 +513,11 @@ time.sleep(0.1)
 mouse_click("left")
 time.sleep(0.45)
 
+# Stress sustained >64 KiB full-screen TUI redraws (`r` reader, `u` source, `b` bookmark, `j`/`k`)
+# to guard against Secondary allocator exhaustion or `"coreutil panic"` regressions.
+send_line("rruubbjkrruubbjkrruubbjk")
+time.sleep(0.25)
+
 mouse_move_rel(258 - 69, 48 - 76)
 time.sleep(0.1)
 mouse_click("left")
@@ -537,7 +542,12 @@ while time.monotonic() < deadline:
                     break
     with open(serial_path, "r", encoding="utf-8", errors="replace") as sf:
         sc = sf.read()
-    if "KERNEL PANIC" in sc or "[driver-host:xhci] PANIC" in sc or "[hsh] PANIC" in sc:
+    if (
+        "KERNEL PANIC" in sc
+        or "[driver-host:xhci] PANIC" in sc
+        or "[hsh] PANIC" in sc
+        or "coreutil panic" in sc
+    ):
         fail("panic observed during surf USB HID mouse E2E test")
     time.sleep(0.25)
 else:

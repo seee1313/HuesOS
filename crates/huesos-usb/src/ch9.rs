@@ -13,6 +13,10 @@ pub const DESC_STRING: u8 = 0x03;
 pub const DESC_INTERFACE: u8 = 0x04;
 /// Standard descriptor type: Endpoint (`5`).
 pub const DESC_ENDPOINT: u8 = 0x05;
+/// Class descriptor type: Human Interface Device (`0x21`).
+pub const DESC_HID: u8 = 0x21;
+/// Class descriptor type: HID Report (`0x22`).
+pub const DESC_HID_REPORT: u8 = 0x22;
 /// Class descriptor type: USB 2.0 Hub (`0x29`).
 pub const DESC_HUB: u8 = 0x29;
 /// Class descriptor type: SuperSpeed USB 3.0 Hub (`0x2A`).
@@ -170,6 +174,17 @@ impl SetupPacket {
             w_value: ((duration_4ms as u16) << 8) | (report_id as u16),
             w_index: interface_num as u16,
             w_length: 0,
+        }
+    }
+
+    /// HID class interface-recipient `GET_DESCRIPTOR(HID Report, 0x22)` (`0x81`, `0x06`).
+    pub const fn hid_get_report_descriptor(interface_num: u8, len: u16) -> Self {
+        Self {
+            bm_request_type: 0x81,
+            b_request: 0x06,
+            w_value: (DESC_HID_REPORT as u16) << 8,
+            w_index: interface_num as u16,
+            w_length: len,
         }
     }
 
@@ -434,6 +449,11 @@ impl EndpointDescriptor {
 pub enum ParsedDescriptor {
     /// Standard Interface Descriptor.
     Interface(InterfaceDescriptor),
+    /// Class-specific HID Descriptor (`0x21`) declaring the `0x22` Report Descriptor length.
+    Hid {
+        /// Byte length of the interface's HID Report Descriptor (`wDescriptorLength`).
+        report_desc_len: u16,
+    },
     /// Standard Endpoint Descriptor.
     Endpoint(EndpointDescriptor),
     /// SuperSpeed Endpoint Companion (`bMaxBurst`).
@@ -482,6 +502,22 @@ impl Iterator for DescriptorIter<'_> {
                         interface_subclass: slice[6],
                         interface_protocol: slice[7],
                     }));
+                }
+                DESC_HID if len >= 9 => {
+                    let num_sub = usize::from(slice[5]);
+                    let mut rep_len = u16::from_le_bytes([slice[7], slice[8]]);
+                    let mut idx = 0usize;
+                    while idx < num_sub && 6 + idx * 3 + 3 <= slice.len() {
+                        let off = 6 + idx * 3;
+                        if slice[off] == DESC_HID_REPORT {
+                            rep_len = u16::from_le_bytes([slice[off + 1], slice[off + 2]]);
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    return Some(ParsedDescriptor::Hid {
+                        report_desc_len: rep_len,
+                    });
                 }
                 DESC_ENDPOINT if len >= 7 => {
                     return Some(ParsedDescriptor::Endpoint(EndpointDescriptor {
