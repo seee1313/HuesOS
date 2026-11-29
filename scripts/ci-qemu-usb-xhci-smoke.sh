@@ -511,17 +511,23 @@ time.sleep(0.1)
 mouse_move_rel(69, 76)
 time.sleep(0.1)
 mouse_click("left")
-time.sleep(0.45)
+time.sleep(0.55)
+
+# Exercise >64 KiB full-screen TUI mode toggles (`r` reader, `v` source, `j`/`k` scroll)
+# with pacing for unaccelerated TCG rendering, then verify zero `"coreutil panic"` on serial.
+for toggle_key in ("r", "r", "v", "v", "j", "k"):
+    send_line(toggle_key)
+    time.sleep(0.25)
 
 mouse_move_rel(258 - 69, 48 - 76)
 time.sleep(0.1)
 mouse_click("left")
-time.sleep(0.45)
+time.sleep(0.55)
 
 mouse_move_rel(177 - 258, 34 - 48)
 time.sleep(0.1)
 mouse_click("left")
-time.sleep(0.45)
+time.sleep(0.85)
 
 send_line("cp /var/downloads/mtarget.html /mnt/usb0/sub/mousedl.html\n")
 while time.monotonic() < deadline:
@@ -537,7 +543,12 @@ while time.monotonic() < deadline:
                     break
     with open(serial_path, "r", encoding="utf-8", errors="replace") as sf:
         sc = sf.read()
-    if "KERNEL PANIC" in sc or "[driver-host:xhci] PANIC" in sc or "[hsh] PANIC" in sc:
+    if (
+        "KERNEL PANIC" in sc
+        or "[driver-host:xhci] PANIC" in sc
+        or "[hsh] PANIC" in sc
+        or "coreutil panic" in sc
+    ):
         fail("panic observed during surf USB HID mouse E2E test")
     time.sleep(0.25)
 else:

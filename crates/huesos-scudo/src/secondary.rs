@@ -28,7 +28,7 @@ use crate::backend::{page_align_up, Backend, BackendError, PAGE_SIZE};
 use crate::chunk::{self, ChunkHeader, ChunkState, Origin, HEADER_BYTES};
 
 /// How many freed blocks the secondary keeps for reuse.
-const CACHE_ENTRIES: usize = 8;
+const CACHE_ENTRIES: usize = 64;
 
 /// Errors the secondary allocator can report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,7 @@ pub struct Secondary {
     /// Next unused offset in the area.
     bump: usize,
     cache: [CacheEntry; CACHE_ENTRIES],
+    evict_cursor: usize,
     live_bytes: usize,
 }
 
@@ -79,6 +80,7 @@ impl Secondary {
             area_size,
             bump: area_offset,
             cache: [CacheEntry::empty(); CACHE_ENTRIES],
+            evict_cursor: 0,
             live_bytes: 0,
         }
     }
@@ -130,22 +132,46 @@ impl Secondary {
             .checked_add(guard * 2)
             .ok_or(SecondaryError::InvalidRequest)?;
         let area_end = self.area_offset + self.area_size;
-        if self
-            .bump
-            .checked_add(total)
-            .ok_or(SecondaryError::OutOfMemory)?
-            > area_end
-        {
-            return Err(SecondaryError::OutOfMemory);
+        if let Some(next_bump) = self.bump.checked_add(total) {
+            if next_bump <= area_end {
+                let payload_offset = self.bump + guard;
+                backend
+                    .commit(payload_offset, payload_size)
+                    .map_err(SecondaryError::Backend)?;
+                self.bump = next_bump;
+                self.live_bytes += payload_size;
+                return Ok(payload_offset);
+            }
         }
 
-        let payload_offset = self.bump + guard;
-        backend
-            .commit(payload_offset, payload_size)
-            .map_err(SecondaryError::Backend)?;
-        self.bump += total;
-        self.live_bytes += payload_size;
-        Ok(payload_offset)
+        // Bump window is full: fall back to the smallest cached decommitted
+        // block large enough to hold `payload_size`. Because the cached slot
+        // was fully decommitted on free, committing `[offset .. offset + payload_size)`
+        // leaves both the leading guard page and `[offset + payload_size ..)` unmapped.
+        let mut best_idx: Option<usize> = None;
+        for (idx, entry) in self.cache.iter().enumerate() {
+            if entry.used && entry.payload_size >= payload_size {
+                let replace = match best_idx {
+                    None => true,
+                    Some(prev) => entry.payload_size < self.cache[prev].payload_size,
+                };
+                if replace {
+                    best_idx = Some(idx);
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            let offset = self.cache[idx].payload_offset;
+            backend
+                .commit(offset, payload_size)
+                .map_err(SecondaryError::Backend)?;
+            self.cache[idx].used = false;
+            self.cache[idx].payload_size = payload_size;
+            self.live_bytes += payload_size;
+            return Ok(offset);
+        }
+
+        Err(SecondaryError::OutOfMemory)
     }
 
     /// Release a block previously returned by [`Self::allocate`].
@@ -174,7 +200,16 @@ impl Secondary {
                 return Ok(());
             }
         }
-        // Cache full: retire the address range.
+
+        // Cache full: evict in FIFO order so active working-set sizes
+        // remain reusable instead of permanently exhausting the window.
+        let victim = self.evict_cursor % CACHE_ENTRIES;
+        self.evict_cursor = (victim + 1) % CACHE_ENTRIES;
+        self.cache[victim] = CacheEntry {
+            payload_offset,
+            payload_size,
+            used: true,
+        };
         Ok(())
     }
 
@@ -331,5 +366,32 @@ mod tests {
             assert_eq!(secondary.deallocate(&backend, offset, size), Ok(()));
         }
         assert_eq!(secondary.live_bytes(), 0);
+    }
+
+    #[test]
+    fn mixed_large_sizes_evict_and_reuse_without_exhausting_window() {
+        // 1024 pages = 4 MiB window; 400 allocations across 24 distinct sizes (>35 MiB total)
+        // previously exhausted the 8-slot non-evicting cache in <40 iterations.
+        let (backend, mut secondary) = setup(1024);
+        let sizes: [usize; 24] = [
+            68_000, 72_000, 76_000, 80_000, 84_000, 88_000, 92_000, 96_000, 100_000, 108_000,
+            116_000, 124_000, 132_000, 140_000, 148_000, 156_000, 164_000, 172_000, 180_000,
+            188_000, 196_000, 204_000, 212_000, 220_000,
+        ];
+        for iter in 0..400usize {
+            let sz = sizes[iter % sizes.len()];
+            let offset = match secondary.allocate(&backend, sz) {
+                Ok(off) => off,
+                Err(err) => {
+                    assert!(false, "mixed-size iter {iter} (sz={sz}) failed: {err:?}");
+                    return;
+                }
+            };
+            assert_eq!(offset % PAGE_SIZE, 0);
+            assert!(offset >= PAGE_SIZE);
+            assert_eq!(secondary.deallocate(&backend, offset, sz), Ok(()));
+        }
+        assert_eq!(secondary.live_bytes(), 0);
+        assert_eq!(backend.committed_pages(), 0);
     }
 }

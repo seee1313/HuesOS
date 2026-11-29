@@ -148,25 +148,22 @@ pub fn builtin_about_html(
                      <td><a href=\"about:help\">? Все горячие клавиши</a></td>\
                    </tr>\
                  </table>\
-                 <blockquote>Управление мышью и клавиатурой: кликайте по ссылкам, вкладкам, кнопкам панели и адресной строке, крутите колёсико (ПКМ — назад, СКМ — новая вкладка), или нажмите <code>f</code> для меток <code>[a]</code> и <code>o</code> для ввода адреса.</blockquote>\
-                 </body></html>",
+                 <blockquote>Управление мышью и клавиатурой: кликайте по ссылкам, вкладкам, кнопкам панели и адресной строке, крутите колёсико (ПКМ — назад, СКМ — новая вкладка), или нажмите <code>f</code> для меток <code>[a]</code> и <code>o</code> для ввода адреса.</blockquote>",
                 bookmarks.len(),
                 history.len(),
             );
             if !bookmarks.is_empty() {
-                html.insert_str(html.len() - 14, "<h3>Избранное</h3><ul>");
-                let mut fav = String::new();
+                html.push_str("<h3>Избранное</h3><ul>");
                 for (u, t) in bookmarks.iter().take(6) {
-                    fav.push_str("<li><a href=\"");
-                    push_html_attr(&mut fav, u);
-                    fav.push_str("\">");
-                    push_html_text(&mut fav, if t.is_empty() { u } else { t });
-                    fav.push_str("</a></li>");
+                    html.push_str("<li><a href=\"");
+                    push_html_attr(&mut html, u);
+                    html.push_str("\">");
+                    push_html_text(&mut html, if t.is_empty() { u } else { t });
+                    html.push_str("</a></li>");
                 }
-                fav.push_str("</ul>");
-                let tail_pos = html.len() - 14;
-                html.insert_str(tail_pos, &fav);
+                html.push_str("</ul>");
             }
+            html.push_str("</body></html>");
             html
         }
     }
@@ -430,5 +427,76 @@ mod tests {
             )],
         );
         assert_eq!(jar.header_value_for(&http_admin), None);
+    }
+
+    #[test]
+    fn test_narrow_tables_headings_about_pages_and_tiny_images_never_panic() {
+        // 8-column table on a 40-column viewport forces `col_w == 4` sub-cells containing
+        // `<h1>`/`<h2>` — previously panicked inside `.clamp(8, width.saturating_sub(2))`.
+        let narrow_table_html = "<html><head><title>Узкий заголовок</title></head><body>\
+            <table><tr>\
+            <td><h1>A</h1></td><td><h2>Б</h2></td><td><h1>В</h1></td><td><h2>Г</h2></td>\
+            <td><h1>Д</h1></td><td><h2>Е</h2></td><td><select></select></td><td><a href='/x'>Ы</a></td>\
+            </tr></table>\
+            <article><p>Длинный русский текст статьи для проверки режима чтения при экстремально малой ширине экрана без паники.</p></article>\
+            </body></html>";
+        let dom = parse_html(narrow_table_html);
+        let base = parse_omnibox("https://example.com/");
+        for &w in &[0usize, 1, 4, 8, 9, 10, 24, 40, 168] {
+            for &reader in &[false, true] {
+                let mut fs = FormState::default();
+                let doc = layout_document(
+                    &dom,
+                    &base,
+                    LayoutOptions {
+                        width: w,
+                        reader_mode: reader,
+                        show_images: true,
+                    },
+                    &mut fs,
+                    &[],
+                );
+                assert!(!doc.lines.is_empty());
+            }
+        }
+
+        // Built-in `about:*` pages with Cyrillic bookmarks & history
+        let bms = [(
+            alloc::string::String::from("https://habr.com/ru/"),
+            alloc::string::String::from("Хабр — статьи & <тест>"),
+        )];
+        let hist = [(
+            alloc::string::String::from("http://example.com/"),
+            alloc::string::String::from("Example"),
+        )];
+        for path in ["home", "help", "bookmarks", "history", "unknown"] {
+            let html = super::builtin_about_html(path, &bms, &hist);
+            let adom = parse_html(&html);
+            let aurl = parse_omnibox(&alloc::format!("about:{path}"));
+            let mut fs = FormState::default();
+            let rendered = layout_document(
+                &adom,
+                &aurl,
+                LayoutOptions {
+                    width: 80,
+                    reader_mode: false,
+                    show_images: true,
+                },
+                &mut fs,
+                &[],
+            );
+            assert!(!rendered.lines.is_empty());
+            let hints = generate_hint_labels(rendered.items.len());
+            assert_eq!(hints.len(), rendered.items.len());
+        }
+
+        // 1x1 and 3x1 tracking-pixel images resampled to half-block cells
+        let one_px = crate::image::DecodedImage {
+            width: 1,
+            height: 1,
+            rgba: alloc::vec![10, 20, 30, 255],
+        };
+        let hb = HalfBlockImage::from_decoded(&one_px, 40, 20, (0, 0, 0));
+        assert!(hb.is_some());
     }
 }
