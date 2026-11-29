@@ -847,11 +847,11 @@ fn apply_completions(
         let pad = max_item.saturating_sub(item.chars().count());
         let cell = format!("{item}{}", " ".repeat(pad));
         stdout.write_all(cell.as_bytes())?;
-        if (idx + 1) % per_row == 0 {
+        if (idx + 1).is_multiple_of(per_row) {
             stdout.write_all(b"\r\n")?;
         }
     }
-    if candidates.len().min(60) % per_row != 0 {
+    if !candidates.len().min(60).is_multiple_of(per_row) {
         stdout.write_all(b"\r\n")?;
     }
     if candidates.len() > 60 {

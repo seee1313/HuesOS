@@ -317,7 +317,7 @@ impl LinuxHost {
         let Some(idx) = job_idx else {
             return ExecOutcome::err(1, "fg: no current background job");
         };
-        let mut job = self.jobs.remove(idx);
+        let job = self.jobs.remove(idx);
         if job.state == JobState::Stopped {
             for &pid in &job.pids {
                 let _ = ffi::send_signal(pid, SIGCONT);
@@ -750,7 +750,7 @@ impl ShellHost for LinuxHost {
         let mut prev_reader: Option<Stdio> = None;
         let mut final_stdout_pipe: Option<std::process::ChildStdout> = None;
 
-        for (idx, (st, sandbox)) in stages.iter().zip(sandboxes.into_iter()).enumerate() {
+        for (idx, (st, sandbox)) in stages.iter().zip(sandboxes).enumerate() {
             let is_last = idx + 1 == stages.len();
             let (next_reader, current_writer) = if !is_last {
                 match ffi::create_stdio_pipe() {
