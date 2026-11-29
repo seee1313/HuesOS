@@ -1037,13 +1037,26 @@ impl ShellEnv {
                     return Ok(eval_test_builtin(&cmd_name, &final_args, host));
                 }
                 "export" => {
-                    for item in &final_args {
-                        if let Some((k, v)) = item.split_once('=') {
-                            self.vars
-                                .insert(String::from(k), Value::Text(String::from(v)));
-                            host.set_exported_var(k, v);
-                        } else if let Some(existing) = self.vars.get(item) {
-                            host.set_exported_var(item, &existing.into_text());
+                    let mut idx = 0usize;
+                    while idx < final_args.len() {
+                        let item = &final_args[idx];
+                        if final_args.get(idx + 1).map(String::as_str) == Some("=") {
+                            let val = final_args.get(idx + 2).cloned().unwrap_or_default();
+                            self.vars.insert(item.clone(), Value::Text(val.clone()));
+                            host.set_exported_var(item, &val);
+                            idx += if idx + 2 < final_args.len() { 3 } else { 2 };
+                        } else if let Some((k, v)) = item.split_once('=') {
+                            if !k.is_empty() {
+                                self.vars
+                                    .insert(String::from(k), Value::Text(String::from(v)));
+                                host.set_exported_var(k, v);
+                            }
+                            idx += 1;
+                        } else {
+                            if let Some(existing) = self.vars.get(item) {
+                                host.set_exported_var(item, &existing.into_text());
+                            }
+                            idx += 1;
                         }
                     }
                     return Ok(ExecOutcome::ok(Value::Empty));
