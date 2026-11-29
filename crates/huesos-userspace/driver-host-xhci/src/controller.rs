@@ -2202,6 +2202,13 @@ impl XhciController {
         iface_num: u8,
         declared_len: u16,
     ) -> (Option<HidMouseDecoder>, bool) {
+        // Match Linux `usbhid_parse`: silence idle report chatter (and activate QEMU's
+        // USB pointer handler) before reading `0x22`; `control_no_data` automatically
+        // recovers EP0 if a device stalls `SET_IDLE`.
+        let _ = self
+            .control_no_data(slot_id, SetupPacket::hid_set_idle(iface_num, 0, 0))
+            .await;
+
         let req_len = if declared_len > 0 {
             declared_len.min(1024)
         } else {

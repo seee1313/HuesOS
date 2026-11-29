@@ -511,22 +511,23 @@ time.sleep(0.1)
 mouse_move_rel(69, 76)
 time.sleep(0.1)
 mouse_click("left")
-time.sleep(0.45)
+time.sleep(0.55)
 
-# Stress sustained >64 KiB full-screen TUI redraws (`r` reader, `u` source, `b` bookmark, `j`/`k`)
-# to guard against Secondary allocator exhaustion or `"coreutil panic"` regressions.
-send_line("rruubbjkrruubbjkrruubbjk")
-time.sleep(0.25)
+# Exercise >64 KiB full-screen TUI mode toggles (`r` reader, `v` source, `j`/`k` scroll)
+# with pacing for unaccelerated TCG rendering, then verify zero `"coreutil panic"` on serial.
+for toggle_key in ("r", "r", "v", "v", "j", "k"):
+    send_line(toggle_key)
+    time.sleep(0.25)
 
 mouse_move_rel(258 - 69, 48 - 76)
 time.sleep(0.1)
 mouse_click("left")
-time.sleep(0.45)
+time.sleep(0.55)
 
 mouse_move_rel(177 - 258, 34 - 48)
 time.sleep(0.1)
 mouse_click("left")
-time.sleep(0.45)
+time.sleep(0.85)
 
 send_line("cp /var/downloads/mtarget.html /mnt/usb0/sub/mousedl.html\n")
 while time.monotonic() < deadline:

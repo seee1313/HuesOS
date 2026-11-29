@@ -2889,9 +2889,11 @@ impl SurfApp {
                 break;
             };
 
-            // Coalesce burst of queued passive mouse-motion events before redrawing
+            let mut batched = 0usize;
+            let mut should_quit = false;
             loop {
-                if let SurfKey::Mouse {
+                // Coalesce burst of queued passive mouse-motion events before redrawing
+                while let SurfKey::Mouse {
                     cb,
                     col,
                     row,
@@ -2905,177 +2907,214 @@ impl SurfApp {
                             continue;
                         }
                     }
-                }
-                break;
-            }
-
-            if let SurfKey::Mouse {
-                cb,
-                col,
-                row,
-                pressed,
-            } = key
-            {
-                if self.handle_mouse_event(cb, col, row, pressed, screen) {
                     break;
                 }
-                continue;
+
+                if let SurfKey::Mouse {
+                    cb,
+                    col,
+                    row,
+                    pressed,
+                } = key
+                {
+                    if self.handle_mouse_event(cb, col, row, pressed, screen) {
+                        should_quit = true;
+                    }
+                    break;
+                }
+
+                if self.dispatch_key_event(key, screen) {
+                    should_quit = true;
+                    break;
+                }
+
+                batched += 1;
+                if batched >= 16 || !reader.has_buffered() {
+                    break;
+                }
+                let Some(next_k) = reader.read_key() else {
+                    break;
+                };
+                if matches!(next_k, SurfKey::Mouse { .. }) {
+                    // Redraw first so `self.ui_hits` reflects any mode change before click hit-testing.
+                    self.draw(screen);
+                    if let SurfKey::Mouse {
+                        cb,
+                        col,
+                        row,
+                        pressed,
+                    } = next_k
+                    {
+                        if self.handle_mouse_event(cb, col, row, pressed, screen) {
+                            should_quit = true;
+                        }
+                    }
+                    break;
+                }
+                key = next_k;
             }
 
-            self.flash_msg = None;
+            if should_quit {
+                break;
+            }
+        }
+    }
 
-            match self.mode.clone() {
-                InputMode::Omnibox { mut buf } => match key {
-                    SurfKey::Escape | SurfKey::Ctrl(3) | SurfKey::Ctrl(7) => {
-                        self.mode = InputMode::Normal;
-                    }
-                    SurfKey::Backspace => {
-                        let _ = buf.pop();
-                        self.mode = InputMode::Omnibox { buf };
-                    }
-                    SurfKey::Ctrl(21) => {
-                        buf.clear();
-                        self.mode = InputMode::Omnibox { buf };
-                    }
-                    SurfKey::Enter => {
-                        self.mode = InputMode::Normal;
-                        if !buf.trim().is_empty() {
-                            let target = parse_omnibox(&buf);
-                            self.navigate(target, false, None, true, screen);
-                        }
-                    }
-                    SurfKey::Char(ch) => {
-                        buf.push(ch);
-                        self.mode = InputMode::Omnibox { buf };
-                    }
-                    _ => {}
-                },
+    fn dispatch_key_event<W: Write>(&mut self, key: SurfKey, screen: &mut tui::Screen<W>) -> bool {
+        self.flash_msg = None;
 
-                InputMode::Search { mut buf } => match key {
-                    SurfKey::Escape | SurfKey::Ctrl(3) => {
-                        self.mode = InputMode::Normal;
+        match self.mode.clone() {
+            InputMode::Omnibox { mut buf } => match key {
+                SurfKey::Escape | SurfKey::Ctrl(3) | SurfKey::Ctrl(7) => {
+                    self.mode = InputMode::Normal;
+                }
+                SurfKey::Backspace => {
+                    let _ = buf.pop();
+                    self.mode = InputMode::Omnibox { buf };
+                }
+                SurfKey::Ctrl(21) => {
+                    buf.clear();
+                    self.mode = InputMode::Omnibox { buf };
+                }
+                SurfKey::Enter => {
+                    self.mode = InputMode::Normal;
+                    if !buf.trim().is_empty() {
+                        let target = parse_omnibox(&buf);
+                        self.navigate(target, false, None, true, screen);
                     }
-                    SurfKey::Backspace => {
-                        let _ = buf.pop();
-                        self.mode = InputMode::Search { buf };
-                    }
-                    SurfKey::Ctrl(21) => {
-                        buf.clear();
-                        self.mode = InputMode::Search { buf };
-                    }
-                    SurfKey::Enter => {
-                        self.search_query = buf;
-                        self.mode = InputMode::Normal;
-                        self.jump_search(true);
-                    }
-                    SurfKey::Char(ch) => {
-                        buf.push(ch);
-                        self.mode = InputMode::Search { buf };
-                    }
-                    _ => {}
-                },
+                }
+                SurfKey::Char(ch) => {
+                    buf.push(ch);
+                    self.mode = InputMode::Omnibox { buf };
+                }
+                _ => {}
+            },
 
-                InputMode::FormInput {
-                    form_id,
-                    name,
-                    password,
-                    mut buf,
-                } => match key {
-                    SurfKey::Escape | SurfKey::Ctrl(3) => {
-                        self.mode = InputMode::Normal;
-                    }
-                    SurfKey::Tab => {
-                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                            tab.forms_state.set_text(form_id, &name, buf);
-                        }
-                        self.mode = InputMode::Normal;
-                        self.relayout_active_tab();
-                        self.cycle_focus(true);
-                    }
-                    SurfKey::Backspace => {
-                        let _ = buf.pop();
-                        self.mode = InputMode::FormInput {
-                            form_id,
-                            name,
-                            password,
-                            buf,
-                        };
-                    }
-                    SurfKey::Ctrl(21) => {
-                        buf.clear();
-                        self.mode = InputMode::FormInput {
-                            form_id,
-                            name,
-                            password,
-                            buf,
-                        };
-                    }
-                    SurfKey::Enter => {
-                        let sub_opt = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                            tab.forms_state.set_text(form_id, &name, buf);
-                            tab.rendered
-                                .build_form_submission(form_id, &tab.forms_state, None)
-                        } else {
-                            None
-                        };
-                        self.mode = InputMode::Normal;
-                        self.relayout_active_tab();
-                        if let Some(sub) = sub_opt {
-                            self.navigate(
-                                sub.url,
-                                sub.method_post,
-                                sub.post_body.as_deref(),
-                                true,
-                                screen,
-                            );
-                        }
-                    }
-                    SurfKey::Char(ch) => {
-                        buf.push(ch);
-                        self.mode = InputMode::FormInput {
-                            form_id,
-                            name,
-                            password,
-                            buf,
-                        };
-                    }
-                    _ => {}
-                },
+            InputMode::Search { mut buf } => match key {
+                SurfKey::Escape | SurfKey::Ctrl(3) => {
+                    self.mode = InputMode::Normal;
+                }
+                SurfKey::Backspace => {
+                    let _ = buf.pop();
+                    self.mode = InputMode::Search { buf };
+                }
+                SurfKey::Ctrl(21) => {
+                    buf.clear();
+                    self.mode = InputMode::Search { buf };
+                }
+                SurfKey::Enter => {
+                    self.search_query = buf;
+                    self.mode = InputMode::Normal;
+                    self.jump_search(true);
+                }
+                SurfKey::Char(ch) => {
+                    buf.push(ch);
+                    self.mode = InputMode::Search { buf };
+                }
+                _ => {}
+            },
 
-                InputMode::Hints { mut typed, targets } => match key {
-                    SurfKey::Escape | SurfKey::Ctrl(3) => {
-                        self.mode = InputMode::Normal;
+            InputMode::FormInput {
+                form_id,
+                name,
+                password,
+                mut buf,
+            } => match key {
+                SurfKey::Escape | SurfKey::Ctrl(3) => {
+                    self.mode = InputMode::Normal;
+                }
+                SurfKey::Tab => {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        tab.forms_state.set_text(form_id, &name, buf);
                     }
-                    SurfKey::Backspace => {
-                        let _ = typed.pop();
+                    self.mode = InputMode::Normal;
+                    self.relayout_active_tab();
+                    self.cycle_focus(true);
+                }
+                SurfKey::Backspace => {
+                    let _ = buf.pop();
+                    self.mode = InputMode::FormInput {
+                        form_id,
+                        name,
+                        password,
+                        buf,
+                    };
+                }
+                SurfKey::Ctrl(21) => {
+                    buf.clear();
+                    self.mode = InputMode::FormInput {
+                        form_id,
+                        name,
+                        password,
+                        buf,
+                    };
+                }
+                SurfKey::Enter => {
+                    let sub_opt = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        tab.forms_state.set_text(form_id, &name, buf);
+                        tab.rendered
+                            .build_form_submission(form_id, &tab.forms_state, None)
+                    } else {
+                        None
+                    };
+                    self.mode = InputMode::Normal;
+                    self.relayout_active_tab();
+                    if let Some(sub) = sub_opt {
+                        self.navigate(
+                            sub.url,
+                            sub.method_post,
+                            sub.post_body.as_deref(),
+                            true,
+                            screen,
+                        );
+                    }
+                }
+                SurfKey::Char(ch) => {
+                    buf.push(ch);
+                    self.mode = InputMode::FormInput {
+                        form_id,
+                        name,
+                        password,
+                        buf,
+                    };
+                }
+                _ => {}
+            },
+
+            InputMode::Hints { mut typed, targets } => match key {
+                SurfKey::Escape | SurfKey::Ctrl(3) => {
+                    self.mode = InputMode::Normal;
+                }
+                SurfKey::Backspace => {
+                    let _ = typed.pop();
+                    self.mode = InputMode::Hints { typed, targets };
+                }
+                SurfKey::Char(ch) if ch.is_ascii_alphabetic() => {
+                    let is_upper = ch.is_ascii_uppercase();
+                    typed.push(ch.to_ascii_lowercase());
+                    if let Some((_, item_id)) = targets.iter().find(|(lbl, _)| *lbl == typed) {
+                        let id = *item_id;
+                        self.mode = InputMode::Normal;
+                        self.activate_item(id, is_upper, screen);
+                    } else if targets.iter().any(|(lbl, _)| lbl.starts_with(&typed)) {
                         self.mode = InputMode::Hints { typed, targets };
-                    }
-                    SurfKey::Char(ch) if ch.is_ascii_alphabetic() => {
-                        let is_upper = ch.is_ascii_uppercase();
-                        typed.push(ch.to_ascii_lowercase());
-                        if let Some((_, item_id)) = targets.iter().find(|(lbl, _)| *lbl == typed) {
-                            let id = *item_id;
-                            self.mode = InputMode::Normal;
-                            self.activate_item(id, is_upper, screen);
-                        } else if targets.iter().any(|(lbl, _)| lbl.starts_with(&typed)) {
-                            self.mode = InputMode::Hints { typed, targets };
-                        } else {
-                            self.mode = InputMode::Normal;
-                            self.status_msg = format!("Метка '{typed}' не найдена");
-                        }
-                    }
-                    _ => {
+                    } else {
                         self.mode = InputMode::Normal;
+                        self.status_msg = format!("Метка '{typed}' не найдена");
                     }
-                },
+                }
+                _ => {
+                    self.mode = InputMode::Normal;
+                }
+            },
 
-                InputMode::Normal => {
-                    if self.handle_normal_key(key, screen) {
-                        break;
-                    }
+            InputMode::Normal => {
+                if self.handle_normal_key(key, screen) {
+                    return true;
                 }
             }
         }
+        false
     }
 
     fn handle_normal_key<W: Write>(&mut self, key: SurfKey, screen: &mut tui::Screen<W>) -> bool {
