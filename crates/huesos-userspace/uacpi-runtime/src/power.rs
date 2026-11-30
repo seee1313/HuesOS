@@ -115,7 +115,7 @@ fn normalize_unit_to_mw(raw: u32, power_unit: u8, ref_mv: u32) -> u32 {
     if power_unit == 0 || raw == 0 {
         return raw;
     }
-    let mv = if ref_mv >= 3_000 && ref_mv <= 30_000 {
+    let mv = if (3_000..=30_000).contains(&ref_mv) {
         u64::from(ref_mv)
     } else {
         11_100

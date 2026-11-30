@@ -4095,7 +4095,7 @@ impl DriverManager {
                     for _ in 0..8 {
                         let _ = libcanvas::wait_any(&items, 15);
                         match acpi.bootstrap.read_optional_handle(&mut buf) {
-                            Ok((len, Some(h))) => drop(h),
+                            Ok((_len, Some(h))) => drop(h),
                             Ok((len, None)) => {
                                 if let Some(reply) = acpi_manager::decode(&buf[..len]) {
                                     if reply.manager_generation == self.acpi_manager_generation
