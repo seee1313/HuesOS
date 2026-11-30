@@ -310,11 +310,11 @@ fn run() -> i32 {
             }
             cu::outln(&format!("tcp-selftest: port={} clients=2 accept+echo OK", port));
             0
-        }
+        },
         "-h" | "--help" | "help" => {
             usage();
             0
-        }
+        },
         other => {
             cu::errln(&format!("netctl: unknown subcommand '{other}'"));
             usage();
