@@ -338,16 +338,16 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
         let mut writer = huesos_arch::serial::SerialWriter;
         let _ = writeln!(
             writer,
-            "[security] TLB PCID={} INVPCID={}",
+            "[tlb] CR4.PCIDE={} INVPCID={}",
             if huesos_arch::cpu::pcid_enabled() {
-                "on"
+                "true"
             } else {
-                "off"
+                "false"
             },
             if huesos_arch::cpu::invpcid_enabled() {
-                "on"
+                "true"
             } else {
-                "off"
+                "false"
             }
         );
     }
