@@ -13,7 +13,7 @@ profile="${1:-release}"
 cpus="${2:-2}"
 timeout_seconds="${3:-240}"
 artifact_dir="${ARTIFACT_DIR:-ci-artifacts}"
-mkdir -p "$artifact_dir"
+mkdir -p "$artifact_dir" build
 log="$artifact_dir/qemu-power-transition-${profile}-smp${cpus}.log"
 qmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/huesos-power-qmp.XXXXXX")"
 qmp_socket="$qmp_dir/monitor.sock"
@@ -38,8 +38,11 @@ cleanup() {
         wait "$qemu_pid" 2>/dev/null || true
     fi
     rm -rf "$qmp_dir"
+    echo "init_args=foo" > build/cmdline.txt
 }
 trap cleanup EXIT
+
+echo "log=verbose" > build/cmdline.txt
 
 case "$profile" in
     debug) CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" make iso PROFILE=debug ;;
@@ -82,6 +85,8 @@ def read_serial():
 def wait_serial_count(marker, min_count):
     while time.monotonic() < deadline:
         contents = read_serial()
+        if "KERNEL PANIC" in contents or "[hxfs] PANIC" in contents or "[hsh] PANIC" in contents:
+            raise SystemExit(f"panic observed while waiting for {min_count}x {marker!r}")
         if contents.count(marker) >= min_count:
             return contents
         time.sleep(0.15)
@@ -130,36 +135,68 @@ def qmp_cmd(name, arguments=None):
             return msg.get("return")
 
 
-def type_line(word):
-    for ch in word:
-        qmp_cmd("human-monitor-command", {"command-line": f"sendkey {ch} 120"})
-        time.sleep(0.25)
-    qmp_cmd("human-monitor-command", {"command-line": "sendkey ret 120"})
+QCODE_MAP = {
+    " ": "spc",
+    "-": "minus",
+    "/": "slash",
+    ".": "dot",
+    "_": "minus",
+    "\n": "ret",
+}
+
+
+def send_line(text):
+    for ch in text:
+        qcode = QCODE_MAP.get(ch, ch)
+        qmp_cmd(
+            "input-send-event",
+            {
+                "events": [
+                    {
+                        "type": "key",
+                        "data": {"down": True, "key": {"type": "qcode", "data": qcode}},
+                    }
+                ]
+            },
+        )
+        time.sleep(0.05)
+        qmp_cmd(
+            "input-send-event",
+            {
+                "events": [
+                    {
+                        "type": "key",
+                        "data": {"down": False, "key": {"type": "qcode", "data": qcode}},
+                    }
+                ]
+            },
+        )
+        time.sleep(0.05)
 
 
 qmp_cmd("qmp_capabilities")
 
 # 1. Wait for Boot #1 interactive shell + HxFS package probe + ACPI init.
 wait_serial_count("[init] service launch complete; parking as init supervisor", 1)
-wait_serial_count("[terminal] keyboard service online, starting /bin/hsh.elf session", 1)
 wait_serial_count("[driver-manager] package-resolve-ok", 1)
 wait_serial_count("[driver-manager] ACPI namespace initialized", 1)
-time.sleep(3.0)
+wait_serial_count("[hsh] interactive prompt ready", 1)
+time.sleep(0.5)
 
 # 2. Type `reboot` in hsh and verify full reboot into Boot #2.
-type_line("reboot")
+send_line("reboot\n")
 wait_serial_count("[init] terminal requested system reboot", 1)
 wait_serial_count("[driver-manager] HxFS checkpoint flushed before power transition", 1)
 wait_serial_count("[shutdown] all CPUs halted; triggering hardware reset", 1)
 
 wait_serial_count("[init] service launch complete; parking as init supervisor", 2)
-wait_serial_count("[terminal] keyboard service online, starting /bin/hsh.elf session", 2)
 wait_serial_count("[driver-manager] package-resolve-ok", 2)
 wait_serial_count("[driver-manager] ACPI namespace initialized", 2)
-time.sleep(3.0)
+wait_serial_count("[hsh] interactive prompt ready", 2)
+time.sleep(0.5)
 
 # 3. Type `poweroff` in Boot #2 hsh and let QEMU exit naturally via ACPI S5.
-type_line("poweroff")
+send_line("poweroff\n")
 wait_serial_count("[init] terminal requested orderly shutdown", 1)
 qmp.close()
 PY
