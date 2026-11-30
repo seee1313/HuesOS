@@ -1374,9 +1374,11 @@ impl InteractiveShell {
             let mut last_status = None;
             for _ in 0..8 {
                 let res = smoke_env.eval_script("netctl status", &mut self.host);
-                let bound =
-                    res.as_ref().is_ok_and(|r| r.status == 0 && r.render_text().contains("10.0.2."));
-                let eth0_starting = res.as_ref()
+                let bound = res
+                    .as_ref()
+                    .is_ok_and(|r| r.status == 0 && r.render_text().contains("10.0.2."));
+                let eth0_starting = res
+                    .as_ref()
                     .is_ok_and(|r| r.status == 0 && r.render_text().contains("eth0") && !bound);
                 last_status = Some(res);
                 if bound || !eth0_starting {
