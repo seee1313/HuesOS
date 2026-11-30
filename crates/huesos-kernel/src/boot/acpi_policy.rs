@@ -23,14 +23,20 @@ pub enum FadtRegTarget {
     Mmio(u64),
 }
 
-/// Immutable FADT power-control (`PM1a_CNT`/`PM1b_CNT`) and reset (`RESET_REG`)
-/// descriptors latched once at boot before userspace starts.
+/// Immutable FADT power-control (`PM1a_CNT`/`PM1b_CNT`, `SMI_CMD`,
+/// `SLEEP_CONTROL_REG`) and reset (`RESET_REG`) descriptors latched once at
+/// boot before userspace starts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FadtPowerRegs {
     /// Primary ACPI PM1 control block (`SLP_TYP` + `SLP_EN`).
     pub pm1a_cnt: Option<FadtRegTarget>,
     /// Optional secondary ACPI PM1 control block.
     pub pm1b_cnt: Option<FadtRegTarget>,
+    /// Optional `SMI_CMD` port + `ACPI_ENABLE` byte used to transition from
+    /// legacy APM mode (`SCI_EN == 0`) into ACPI mode before S5 soft-off.
+    pub smi_acpi_enable: Option<(u16, u8)>,
+    /// Optional HW-reduced ACPI `SLEEP_CONTROL_REG` (`SLP_TYP` + `SLP_EN`).
+    pub sleep_ctrl_reg: Option<FadtRegTarget>,
     /// Optional FADT hardware reset register and `RESET_VALUE` byte.
     pub reset_reg: Option<(FadtRegTarget, u8)>,
 }
@@ -344,39 +350,77 @@ pub fn derive_broker_policy(
 }
 
 fn extract_fadt_power_regs(bytes: &[u8]) -> FadtPowerRegs {
-    let pm1a_cnt = decode_pm1_target(bytes, 172, 64);
-    let pm1b_cnt = decode_pm1_target(bytes, 184, 68);
-    let reset_reg = if bytes.len() >= 129 {
-        let reset_val = bytes[128];
-        Gas::decode(&bytes[116..128]).and_then(|gas| {
-            if gas.address == 0 {
-                return None;
-            }
-            match gas.address_space {
-                AddressSpace::SystemIo => u16::try_from(gas.address)
-                    .ok()
-                    .map(|p| (FadtRegTarget::Io(p), reset_val)),
-                AddressSpace::SystemMemory => {
-                    let flags = x86_64::structures::paging::PageTableFlags::PRESENT
-                        | x86_64::structures::paging::PageTableFlags::WRITABLE
-                        | x86_64::structures::paging::PageTableFlags::NO_CACHE
-                        | x86_64::structures::paging::PageTableFlags::NO_EXECUTE;
-                    if huesos_arch::paging::map_hhdm_range_flags(gas.address, 4, flags).is_ok() {
-                        Some((FadtRegTarget::Mmio(gas.address), reset_val))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        })
+    const FADT_FLAG_RESET_REG_SUP: u32 = 1 << 10;
+    const FADT_FLAG_HW_REDUCED_ACPI: u32 = 1 << 20;
+
+    let fadt_flags = read_u32(bytes, 112).unwrap_or(0);
+    let hw_reduced = (fadt_flags & FADT_FLAG_HW_REDUCED_ACPI) != 0;
+    let reset_reg_sup = (fadt_flags & FADT_FLAG_RESET_REG_SUP) != 0;
+
+    let pm1a_cnt = if hw_reduced {
+        None
+    } else {
+        decode_pm1_target(bytes, 172, 64)
+    };
+    let pm1b_cnt = if hw_reduced {
+        None
+    } else {
+        decode_pm1_target(bytes, 184, 68)
+    };
+
+    let smi_acpi_enable = if !hw_reduced && bytes.len() >= 53 {
+        let smi_cmd = read_u32(bytes, 48).unwrap_or(0);
+        let acpi_enable = bytes[52];
+        if smi_cmd != 0 && acpi_enable != 0 {
+            u16::try_from(smi_cmd).ok().map(|p| (p, acpi_enable))
+        } else {
+            None
+        }
     } else {
         None
     };
+
+    let sleep_ctrl_reg = if hw_reduced && bytes.len() >= 256 {
+        decode_gas_target(&bytes[244..256], 1)
+    } else {
+        None
+    };
+
+    let reset_reg = if reset_reg_sup && bytes.len() >= 129 {
+        let reset_val = bytes[128];
+        decode_gas_target(&bytes[116..128], 4).map(|t| (t, reset_val))
+    } else {
+        None
+    };
+
     FadtPowerRegs {
         pm1a_cnt,
         pm1b_cnt,
+        smi_acpi_enable,
+        sleep_ctrl_reg,
         reset_reg,
+    }
+}
+
+fn decode_gas_target(gas_bytes: &[u8], mmio_len: u64) -> Option<FadtRegTarget> {
+    let gas = Gas::decode(gas_bytes)?;
+    if gas.address == 0 {
+        return None;
+    }
+    match gas.address_space {
+        AddressSpace::SystemIo => u16::try_from(gas.address).ok().map(FadtRegTarget::Io),
+        AddressSpace::SystemMemory => {
+            let flags = x86_64::structures::paging::PageTableFlags::PRESENT
+                | x86_64::structures::paging::PageTableFlags::WRITABLE
+                | x86_64::structures::paging::PageTableFlags::NO_CACHE
+                | x86_64::structures::paging::PageTableFlags::NO_EXECUTE;
+            if huesos_arch::paging::map_hhdm_range_flags(gas.address, mmio_len, flags).is_ok() {
+                Some(FadtRegTarget::Mmio(gas.address))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 

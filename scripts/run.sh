@@ -52,6 +52,14 @@ if [[ "${HUESOS_NO_SND:-0}" != "1" ]] && qemu-system-x86_64 -device help 2>/dev/
     )
 fi
 
+power_args=()
+if [[ "${HUESOS_NO_REBOOT:-0}" == "1" ]]; then
+    power_args+=(-no-reboot)
+fi
+if [[ "${HUESOS_NO_SHUTDOWN:-0}" == "1" ]]; then
+    power_args+=(-no-shutdown)
+fi
+
 exec qemu-system-x86_64 \
     -machine q35 \
     -cpu qemu64 \
@@ -64,4 +72,4 @@ exec qemu-system-x86_64 \
     -netdev user,id=n0 \
     -device virtio-net-pci,netdev=n0,disable-legacy=off,disable-modern=on \
     -serial stdio \
-    -no-reboot -no-shutdown
+    "${power_args[@]}"

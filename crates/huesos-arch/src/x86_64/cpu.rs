@@ -291,6 +291,11 @@ pub fn invlpg(addr: u64) {
     }
 }
 
+/// Return `true` when `CPUID.01H:ECX[31]` advertises a hypervisor environment.
+pub fn is_hypervisor() -> bool {
+    (core::arch::x86_64::__cpuid(1).ecx & (1 << 31)) != 0
+}
+
 /// Sample bare-metal CPU Digital Thermal Sensor (`IA32_PACKAGE_THERM_STATUS` /
 /// `IA32_THERM_STATUS`) when advertised by `CPUID.06H` on non-hypervisor hardware.
 ///

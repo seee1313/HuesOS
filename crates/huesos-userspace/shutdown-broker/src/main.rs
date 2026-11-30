@@ -95,18 +95,19 @@ pub extern "C" fn _start() -> ! {
                 libcanvas::resource::hard_halt(&power);
             }
             Ok(n) if n == POWEROFF_S5_PREFIX.len() + 2 && buf.starts_with(POWEROFF_S5_PREFIX) => {
+                let s5_valid = (buf[POWEROFF_S5_PREFIX.len()] & 0x80) != 0;
                 let typa = buf[POWEROFF_S5_PREFIX.len()] & 0x7;
                 let typb = buf[POWEROFF_S5_PREFIX.len() + 1] & 0x7;
                 println!(
-                    "[shutdown-broker] poweroff S5 command received (slp_typ={}/{})",
-                    typa, typb
+                    "[shutdown-broker] poweroff S5 command received (s5={}, slp_typ={}/{})",
+                    s5_valid, typa, typb
                 );
                 quiesce_8042(&ioport);
                 println!("[shutdown-broker] 8042 quiesced; invoking hard_halt");
                 libcanvas::resource::power_transition(
                     &power,
                     huesos_abi::power::PowerTransitionAction::PowerOffS5,
-                    true,
+                    s5_valid,
                     typa,
                     typb,
                 );

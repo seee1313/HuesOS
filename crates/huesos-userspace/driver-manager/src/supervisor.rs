@@ -26,6 +26,16 @@ const RESOURCE_LABEL_PREFIX: &[u8] = b"resource:";
 const CRITICAL_INTENT_LABEL_PREFIX: &[u8] = b"resource:mark-critical:";
 const NVME_DRIVER_NAME: &[u8] = b"driver-host-nvme";
 
+struct QuiesceState {
+    hxfs_done: bool,
+    hxfs_channel: Option<Channel>,
+    acpi_done: bool,
+    s5_valid: bool,
+    typa: u8,
+    typb: u8,
+    deadline_ticks: u64,
+}
+
 #[derive(Clone, Copy)]
 struct BootDriverSpec {
     elf_path: [u8; hbi_boot::PATH_BYTES],
@@ -250,6 +260,9 @@ pub struct DriverManager {
     /// Latest AMD Zen SMN `THM_TCON_CUR_TMP` temperature in millidegrees C
     /// reported by PCI Manager (`Opcode::ThermalSample`).
     amd_zen_temp_mc: Option<i32>,
+    /// Asynchronous poweroff/reboot quiesce state (`HxFS` checkpoint + `_PTS(5)`)
+    /// driven cooperatively so `self.volume` keeps servicing NVMe flushes.
+    pending_quiesce: Option<QuiesceState>,
     /// Validated `HPIN` read-only PCI inventory VMO published by PCI Manager
     /// for zero-bus-traffic `pci` CLI inspection (Stage D.3).
     pci_inventory_vmo: Option<Vmo>,
@@ -611,6 +624,7 @@ impl DriverManager {
             hiom: None,
             hpwr: None,
             amd_zen_temp_mc: None,
+            pending_quiesce: None,
             pci_inventory_vmo: None,
             config_mint: None,
             device_lease_authority: None,
@@ -1082,6 +1096,7 @@ impl DriverManager {
             self.try_start_pci_manager();
             #[cfg(feature = "hotplug-test")]
             self.poll_pci_hotplug_test();
+            self.poll_quiesce(&init_bootstrap);
             self.flush_storage_progress(&init_bootstrap);
             self.wait_until_active(&init_bootstrap);
         }
@@ -1124,6 +1139,11 @@ impl DriverManager {
         push_ch(self.btl_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.audio_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.hxfs_client.as_ref());
+        push_ch(
+            self.pending_quiesce
+                .as_ref()
+                .and_then(|q| q.hxfs_channel.as_ref()),
+        );
         for slot in &self.query_channels {
             push_ch(slot.as_ref());
         }
@@ -2678,10 +2698,10 @@ impl DriverManager {
                     self.try_start_pending_hosts();
                 }
                 Ok((n, None)) if &buf[..n] == protocol::SYSTEM_QUIESCE_POWEROFF.as_bytes() => {
-                    self.handle_quiesce_request(init_bootstrap, true);
+                    self.start_quiesce(true);
                 }
                 Ok((n, None)) if &buf[..n] == protocol::SYSTEM_QUIESCE_REBOOT.as_bytes() => {
-                    self.handle_quiesce_request(init_bootstrap, false);
+                    self.start_quiesce(false);
                 }
                 Ok((n, None)) => println!(
                     "[driver-manager] unrecognised init control message ({} B)",
@@ -4028,7 +4048,9 @@ impl DriverManager {
         }
     }
 
-    fn handle_quiesce_request(&mut self, init_bootstrap: &Channel, is_poweroff: bool) {
+    fn start_quiesce(&mut self, is_poweroff: bool) {
+        let mut hxfs_done = true;
+        let mut hxfs_channel = None;
         if self.hxfs_ready {
             if let Some(hxfs) = self.hxfs_service.as_ref() {
                 if let Ok((client_end, server_end)) = Channel::pair() {
@@ -4045,10 +4067,10 @@ impl DriverManager {
                             reserved0: 0,
                             op: huesos_abi::hxfs::HxfsOp::Checkpoint,
                             flags: 0,
-                            request_id: 1,
+                            request_id: 0x5155_4945,
                             handle_id: 0,
                             handle_kind: huesos_abi::hxfs::HxfsHandleKind::Volume,
-                            rights: 0,
+                            rights: huesos_abi::hxfs::rights::ALL,
                             arg0: 0,
                             arg1: 0,
                             payload_len: 0,
@@ -4056,12 +4078,8 @@ impl DriverManager {
                         }
                         .encode();
                         if client_end.write(&req).is_ok() {
-                            let mut resp = [0u8; huesos_abi::hxfs::HXFS_RESPONSE_BYTES];
-                            if client_end.read_into_timeout(&mut resp, 2_000).is_ok() {
-                                println!(
-                                    "[driver-manager] HxFS checkpoint flushed before power transition"
-                                );
-                            }
+                            hxfs_done = false;
+                            hxfs_channel = Some(client_end);
                         }
                     }
                 }
@@ -4069,10 +4087,11 @@ impl DriverManager {
         }
 
         let cached = self.read_hpwr_snapshot();
-        let mut s5_valid = cached.s5_available();
-        let mut typa = cached.s5_slp_typa & 0x7;
-        let mut typb = cached.s5_slp_typb & 0x7;
+        let s5_valid = cached.s5_available();
+        let typa = cached.s5_slp_typa & 0x7;
+        let typb = cached.s5_slp_typb & 0x7;
 
+        let mut acpi_done = true;
         if is_poweroff && self.acpi_namespace_initialized {
             if let Some(acpi) = self.acpi_manager.as_ref() {
                 let msg = acpi_manager::Message {
@@ -4085,47 +4104,63 @@ impl DriverManager {
                 if acpi_manager::encode(msg, &mut msg_bytes).is_some()
                     && acpi.bootstrap.write(&msg_bytes).is_ok()
                 {
-                    let awaited = libcanvas::Signals::READABLE | libcanvas::Signals::PEER_CLOSED;
-                    let items = [libcanvas::WaitItem::new(
-                        acpi.bootstrap.handle().raw(),
-                        awaited,
-                        0,
-                    )];
-                    let mut buf = [0u8; 64];
-                    for _ in 0..8 {
-                        let _ = libcanvas::wait_any(&items, 15);
-                        match acpi.bootstrap.read_optional_handle(&mut buf) {
-                            Ok((_len, Some(h))) => drop(h),
-                            Ok((len, None)) => {
-                                if let Some(reply) = acpi_manager::decode(&buf[..len]) {
-                                    if reply.manager_generation == self.acpi_manager_generation
-                                        && reply.opcode == acpi_manager::Opcode::PowerOffPrepared
-                                    {
-                                        let (v, a, b) =
-                                            huesos_abi::power::unpack_s5_detail(reply.detail);
-                                        if v {
-                                            s5_valid = true;
-                                            typa = a;
-                                            typb = b;
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
-                            Err(_) => break,
-                        }
-                    }
+                    acpi_done = false;
                 }
             }
         }
 
-        let mut reply = [0u8; 14];
-        reply[..11].copy_from_slice(protocol::QUIESCE_OK_PREFIX);
-        reply[11] = u8::from(s5_valid);
-        reply[12] = typa & 0x7;
-        reply[13] = typb & 0x7;
-        let _ = init_bootstrap.write(&reply);
+        let now = libcanvas::system::monotonic_ticks().unwrap_or(0);
+        self.pending_quiesce = Some(QuiesceState {
+            hxfs_done,
+            hxfs_channel,
+            acpi_done,
+            s5_valid,
+            typa,
+            typb,
+            deadline_ticks: now.saturating_add(300),
+        });
+    }
+
+    fn poll_quiesce(&mut self, init_bootstrap: &Channel) {
+        let Some(q) = self.pending_quiesce.as_mut() else {
+            return;
+        };
+
+        if !q.hxfs_done {
+            if let Some(ch) = q.hxfs_channel.as_ref() {
+                let mut resp = [0u8; huesos_abi::hxfs::HXFS_RESPONSE_BYTES];
+                match ch.read_into(&mut resp) {
+                    Ok(_) => {
+                        println!(
+                            "[driver-manager] HxFS checkpoint flushed before power transition"
+                        );
+                        q.hxfs_channel = None;
+                        q.hxfs_done = true;
+                    }
+                    Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+                    Err(_) => {
+                        q.hxfs_channel = None;
+                        q.hxfs_done = true;
+                    }
+                }
+            } else {
+                q.hxfs_done = true;
+            }
+        }
+
+        let now = libcanvas::system::monotonic_ticks().unwrap_or(q.deadline_ticks);
+        if (q.hxfs_done && q.acpi_done) || now >= q.deadline_ticks {
+            let s5_valid = q.s5_valid;
+            let typa = q.typa & 0x7;
+            let typb = q.typb & 0x7;
+            self.pending_quiesce = None;
+            let mut reply = [0u8; 14];
+            reply[..11].copy_from_slice(protocol::QUIESCE_OK_PREFIX);
+            reply[11] = u8::from(s5_valid);
+            reply[12] = typa;
+            reply[13] = typb;
+            let _ = init_bootstrap.write(&reply);
+        }
     }
 
     fn reply_query_ps_on(&self, registry: &Channel) {
@@ -6732,7 +6767,17 @@ impl DriverManager {
                         (acpi_manager::Opcode::Heartbeat, acpi_manager::Status::Ok) => {
                             self.acpi_heartbeat_count = self.acpi_heartbeat_count.wrapping_add(1);
                         }
-                        (acpi_manager::Opcode::PowerOffPrepared, _) => {}
+                        (acpi_manager::Opcode::PowerOffPrepared, _) => {
+                            if let Some(q) = self.pending_quiesce.as_mut() {
+                                let (v, a, b) = huesos_abi::power::unpack_s5_detail(message.detail);
+                                if v {
+                                    q.s5_valid = true;
+                                    q.typa = a;
+                                    q.typb = b;
+                                }
+                                q.acpi_done = true;
+                            }
+                        }
                         (acpi_manager::Opcode::Failed, status) => {
                             println!(
                                 "[driver-manager] ACPI manager reported failure status {} detail {}",

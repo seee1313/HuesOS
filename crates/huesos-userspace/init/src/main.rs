@@ -394,16 +394,11 @@ pub extern "C" fn _start() -> ! {
                         &mut logger,
                     );
                     if let Some((_, broker_channel)) = &shutdown_broker {
-                        let write_res = if s5_valid {
-                            let mut cmd = [0u8; 11];
-                            cmd[..9].copy_from_slice(b"poweroff:");
-                            cmd[9] = typa & 0x7;
-                            cmd[10] = typb & 0x7;
-                            broker_channel.write(&cmd)
-                        } else {
-                            broker_channel.write(b"shutdown")
-                        };
-                        if let Err(error) = write_res {
+                        let mut cmd = [0u8; 11];
+                        cmd[..9].copy_from_slice(b"poweroff:");
+                        cmd[9] = (u8::from(s5_valid) << 7) | (typa & 0x7);
+                        cmd[10] = typb & 0x7;
+                        if let Err(error) = broker_channel.write(&cmd) {
                             init_logln!(
                                 logger,
                                 "[init] shutdown-broker forward failed: {}; falling back",
@@ -1746,9 +1741,10 @@ fn quiesce_driver_manager(
         return (false, 0, 0);
     }
     let mut buf = [0u8; 64];
-    for _ in 0..8 {
-        match dm.read_into_timeout(&mut buf, 1_500) {
-            Ok(n) if n == 14 && buf.starts_with(b"quiesce:ok:") => {
+    for _ in 0..32 {
+        match dm.read_optional_handle_timeout(&mut buf, 400) {
+            Ok((_n, Some(h))) => drop(h),
+            Ok((n, None)) if n == 14 && buf.starts_with(b"quiesce:ok:") => {
                 let s5_valid = buf[11] != 0;
                 let typa = buf[12] & 0x7;
                 let typb = buf[13] & 0x7;
@@ -1761,7 +1757,7 @@ fn quiesce_driver_manager(
                 );
                 return (s5_valid, typa, typb);
             }
-            Ok(_) => continue,
+            Ok((_n, None)) => continue,
             Err(_) => break,
         }
     }
