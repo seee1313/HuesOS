@@ -698,6 +698,8 @@ impl ShellEnv {
                             | "doom"
                             | "snake"
                             | "shutdown"
+                            | "poweroff"
+                            | "reboot"
                             | "where"
                             | "select"
                             | "count"

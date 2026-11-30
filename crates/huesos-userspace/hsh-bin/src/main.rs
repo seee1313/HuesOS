@@ -93,8 +93,6 @@ const KNOWN_COMMANDS: &[&str] = &[
     "pci",
     "lsusb",
     "acpi",
-    "poweroff",
-    "reboot",
     "ps",
     "fdisk",
     "lsblk",
