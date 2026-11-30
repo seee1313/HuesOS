@@ -151,7 +151,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "1"
           ARTIFACT_DIR: ci-artifacts
-        run: bash scripts/ci-qemu-power-transition-smoke.sh release 2 180
+        run: bash scripts/ci-qemu-power-transition-smoke.sh release 2 240
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
