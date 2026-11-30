@@ -42,6 +42,7 @@ pub enum DelegatedAction {
     Doom,
     Snake { hard: bool },
     Shutdown,
+    Reboot,
     Font(u8),
 }
 
@@ -360,7 +361,11 @@ fn command_emits_tsv_table(resolved: &str, args: &[String]) -> bool {
     let base = resolved.rsplit('/').next().unwrap_or(resolved);
     let stem = base.strip_suffix(".elf").unwrap_or(base);
     match stem {
-        "ls" | "stat" | "hxfs" | "pci" | "acpi" | "ps" => true,
+        "ls" | "stat" | "hxfs" | "pci" | "ps" => true,
+        "acpi" => matches!(
+            args.first().map(String::as_str),
+            Some("tables" | "--tables" | "--tsv")
+        ),
         "lsusb" => args.is_empty(),
         "fdisk" => matches!(args.first().map(String::as_str), Some("list" | "--list")),
         _ => false,
@@ -987,6 +992,8 @@ impl HshHost {
             "pci",
             "lsusb",
             "acpi",
+            "poweroff",
+            "reboot",
             "ps",
             "sleep",
             "schedctl",
@@ -2883,7 +2890,7 @@ impl ShellHost for HshHost {
                 "  jobs:  command & | jobs | fg [%job] | wait [%job|koid] | kill <%job|koid>\n",
                 "  lang:  let x = ...; x = $((x + 1)); if/elif/else; while ... { break; continue }; for x in [...]; fn f(a) { ... }\n",
                 "  caps:  @caps(hxfs=none|ro|rw, bootfs=ro|none, fb=none|ro, net=none|ro|rw, wlan=none|ro|admin, btl=none|ro|rw|admin, audio=none|ro|rw|admin, dir=/sub:ro) <cmd>\n",
-                "  apps:  surf [url] | doom | snake [hard] | btop | wlanctl | btctl | audioctl | aplay <wav> | nano <file> | font <cozette|tty|compact> | shutdown\n",
+                "  apps:  surf [url] | doom | snake [hard] | btop | acpi | wlanctl | btctl | audioctl | aplay <wav> | nano <file> | font <cozette|tty|compact> | poweroff | reboot | shutdown\n",
                 "external /bin/*.{elf,exe} utilities:\n",
                 "  ls | cat | stat | touch | mkdir | rm | mv | cp | ln | chmod | readlink | write | find | grep | head | tail | wc | sort | uniq\n",
                 "  seq | tee | basename | dirname | sha256sum | tar | hexdump | dd | df | du | lsblk | fdisk | mkfs | fsck | hxfs | ps | schedctl | pci | acpi | sleep\n",
@@ -2937,8 +2944,17 @@ impl ShellHost for HshHost {
                 self.delegated = Some(DelegatedAction::Snake { hard });
                 ExecOutcome::ok(Value::Empty)
             }
-            "shutdown" => {
-                self.delegated = Some(DelegatedAction::Shutdown);
+            "shutdown" | "poweroff" | "/bin/poweroff" | "/bin/poweroff.elf" => {
+                let reboot = args.iter().any(|a| a == "-r" || a == "--reboot");
+                self.delegated = Some(if reboot {
+                    DelegatedAction::Reboot
+                } else {
+                    DelegatedAction::Shutdown
+                });
+                ExecOutcome::ok(Value::Empty)
+            }
+            "reboot" | "/bin/reboot" | "/bin/reboot.elf" => {
+                self.delegated = Some(DelegatedAction::Reboot);
                 ExecOutcome::ok(Value::Empty)
             }
             _ => self.spawn_external(caps, name, args, stdin, capture_output, separate_stderr),

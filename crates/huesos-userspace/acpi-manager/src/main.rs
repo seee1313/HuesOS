@@ -290,6 +290,7 @@ pub extern "C" fn _start() -> ! {
     let mut pending_mediation: Option<Channel> = None;
     let mut last_pci_generation: Option<u64> = None;
     let mut namespace_initialized = false;
+    let mut power_vmo: Option<(Vmo, u32)> = None;
     loop {
         let now = monotonic_or(&mut fallback_ticks);
         if now.saturating_sub(last_heartbeat) >= 100 {
@@ -302,6 +303,9 @@ pub extern "C" fn _start() -> ! {
             if !send_control(&bootstrap, heartbeat) {
                 libcanvas::process::exit(-9);
             }
+            if let Some((ref vmo, ref mut seq)) = power_vmo {
+                refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
+            }
             last_heartbeat = now;
         }
         drain_mediation_bootstrap(
@@ -309,8 +313,10 @@ pub extern "C" fn _start() -> ! {
             &mut pending_mediation,
             &mut last_pci_generation,
             &mut namespace_initialized,
+            &mut power_vmo,
             generation,
             summary.firmware_snapshot_id,
+            now,
             hmcf_image.as_ref().map(|(buf, len)| &buf[..*len]),
             hiom_image.as_ref().map(|(buf, len)| &buf[..*len]),
         );
@@ -319,6 +325,9 @@ pub extern "C" fn _start() -> ! {
                 println!("[acpi-manager] SCI dispatch failed: {:?}", err);
             }
             huesos_uacpi_runtime::work::acknowledge_sci();
+            if let Some((ref vmo, ref mut seq)) = power_vmo {
+                refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
+            }
         }
         let elapsed = now.saturating_sub(last_heartbeat);
         let timeout_ticks = 100u64.saturating_sub(elapsed).clamp(1, 100);
@@ -352,8 +361,10 @@ fn drain_mediation_bootstrap(
     pending_mediation: &mut Option<Channel>,
     last_pci_generation: &mut Option<u64>,
     namespace_initialized: &mut bool,
+    power_vmo: &mut Option<(Vmo, u32)>,
     generation: u64,
     firmware_snapshot_id: u64,
+    now_ticks: u64,
     hmcf_bytes: Option<&[u8]>,
     hiom_bytes: Option<&[u8]>,
 ) {
@@ -367,6 +378,27 @@ fn drain_mediation_bootstrap(
             }
             Ok((_length, Some(handle))) => drop(handle),
             Ok((length, None)) => {
+                if let Some(msg) = acpi_manager::decode(&bytes[..length]) {
+                    if msg.manager_generation == generation
+                        && msg.opcode == acpi_manager::Opcode::PreparePowerOff
+                    {
+                        let (s5_valid, typa, typb) = if *namespace_initialized {
+                            huesos_uacpi_runtime::namespace::prepare_s5_poweroff()
+                        } else {
+                            (false, 0, 0)
+                        };
+                        let _ = send_control(
+                            bootstrap,
+                            acpi_manager::Message {
+                                opcode: acpi_manager::Opcode::PowerOffPrepared,
+                                manager_generation: generation,
+                                status: acpi_manager::Status::Ok,
+                                detail: huesos_abi::power::pack_s5_detail(s5_valid, typa, typb),
+                            },
+                        );
+                        continue;
+                    }
+                }
                 if let Some(pci_generation) = parse_generation_announcement(&bytes[..length]) {
                     if *last_pci_generation != Some(pci_generation) {
                         if let Some(channel) = pending_mediation.take() {
@@ -382,8 +414,10 @@ fn drain_mediation_bootstrap(
                                     *namespace_initialized = true;
                                     run_namespace_initialize(
                                         bootstrap,
+                                        power_vmo,
                                         generation,
                                         firmware_snapshot_id,
+                                        now_ticks,
                                         hmcf_bytes,
                                         hiom_bytes,
                                     );
@@ -401,8 +435,10 @@ fn drain_mediation_bootstrap(
 
 fn run_namespace_initialize(
     bootstrap: &Channel,
+    power_vmo: &mut Option<(Vmo, u32)>,
     generation: u64,
     firmware_snapshot_id: u64,
+    now_ticks: u64,
     hmcf_bytes: Option<&[u8]>,
     hiom_bytes: Option<&[u8]>,
 ) {
@@ -446,6 +482,8 @@ fn run_namespace_initialize(
             if !send_control(bootstrap, msg) {
                 libcanvas::process::exit(-10);
             }
+            *power_vmo =
+                publish_initial_hpwr(bootstrap, generation, firmware_snapshot_id, now_ticks);
         }
         Err(err) => {
             println!("[acpi-manager] AML namespace initialize failed: {:?}", err);
@@ -1123,6 +1161,56 @@ fn publish_hiom(
         snapshot.unit_count,
         snapshot.region_count
     );
+}
+
+fn publish_initial_hpwr(
+    bootstrap: &Channel,
+    generation: u64,
+    firmware_snapshot_id: u64,
+    now_ticks: u64,
+) -> Option<(Vmo, u32)> {
+    let Ok(vmo) = Vmo::create(huesos_abi::power::VMO_BYTES as u64) else {
+        println!("[acpi-manager] failed to create HPWR VMO");
+        return None;
+    };
+    let mut seq = 0u32;
+    refresh_hpwr_vmo(&vmo, &mut seq, firmware_snapshot_id, now_ticks);
+    let rights =
+        huesos_abi::rights::READ | huesos_abi::rights::DUPLICATE | huesos_abi::rights::TRANSFER;
+    let Ok(duplicate) = vmo.duplicate(rights) else {
+        println!("[acpi-manager] failed to narrow HPWR VMO rights");
+        return None;
+    };
+    if bootstrap
+        .write_handle(acpi_manager::POWER_VMO_LABEL, duplicate.into_handle())
+        .is_err()
+    {
+        println!("[acpi-manager] failed to publish HPWR VMO");
+        return None;
+    }
+    println!(
+        "[acpi-manager] published HPWR (gen {}, snapshot {})",
+        generation, firmware_snapshot_id
+    );
+    Some((vmo, seq))
+}
+
+fn refresh_hpwr_vmo(vmo: &Vmo, seq: &mut u32, firmware_snapshot_id: u64, now_ticks: u64) {
+    let Some(snap) =
+        huesos_uacpi_runtime::power::collect_power_snapshot(firmware_snapshot_id, now_ticks)
+    else {
+        return;
+    };
+    let next_even = seq.wrapping_add(2).max(2) & !1;
+    let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES];
+    if huesos_abi::power::encode_snapshot(&snap, next_even, &mut buf).is_none() {
+        return;
+    }
+    let odd = (next_even - 1).to_le_bytes();
+    let _ = vmo.write(8, &odd);
+    let _ = vmo.write(12, &buf[12..]);
+    let _ = vmo.write(0, &buf[..12]);
+    *seq = next_even;
 }
 
 #[panic_handler]

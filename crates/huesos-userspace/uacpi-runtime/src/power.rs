@@ -1,0 +1,256 @@
+//! Laptop power, battery (`PNP0C0A`), AC adapter (`ACPI0003`), thermal zone,
+//! and `\_S5_` telemetry collection over the isolated Ring-3 uACPI namespace.
+
+use crate::namespace::{AML_LOOP_TIMEOUT_SECS, AML_MAX_STACK_DEPTH};
+use huesos_abi::power::{
+    BatteryRecord, BatteryState, PowerSnapshot, ThermalRecord, ThermalSource, BATTERY_ETA_UNKNOWN,
+    BATTERY_PCT_UNKNOWN, FLAG_AC_ONLINE, FLAG_AC_PRESENT, FLAG_EC_ACTIVE, FLAG_RESET_REG_AVAILABLE,
+    FLAG_S5_AVAILABLE, MAX_BATTERIES, MAX_THERMAL_ZONES,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawBattery {
+    present: u8,
+    state: u8,
+    power_unit: u8,
+    _pad: u8,
+    design_capacity: u32,
+    full_charge_capacity: u32,
+    remaining_capacity: u32,
+    present_rate: u32,
+    design_voltage: u32,
+    present_voltage: u32,
+    name: [u8; 8],
+    model: [u8; 24],
+    oem: [u8; 16],
+}
+
+impl RawBattery {
+    const fn zero() -> Self {
+        Self {
+            present: 0,
+            state: 0,
+            power_unit: 0,
+            _pad: 0,
+            design_capacity: 0,
+            full_charge_capacity: 0,
+            remaining_capacity: 0,
+            present_rate: 0,
+            design_voltage: 0,
+            present_voltage: 0,
+            name: [0; 8],
+            model: [0; 24],
+            oem: [0; 16],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawThermal {
+    temp_mc: i32,
+    crit_mc: i32,
+    hot_mc: i32,
+    psv_mc: i32,
+    label: [u8; 12],
+}
+
+impl RawThermal {
+    const fn zero() -> Self {
+        Self {
+            temp_mc: 0,
+            crit_mc: 0,
+            hot_mc: 0,
+            psv_mc: 0,
+            label: [0; 12],
+        }
+    }
+}
+
+#[repr(C)]
+struct RawPowerOut {
+    ac_present: u8,
+    ac_online: u8,
+    s5_available: u8,
+    s5_slp_typa: u8,
+    s5_slp_typb: u8,
+    reset_reg_available: u8,
+    ec_active: u8,
+    battery_count: u8,
+    thermal_count: u8,
+    _pad: [u8; 7],
+    batteries: [RawBattery; MAX_BATTERIES],
+    thermals: [RawThermal; MAX_THERMAL_ZONES],
+}
+
+impl RawPowerOut {
+    const fn zero() -> Self {
+        Self {
+            ac_present: 0,
+            ac_online: 0,
+            s5_available: 0,
+            s5_slp_typa: 0,
+            s5_slp_typb: 0,
+            reset_reg_available: 0,
+            ec_active: 0,
+            battery_count: 0,
+            thermal_count: 0,
+            _pad: [0; 7],
+            batteries: [RawBattery::zero(); MAX_BATTERIES],
+            thermals: [RawThermal::zero(); MAX_THERMAL_ZONES],
+        }
+    }
+}
+
+extern "C" {
+    fn hues_uacpi_collect_power(
+        loop_timeout_secs: u32,
+        max_stack_depth: u32,
+        out: *mut RawPowerOut,
+    ) -> i32;
+}
+
+fn normalize_unit_to_mw(raw: u32, power_unit: u8, ref_mv: u32) -> u32 {
+    if power_unit == 0 || raw == 0 {
+        return raw;
+    }
+    let mv = if (3_000..=30_000).contains(&ref_mv) {
+        u64::from(ref_mv)
+    } else {
+        11_100
+    };
+    u32::try_from((u64::from(raw).saturating_mul(mv)) / 1_000).unwrap_or(u32::MAX)
+}
+
+/// Poll the initialized uACPI namespace for AC adapter, Control-Method Battery,
+/// `ThermalZone`, and `\_S5_` state, producing a normalized [`PowerSnapshot`].
+pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<PowerSnapshot> {
+    let mut raw = RawPowerOut::zero();
+    // SAFETY: `raw` is a stack-owned `#[repr(C)]` struct matching `struct HuesPowerOut`
+    // in `uacpi_shim.c`; caller invokes this only after `initialize_namespace` succeeded.
+    let status =
+        unsafe { hues_uacpi_collect_power(AML_LOOP_TIMEOUT_SECS, AML_MAX_STACK_DEPTH, &mut raw) };
+    if status != 0 {
+        return None;
+    }
+
+    let mut flags = 0u32;
+    if raw.ac_present != 0 {
+        flags |= FLAG_AC_PRESENT;
+    }
+    if raw.ac_online != 0 {
+        flags |= FLAG_AC_ONLINE;
+    }
+    if raw.s5_available != 0 {
+        flags |= FLAG_S5_AVAILABLE;
+    }
+    if raw.reset_reg_available != 0 {
+        flags |= FLAG_RESET_REG_AVAILABLE;
+    }
+    if raw.ec_active != 0 {
+        flags |= FLAG_EC_ACTIVE;
+    }
+
+    let bat_count = usize::from(raw.battery_count).min(MAX_BATTERIES);
+    let thm_count = usize::from(raw.thermal_count).min(MAX_THERMAL_ZONES);
+    let mut snap = PowerSnapshot {
+        seq: 0,
+        flags,
+        s5_slp_typa: raw.s5_slp_typa & 0x7,
+        s5_slp_typb: raw.s5_slp_typb & 0x7,
+        battery_count: bat_count as u8,
+        thermal_count: thm_count as u8,
+        snapshot_id,
+        updated_ticks,
+        batteries: [BatteryRecord::default(); MAX_BATTERIES],
+        thermals: [ThermalRecord::default(); MAX_THERMAL_ZONES],
+    };
+
+    for (idx, rbat) in raw.batteries.iter().take(bat_count).enumerate() {
+        let present = rbat.present != 0;
+        let ref_mv = if rbat.design_voltage != 0 {
+            rbat.design_voltage
+        } else {
+            rbat.present_voltage
+        };
+        let design_mwh = normalize_unit_to_mw(rbat.design_capacity, rbat.power_unit, ref_mv);
+        let full_mwh_raw = normalize_unit_to_mw(rbat.full_charge_capacity, rbat.power_unit, ref_mv);
+        let full_mwh = if full_mwh_raw != 0 {
+            full_mwh_raw
+        } else {
+            design_mwh
+        };
+        let rem_mwh = normalize_unit_to_mw(rbat.remaining_capacity, rbat.power_unit, ref_mv);
+        let rate_mw = normalize_unit_to_mw(rbat.present_rate, rbat.power_unit, ref_mv);
+
+        let capacity_pct = if present && full_mwh > 0 {
+            let pct = (u64::from(rem_mwh).saturating_mul(100) + u64::from(full_mwh / 2))
+                / u64::from(full_mwh);
+            pct.min(100) as u8
+        } else {
+            BATTERY_PCT_UNKNOWN
+        };
+
+        let state = if !present {
+            BatteryState::Unknown
+        } else if (rbat.state & 0x04) != 0 {
+            BatteryState::Critical
+        } else if (rbat.state & 0x01) != 0 {
+            BatteryState::Discharging
+        } else if (rbat.state & 0x02) != 0 {
+            BatteryState::Charging
+        } else if raw.ac_online != 0 || capacity_pct >= 98 {
+            BatteryState::Full
+        } else {
+            BatteryState::Unknown
+        };
+
+        let eta_minutes = if rate_mw >= 100 {
+            match state {
+                BatteryState::Discharging | BatteryState::Critical => {
+                    u32::try_from((u64::from(rem_mwh) * 60) / u64::from(rate_mw))
+                        .unwrap_or(BATTERY_ETA_UNKNOWN)
+                }
+                BatteryState::Charging if full_mwh > rem_mwh => {
+                    u32::try_from((u64::from(full_mwh - rem_mwh) * 60) / u64::from(rate_mw))
+                        .unwrap_or(BATTERY_ETA_UNKNOWN)
+                }
+                _ => BATTERY_ETA_UNKNOWN,
+            }
+        } else {
+            BATTERY_ETA_UNKNOWN
+        };
+
+        snap.batteries[idx] = BatteryRecord {
+            slot: idx as u8,
+            present,
+            state,
+            capacity_pct,
+            design_capacity_mwh: design_mwh,
+            full_charge_capacity_mwh: full_mwh,
+            remaining_capacity_mwh: rem_mwh,
+            present_rate_mw: rate_mw,
+            design_voltage_mv: rbat.design_voltage,
+            present_voltage_mv: rbat.present_voltage,
+            eta_minutes,
+            name: rbat.name,
+            model: rbat.model,
+            oem: rbat.oem,
+        };
+    }
+
+    for (idx, rtz) in raw.thermals.iter().take(thm_count).enumerate() {
+        snap.thermals[idx] = ThermalRecord {
+            source: ThermalSource::AcpiThermalZone,
+            flags: 0,
+            temp_mc: rtz.temp_mc,
+            crit_mc: rtz.crit_mc,
+            hot_mc: rtz.hot_mc,
+            psv_mc: rtz.psv_mc,
+            label: rtz.label,
+        };
+    }
+
+    Some(snap)
+}

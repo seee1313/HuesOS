@@ -289,6 +289,7 @@ pub struct Screen {
     status_proc: String,
     status_pwd: String,
     status_caps: String,
+    power_badge: String,
 
     rendered_view_top: usize,
     observed_shadow_generation: usize,
@@ -347,6 +348,7 @@ impl Screen {
             status_proc: String::from("hsh.elf"),
             status_pwd: String::from("/"),
             status_caps: String::from("HXFS:RW | BOOTFS:RO"),
+            power_badge: String::new(),
             rendered_view_top: 0,
             observed_shadow_generation: render_shadow_generation(),
         }
@@ -372,6 +374,14 @@ impl Screen {
             self.status_pwd.push_str(pwd);
             self.status_caps.clear();
             self.status_caps.push_str(caps);
+            self.chrome_dirty = true;
+        }
+    }
+
+    pub fn set_power_badge(&mut self, badge: &str) {
+        if self.power_badge != badge {
+            self.power_badge.clear();
+            self.power_badge.push_str(badge);
             self.chrome_dirty = true;
         }
     }
@@ -1513,6 +1523,8 @@ impl Screen {
                     format!("SCROLLBACK -{}/{}", self.scroll_offset, self.scrollback_len),
                     COLOR_AMBER,
                 )
+            } else if !self.power_badge.is_empty() {
+                (format!("{}  |  LIVE", self.power_badge), COLOR_ACCENT)
             } else {
                 (String::from("LIVE  |  PgUp/PgDn scroll"), COLOR_ACCENT)
             };

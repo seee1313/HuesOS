@@ -290,3 +290,96 @@ pub fn invlpg(addr: u64) {
         core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
     }
 }
+
+/// Sample bare-metal CPU Digital Thermal Sensor (`IA32_PACKAGE_THERM_STATUS` /
+/// `IA32_THERM_STATUS`) when advertised by `CPUID.06H` on non-hypervisor hardware.
+///
+/// Under hypervisors (`CPUID.01H:ECX[31] == 1`, e.g. QEMU/KVM) or on AMD CPUs
+/// (whose Zen `THM_TCON_CUR_TMP` sensor resides in PCI `00:00.0` SMN space owned
+/// by Ring-3 `pci-manager`), this returns `valid = 0` without executing `RDMSR`.
+pub fn sample_cpu_thermal() -> huesos_abi::power::CpuThermalInfo {
+    let leaf0 = core::arch::x86_64::__cpuid(0);
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    let hypervisor = (leaf1.ecx & (1 << 31)) != 0;
+
+    let base_family = ((leaf1.eax >> 8) & 0x0f) as u8;
+    let ext_family = ((leaf1.eax >> 20) & 0xff) as u8;
+    let cpu_family = if base_family == 0x0f {
+        base_family.saturating_add(ext_family)
+    } else {
+        base_family
+    };
+
+    let mut info = huesos_abi::power::CpuThermalInfo {
+        valid: 0,
+        source: 0,
+        cpu_family,
+        hypervisor: u8::from(hypervisor),
+        temp_mc: 0,
+        tjmax_mc: 0,
+        reserved: 0,
+    };
+
+    // GenuineIntel = ebx:"Genu", edx:"ineI", ecx:"ntel"
+    let is_intel = leaf0.ebx == 0x756e_6547 && leaf0.edx == 0x4965_6e69 && leaf0.ecx == 0x6c65_746e;
+    if hypervisor || !is_intel || leaf0.eax < 6 {
+        return info;
+    }
+
+    let leaf6 = core::arch::x86_64::__cpuid(6);
+    let has_dts = (leaf6.eax & (1 << 0)) != 0;
+    let has_ptm = (leaf6.eax & (1 << 6)) != 0;
+    if !has_dts && !has_ptm {
+        return info;
+    }
+
+    // IA32_TEMPERATURE_TARGET (0x1A2) bits [23:16] hold TjMax in degrees C;
+    // IA32_PACKAGE_THERM_STATUS (0x1B1) or IA32_THERM_STATUS (0x19C) holds DTS.
+    let therm_msr = if has_ptm { 0x1b1u32 } else { 0x19cu32 };
+    // SAFETY: CPUID.01H confirmed non-hypervisor GenuineIntel and CPUID.06H
+    // advertised DTS/PTM architectural thermal MSRs.
+    let (target_raw, status_raw) = unsafe {
+        let target = x86_64::registers::model_specific::Msr::new(0x1a2).read();
+        let status = x86_64::registers::model_specific::Msr::new(therm_msr).read();
+        (target, status)
+    };
+    let tjmax_raw = ((target_raw >> 16) & 0xff) as i32;
+    let tjmax_c = if (60..=125).contains(&tjmax_raw) {
+        tjmax_raw
+    } else {
+        100
+    };
+    if (status_raw & (1 << 31)) == 0 {
+        return info;
+    }
+    let readout = ((status_raw >> 16) & 0x7f) as i32;
+    info.valid = 1;
+    info.source = huesos_abi::power::ThermalSource::CpuIntelDts as u8;
+    info.tjmax_mc = tjmax_c * 1000;
+    info.temp_mc = (tjmax_c - readout).max(0) * 1000;
+    info
+}
+
+/// Trigger an immediate architectural triple fault by loading a zero-limit IDTR
+/// and raising an exception. Used only as the final fallback of hardware reboot.
+pub fn trigger_triple_fault_reset() -> ! {
+    #[repr(C, packed)]
+    struct NullIdtr {
+        limit: u16,
+        base: u64,
+    }
+    let null_idtr = NullIdtr { limit: 0, base: 0 };
+    // SAFETY: Caller holds PowerControl and already disabled interrupts and
+    // halted peer CPUs for a deliberate platform reset.
+    unsafe {
+        core::arch::asm!(
+            "lidt [{idtr}]",
+            "int3",
+            idtr = in(reg) &null_idtr,
+            options(nostack)
+        );
+    }
+    loop {
+        crate::hlt();
+    }
+}

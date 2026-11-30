@@ -6,7 +6,9 @@
 #include <uacpi/opregion.h>
 #include <uacpi/platform/libc.h>
 #include <uacpi/resources.h>
+#include <uacpi/sleep.h>
 #include <uacpi/status.h>
+#include <uacpi/tables.h>
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 
@@ -100,6 +102,8 @@ int hues_uacpi_load_namespace(
     uacpi_u32 max_stack_depth)
 {
     uacpi_status st;
+    extern void hues_ec_reset_state(void);
+    hues_ec_reset_state();
 
     uacpi_context_set_loop_timeout(loop_timeout_secs);
     uacpi_context_set_max_call_stack_depth(max_stack_depth);
@@ -192,6 +196,21 @@ uacpi_i64 hues_uacpi_namespace_phase(
     }
     if (phase == 3) {
         return (uacpi_i64)(uacpi_i32)hues_uacpi_install_hotplug_notify();
+    }
+    if (phase == 4) {
+        uacpi_status st;
+        uacpi_context_set_loop_timeout(loop_timeout_secs);
+        uacpi_context_set_max_call_stack_depth(max_stack_depth);
+        st = uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S5);
+        if (st == UACPI_STATUS_OK
+            && g_uacpi_rt_ctx.last_sleep_typ_a != UACPI_SLEEP_TYP_INVALID) {
+            uacpi_u8 typa = g_uacpi_rt_ctx.last_sleep_typ_a & 0x7u;
+            uacpi_u8 typb = (g_uacpi_rt_ctx.last_sleep_typ_b != UACPI_SLEEP_TYP_INVALID)
+                ? (g_uacpi_rt_ctx.last_sleep_typ_b & 0x7u)
+                : typa;
+            return (uacpi_i64)((1u << 16) | ((uacpi_u32)typb << 8) | (uacpi_u32)typa);
+        }
+        return 0;
     }
     return (uacpi_i64)(uacpi_i32)UACPI_STATUS_INVALID_ARGUMENT;
 }
@@ -971,3 +990,500 @@ void uacpi_kernel_log(uacpi_log_level level, const uacpi_char *message)
     hues_uacpi_log(line);
 }
 #endif
+
+#define HUES_MAX_BATTERIES 4
+#define HUES_MAX_THERMALS 8
+#define HUES_EC_STS_OBF (1u << 0)
+#define HUES_EC_STS_IBF (1u << 1)
+#define HUES_EC_CMD_READ 0x80u
+#define HUES_EC_CMD_WRITE 0x81u
+#define HUES_EC_POLL_BUDGET 2048u
+
+struct HuesBatteryRaw {
+    uacpi_u8 present;
+    uacpi_u8 state;
+    uacpi_u8 power_unit;
+    uacpi_u8 _pad;
+    uacpi_u32 design_capacity;
+    uacpi_u32 full_charge_capacity;
+    uacpi_u32 remaining_capacity;
+    uacpi_u32 present_rate;
+    uacpi_u32 design_voltage;
+    uacpi_u32 present_voltage;
+    uacpi_u8 name[8];
+    uacpi_u8 model[24];
+    uacpi_u8 oem[16];
+};
+
+struct HuesThermalRaw {
+    uacpi_i32 temp_mc;
+    uacpi_i32 crit_mc;
+    uacpi_i32 hot_mc;
+    uacpi_i32 psv_mc;
+    uacpi_u8 label[12];
+};
+
+struct HuesPowerOut {
+    uacpi_u8 ac_present;
+    uacpi_u8 ac_online;
+    uacpi_u8 s5_available;
+    uacpi_u8 s5_slp_typa;
+    uacpi_u8 s5_slp_typb;
+    uacpi_u8 reset_reg_available;
+    uacpi_u8 ec_active;
+    uacpi_u8 battery_count;
+    uacpi_u8 thermal_count;
+    uacpi_u8 _pad[7];
+    struct HuesBatteryRaw batteries[HUES_MAX_BATTERIES];
+    struct HuesThermalRaw thermals[HUES_MAX_THERMALS];
+};
+
+static int g_hues_ec_installed = 0;
+static int g_hues_ec_hw_present = 0;
+static uacpi_handle g_hues_ec_data_io = UACPI_NULL;
+static uacpi_handle g_hues_ec_cmd_io = UACPI_NULL;
+
+void hues_ec_reset_state(void)
+{
+    if (g_hues_ec_data_io != UACPI_NULL) {
+        uacpi_kernel_io_unmap(g_hues_ec_data_io);
+        g_hues_ec_data_io = UACPI_NULL;
+    }
+    if (g_hues_ec_cmd_io != UACPI_NULL) {
+        uacpi_kernel_io_unmap(g_hues_ec_cmd_io);
+        g_hues_ec_cmd_io = UACPI_NULL;
+    }
+    g_hues_ec_installed = 0;
+    g_hues_ec_hw_present = 0;
+}
+
+static int hues_ec_wait_ibf_clear(void)
+{
+    uacpi_u32 i;
+    for (i = 0; i < HUES_EC_POLL_BUDGET; ++i) {
+        uacpi_u8 sts = 0xFFu;
+        if (uacpi_kernel_io_read8(g_hues_ec_cmd_io, 0, &sts) != UACPI_STATUS_OK)
+            return -1;
+        if (sts == 0xFFu)
+            return -1;
+        if ((sts & HUES_EC_STS_IBF) == 0)
+            return 0;
+        uacpi_kernel_stall(10);
+    }
+    return -1;
+}
+
+static int hues_ec_wait_obf_set(uacpi_u8 *out_byte)
+{
+    uacpi_u32 i;
+    for (i = 0; i < HUES_EC_POLL_BUDGET; ++i) {
+        uacpi_u8 sts = 0xFFu;
+        if (uacpi_kernel_io_read8(g_hues_ec_cmd_io, 0, &sts) != UACPI_STATUS_OK)
+            return -1;
+        if (sts == 0xFFu)
+            return -1;
+        if ((sts & HUES_EC_STS_OBF) != 0) {
+            if (uacpi_kernel_io_read8(g_hues_ec_data_io, 0, out_byte) != UACPI_STATUS_OK)
+                return -1;
+            return 0;
+        }
+        uacpi_kernel_stall(10);
+    }
+    return -1;
+}
+
+static int hues_ec_read_byte(uacpi_u8 addr, uacpi_u8 *out_val)
+{
+    if (!g_hues_ec_hw_present)
+        return -1;
+    if (hues_ec_wait_ibf_clear() != 0)
+        return -1;
+    if (uacpi_kernel_io_write8(g_hues_ec_cmd_io, 0, HUES_EC_CMD_READ) != UACPI_STATUS_OK)
+        return -1;
+    if (hues_ec_wait_ibf_clear() != 0)
+        return -1;
+    if (uacpi_kernel_io_write8(g_hues_ec_data_io, 0, addr) != UACPI_STATUS_OK)
+        return -1;
+    return hues_ec_wait_obf_set(out_val);
+}
+
+static int hues_ec_write_byte(uacpi_u8 addr, uacpi_u8 val)
+{
+    if (!g_hues_ec_hw_present)
+        return -1;
+    if (hues_ec_wait_ibf_clear() != 0)
+        return -1;
+    if (uacpi_kernel_io_write8(g_hues_ec_cmd_io, 0, HUES_EC_CMD_WRITE) != UACPI_STATUS_OK)
+        return -1;
+    if (hues_ec_wait_ibf_clear() != 0)
+        return -1;
+    if (uacpi_kernel_io_write8(g_hues_ec_data_io, 0, addr) != UACPI_STATUS_OK)
+        return -1;
+    if (hues_ec_wait_ibf_clear() != 0)
+        return -1;
+    if (uacpi_kernel_io_write8(g_hues_ec_data_io, 0, val) != UACPI_STATUS_OK)
+        return -1;
+    return hues_ec_wait_ibf_clear();
+}
+
+static uacpi_status hues_ec_region_handler(
+    uacpi_region_op op,
+    uacpi_handle op_data)
+{
+    switch (op) {
+    case UACPI_REGION_OP_ATTACH: {
+        uacpi_region_attach_data *data = (uacpi_region_attach_data *)op_data;
+        data->out_region_context = UACPI_NULL;
+        return UACPI_STATUS_OK;
+    }
+    case UACPI_REGION_OP_DETACH:
+        return UACPI_STATUS_OK;
+    case UACPI_REGION_OP_READ: {
+        uacpi_region_rw_data *data = (uacpi_region_rw_data *)op_data;
+        uacpi_u64 acc = 0;
+        uacpi_u8 i;
+        if (data->byte_width == 0 || data->byte_width > 8)
+            return UACPI_STATUS_INVALID_ARGUMENT;
+        for (i = 0; i < data->byte_width; ++i) {
+            uacpi_u8 b = 0;
+            uacpi_u64 reg = data->address + i;
+            if (reg > 0xFFu)
+                break;
+            if (hues_ec_read_byte((uacpi_u8)reg, &b) != 0)
+                b = 0;
+            acc |= ((uacpi_u64)b) << (i * 8u);
+        }
+        data->value = acc;
+        return UACPI_STATUS_OK;
+    }
+    case UACPI_REGION_OP_WRITE: {
+        uacpi_region_rw_data *data = (uacpi_region_rw_data *)op_data;
+        uacpi_u8 i;
+        if (data->byte_width == 0 || data->byte_width > 8)
+            return UACPI_STATUS_INVALID_ARGUMENT;
+        for (i = 0; i < data->byte_width; ++i) {
+            uacpi_u64 reg = data->address + i;
+            uacpi_u8 b = (uacpi_u8)((data->value >> (i * 8u)) & 0xFFu);
+            if (reg <= 0xFFu)
+                (void)hues_ec_write_byte((uacpi_u8)reg, b);
+        }
+        return UACPI_STATUS_OK;
+    }
+    default:
+        return UACPI_STATUS_INVALID_ARGUMENT;
+    }
+}
+
+static void hues_ensure_ec_handler(void)
+{
+    uacpi_io_addr data_port = 0x62u;
+    uacpi_io_addr cmd_port = 0x66u;
+    uacpi_table ecdt_tbl;
+
+    if (g_hues_ec_installed)
+        return;
+    g_hues_ec_installed = 1;
+
+    if (uacpi_table_find_by_signature("ECDT", &ecdt_tbl) == UACPI_STATUS_OK) {
+        const struct acpi_ecdt *ecdt = (const struct acpi_ecdt *)ecdt_tbl.ptr;
+        if (ecdt != UACPI_NULL && ecdt->hdr.length >= sizeof(struct acpi_ecdt)) {
+            if (ecdt->ec_control.address_space_id == UACPI_ADDRESS_SPACE_SYSTEM_IO
+                && ecdt->ec_data.address_space_id == UACPI_ADDRESS_SPACE_SYSTEM_IO
+                && ecdt->ec_control.address != 0
+                && ecdt->ec_data.address != 0) {
+                cmd_port = (uacpi_io_addr)ecdt->ec_control.address;
+                data_port = (uacpi_io_addr)ecdt->ec_data.address;
+            }
+        }
+        (void)uacpi_table_unref(&ecdt_tbl);
+    }
+
+    if (uacpi_kernel_io_map(data_port, 1, &g_hues_ec_data_io) == UACPI_STATUS_OK
+        && uacpi_kernel_io_map(cmd_port, 1, &g_hues_ec_cmd_io) == UACPI_STATUS_OK) {
+        uacpi_u8 sts = 0xFFu;
+        if (uacpi_kernel_io_read8(g_hues_ec_cmd_io, 0, &sts) == UACPI_STATUS_OK
+            && sts != 0xFFu) {
+            g_hues_ec_hw_present = 1;
+        }
+    }
+
+    if (g_hues_ec_hw_present) {
+        if (uacpi_install_address_space_handler(
+                uacpi_namespace_root(),
+                UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER,
+                hues_ec_region_handler,
+                UACPI_NULL) == UACPI_STATUS_OK) {
+            (void)uacpi_reg_all_opregions(
+                uacpi_namespace_root(),
+                UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER);
+        }
+    }
+}
+
+static void hues_copy_obj_ascii(uacpi_object *obj, uacpi_u8 *dst, uacpi_size cap)
+{
+    uacpi_data_view view;
+    uacpi_size i;
+    for (i = 0; i < cap; ++i)
+        dst[i] = 0;
+    if (obj == UACPI_NULL || cap == 0)
+        return;
+    if (uacpi_object_get_string_or_buffer(obj, &view) != UACPI_STATUS_OK)
+        return;
+    if (view.const_bytes == UACPI_NULL)
+        return;
+    for (i = 0; i < view.length && i < cap; ++i) {
+        uacpi_u8 c = view.const_bytes[i];
+        if (c == 0)
+            break;
+        dst[i] = (c >= 0x20u && c <= 0x7Eu) ? c : (uacpi_u8)'?';
+    }
+}
+
+static uacpi_u32 hues_clamp_u32(uacpi_u64 val)
+{
+    if (val >= 0x7FFFFFFFu)
+        return 0u;
+    return (uacpi_u32)val;
+}
+
+static int hues_eval_dk_to_mc(
+    uacpi_namespace_node *node,
+    const uacpi_char *method,
+    uacpi_i32 *out_mc)
+{
+    uacpi_u64 dk = 0;
+    if (uacpi_eval_simple_integer(node, method, &dk) != UACPI_STATUS_OK)
+        return 0;
+    /* Valid ACPI _TMP/_CRT/_HOT/_PSV readings are in 0.1 Kelvin (200.0K..500.0K). */
+    if (dk < 2000u || dk > 5000u)
+        return 0;
+    *out_mc = ((uacpi_i32)dk - 2732) * 100;
+    return 1;
+}
+
+static uacpi_iteration_decision hues_ac_cb(
+    void *user,
+    uacpi_namespace_node *node,
+    uacpi_u32 node_depth)
+{
+    struct HuesPowerOut *out = (struct HuesPowerOut *)user;
+    uacpi_u64 psr = 0;
+    (void)node_depth;
+
+    out->ac_present = 1;
+    if (uacpi_eval_simple_integer(node, "_PSR", &psr) == UACPI_STATUS_OK) {
+        if (psr != 0)
+            out->ac_online = 1;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static uacpi_iteration_decision hues_bat_cb(
+    void *user,
+    uacpi_namespace_node *node,
+    uacpi_u32 node_depth)
+{
+    struct HuesPowerOut *out = (struct HuesPowerOut *)user;
+    struct HuesBatteryRaw *bat;
+    uacpi_u32 sta_flags = 0;
+    uacpi_object_name nm;
+    uacpi_object *pkg_obj = UACPI_NULL;
+    uacpi_object_array arr;
+    int got_info = 0;
+    (void)node_depth;
+
+    if (out->battery_count >= HUES_MAX_BATTERIES)
+        return UACPI_ITERATION_DECISION_BREAK;
+
+    if (uacpi_eval_sta(node, &sta_flags) != UACPI_STATUS_OK)
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    if ((sta_flags & 0x01u) == 0)
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
+    bat = &out->batteries[out->battery_count];
+    uacpi_memset(bat, 0, sizeof(*bat));
+    bat->present = ((sta_flags & 0x10u) != 0) ? 1u : 0u;
+
+    nm = uacpi_namespace_node_name(node);
+    bat->name[0] = (uacpi_u8)nm.text[0];
+    bat->name[1] = (uacpi_u8)nm.text[1];
+    bat->name[2] = (uacpi_u8)nm.text[2];
+    bat->name[3] = (uacpi_u8)nm.text[3];
+    /* Trim trailing '_' padding in 4-char ACPI namesegs if any. */
+    {
+        int k = 3;
+        while (k > 0 && (bat->name[k] == '_' || bat->name[k] == ' ')) {
+            bat->name[k] = 0;
+            k--;
+        }
+    }
+
+    if (bat->present) {
+        /* Prefer ACPI 4.0+ _BIX, falling back to classic _BIF. */
+        if (uacpi_eval_simple_package(node, "_BIX", &pkg_obj) == UACPI_STATUS_OK
+            && pkg_obj != UACPI_NULL
+            && uacpi_object_get_package(pkg_obj, &arr) == UACPI_STATUS_OK
+            && arr.count >= 16) {
+            uacpi_u64 unit = 0, dcap = 0, fcap = 0, dvolt = 0;
+            (void)uacpi_object_get_integer(arr.objects[1], &unit);
+            (void)uacpi_object_get_integer(arr.objects[2], &dcap);
+            (void)uacpi_object_get_integer(arr.objects[3], &fcap);
+            (void)uacpi_object_get_integer(arr.objects[5], &dvolt);
+            bat->power_unit = (uacpi_u8)(unit & 1u);
+            bat->design_capacity = hues_clamp_u32(dcap);
+            bat->full_charge_capacity = hues_clamp_u32(fcap);
+            bat->design_voltage = hues_clamp_u32(dvolt);
+            if (arr.count > 16)
+                hues_copy_obj_ascii(arr.objects[16], bat->model, sizeof(bat->model));
+            if (arr.count > 19)
+                hues_copy_obj_ascii(arr.objects[19], bat->oem, sizeof(bat->oem));
+            got_info = 1;
+        }
+        if (pkg_obj != UACPI_NULL) {
+            uacpi_object_unref(pkg_obj);
+            pkg_obj = UACPI_NULL;
+        }
+
+        if (!got_info) {
+            if (uacpi_eval_simple_package(node, "_BIF", &pkg_obj) == UACPI_STATUS_OK
+                && pkg_obj != UACPI_NULL
+                && uacpi_object_get_package(pkg_obj, &arr) == UACPI_STATUS_OK
+                && arr.count >= 9) {
+                uacpi_u64 unit = 0, dcap = 0, fcap = 0, dvolt = 0;
+                (void)uacpi_object_get_integer(arr.objects[0], &unit);
+                (void)uacpi_object_get_integer(arr.objects[1], &dcap);
+                (void)uacpi_object_get_integer(arr.objects[2], &fcap);
+                (void)uacpi_object_get_integer(arr.objects[4], &dvolt);
+                bat->power_unit = (uacpi_u8)(unit & 1u);
+                bat->design_capacity = hues_clamp_u32(dcap);
+                bat->full_charge_capacity = hues_clamp_u32(fcap);
+                bat->design_voltage = hues_clamp_u32(dvolt);
+                if (arr.count > 9)
+                    hues_copy_obj_ascii(arr.objects[9], bat->model, sizeof(bat->model));
+                if (arr.count > 12)
+                    hues_copy_obj_ascii(arr.objects[12], bat->oem, sizeof(bat->oem));
+            }
+            if (pkg_obj != UACPI_NULL) {
+                uacpi_object_unref(pkg_obj);
+                pkg_obj = UACPI_NULL;
+            }
+        }
+
+        if (uacpi_eval_simple_package(node, "_BST", &pkg_obj) == UACPI_STATUS_OK
+            && pkg_obj != UACPI_NULL
+            && uacpi_object_get_package(pkg_obj, &arr) == UACPI_STATUS_OK
+            && arr.count >= 4) {
+            uacpi_u64 bst_state = 0, rate = 0, rem = 0, pvolt = 0;
+            (void)uacpi_object_get_integer(arr.objects[0], &bst_state);
+            (void)uacpi_object_get_integer(arr.objects[1], &rate);
+            (void)uacpi_object_get_integer(arr.objects[2], &rem);
+            (void)uacpi_object_get_integer(arr.objects[3], &pvolt);
+            bat->state = (uacpi_u8)(bst_state & 0x07u);
+            bat->present_rate = hues_clamp_u32(rate);
+            bat->remaining_capacity = hues_clamp_u32(rem);
+            bat->present_voltage = hues_clamp_u32(pvolt);
+        }
+        if (pkg_obj != UACPI_NULL) {
+            uacpi_object_unref(pkg_obj);
+            pkg_obj = UACPI_NULL;
+        }
+    }
+
+    out->battery_count++;
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static uacpi_iteration_decision hues_tz_cb(
+    void *user,
+    uacpi_namespace_node *node,
+    uacpi_u32 node_depth)
+{
+    struct HuesPowerOut *out = (struct HuesPowerOut *)user;
+    struct HuesThermalRaw *tz;
+    uacpi_i32 temp_mc = 0;
+    uacpi_object_name nm;
+    (void)node_depth;
+
+    if (out->thermal_count >= HUES_MAX_THERMALS)
+        return UACPI_ITERATION_DECISION_BREAK;
+    if (!hues_eval_dk_to_mc(node, "_TMP", &temp_mc))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
+    tz = &out->thermals[out->thermal_count];
+    uacpi_memset(tz, 0, sizeof(*tz));
+    tz->temp_mc = temp_mc;
+    (void)hues_eval_dk_to_mc(node, "_CRT", &tz->crit_mc);
+    (void)hues_eval_dk_to_mc(node, "_HOT", &tz->hot_mc);
+    (void)hues_eval_dk_to_mc(node, "_PSV", &tz->psv_mc);
+
+    nm = uacpi_namespace_node_name(node);
+    tz->label[0] = (uacpi_u8)nm.text[0];
+    tz->label[1] = (uacpi_u8)nm.text[1];
+    tz->label[2] = (uacpi_u8)nm.text[2];
+    tz->label[3] = (uacpi_u8)nm.text[3];
+    {
+        int k = 3;
+        while (k > 0 && (tz->label[k] == '_' || tz->label[k] == ' ')) {
+            tz->label[k] = 0;
+            k--;
+        }
+    }
+
+    out->thermal_count++;
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+int hues_uacpi_collect_power(
+    uacpi_u32 loop_timeout_secs,
+    uacpi_u32 max_stack_depth,
+    struct HuesPowerOut *out)
+{
+    uacpi_object *s5_obj = UACPI_NULL;
+    uacpi_object_array s5_arr;
+
+    if (out == UACPI_NULL)
+        return (int)UACPI_STATUS_INVALID_ARGUMENT;
+    uacpi_memset(out, 0, sizeof(*out));
+
+    uacpi_context_set_loop_timeout(loop_timeout_secs);
+    uacpi_context_set_max_call_stack_depth(max_stack_depth);
+
+    hues_ensure_ec_handler();
+    out->ec_active = g_hues_ec_hw_present ? 1u : 0u;
+
+    if (g_uacpi_rt_ctx.fadt.reset_reg.address != 0)
+        out->reset_reg_available = 1u;
+
+    if (uacpi_eval_simple_package(uacpi_namespace_root(), "_S5_", &s5_obj) == UACPI_STATUS_OK
+        && s5_obj != UACPI_NULL
+        && uacpi_object_get_package(s5_obj, &s5_arr) == UACPI_STATUS_OK
+        && s5_arr.count >= 1) {
+        uacpi_u64 a = 0, b = 0;
+        if (uacpi_object_get_integer(s5_arr.objects[0], &a) == UACPI_STATUS_OK) {
+            if (s5_arr.count >= 2
+                && uacpi_object_get_integer(s5_arr.objects[1], &b) == UACPI_STATUS_OK) {
+                out->s5_slp_typa = (uacpi_u8)(a & 0x7u);
+                out->s5_slp_typb = (uacpi_u8)(b & 0x7u);
+            } else {
+                out->s5_slp_typa = (uacpi_u8)(a & 0x7u);
+                out->s5_slp_typb = (uacpi_u8)((a >> 8u) & 0x7u);
+            }
+            out->s5_available = 1u;
+        }
+    }
+    if (s5_obj != UACPI_NULL)
+        uacpi_object_unref(s5_obj);
+
+    (void)uacpi_find_devices("ACPI0003", hues_ac_cb, out);
+    (void)uacpi_find_devices("PNP0C0A", hues_bat_cb, out);
+    (void)uacpi_namespace_for_each_child(
+        uacpi_namespace_root(),
+        hues_tz_cb,
+        UACPI_NULL,
+        UACPI_OBJECT_THERMAL_ZONE_BIT,
+        UACPI_MAX_DEPTH_ANY,
+        out);
+
+    return (int)UACPI_STATUS_OK;
+}

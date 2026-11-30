@@ -19,6 +19,7 @@ mod archive;
 mod broker;
 pub mod namespace;
 mod pci;
+pub mod power;
 mod primitives;
 pub mod roots;
 pub mod work;

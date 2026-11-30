@@ -60,6 +60,8 @@ const KNOWN_COMMANDS: &[&str] = &[
     "doom",
     "snake",
     "shutdown",
+    "poweroff",
+    "reboot",
     "where",
     "select",
     "sort",
@@ -91,6 +93,8 @@ const KNOWN_COMMANDS: &[&str] = &[
     "pci",
     "lsusb",
     "acpi",
+    "poweroff",
+    "reboot",
     "ps",
     "fdisk",
     "lsblk",
@@ -764,6 +768,10 @@ impl InteractiveShell {
                 }
                 DelegatedAction::Shutdown => {
                     self.send_packet(&[hsh_to_term::TAG_REQUEST_SHUTDOWN]);
+                    return;
+                }
+                DelegatedAction::Reboot => {
+                    self.send_packet(&[hsh_to_term::TAG_REQUEST_REBOOT]);
                     return;
                 }
                 DelegatedAction::Font(f) => {

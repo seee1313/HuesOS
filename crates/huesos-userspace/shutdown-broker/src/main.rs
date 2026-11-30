@@ -35,6 +35,8 @@ use libcanvas::{println, wait_any, Channel, ErrorCode, Handle, Signals, WaitItem
 const READY_MESSAGE: &[u8] = b"shutdown-broker:ready";
 const GO_MESSAGE: &[u8] = b"shutdown-broker:go";
 const SHUTDOWN_COMMAND: &[u8] = b"shutdown";
+const POWEROFF_S5_PREFIX: &[u8] = b"poweroff:";
+const REBOOT_COMMAND: &[u8] = b"reboot";
 
 const RESOURCE_LABEL_PREFIX: &[u8] = b"resource:shutdown-broker:";
 
@@ -91,6 +93,35 @@ pub extern "C" fn _start() -> ! {
                 quiesce_8042(&ioport);
                 println!("[shutdown-broker] 8042 quiesced; invoking hard_halt");
                 libcanvas::resource::hard_halt(&power);
+            }
+            Ok(n) if n == POWEROFF_S5_PREFIX.len() + 2 && buf.starts_with(POWEROFF_S5_PREFIX) => {
+                let typa = buf[POWEROFF_S5_PREFIX.len()] & 0x7;
+                let typb = buf[POWEROFF_S5_PREFIX.len() + 1] & 0x7;
+                println!(
+                    "[shutdown-broker] poweroff S5 command received (slp_typ={}/{})",
+                    typa, typb
+                );
+                quiesce_8042(&ioport);
+                println!("[shutdown-broker] 8042 quiesced; invoking hard_halt");
+                libcanvas::resource::power_transition(
+                    &power,
+                    huesos_abi::power::PowerTransitionAction::PowerOffS5,
+                    true,
+                    typa,
+                    typb,
+                );
+            }
+            Ok(n) if &buf[..n] == REBOOT_COMMAND => {
+                println!("[shutdown-broker] reboot command received");
+                quiesce_8042(&ioport);
+                println!("[shutdown-broker] 8042 quiesced; invoking system_reboot");
+                libcanvas::resource::power_transition(
+                    &power,
+                    huesos_abi::power::PowerTransitionAction::Reboot,
+                    false,
+                    0,
+                    0,
+                );
             }
             Ok(n) => {
                 // Unknown control byte; log and keep listening. Never

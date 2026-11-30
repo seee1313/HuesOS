@@ -46,6 +46,8 @@ pub mod hsh_to_term {
     pub const TAG_SET_FONT: u8 = 8;
     /// Shell exited cleanly (`[tag, code_i32_le]`).
     pub const TAG_EXIT: u8 = 9;
+    /// Request orderly hardware reboot via `terminal` -> `init`.
+    pub const TAG_REQUEST_REBOOT: u8 = 10;
 }
 
 /// Syntax-highlight token color classes matching `huesos_hsh::HighlightKind`.

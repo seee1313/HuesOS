@@ -14,6 +14,35 @@ const MAX_FADT_GRANTS: usize = 32;
 const MAX_MMIO_GRANTS: usize = 32;
 const MAX_DENY_RANGES: usize = 128;
 
+/// Hardware register location extracted from the boot-validated FADT.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FadtRegTarget {
+    /// x86 SystemIO port (`in`/`out`).
+    Io(u16),
+    /// Physical SystemMemory address already mapped `NO_CACHE` in HHDM.
+    Mmio(u64),
+}
+
+/// Immutable FADT power-control (`PM1a_CNT`/`PM1b_CNT`) and reset (`RESET_REG`)
+/// descriptors latched once at boot before userspace starts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FadtPowerRegs {
+    /// Primary ACPI PM1 control block (`SLP_TYP` + `SLP_EN`).
+    pub pm1a_cnt: Option<FadtRegTarget>,
+    /// Optional secondary ACPI PM1 control block.
+    pub pm1b_cnt: Option<FadtRegTarget>,
+    /// Optional FADT hardware reset register and `RESET_VALUE` byte.
+    pub reset_reg: Option<(FadtRegTarget, u8)>,
+}
+
+static FADT_POWER_REGS: spin::Once<FadtPowerRegs> = spin::Once::new();
+
+/// Return the boot-latched FADT power and reset registers (or empty defaults if
+/// FADT was unavailable).
+pub fn fadt_power_regs() -> FadtPowerRegs {
+    FADT_POWER_REGS.get().copied().unwrap_or_default()
+}
+
 /// Failure while deriving immutable broker policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PolicyError {
@@ -242,6 +271,53 @@ pub fn derive_broker_policy(
         }
     }
 
+    // ACPI Embedded Controller (`PNP0C09`) standard command/data SystemIO ports
+    // (`0x62` DATA, `0x66` CMD/STATUS) plus optional `ECDT` SystemIO ports so
+    // Ring-3 `acpi-manager` can evaluate `_BST`/`_BIF`/`_BIX` battery and
+    // `_TMP` thermal methods on physical laptops without touching `0x60`/`0x64`.
+    add_io_candidate(
+        &mut io_grants,
+        &deny,
+        deny_complete,
+        snapshot_id,
+        0x62,
+        1,
+        true,
+        true,
+    );
+    add_io_candidate(
+        &mut io_grants,
+        &deny,
+        deny_complete,
+        snapshot_id,
+        0x66,
+        1,
+        true,
+        true,
+    );
+    if let Ok(ecdt) = huesos_uacpi::Table::find(b"ECDT") {
+        if let Ok(ec_bytes) = ecdt.bytes() {
+            for gas_off in [36usize, 48usize] {
+                if ec_bytes.len() >= gas_off + 12 {
+                    if let Some(gas) = Gas::decode(&ec_bytes[gas_off..gas_off + 12]) {
+                        if gas.address != 0 && matches!(gas.address_space, AddressSpace::SystemIo) {
+                            add_io_candidate(
+                                &mut io_grants,
+                                &deny,
+                                deny_complete,
+                                snapshot_id,
+                                gas.address,
+                                1,
+                                true,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Boot memory map ACPI_NVS (kind == 3) regions: RW, already mapped in HHDM.
     for region in memmap {
         if region.kind == 3 && region.length > 0 {
@@ -260,8 +336,80 @@ pub fn derive_broker_policy(
         }
     }
 
+    let power_regs = extract_fadt_power_regs(bytes);
+    FADT_POWER_REGS.call_once(|| power_regs);
+
     let _ = &mut deny;
     Ok((io_grants, mmio_grants))
+}
+
+fn extract_fadt_power_regs(bytes: &[u8]) -> FadtPowerRegs {
+    let pm1a_cnt = decode_pm1_target(bytes, 172, 64);
+    let pm1b_cnt = decode_pm1_target(bytes, 184, 68);
+    let reset_reg = if bytes.len() >= 129 {
+        let reset_val = bytes[128];
+        Gas::decode(&bytes[116..128]).and_then(|gas| {
+            if gas.address == 0 {
+                return None;
+            }
+            match gas.address_space {
+                AddressSpace::SystemIo => u16::try_from(gas.address)
+                    .ok()
+                    .map(|p| (FadtRegTarget::Io(p), reset_val)),
+                AddressSpace::SystemMemory => {
+                    let flags = x86_64::structures::paging::PageTableFlags::PRESENT
+                        | x86_64::structures::paging::PageTableFlags::WRITABLE
+                        | x86_64::structures::paging::PageTableFlags::NO_CACHE
+                        | x86_64::structures::paging::PageTableFlags::NO_EXECUTE;
+                    if huesos_arch::paging::map_hhdm_range_flags(gas.address, 4, flags).is_ok() {
+                        Some((FadtRegTarget::Mmio(gas.address), reset_val))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
+    FadtPowerRegs {
+        pm1a_cnt,
+        pm1b_cnt,
+        reset_reg,
+    }
+}
+
+fn decode_pm1_target(bytes: &[u8], x_offset: usize, legacy_offset: usize) -> Option<FadtRegTarget> {
+    if bytes.len() >= x_offset + 12 {
+        if let Some(gas) = Gas::decode(&bytes[x_offset..x_offset + 12]) {
+            if gas.address != 0 {
+                match gas.address_space {
+                    AddressSpace::SystemIo => {
+                        if let Ok(port) = u16::try_from(gas.address) {
+                            return Some(FadtRegTarget::Io(port));
+                        }
+                    }
+                    AddressSpace::SystemMemory => {
+                        let flags = x86_64::structures::paging::PageTableFlags::PRESENT
+                            | x86_64::structures::paging::PageTableFlags::WRITABLE
+                            | x86_64::structures::paging::PageTableFlags::NO_CACHE
+                            | x86_64::structures::paging::PageTableFlags::NO_EXECUTE;
+                        if huesos_arch::paging::map_hhdm_range_flags(gas.address, 4, flags).is_ok()
+                        {
+                            return Some(FadtRegTarget::Mmio(gas.address));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let legacy = read_u32(bytes, legacy_offset).ok()?;
+    if legacy == 0 {
+        return None;
+    }
+    u16::try_from(legacy).ok().map(FadtRegTarget::Io)
 }
 
 /// Read `SCI_INT` (offset 46, `u16`) from the uACPI-validated FADT.

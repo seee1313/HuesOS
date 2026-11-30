@@ -246,3 +246,21 @@ pub fn hard_halt(power_control: &Handle) -> ! {
     let _ = raw::decode(ret);
     crate::process::exit(-1);
 }
+
+/// Invoke a capability-gated hardware power transition (`Halt`, `PowerOffS5`, or `Reboot`).
+///
+/// Requires a live [`kind::POWER_CONTROL`] resource handle (`shutdown-broker`).
+/// Never returns on success; exits `-1` if rejected so the critical-process
+/// fallback still fires.
+pub fn power_transition(
+    power_control: &Handle,
+    action: huesos_abi::power::PowerTransitionAction,
+    s5_valid: bool,
+    slp_typa: u8,
+    slp_typb: u8,
+) -> ! {
+    let packed = huesos_abi::power::pack_power_transition(action, s5_valid, slp_typa, slp_typb);
+    let ret = raw::syscall2(Syscall::PowerTransition, power_control.raw() as u64, packed);
+    let _ = raw::decode(ret);
+    hard_halt(power_control);
+}

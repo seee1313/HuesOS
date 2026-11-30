@@ -388,15 +388,22 @@ pub extern "C" fn _start() -> ! {
             match channel.read_optional_handle(&mut supervisor_message) {
                 Ok((n, None)) if &supervisor_message[..n] == b"system:shutdown" => {
                     init_logln!(logger, "[init] terminal requested orderly shutdown");
+                    let (s5_valid, typa, typb) = quiesce_driver_manager(
+                        driver_manager.as_ref().map(|(_, ch)| ch),
+                        true,
+                        &mut logger,
+                    );
                     if let Some((_, broker_channel)) = &shutdown_broker {
-                        // Preferred path: forward to shutdown-broker.
-                        // The broker performs 8042 quiesce over its
-                        // IoPort resource and then invokes sys_hard_halt
-                        // via its PowerControl resource. It never
-                        // returns, so we do not read for an ack —
-                        // this write is the last thing init does on
-                        // this path.
-                        if let Err(error) = broker_channel.write(b"shutdown") {
+                        let write_res = if s5_valid {
+                            let mut cmd = [0u8; 11];
+                            cmd[..9].copy_from_slice(b"poweroff:");
+                            cmd[9] = typa & 0x7;
+                            cmd[10] = typb & 0x7;
+                            broker_channel.write(&cmd)
+                        } else {
+                            broker_channel.write(b"shutdown")
+                        };
+                        if let Err(error) = write_res {
                             init_logln!(
                                 logger,
                                 "[init] shutdown-broker forward failed: {}; falling back",
@@ -409,6 +416,26 @@ pub extern "C" fn _start() -> ! {
                             logger,
                             "[init] shutdown-broker unavailable; using legacy SystemShutdown"
                         );
+                        fallback_legacy_shutdown(&mut logger);
+                    }
+                }
+                Ok((n, None)) if &supervisor_message[..n] == b"system:reboot" => {
+                    init_logln!(logger, "[init] terminal requested system reboot");
+                    let _ = quiesce_driver_manager(
+                        driver_manager.as_ref().map(|(_, ch)| ch),
+                        false,
+                        &mut logger,
+                    );
+                    if let Some((_, broker_channel)) = &shutdown_broker {
+                        if let Err(error) = broker_channel.write(b"reboot") {
+                            init_logln!(
+                                logger,
+                                "[init] shutdown-broker reboot forward failed: {}; falling back",
+                                error.as_str()
+                            );
+                            fallback_legacy_shutdown(&mut logger);
+                        }
+                    } else {
                         fallback_legacy_shutdown(&mut logger);
                     }
                 }
@@ -1700,6 +1727,45 @@ fn send_frame_draw_capability(
             error.as_str()
         ),
     }
+}
+
+fn quiesce_driver_manager(
+    dm_channel: Option<&Channel>,
+    is_poweroff: bool,
+    logger: &mut InitLogger,
+) -> (bool, u8, u8) {
+    let Some(dm) = dm_channel else {
+        return (false, 0, 0);
+    };
+    let req: &[u8] = if is_poweroff {
+        b"system:quiesce:poweroff"
+    } else {
+        b"system:quiesce:reboot"
+    };
+    if dm.write(req).is_err() {
+        return (false, 0, 0);
+    }
+    let mut buf = [0u8; 64];
+    for _ in 0..8 {
+        match dm.read_into_timeout(&mut buf, 1_500) {
+            Ok(n) if n == 14 && buf.starts_with(b"quiesce:ok:") => {
+                let s5_valid = buf[11] != 0;
+                let typa = buf[12] & 0x7;
+                let typb = buf[13] & 0x7;
+                init_logln!(
+                    logger,
+                    "[init] driver-manager quiesced (s5={}, slp_typ={}/{})",
+                    s5_valid,
+                    typa,
+                    typb
+                );
+                return (s5_valid, typa, typb);
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    (false, 0, 0)
 }
 
 fn fallback_legacy_shutdown(logger: &mut InitLogger) {
