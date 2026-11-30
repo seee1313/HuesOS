@@ -5,8 +5,9 @@ use huesos_abi::ErrorCode;
 use huesos_abi::{SchedCpuRecord, SchedSummary, TaskRecord};
 
 use crate::callbacks::{
-    CLOCK_FN, CLOCK_NS_FN, CPU_COUNT_FN, CPU_MASK_FN, CURRENT_CPU_FN, IOMMU_STATUS_FN,
-    SCHED_CPU_FN, SCHED_SET_POLICY_FN, SCHED_SUMMARY_FN, SHUTDOWN_FN, TASK_RECORD_FN,
+    CLOCK_FN, CLOCK_NS_FN, CPU_COUNT_FN, CPU_MASK_FN, CPU_THERMAL_FN, CURRENT_CPU_FN,
+    IOMMU_STATUS_FN, SCHED_CPU_FN, SCHED_SET_POLICY_FN, SCHED_SUMMARY_FN, SHUTDOWN_FN,
+    TASK_RECORD_FN,
 };
 use crate::user_memory;
 use crate::SyscallResult;
@@ -136,5 +137,15 @@ pub(crate) fn sys_system_iommu_status(
         |f| f(),
     );
     user_memory::write_value(out_status, &status)?;
+    Ok(0)
+}
+
+pub(crate) fn sys_system_cpu_thermal(
+    out_info: *mut huesos_abi::power::CpuThermalInfo,
+) -> SyscallResult {
+    user_memory::validate_write(out_info)?;
+    let info =
+        (*CPU_THERMAL_FN.lock()).map_or_else(huesos_abi::power::CpuThermalInfo::default, |f| f());
+    user_memory::write_value(out_info, &info)?;
     Ok(0)
 }

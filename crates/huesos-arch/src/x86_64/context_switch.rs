@@ -144,21 +144,15 @@ global_asm!(
     "push r13",
     "push r14",
     "push r15",
-    // Persist where that frame now lives (Context.rsp, offset 0) ...
+    // Persist where that frame now lives (Context.rsp, offset 0).
+    // `Context.cr3` (offset 8) is healed in `context_switch` when zero and
+    // `rdx` carries the exact `CR3` write operand (`0` = skip, or
+    // `pml4_phys | pcid | optional CR3_NOFLUSH_BIT`) computed by
+    // `paging::prepare_cr3_switch`.
     "mov [rdi + 0], rsp",
-    // ... and the *actual currently active* CR3 (Context.cr3, offset 8).
-    // This must be read from the CPU, not assumed from the struct: a task
-    // that has never been "old" in a save before (e.g. the idle task,
-    // which starts out as `current` with a placeholder zeroed context)
-    // only gets a correct, valid cr3 recorded here, the first time it's
-    // ever switched away from — self-healing before it can matter.
-    "mov rax, cr3",
-    "mov [rdi + 8], rax",
-    // ---- Switch address space if the incoming task needs a different one. ----
-    "mov rax, [rsi + 8]",
-    "cmp rax, [rdi + 8]",
-    "je 1f",
-    "mov cr3, rax",
+    "test rdx, rdx",
+    "jz 1f",
+    "mov cr3, rdx",
     "1:",
     // ---- Restore the incoming task's state from its own saved stack. ----
     "mov rsp, [rsi + 0]",
@@ -176,7 +170,7 @@ global_asm!(
 
 unsafe extern "C" {
     #[link_name = "context_switch"]
-    fn context_switch_asm(old: *mut Context, new: *const Context);
+    fn context_switch_asm(old: *mut Context, new: *const Context, cr3_cmd: u64);
 }
 
 /// Write `MSR_FS_BASE` on the current CPU after verifying that `fs_base` is a
@@ -283,7 +277,10 @@ pub unsafe fn context_switch(old: *mut Context, new: *const Context) {
         } else {
             0
         };
-        super::paging::note_cpu_active_cr3(cpu_idx, (*new).cr3 & !0xfff);
+        if (*old).cr3 == 0 {
+            (*old).cr3 = super::paging::read_cr3_raw();
+        }
+        let cr3_cmd = super::paging::prepare_cr3_switch(cpu_idx, (*new).cr3);
 
         let old_fs = (*old).fs_base;
         let new_fs = (*new).fs_base;
@@ -291,7 +288,7 @@ pub unsafe fn context_switch(old: *mut Context, new: *const Context) {
             write_fs_base(new_fs);
         }
         write_user_gs_base((*new).gs_base);
-        context_switch_asm(old, new);
+        context_switch_asm(old, new, cr3_cmd);
     }
 }
 

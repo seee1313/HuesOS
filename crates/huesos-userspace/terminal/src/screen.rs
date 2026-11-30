@@ -55,6 +55,38 @@ const DEFAULT_CELL: Cell = Cell {
     flags: 0,
 };
 
+const MOUSE_SPRITE_W: usize = 12;
+const MOUSE_SPRITE_H: usize = 18;
+const MOUSE_ARROW_ROWS: [&[u8; MOUSE_SPRITE_W]; MOUSE_SPRITE_H] = [
+    b"X           ",
+    b"XX          ",
+    b"X.X         ",
+    b"X..X        ",
+    b"X...X       ",
+    b"X....X      ",
+    b"X.....X     ",
+    b"X......X    ",
+    b"X.......X   ",
+    b"X........X  ",
+    b"X.....XXXXX ",
+    b"X..X..X     ",
+    b"X.X X..X    ",
+    b"XX  X..X    ",
+    b"X    X..X   ",
+    b"     X..X   ",
+    b"      XX    ",
+    b"            ",
+];
+
+#[derive(Clone, Copy)]
+struct MouseBacking {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bytes: [u8; MOUSE_SPRITE_W * MOUSE_SPRITE_H * 4],
+}
+
 static SHADOW_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,6 +272,11 @@ pub struct Screen {
     font: TextFont,
     cursor_visible: bool,
     app_cursor_hidden: bool,
+    mouse_tracking: bool,
+    mouse_active: bool,
+    mouse_x: u32,
+    mouse_y: u32,
+    drawn_mouse: Option<MouseBacking>,
     presented_cursor: Option<(usize, usize)>,
 
     dirty_rows: u64,
@@ -252,6 +289,7 @@ pub struct Screen {
     status_proc: String,
     status_pwd: String,
     status_caps: String,
+    power_badge: String,
 
     rendered_view_top: usize,
     observed_shadow_generation: usize,
@@ -295,6 +333,11 @@ impl Screen {
             font: TextFont::Cozette6x13,
             cursor_visible: true,
             app_cursor_hidden: false,
+            mouse_tracking: false,
+            mouse_active: false,
+            mouse_x: LEFT_MARGIN,
+            mouse_y: TOP_MARGIN,
+            drawn_mouse: None,
             presented_cursor: None,
             dirty_rows: ALL_ROWS_DIRTY,
             dirty_from: [0; ROWS],
@@ -305,6 +348,7 @@ impl Screen {
             status_proc: String::from("hsh.elf"),
             status_pwd: String::from("/"),
             status_caps: String::from("HXFS:RW | BOOTFS:RO"),
+            power_badge: String::new(),
             rendered_view_top: 0,
             observed_shadow_generation: render_shadow_generation(),
         }
@@ -330,6 +374,14 @@ impl Screen {
             self.status_pwd.push_str(pwd);
             self.status_caps.clear();
             self.status_caps.push_str(caps);
+            self.chrome_dirty = true;
+        }
+    }
+
+    pub fn set_power_badge(&mut self, badge: &str) {
+        if self.power_badge != badge {
+            self.power_badge.clear();
+            self.power_badge.push_str(badge);
             self.chrome_dirty = true;
         }
     }
@@ -482,6 +534,7 @@ impl Screen {
                 b'c' => {
                     self.ansi_state = AnsiState::Ground;
                     self.app_cursor_hidden = false;
+                    self.mouse_tracking = false;
                     self.clear();
                 }
                 _ => {
@@ -602,9 +655,24 @@ impl Screen {
                         );
                     }
                 }
-                (1049, b'h') | (1049, b'l') | (47, b'h') | (47, b'l') => {
+                (1049, b'h') | (47, b'h') => {
                     self.erase_display(2);
                     self.set_cursor(0, 0);
+                }
+                (1049, b'l') | (47, b'l') => {
+                    self.mouse_tracking = false;
+                    self.erase_display(2);
+                    self.set_cursor(0, 0);
+                }
+                (1000, b'h') | (1002, b'h') | (1003, b'h') | (1006, b'h') => {
+                    for idx in 0..self.csi_len.max(1) {
+                        if matches!(self.csi_params[idx], 1000 | 1002 | 1003 | 1006) {
+                            self.mouse_tracking = true;
+                        }
+                    }
+                }
+                (1000, b'l') | (1002, b'l') | (1003, b'l') | (1006, b'l') => {
+                    self.mouse_tracking = false;
                 }
                 _ => {}
             }
@@ -792,16 +860,122 @@ impl Screen {
 
     /// Place one character in the grid.
     ///
-    /// The font covers ASCII plus the generated box/block/Braille glyphs; a
-    /// character outside that set is drawn as `?`, so a program can never
-    /// scribble an unrenderable codepoint into the framebuffer.
+    /// Covers ASCII, Cyrillic (`U+0400..=U+045F`, `Ґ`/`ґ`), common web
+    /// typography (`«»—–…•№©®™€₽`), box/block/half-block glyphs, and Braille.
+    /// Zero-width formatting characters (`U+00AD`, `U+200B..=U+200D`, `U+FEFF`)
+    /// are ignored; any unsupported codepoint is drawn as `?`.
     pub fn write_char(&mut self, ch: char) {
         let code = ch as u32;
-        let supported = (0x20..=0x7e).contains(&code)
-            || (0x2500..=0x2593).contains(&code)
-            || (0x2800..=0x28ff).contains(&code);
-        let glyph = if supported { ch } else { '?' };
+        if code == 0x00AD || (0x200B..=0x200D).contains(&code) || code == 0xFEFF {
+            return;
+        }
+        let ch = match code {
+            0x00A0 | 0x202F => ' ',
+            0x2010..=0x2012 | 0x2212 => '-',
+            0x201E | 0x201F => '"',
+            0x201A => ',',
+            0x2039 => '<',
+            0x203A => '>',
+            _ => ch,
+        };
+        let glyph = if libcanvas::framebuffer::has_glyph(ch) {
+            ch
+        } else {
+            '?'
+        };
         self.write_printable(glyph);
+    }
+
+    pub fn is_app_fullscreen(&self) -> bool {
+        self.app_cursor_hidden || self.mouse_tracking
+    }
+
+    pub fn mouse_tracking_enabled(&self) -> bool {
+        self.mouse_tracking
+    }
+
+    /// Move the pixel pointer by `(dx, dy)`, clamping to the active surface, and
+    /// return the updated 1-based `(col, row)` terminal cell coordinates.
+    pub fn move_mouse(&mut self, dx: i32, dy: i32) -> (usize, usize) {
+        let (w, h) = match self.canvas.as_ref() {
+            Some(c) => (c.width().max(1), c.height().max(1)),
+            None => (1024, 768),
+        };
+        self.mouse_active = true;
+        let nx = (self.mouse_x as i64 + i64::from(dx)).clamp(0, i64::from(w - 1)) as u32;
+        let ny = (self.mouse_y as i64 + i64::from(dy)).clamp(0, i64::from(h - 1)) as u32;
+        self.mouse_x = nx;
+        self.mouse_y = ny;
+        self.mouse_cell()
+    }
+
+    /// Return current 1-based `(col, row)` terminal cell under the mouse cursor.
+    pub fn mouse_cell(&self) -> (usize, usize) {
+        let metrics = font_metrics(self.font);
+        let max_cols = self.active_columns().max(1);
+        let max_rows = self.active_rows().max(1);
+        let col0 = (self.mouse_x.saturating_sub(LEFT_MARGIN) / metrics.advance.max(1)) as usize;
+        let row0 = (self.mouse_y.saturating_sub(TOP_MARGIN) / metrics.line_height.max(1)) as usize;
+        (col0.min(max_cols - 1) + 1, row0.min(max_rows - 1) + 1)
+    }
+
+    /// Fast-path redraw when only the mouse pointer moved without text changes.
+    pub fn render_mouse_only(&mut self) {
+        if !self.mouse_active {
+            return;
+        }
+        let shared_generation = render_shadow_generation();
+        if shared_generation != self.observed_shadow_generation {
+            self.render();
+            return;
+        }
+        let Some(canvas) = self.canvas.take() else {
+            return;
+        };
+        let mut new_drawn = self.drawn_mouse;
+        let mut updated_gen = None;
+        if canvas.supports_buffered_raster() && canvas.byte_len() <= SHADOW_CAPACITY {
+            let prev = self.drawn_mouse;
+            let mx = self.mouse_x;
+            let my = self.mouse_y;
+            if let Ok((saved, generation)) = with_render_shadow_tracked(|shadow| {
+                if let Some(old) = prev {
+                    restore_mouse_backing(&canvas, shadow, &old);
+                    let _ = flush_shadow_rect(
+                        &canvas,
+                        shadow,
+                        PixelRect {
+                            x: old.x,
+                            y: old.y,
+                            width: old.w,
+                            height: old.h,
+                        },
+                    );
+                }
+                let next = stamp_mouse_arrow(&canvas, shadow, mx, my);
+                if let Some(nb) = next {
+                    let _ = flush_shadow_rect(
+                        &canvas,
+                        shadow,
+                        PixelRect {
+                            x: nb.x,
+                            y: nb.y,
+                            width: nb.w,
+                            height: nb.h,
+                        },
+                    );
+                }
+                next
+            }) {
+                new_drawn = saved;
+                updated_gen = Some(generation);
+            }
+        }
+        self.canvas = Some(canvas);
+        self.drawn_mouse = new_drawn;
+        if let Some(g) = updated_gen {
+            self.observed_shadow_generation = g;
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -948,15 +1122,35 @@ impl Screen {
         }
 
         let mut committed_generation = None;
+        let mut next_drawn_mouse = self.drawn_mouse;
         let rendered = if let Some(canvas) = self.canvas.take() {
             let ok = if canvas.supports_buffered_raster() && canvas.byte_len() <= SHADOW_CAPACITY {
                 let dirty_rows = self.dirty_rows;
                 let force_full = self.force_full_render;
                 let chrome_dirty = self.chrome_dirty;
                 let scroll_shift = self.pending_scroll_lines;
+                let prev_mouse = self.drawn_mouse;
+                let mouse_active = self.mouse_active;
+                let mx = self.mouse_x;
+                let my = self.mouse_y;
 
                 match with_render_shadow_tracked(|shadow| {
-                    if force_full {
+                    if !force_full {
+                        if let Some(old) = prev_mouse {
+                            restore_mouse_backing(&canvas, shadow, &old);
+                            let _ = flush_shadow_rect(
+                                &canvas,
+                                shadow,
+                                PixelRect {
+                                    x: old.x,
+                                    y: old.y,
+                                    width: old.w,
+                                    height: old.h,
+                                },
+                            );
+                        }
+                    }
+                    let ok = if force_full {
                         self.render_full_buffered(&canvas, shadow, view_top)
                     } else {
                         let mut ok = true;
@@ -974,10 +1168,30 @@ impl Screen {
                             ok = self.render_chrome_buffered(&canvas, shadow);
                         }
                         ok
-                    }
+                    };
+                    let stamped = if ok && mouse_active {
+                        let nb = stamp_mouse_arrow(&canvas, shadow, mx, my);
+                        if let Some(b) = nb {
+                            let _ = flush_shadow_rect(
+                                &canvas,
+                                shadow,
+                                PixelRect {
+                                    x: b.x,
+                                    y: b.y,
+                                    width: b.w,
+                                    height: b.h,
+                                },
+                            );
+                        }
+                        nb
+                    } else {
+                        None
+                    };
+                    (ok, stamped)
                 }) {
-                    Ok((result, generation)) => {
+                    Ok(((result, stamped), generation)) => {
                         committed_generation = Some(generation);
+                        next_drawn_mouse = stamped;
                         result
                     }
                     Err(_) => false,
@@ -992,6 +1206,7 @@ impl Screen {
         };
 
         if rendered {
+            self.drawn_mouse = next_drawn_mouse;
             self.sync_presented_grid(view_top);
             self.clear_dirty_tracking();
             self.force_full_render = false;
@@ -1308,6 +1523,8 @@ impl Screen {
                     format!("SCROLLBACK -{}/{}", self.scroll_offset, self.scrollback_len),
                     COLOR_AMBER,
                 )
+            } else if !self.power_badge.is_empty() {
+                (format!("{}  |  LIVE", self.power_badge), COLOR_ACCENT)
             } else {
                 (String::from("LIVE  |  PgUp/PgDn scroll"), COLOR_ACCENT)
             };
@@ -1894,6 +2111,94 @@ fn flush_shadow_rect(canvas: &Canvas, shadow: &[u8; SHADOW_CAPACITY], rect: Pixe
         .upload_shadow_region(shadow, rect.x, rect.y, width, height)
         .is_ok()
         && canvas.present_region(rect.x, rect.y, width, height).is_ok()
+}
+
+fn restore_mouse_backing(
+    canvas: &Canvas,
+    shadow: &mut [u8; SHADOW_CAPACITY],
+    backing: &MouseBacking,
+) {
+    let pitch = canvas.byte_len() / (canvas.height().max(1) as usize);
+    let w = backing.w as usize;
+    let h = backing.h as usize;
+    for ry in 0..h {
+        let sy = backing.y as usize + ry;
+        let dst_off = sy * pitch + backing.x as usize * 4;
+        let src_off = ry * MOUSE_SPRITE_W * 4;
+        let row_bytes = w * 4;
+        if dst_off + row_bytes <= shadow.len() && src_off + row_bytes <= backing.bytes.len() {
+            shadow[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&backing.bytes[src_off..src_off + row_bytes]);
+        }
+    }
+}
+
+fn stamp_mouse_arrow(
+    canvas: &Canvas,
+    shadow: &mut [u8; SHADOW_CAPACITY],
+    mx: u32,
+    my: u32,
+) -> Option<MouseBacking> {
+    if mx >= canvas.width() || my >= canvas.height() {
+        return None;
+    }
+    let w = (MOUSE_SPRITE_W as u32).min(canvas.width().saturating_sub(mx));
+    let h = (MOUSE_SPRITE_H as u32).min(canvas.height().saturating_sub(my));
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pitch = canvas.byte_len() / (canvas.height().max(1) as usize);
+    let mut bytes = [0u8; MOUSE_SPRITE_W * MOUSE_SPRITE_H * 4];
+    for ry in 0..(h as usize) {
+        let sy = my as usize + ry;
+        let src_off = sy * pitch + mx as usize * 4;
+        let dst_off = ry * MOUSE_SPRITE_W * 4;
+        let row_bytes = w as usize * 4;
+        if src_off + row_bytes <= shadow.len() && dst_off + row_bytes <= bytes.len() {
+            bytes[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&shadow[src_off..src_off + row_bytes]);
+        }
+    }
+
+    for (ry, row_pat) in MOUSE_ARROW_ROWS.iter().enumerate().take(h as usize) {
+        for (rx, &px) in row_pat.iter().enumerate().take(w as usize) {
+            match px {
+                b'X' => {
+                    let _ = canvas.fill_rect_to_shadow(
+                        shadow,
+                        mx + rx as u32,
+                        my + ry as u32,
+                        1,
+                        1,
+                        11,
+                        14,
+                        20,
+                    );
+                }
+                b'.' => {
+                    let _ = canvas.fill_rect_to_shadow(
+                        shadow,
+                        mx + rx as u32,
+                        my + ry as u32,
+                        1,
+                        1,
+                        245,
+                        250,
+                        255,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Some(MouseBacking {
+        x: mx,
+        y: my,
+        w,
+        h,
+        bytes,
+    })
 }
 
 fn cell_line_len(line: &[Cell; COLS]) -> usize {

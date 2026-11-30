@@ -21,15 +21,15 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use dhcp_dns::{
-    build_dhcp_packet, build_dns_query, parse_dhcp_reply, parse_dns_response, DhcpLease, DhcpState,
-    DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_NAK, DHCP_OFFER, DHCP_REQUEST,
-    DHCP_SERVER_PORT, DNS_SERVER_PORT,
+    build_dhcp_packet, build_dhcp_renew_packet, build_dns_query, parse_dhcp_reply,
+    parse_dns_response, DhcpLease, DhcpState, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_NAK,
+    DHCP_OFFER, DHCP_REQUEST, DHCP_SERVER_PORT, DNS_SERVER_PORT,
 };
 use tcp::{OutboundTcp, TcpSocket, TcpState};
 use wire::{
     ArpPacket, EthFrame, IcmpEcho, Ipv4Packet, TcpSegment, UdpPacket, ARP_OP_REPLY, ARP_OP_REQUEST,
     ETHERTYPE_ARP, ETHERTYPE_IPV4, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IP_PROTO_ICMP, IP_PROTO_TCP,
-    IP_PROTO_UDP, TCP_ACK, TCP_RST,
+    IP_PROTO_UDP, TCP_ACK, TCP_RST, TCP_SYN,
 };
 
 /// 48-bit IEEE 802 MAC address.
@@ -369,6 +369,79 @@ impl NetStack {
         )?;
         self.push_tx_frame(frame, tx_frames);
         Ok(())
+    }
+
+    fn emit_dhcp_renew(
+        &mut self,
+        now_ms: u64,
+        xid: u32,
+        lease: &DhcpLease,
+        broadcast: bool,
+        tx_frames: &mut VecDeque<Vec<u8>>,
+    ) -> Result<(), NetError> {
+        let mut dhcp_buf = [0u8; 340];
+        let dhcp_len =
+            build_dhcp_renew_packet(xid, self.cfg.mac, lease.ip, broadcast, &mut dhcp_buf)?;
+        let use_bcast = broadcast || lease.server_id.is_unspecified() || lease.ip.is_unspecified();
+        let dst_ip = if use_bcast {
+            Ipv4Addr::BROADCAST
+        } else {
+            lease.server_id
+        };
+        let mut udp_buf = [0u8; 360];
+        let udp_len = UdpPacket::emit(
+            lease.ip,
+            dst_ip,
+            DHCP_CLIENT_PORT,
+            DHCP_SERVER_PORT,
+            &dhcp_buf[..dhcp_len],
+            &mut udp_buf,
+        )?;
+        if !use_bcast {
+            return self.send_ipv4_payload(
+                now_ms,
+                dst_ip,
+                IP_PROTO_UDP,
+                &udp_buf[..udp_len],
+                tx_frames,
+            );
+        }
+        let mut ip_buf = [0u8; 400];
+        let ident = self.alloc_ip_ident();
+        let ip_len = Ipv4Packet::emit(
+            lease.ip,
+            Ipv4Addr::BROADCAST,
+            IP_PROTO_UDP,
+            64,
+            ident,
+            &udp_buf[..udp_len],
+            &mut ip_buf,
+        )?;
+        let mut frame = alloc::vec![0u8; wire::ETH_HEADER_LEN + ip_len];
+        EthFrame::emit(
+            MacAddr::BROADCAST,
+            self.cfg.mac,
+            ETHERTYPE_IPV4,
+            &ip_buf[..ip_len],
+            &mut frame,
+        )?;
+        self.push_tx_frame(frame, tx_frames);
+        Ok(())
+    }
+
+    /// Snapshot live ARP neighbor entries into `out`, returning the count copied.
+    pub fn arp_entries(&self, now_ms: u64, out: &mut [(Ipv4Addr, MacAddr)]) -> usize {
+        let mut n = 0usize;
+        for entry in &self.arp_cache {
+            if n >= out.len() {
+                break;
+            }
+            if entry.expires_ms > now_ms {
+                out[n] = (entry.ip, entry.mac);
+                n += 1;
+            }
+        }
+        n
     }
 
     fn alloc_ip_ident(&mut self) -> u16 {
@@ -716,19 +789,65 @@ impl NetStack {
                             },
                             ..lease
                         };
-                        self.cfg.ip = bound.ip;
-                        self.cfg.subnet_mask = bound.subnet_mask;
-                        self.cfg.gateway = bound.gateway;
-                        self.cfg.dns_server = bound.dns_server;
-                        self.cfg.dhcp_bound = true;
-                        self.dhcp = DhcpState::Bound(bound);
+                        self.apply_dhcp_lease(bound, now_ms);
                     } else if lease.msg_type == DHCP_NAK {
+                        self.cfg.ip = Ipv4Addr::UNSPECIFIED;
+                        self.cfg.dhcp_bound = false;
+                        self.start_dhcp(now_ms, tx_frames);
+                    }
+                }
+            }
+            DhcpState::Renewing {
+                xid,
+                lease: prev_lease,
+                ..
+            }
+            | DhcpState::Rebinding {
+                xid,
+                lease: prev_lease,
+                ..
+            } => {
+                if let Ok(lease) = parse_dhcp_reply(payload, xid, self.cfg.mac) {
+                    if lease.msg_type == DHCP_ACK {
+                        let bound = DhcpLease {
+                            ip: if lease.ip.is_unspecified() {
+                                prev_lease.ip
+                            } else {
+                                lease.ip
+                            },
+                            server_id: if lease.server_id.is_unspecified() {
+                                prev_lease.server_id
+                            } else {
+                                lease.server_id
+                            },
+                            ..lease
+                        };
+                        self.apply_dhcp_lease(bound, now_ms);
+                    } else if lease.msg_type == DHCP_NAK {
+                        self.cfg.ip = Ipv4Addr::UNSPECIFIED;
+                        self.cfg.dhcp_bound = false;
                         self.start_dhcp(now_ms, tx_frames);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    fn apply_dhcp_lease(&mut self, bound: DhcpLease, now_ms: u64) {
+        self.cfg.ip = bound.ip;
+        self.cfg.subnet_mask = bound.subnet_mask;
+        if !bound.gateway.is_unspecified() {
+            self.cfg.gateway = bound.gateway;
+        }
+        if !bound.dns_server.is_unspecified() {
+            self.cfg.dns_server = bound.dns_server;
+        }
+        self.cfg.dhcp_bound = true;
+        self.dhcp = DhcpState::Bound {
+            lease: bound,
+            bound_at_ms: now_ms,
+        };
     }
 
     fn handle_tcp(&mut self, now_ms: u64, ip: &Ipv4Packet<'_>, tx_frames: &mut VecDeque<Vec<u8>>) {
@@ -740,24 +859,49 @@ impl NetStack {
         let mut outbound = VecDeque::new();
 
         // Prefer exact 4-tuple match before falling back to a LISTEN socket.
-        let match_idx = self
+        let exact_idx = self.tcp_sockets.iter().position(|s| {
+            s.state != TcpState::Closed
+                && s.state != TcpState::Listen
+                && s.local_port == seg.dst_port
+                && s.remote.ip == ip.src
+                && s.remote.port == seg.src_port
+        });
+
+        if let Some(idx) = exact_idx {
+            self.tcp_sockets[idx].on_segment(ip.src, &seg, iss, now_ms, &mut outbound);
+        } else if let Some(l_idx) = self
             .tcp_sockets
             .iter()
-            .position(|s| {
-                s.state != TcpState::Closed
-                    && s.state != TcpState::Listen
-                    && s.local_port == seg.dst_port
-                    && s.remote.ip == ip.src
-                    && s.remote.port == seg.src_port
-            })
-            .or_else(|| {
-                self.tcp_sockets
-                    .iter()
-                    .position(|s| s.state == TcpState::Listen && s.local_port == seg.dst_port)
-            });
-
-        if let Some(idx) = match_idx {
-            self.tcp_sockets[idx].on_segment(ip.src, &seg, iss, now_ms, &mut outbound);
+            .position(|s| s.state == TcpState::Listen && s.local_port == seg.dst_port)
+        {
+            let backlog = self.tcp_sockets[l_idx].accept_backlog;
+            let parent_id = self.tcp_sockets[l_idx].id;
+            let local_port = self.tcp_sockets[l_idx].local_port;
+            if backlog > 0 {
+                let is_pure_syn = (seg.flags & TCP_SYN) != 0
+                    && (seg.flags & TCP_ACK) == 0
+                    && (seg.flags & TCP_RST) == 0;
+                if is_pure_syn {
+                    let pending_children = self
+                        .tcp_sockets
+                        .iter()
+                        .filter(|s| {
+                            s.parent_listener == Some(parent_id) && s.state != TcpState::Closed
+                        })
+                        .count();
+                    if pending_children < usize::from(backlog) {
+                        let child_id = self.next_socket_id;
+                        self.next_socket_id = self.next_socket_id.wrapping_add(1);
+                        let (child, syn_ack) = TcpSocket::new_passive_syn(
+                            child_id, parent_id, local_port, ip.src, &seg, iss, now_ms,
+                        );
+                        self.tcp_sockets.push(child);
+                        outbound.push_back(syn_ack);
+                    }
+                }
+            } else {
+                self.tcp_sockets[l_idx].on_segment(ip.src, &seg, iss, now_ms, &mut outbound);
+            }
         } else if (seg.flags & TCP_RST) == 0 {
             let rst_seq = if (seg.flags & TCP_ACK) != 0 {
                 seg.ack
@@ -824,7 +968,7 @@ impl NetStack {
         }
     }
 
-    /// Periodic housekeeping: DHCP retries, ARP queue expiry, and TCP RTO timers.
+    /// Periodic housekeeping: DHCP `T1`/`T2`/expiry timers, ARP queue expiry, and TCP RTO timers.
     pub fn poll_timers(&mut self, now_ms: u64, tx_frames: &mut VecDeque<Vec<u8>>) {
         match self.dhcp {
             DhcpState::Discovering {
@@ -858,6 +1002,96 @@ impl NetStack {
                     Some(offered.server_id),
                     tx_frames,
                 );
+            }
+            DhcpState::Bound { lease, bound_at_ms } => {
+                let elapsed_ms = now_ms.saturating_sub(bound_at_ms);
+                let lease_ms = u64::from(lease.lease_secs) * 1_000;
+                let t2_ms = u64::from(lease.t2_secs) * 1_000;
+                let t1_ms = u64::from(lease.t1_secs) * 1_000;
+                if elapsed_ms >= lease_ms {
+                    self.cfg.ip = Ipv4Addr::UNSPECIFIED;
+                    self.cfg.dhcp_bound = false;
+                    self.start_dhcp(now_ms, tx_frames);
+                } else if elapsed_ms >= t2_ms {
+                    let xid = 0x5242_4E44u32 ^ (now_ms as u32) ^ u32::from(self.cfg.mac.0[5]);
+                    self.dhcp = DhcpState::Rebinding {
+                        lease,
+                        bound_at_ms,
+                        xid,
+                        last_tx_ms: now_ms,
+                        retries: 0,
+                    };
+                    let _ = self.emit_dhcp_renew(now_ms, xid, &lease, true, tx_frames);
+                } else if elapsed_ms >= t1_ms {
+                    let xid = 0x524E_4557u32 ^ (now_ms as u32) ^ u32::from(self.cfg.mac.0[5]);
+                    self.dhcp = DhcpState::Renewing {
+                        lease,
+                        bound_at_ms,
+                        xid,
+                        last_tx_ms: now_ms,
+                        retries: 0,
+                    };
+                    let _ = self.emit_dhcp_renew(now_ms, xid, &lease, false, tx_frames);
+                }
+            }
+            DhcpState::Renewing {
+                lease,
+                bound_at_ms,
+                xid,
+                last_tx_ms,
+                retries,
+            } => {
+                let elapsed_ms = now_ms.saturating_sub(bound_at_ms);
+                let lease_ms = u64::from(lease.lease_secs) * 1_000;
+                let t2_ms = u64::from(lease.t2_secs) * 1_000;
+                if elapsed_ms >= lease_ms {
+                    self.cfg.ip = Ipv4Addr::UNSPECIFIED;
+                    self.cfg.dhcp_bound = false;
+                    self.start_dhcp(now_ms, tx_frames);
+                } else if elapsed_ms >= t2_ms {
+                    let rb_xid = 0x5242_4E44u32 ^ (now_ms as u32) ^ u32::from(self.cfg.mac.0[5]);
+                    self.dhcp = DhcpState::Rebinding {
+                        lease,
+                        bound_at_ms,
+                        xid: rb_xid,
+                        last_tx_ms: now_ms,
+                        retries: 0,
+                    };
+                    let _ = self.emit_dhcp_renew(now_ms, rb_xid, &lease, true, tx_frames);
+                } else if now_ms.saturating_sub(last_tx_ms) >= 4_000 {
+                    self.dhcp = DhcpState::Renewing {
+                        lease,
+                        bound_at_ms,
+                        xid,
+                        last_tx_ms: now_ms,
+                        retries: retries.saturating_add(1),
+                    };
+                    let _ = self.emit_dhcp_renew(now_ms, xid, &lease, false, tx_frames);
+                }
+            }
+            DhcpState::Rebinding {
+                lease,
+                bound_at_ms,
+                xid,
+                last_tx_ms,
+                retries,
+            } => {
+                let elapsed_ms = now_ms.saturating_sub(bound_at_ms);
+                let lease_ms = u64::from(lease.lease_secs) * 1_000;
+                if elapsed_ms >= lease_ms {
+                    self.cfg.ip = Ipv4Addr::UNSPECIFIED;
+                    self.cfg.dhcp_bound = false;
+                    self.start_dhcp(now_ms, tx_frames);
+                } else if now_ms.saturating_sub(last_tx_ms) >= 4_000 {
+                    self.dhcp = DhcpState::Rebinding {
+                        lease,
+                        bound_at_ms,
+                        xid,
+                        last_tx_ms: now_ms,
+                        retries: retries.saturating_add(1),
+                    };
+                    let _ = self.emit_dhcp_renew(now_ms, xid, &lease, true, tx_frames);
+                }
             }
             _ => {}
         }
@@ -1082,6 +1316,55 @@ impl NetStack {
         Ok(id)
     }
 
+    /// Bind a multi-client passive TCP listener (`local_port = 0` allocates an ephemeral port).
+    pub fn tcp_listen_backlog(
+        &mut self,
+        local_port: u16,
+        backlog: u8,
+    ) -> Result<(u32, u16), NetError> {
+        let bound_port = if local_port == 0 {
+            self.alloc_ephemeral_port()
+        } else {
+            if self
+                .tcp_sockets
+                .iter()
+                .any(|s| s.state == TcpState::Listen && s.local_port == local_port)
+            {
+                return Err(NetError::PortInUse);
+            }
+            local_port
+        };
+        let id = self.next_socket_id;
+        self.next_socket_id = self.next_socket_id.wrapping_add(1);
+        let clamped = backlog.clamp(1, 32);
+        self.tcp_sockets
+            .push(TcpSocket::new_listen_backlog(id, bound_port, clamped));
+        Ok((id, bound_port))
+    }
+
+    /// Pop the next completed child TCP connection from `listener_id`, returning `(child_sock_id, peer_addr)`.
+    pub fn tcp_accept(&mut self, listener_id: u32) -> Result<(u32, SocketAddrV4), NetError> {
+        let listener_ok = self
+            .tcp_sockets
+            .iter()
+            .any(|s| s.id == listener_id && s.state == TcpState::Listen && s.accept_backlog > 0);
+        if !listener_ok {
+            return Err(NetError::NotFound);
+        }
+        let Some(child_idx) = self.tcp_sockets.iter().position(|s| {
+            s.parent_listener == Some(listener_id)
+                && matches!(s.state, TcpState::Established | TcpState::CloseWait)
+                && !s.reset_error
+        }) else {
+            return Err(NetError::WouldBlock);
+        };
+        self.tcp_sockets[child_idx].parent_listener = None;
+        Ok((
+            self.tcp_sockets[child_idx].id,
+            self.tcp_sockets[child_idx].remote,
+        ))
+    }
+
     pub fn tcp_state(&self, sock_id: u32) -> Option<(TcpState, bool)> {
         self.tcp_sockets
             .iter()
@@ -1126,9 +1409,20 @@ impl NetStack {
         let Some(idx) = self.tcp_sockets.iter().position(|s| s.id == sock_id) else {
             return false;
         };
+        let was_listener = self.tcp_sockets[idx].state == TcpState::Listen
+            && self.tcp_sockets[idx].accept_backlog > 0;
         self.tcp_sockets[idx].initiate_close();
         let mut outbound = VecDeque::new();
         self.tcp_sockets[idx].flush_unsent(now_ms, &mut outbound);
+        if was_listener {
+            for child in &mut self.tcp_sockets {
+                if child.parent_listener == Some(sock_id) {
+                    child.parent_listener = None;
+                    child.initiate_close();
+                    child.flush_unsent(now_ms, &mut outbound);
+                }
+            }
+        }
         self.emit_outbound_tcp(now_ms, &mut outbound, tx_frames);
         true
     }
@@ -1254,5 +1548,222 @@ mod tests {
             parse_dns_response(&resp, 0x4242),
             Ok((Ipv4Addr::new(93, 184, 216, 34), 300))
         );
+    }
+
+    fn craft_dhcp_server_frame(
+        srv_mac: MacAddr,
+        cli_mac: MacAddr,
+        srv_ip: Ipv4Addr,
+        yiaddr: Ipv4Addr,
+        xid: u32,
+        msg_type: u8,
+        lease_secs: u32,
+        t1_secs: u32,
+        t2_secs: u32,
+    ) -> Vec<u8> {
+        let mut bootp = [0u8; 300];
+        bootp[0] = 2; // BOOTREPLY
+        bootp[1] = 1;
+        bootp[2] = 6;
+        bootp[4..8].copy_from_slice(&xid.to_be_bytes());
+        bootp[16..20].copy_from_slice(&yiaddr.0);
+        bootp[20..24].copy_from_slice(&srv_ip.0);
+        bootp[28..34].copy_from_slice(&cli_mac.0);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        let mut p = 240usize;
+        bootp[p..p + 3].copy_from_slice(&[53, 1, msg_type]);
+        p += 3;
+        bootp[p..p + 2].copy_from_slice(&[54, 4]);
+        bootp[p + 2..p + 6].copy_from_slice(&srv_ip.0);
+        p += 6;
+        bootp[p..p + 2].copy_from_slice(&[1, 4]);
+        bootp[p + 2..p + 6].copy_from_slice(&[255, 255, 255, 0]);
+        p += 6;
+        bootp[p..p + 2].copy_from_slice(&[3, 4]);
+        bootp[p + 2..p + 6].copy_from_slice(&srv_ip.0);
+        p += 6;
+        bootp[p..p + 2].copy_from_slice(&[51, 4]);
+        bootp[p + 2..p + 6].copy_from_slice(&lease_secs.to_be_bytes());
+        p += 6;
+        bootp[p..p + 2].copy_from_slice(&[58, 4]);
+        bootp[p + 2..p + 6].copy_from_slice(&t1_secs.to_be_bytes());
+        p += 6;
+        bootp[p..p + 2].copy_from_slice(&[59, 4]);
+        bootp[p + 2..p + 6].copy_from_slice(&t2_secs.to_be_bytes());
+        p += 6;
+        bootp[p] = 255;
+
+        let mut udp = [0u8; 320];
+        let ulen = UdpPacket::emit(
+            srv_ip,
+            yiaddr,
+            DHCP_SERVER_PORT,
+            DHCP_CLIENT_PORT,
+            &bootp,
+            &mut udp,
+        )
+        .unwrap_or(0);
+        let mut ip = [0u8; 360];
+        let ilen = Ipv4Packet::emit(srv_ip, yiaddr, IP_PROTO_UDP, 64, 1, &udp[..ulen], &mut ip)
+            .unwrap_or(0);
+        let mut eth = alloc::vec![0u8; wire::ETH_HEADER_LEN + ilen];
+        let _ = EthFrame::emit(cli_mac, srv_mac, ETHERTYPE_IPV4, &ip[..ilen], &mut eth);
+        eth
+    }
+
+    #[test]
+    fn dhcp_t1_renew_t2_rebind_and_lease_expiry() {
+        let cli_mac = MacAddr([0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC]);
+        let srv_mac = MacAddr([0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+        let srv_ip = Ipv4Addr::new(10, 0, 2, 2);
+        let cli_ip = Ipv4Addr::new(10, 0, 2, 15);
+
+        let mut st = NetStack::new(cli_mac);
+        let mut tx = VecDeque::new();
+        st.start_dhcp(1_000, &mut tx);
+        assert!(!tx.is_empty());
+        tx.clear();
+
+        let init_xid = match st.dhcp {
+            DhcpState::Discovering { xid, .. } => xid,
+            _ => 0,
+        };
+        assert!(init_xid != 0);
+
+        let offer = craft_dhcp_server_frame(
+            srv_mac, cli_mac, srv_ip, cli_ip, init_xid, DHCP_OFFER, 20, 8, 15,
+        );
+        st.ingest_frame(1_050, &offer, &mut tx);
+        assert!(matches!(st.dhcp, DhcpState::Requesting { .. }));
+        tx.clear();
+
+        let ack = craft_dhcp_server_frame(
+            srv_mac, cli_mac, srv_ip, cli_ip, init_xid, DHCP_ACK, 20, 8, 15,
+        );
+        st.ingest_frame(1_100, &ack, &mut tx);
+        assert!(st.cfg.dhcp_bound);
+        assert_eq!(st.cfg.ip, cli_ip);
+        assert!(matches!(st.dhcp, DhcpState::Bound { .. }));
+
+        // At T1 (1_100 + 8_000 = 9_100 ms), client enters Renewing and emits unicast request.
+        st.poll_timers(9_150, &mut tx);
+        let renew_xid = match st.dhcp {
+            DhcpState::Renewing { xid, .. } => xid,
+            _ => 0,
+        };
+        assert!(renew_xid != 0);
+        assert!(!tx.is_empty());
+        tx.clear();
+
+        // Without ACK by T2 (1_100 + 15_000 = 16_100 ms), client enters Rebinding (broadcast).
+        st.poll_timers(16_200, &mut tx);
+        let rebind_xid = match st.dhcp {
+            DhcpState::Rebinding { xid, .. } => xid,
+            _ => 0,
+        };
+        assert!(rebind_xid != 0);
+        if let Some(bcast_frame) = tx.pop_front() {
+            assert_eq!(&bcast_frame[0..6], &[0xFF; 6]);
+        }
+        tx.clear();
+
+        // Server ACKs the rebind -> returns to Bound with refreshed timer!
+        let rebind_ack = craft_dhcp_server_frame(
+            srv_mac, cli_mac, srv_ip, cli_ip, rebind_xid, DHCP_ACK, 20, 8, 15,
+        );
+        st.ingest_frame(16_300, &rebind_ack, &mut tx);
+        assert!(matches!(
+            st.dhcp,
+            DhcpState::Bound {
+                bound_at_ms: 16_300,
+                ..
+            }
+        ));
+
+        // If full lease expires (16_300 + 20_000 = 36_300 ms), client drops IP and re-discovers.
+        st.poll_timers(36_500, &mut tx);
+        assert!(!st.cfg.dhcp_bound);
+        assert_eq!(st.cfg.ip, Ipv4Addr::UNSPECIFIED);
+        assert!(matches!(st.dhcp, DhcpState::Discovering { .. }));
+        assert!(!tx.is_empty());
+    }
+
+    #[test]
+    fn multi_client_tcp_listen_backlog_and_accept() {
+        let mut srv = NetStack::new(MacAddr([0x52, 0x54, 0x00, 0x00, 0x00, 0x01]));
+        srv.configure_static(
+            Ipv4Addr::new(10, 0, 2, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 0, 2, 1),
+            Ipv4Addr::new(10, 0, 2, 1),
+        );
+        let mut cli1 = NetStack::new(MacAddr([0x52, 0x54, 0x00, 0x00, 0x00, 0x02]));
+        cli1.configure_static(
+            Ipv4Addr::new(10, 0, 2, 11),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 0, 2, 1),
+            Ipv4Addr::new(10, 0, 2, 1),
+        );
+        let mut cli2 = NetStack::new(MacAddr([0x52, 0x54, 0x00, 0x00, 0x00, 0x03]));
+        cli2.configure_static(
+            Ipv4Addr::new(10, 0, 2, 12),
+            Ipv4Addr::new(255, 255, 255, 0),
+            Ipv4Addr::new(10, 0, 2, 1),
+            Ipv4Addr::new(10, 0, 2, 1),
+        );
+
+        let (listener_id, bound_port) = srv.tcp_listen_backlog(8080, 4).unwrap_or((0, 0));
+        assert_eq!(bound_port, 8080);
+
+        let mut q_srv = VecDeque::new();
+        let mut q_c1 = VecDeque::new();
+        let mut q_c2 = VecDeque::new();
+
+        let c1_sock = cli1
+            .tcp_connect(
+                100,
+                SocketAddrV4 {
+                    ip: Ipv4Addr::new(10, 0, 2, 1),
+                    port: 8080,
+                },
+                &mut q_c1,
+            )
+            .unwrap_or(0);
+        pump_pair(105, &mut cli1, &mut q_c1, &mut srv, &mut q_srv);
+
+        let c2_sock = cli2
+            .tcp_connect(
+                110,
+                SocketAddrV4 {
+                    ip: Ipv4Addr::new(10, 0, 2, 1),
+                    port: 8080,
+                },
+                &mut q_c2,
+            )
+            .unwrap_or(0);
+        pump_pair(115, &mut cli2, &mut q_c2, &mut srv, &mut q_srv);
+
+        // Parent listener stays in Listen while both child connections are accepted!
+        assert_eq!(srv.tcp_state(listener_id), Some((TcpState::Listen, false)));
+        let (acc1, peer1) = srv
+            .tcp_accept(listener_id)
+            .unwrap_or((0, SocketAddrV4::default()));
+        let (acc2, peer2) = srv
+            .tcp_accept(listener_id)
+            .unwrap_or((0, SocketAddrV4::default()));
+        assert_eq!(peer1.ip, Ipv4Addr::new(10, 0, 2, 11));
+        assert_eq!(peer2.ip, Ipv4Addr::new(10, 0, 2, 12));
+        assert_eq!(srv.tcp_accept(listener_id), Err(NetError::WouldBlock));
+
+        assert_eq!(cli1.tcp_send(120, c1_sock, b"ping-1", &mut q_c1), Ok(6));
+        pump_pair(125, &mut cli1, &mut q_c1, &mut srv, &mut q_srv);
+        let mut buf = [0u8; 32];
+        assert_eq!(srv.tcp_recv(acc1, &mut buf), Ok(6));
+        assert_eq!(&buf[..6], b"ping-1");
+
+        assert_eq!(cli2.tcp_send(130, c2_sock, b"ping-2", &mut q_c2), Ok(6));
+        pump_pair(135, &mut cli2, &mut q_c2, &mut srv, &mut q_srv);
+        assert_eq!(srv.tcp_recv(acc2, &mut buf), Ok(6));
+        assert_eq!(&buf[..6], b"ping-2");
     }
 }

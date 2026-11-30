@@ -183,6 +183,8 @@ set_fat(1, 0x0FFFFFFF)
 set_fat(2, 0x0FFFFFFF)  # root dir
 set_fat(3, 0x0FFFFFFF)  # HelloFromHost.txt
 set_fat(4, 0x0FFFFFFF)  # smoke.hsh
+set_fat(5, 0x0FFFFFFF)  # mstart.html
+set_fat(6, 0x0FFFFFFF)  # mtarget.html
 
 hello_bytes = b"FAT32-LFN-HOST-SEED-OK\n"
 smoke_script = (
@@ -197,13 +199,30 @@ smoke_script = (
     b"df -h /mnt/usb0 > /mnt/usb0/sub/df.txt\n"
     b"write /mnt/usb0/sub/done.txt USB-FAT32-E2E-OK\n"
 )
+mstart_html = (
+    b"<html><head><title>Start</title></head><body>"
+    b"<p><a href=\"file:///mnt/usb0/mtarget.html\">"
+    b"CLICK_THIS_USB_MOUSE_LINK_LINE_1<br>"
+    b"CLICK_THIS_USB_MOUSE_LINK_LINE_2<br>"
+    b"CLICK_THIS_USB_MOUSE_LINK_LINE_3</a></p>"
+    b"</body></html>\n"
+)
+mtarget_html = (
+    b"<html><head><title>Target</title></head><body>"
+    b"<p>SURF_USB_MOUSE_CLICK_OK</p>"
+    b"</body></html>\n"
+)
 
 img[cl_off(3) : cl_off(3) + len(hello_bytes)] = hello_bytes
 img[cl_off(4) : cl_off(4) + len(smoke_script)] = smoke_script
+img[cl_off(5) : cl_off(5) + len(mstart_html)] = mstart_html
+img[cl_off(6) : cl_off(6) + len(mtarget_html)] = mtarget_html
 
 root_entries = bytearray()
 root_entries.extend(make_lfn_entries("HelloFromHost.txt", b"HELLOF~1TXT", 0x20, 3, len(hello_bytes)))
 root_entries.extend(make_lfn_entries("smoke.hsh", b"SMOKE   HSH", 0x20, 4, len(smoke_script)))
+root_entries.extend(make_lfn_entries("mstart.html", b"MSTART  HTM", 0x20, 5, len(mstart_html)))
+root_entries.extend(make_lfn_entries("mtarget.html", b"MTARGE~1HTM", 0x20, 6, len(mtarget_html)))
 img[cl_off(2) : cl_off(2) + len(root_entries)] = root_entries
 
 with open(path, "wb") as f:
@@ -310,6 +329,7 @@ qmp_cmd("qmp_capabilities")
 wait_serial("[driver-host:xhci] controller online")
 wait_serial("[driver-host:xhci] BOT storage online")
 wait_serial("[driver-host:xhci] attached keyboard client")
+wait_serial("[driver-host:xhci] attached mouse client")
 wait_serial("[hsh] interactive prompt ready")
 time.sleep(0.25)
 
@@ -350,6 +370,35 @@ def send_line(text: str) -> None:
             },
         )
         time.sleep(0.04)
+
+
+def mouse_move_rel(dx: int, dy: int) -> None:
+    rx, ry = dx, dy
+    while rx != 0 or ry != 0:
+        sx = max(-60, min(60, rx))
+        sy = max(-60, min(60, ry))
+        ev = []
+        if sx != 0:
+            ev.append({"type": "rel", "data": {"axis": "x", "value": sx}})
+            rx -= sx
+        if sy != 0:
+            ev.append({"type": "rel", "data": {"axis": "y", "value": sy}})
+            ry -= sy
+        qmp_cmd("input-send-event", {"events": ev})
+        time.sleep(0.03)
+
+
+def mouse_click(button: str = "left") -> None:
+    qmp_cmd(
+        "input-send-event",
+        {"events": [{"type": "btn", "data": {"down": True, "button": button}}]},
+    )
+    time.sleep(0.05)
+    qmp_cmd(
+        "input-send-event",
+        {"events": [{"type": "btn", "data": {"down": False, "button": button}}]},
+    )
+    time.sleep(0.08)
 
 
 PART_START = 64
@@ -447,6 +496,64 @@ else:
         f"timed out waiting for /mnt/usb0/sub/done.txt (root={sorted(last_root)}, sub={sorted(last_sub)})"
     )
 
+# End-to-end interactive Surf TUI + USB HID mouse navigation, toolbar download, and exit:
+# 1. Launch `/bin/surf.elf` on `/mnt/usb0/mstart.html`
+# 2. Pin USB mouse pointer to (0, 0), move to link at cell (col=10, row=4 -> px 69, 76), click
+# 3. Move to toolbar `[Скач]` button at cell (col=42, row=2 -> px 258, 48), click (saves `/var/downloads/mtarget.html`)
+# 4. Move to window `[× Вых]` button at cell (col=28, row=1 -> px 177, 34), click (cleanly quits `surf`)
+# 5. Copy `/var/downloads/mtarget.html` onto `/mnt/usb0/sub/mousedl.html` and verify contents on host
+time.sleep(0.3)
+send_line("surf /mnt/usb0/mstart.html\n")
+time.sleep(0.9)
+
+mouse_move_rel(-1600, -1600)
+time.sleep(0.1)
+mouse_move_rel(69, 76)
+time.sleep(0.1)
+mouse_click("left")
+time.sleep(0.55)
+
+# Exercise >64 KiB full-screen TUI mode toggles (`r` reader, `v` source, `j`/`k` scroll)
+# with pacing for unaccelerated TCG rendering, then verify zero `"coreutil panic"` on serial.
+for toggle_key in ("r", "r", "v", "v", "j", "k"):
+    send_line(toggle_key)
+    time.sleep(0.25)
+
+mouse_move_rel(258 - 69, 48 - 76)
+time.sleep(0.1)
+mouse_click("left")
+time.sleep(0.55)
+
+mouse_move_rel(177 - 258, 34 - 48)
+time.sleep(0.1)
+mouse_click("left")
+time.sleep(0.85)
+
+send_line("cp /var/downloads/mtarget.html /mnt/usb0/sub/mousedl.html\n")
+while time.monotonic() < deadline:
+    with open(usb_img_path, "rb") as uf:
+        snap = uf.read()
+    if len(snap) >= 73728 * 512:
+        last_root = parse_dir(read_chain(snap, 2))
+        if "sub" in last_root:
+            last_sub = parse_dir(read_chain(snap, last_root["sub"][1]))
+            if "mousedl.html" in last_sub and last_sub["mousedl.html"][2] > 0:
+                mdl = read_chain(snap, last_sub["mousedl.html"][1])[: last_sub["mousedl.html"][2]]
+                if b"SURF_USB_MOUSE_CLICK_OK" in mdl:
+                    break
+    with open(serial_path, "r", encoding="utf-8", errors="replace") as sf:
+        sc = sf.read()
+    if (
+        "KERNEL PANIC" in sc
+        or "[driver-host:xhci] PANIC" in sc
+        or "[hsh] PANIC" in sc
+        or "coreutil panic" in sc
+    ):
+        fail("panic observed during surf USB HID mouse E2E test")
+    time.sleep(0.25)
+else:
+    fail(f"timed out waiting for /mnt/usb0/sub/mousedl.html (sub={sorted(last_sub)})")
+
 time.sleep(0.2)
 try:
     qmp_cmd("quit")
@@ -472,9 +579,13 @@ if "HelloFromHost.txt" not in ls_root_text or "smoke.hsh" not in ls_root_text:
 sub = parse_dir(read_chain(disk, root["sub"][1]))
 if "tmp_rm.txt" in sub:
     fail("rm /mnt/usb0/sub/tmp_rm.txt did not remove FAT32 entry")
-for expected in ("CopiedLongName.txt", "lsblk.txt", "df.txt", "done.txt"):
+for expected in ("CopiedLongName.txt", "lsblk.txt", "df.txt", "done.txt", "mousedl.html"):
     if expected not in sub:
         fail(f"missing /mnt/usb0/sub/{expected} in FAT32 subdir: {sorted(sub)}")
+
+mousedl_txt = read_chain(disk, sub["mousedl.html"][1])[: sub["mousedl.html"][2]].decode("utf-8", errors="replace")
+if "SURF_USB_MOUSE_CLICK_OK" not in mousedl_txt:
+    fail(f"mousedl.html mismatch: {mousedl_txt!r}")
 
 copied = read_chain(disk, sub["CopiedLongName.txt"][1])[: sub["CopiedLongName.txt"][2]]
 if copied != b"FAT32-LFN-HOST-SEED-OK\n":
@@ -517,6 +628,7 @@ required_markers=(
     '[driver-manager] attached DmaPool to DeviceLease for driver-host-xhci'
     '[driver-host:xhci] controller online'
     '[driver-host:xhci] first USB HID keyboard report delivered'
+    '[driver-host:xhci] first USB HID mouse report delivered'
     'iommu=true'
     'HUSB v1'
     'iommu=isolated msi=true'

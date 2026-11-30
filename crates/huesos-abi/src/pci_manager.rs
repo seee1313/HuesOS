@@ -57,6 +57,20 @@ pub const DEVICE_LEASE_XHCI_RO_LABEL: &[u8] = b"pci-lease-ro:xhci";
 /// TRANSFER`) for `driver-host-xhci` so `DriverManager` attaches its `DmaPool`
 /// into the hardware IOMMU domain and revokes on exit.
 pub const DEVICE_LEASE_XHCI_RW_LABEL: &[u8] = b"pci-lease-rw:xhci";
+/// Label carrying the read-only `DeviceLease` handle (`READ | TRANSFER`) for
+/// `driver-host-snd` (`VirtIO-Sound` `1af4:1059`).
+pub const DEVICE_LEASE_SND_RO_LABEL: &[u8] = b"pci-lease-ro:snd";
+/// Label carrying the supervisor-only `DeviceLease` handle (`READ | WRITE |
+/// TRANSFER`) for `driver-host-snd` so `DriverManager` attaches its `DmaPool`
+/// into the hardware IOMMU domain and revokes on exit.
+pub const DEVICE_LEASE_SND_RW_LABEL: &[u8] = b"pci-lease-rw:snd";
+/// Label carrying the read-only `DeviceLease` handle (`READ | TRANSFER`) for
+/// `driver-host-eth` (`Intel e1000e` / `Realtek r8169` PCIe GbE).
+pub const DEVICE_LEASE_ETH_RO_LABEL: &[u8] = b"pci-lease-ro:eth";
+/// Label carrying the supervisor-only `DeviceLease` handle (`READ | WRITE |
+/// TRANSFER`) for `driver-host-eth` so `DriverManager` attaches its `DmaPool`
+/// into the hardware IOMMU domain and revokes on exit.
+pub const DEVICE_LEASE_ETH_RW_LABEL: &[u8] = b"pci-lease-rw:eth";
 /// Label carrying a narrow lease-bound `Resource` handle (`Mmio`, `IoPort`,
 /// `Irq`, or `DmaPool`) minted via `DeviceLeaseMintResource` (AP-21).
 pub const LEASE_RESOURCE_LABEL: &[u8] = b"pci-lease-res";
@@ -126,6 +140,9 @@ pub enum Opcode {
     /// PCI Manager completed H.3 manifest driver binding and Stage I narrow
     /// lease-bound resource minting (`detail` carries bound device count) (AP-21).
     DriverBindingPublished = 13,
+    /// PCI Manager sampled AMD Zen SMN `THM_TCON_CUR_TMP` (`0x00059800`) on
+    /// `00:00.0` (`detail` carries `temp_mc as u32` in millidegrees Celsius).
+    ThermalSample = 14,
 }
 
 impl Opcode {
@@ -144,6 +161,7 @@ impl Opcode {
             11 => Some(Self::WriteAuthorityComplete),
             12 => Some(Self::WriteAuthorityReady),
             13 => Some(Self::DriverBindingPublished),
+            14 => Some(Self::ThermalSample),
             _ => None,
         }
     }

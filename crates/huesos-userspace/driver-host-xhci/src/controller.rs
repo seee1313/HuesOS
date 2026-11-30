@@ -9,19 +9,24 @@ use core::task::{Context, Poll};
 use hues_async::block_on;
 use huesos_abi::usb::{
     self, UsbDeviceRole, UsbInventoryDevice, UsbInventoryHeader, UsbSpeedAbi, MAX_MANUFACTURER_LEN,
-    MAX_PRODUCT_LEN, USB_FLAG_BIOS_HANDOFF_DONE, USB_FLAG_IOMMU_ISOLATED, USB_FLAG_MSI_ACTIVE,
+    MAX_PRODUCT_LEN, USB_FLAG_BIOS_HANDOFF_DONE, USB_FLAG_BT_HCI_ONLINE, USB_FLAG_IOMMU_ISOLATED,
+    USB_FLAG_MSI_ACTIVE,
 };
 use huesos_usb::async_io::{TrbCompletionTable, TrbOutcome, TrbWaitFuture, WaitTicket};
 use huesos_usb::bot::{
     CommandBlockWrapper, CommandStatusWrapper, CswStatus, ScsiCapacity, CBW_BYTES, CSW_BYTES,
 };
 use huesos_usb::ch9::{
-    decode_usb_string_ascii, ConfigurationDescriptor, DescriptorIter, DeviceDescriptor,
-    EndpointDescriptor, ParsedDescriptor, SetupPacket, DESC_CONFIGURATION, DESC_DEVICE,
-    DESC_STRING, HID_PROTO_KEYBOARD, HID_PROTO_MOUSE, MSC_PROTO_BULK_ONLY, MSC_SUBCLASS_SCSI,
+    decode_usb_string_ascii, is_bluetooth_hci_interface, is_realtek_rtl8821c_bt,
+    ConfigurationDescriptor, DescriptorIter, DeviceDescriptor, EndpointDescriptor,
+    ParsedDescriptor, SetupPacket, DESC_CONFIGURATION, DESC_DEVICE, DESC_STRING,
+    HID_PROTO_KEYBOARD, HID_PROTO_MOUSE, HID_SUBCLASS_BOOT, MSC_PROTO_BULK_ONLY, MSC_SUBCLASS_SCSI,
     USB_CLASS_HID, USB_CLASS_HUB, USB_CLASS_MASS_STORAGE,
 };
-use huesos_usb::hid::{HidBootKeyboard, HidKeyEvent, HidMouseEvent, MAX_HID_KEY_EVENTS};
+use huesos_usb::hid::{
+    hid_report_has_keyboard_usage, HidBootKeyboard, HidKeyEvent, HidMouseDecoder,
+    MAX_HID_KEY_EVENTS,
+};
 use huesos_usb::hub::{
     append_route_port, HubDescriptor, HubPortStatus, HUB_FEAT_C_BH_PORT_RESET,
     HUB_FEAT_C_PORT_CONNECTION, HUB_FEAT_C_PORT_ENABLE, HUB_FEAT_C_PORT_RESET, HUB_FEAT_PORT_POWER,
@@ -55,6 +60,18 @@ const XFER_RING_BASE_OFF: usize = 0x0006_5000; // 64 * 4 KiB = 0x40000
 const SLOT_BUF_BASE_OFF: usize = 0x000A_5000; // 32 * 4 KiB = 0x20000
 pub const BOT_DATA_OFF: usize = 0x0010_0000; // 1 MiB contiguous BOT data window
 pub const BOT_DATA_MAX_BYTES: usize = 0x0004_0000; // 256 KiB MDTS per request
+const BT_CMD_OUT_OFF: usize = 0x0020_0000; // 1 KiB HCI Control OUT buffer
+const BT_ACL_OUT_OFF: usize = 0x0020_0400; // 1 KiB HCI Bulk OUT ACL buffer
+const BT_EVT_IN_OFF: usize = 0x0020_1000; // 4 * 512 B HCI Interrupt IN Event buffers
+const BT_EVT_IN_STRIDE: usize = 0x0200;
+const BT_ACL_IN_OFF: usize = 0x0020_2000; // 4 * 2 KiB HCI Bulk IN ACL buffers
+const BT_ACL_IN_STRIDE: usize = 0x0800;
+const BT_IN_QUEUE_DEPTH: usize = 4;
+const BT_RX_FIFO_OFF: usize = 0x0021_0000; // 64 * 1056 B H4 RX ring in DMA pool
+const BT_RX_FIFO_SLOTS: usize = 64;
+const BT_RX_SLOT_STRIDE: usize = 1056;
+const BT_EVT_XFER_LEN: u16 = 260;
+const BT_ACL_XFER_LEN: u16 = 1028;
 
 const SLOT_CTRL_BUF_OFF: usize = 0x000; // 2048 B Control / Descriptor / CBW+CSW
 const SLOT_INTR0_BUF_OFF: usize = 0x800; // 256 B Interrupt IN #0 (Kbd / Hub)
@@ -186,6 +203,61 @@ impl BotPipeState {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub struct BtHciPipeState {
+    pub active: bool,
+    pub is_realtek: bool,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub evt_in_dci: u8,
+    pub evt_in_ring: u8,
+    pub acl_in_dci: u8,
+    pub acl_in_ring: u8,
+    pub acl_out_ep_addr: u8,
+    pub acl_out_dci: u8,
+    pub acl_out_ring: u8,
+}
+
+impl BtHciPipeState {
+    const EMPTY: Self = Self {
+        active: false,
+        is_realtek: false,
+        vendor_id: 0,
+        product_id: 0,
+        evt_in_dci: 0,
+        evt_in_ring: 0,
+        acl_in_dci: 0,
+        acl_in_ring: 0,
+        acl_out_ep_addr: 0,
+        acl_out_dci: 0,
+        acl_out_ring: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct HidIfaceCandidate {
+    iface_num: u8,
+    subclass: u8,
+    protocol: u8,
+    report_desc_len: u16,
+    ep: Option<EndpointDescriptor>,
+    max_burst: u8,
+}
+
+impl HidIfaceCandidate {
+    const EMPTY: Self = Self {
+        iface_num: 0,
+        subclass: 0,
+        protocol: 0,
+        report_desc_len: 0,
+        ep: None,
+        max_burst: 0,
+    };
+}
+
+const MAX_HID_CANDIDATES: usize = 6;
+
+#[derive(Clone, Copy)]
 struct DeviceSlot {
     active: bool,
     slot_id: u8,
@@ -201,12 +273,16 @@ struct DeviceSlot {
     ep0_mps: u16,
     intr0: IntrPipe,
     intr1: IntrPipe,
+    intr0_halted: bool,
+    intr1_halted: bool,
     kbd_state: HidBootKeyboard,
+    mouse_decoder: HidMouseDecoder,
     is_hub: bool,
     hub_ports: u8,
     hub_is_ss: bool,
     hub_child_slots: [u8; 16],
     bot: BotPipeState,
+    bt: BtHciPipeState,
     inv: UsbInventoryDevice,
 }
 
@@ -226,12 +302,16 @@ impl DeviceSlot {
         ep0_mps: 8,
         intr0: IntrPipe::EMPTY,
         intr1: IntrPipe::EMPTY,
+        intr0_halted: false,
+        intr1_halted: false,
         kbd_state: HidBootKeyboard::new(),
+        mouse_decoder: HidMouseDecoder::boot_only(),
         is_hub: false,
         hub_ports: 0,
         hub_is_ss: false,
         hub_child_slots: [0; 16],
         bot: BotPipeState::EMPTY,
+        bt: BtHciPipeState::EMPTY,
         inv: UsbInventoryDevice::ZERO,
     };
 }
@@ -245,10 +325,15 @@ struct HwState {
     usb3_port_mask: u64,
     root_dirty_mask: u64,
     hub_dirty_mask: u32,
+    intr_halt_mask: u32,
     completed_trbs: u64,
     hid_events: u64,
     bot_blocks_io: u64,
     generation: u64,
+    bt_rx_lens: [u16; BT_RX_FIFO_SLOTS],
+    bt_rx_head: u8,
+    bt_rx_tail: u8,
+    bt_rx_count: u8,
 }
 
 /// Zero-heap asynchronous xHCI 1.x controller instance.
@@ -417,10 +502,15 @@ impl XhciController {
                 usb3_port_mask,
                 root_dirty_mask: all_ports_mask,
                 hub_dirty_mask: 0,
+                intr_halt_mask: 0,
                 completed_trbs: 0,
                 hid_events: 0,
                 bot_blocks_io: 0,
                 generation: 1,
+                bt_rx_lens: [0; BT_RX_FIFO_SLOTS],
+                bt_rx_head: 0,
+                bt_rx_tail: 0,
+                bt_rx_count: 0,
             }),
             inventory_dirty: Cell::new(true),
         });
@@ -448,7 +538,7 @@ impl XhciController {
 
     pub fn has_pending_topology_work(&self) -> bool {
         let hw = self.hw.borrow();
-        hw.root_dirty_mask != 0 || hw.hub_dirty_mask != 0
+        hw.root_dirty_mask != 0 || hw.hub_dirty_mask != 0 || hw.intr_halt_mask != 0
     }
 
     pub fn first_bot_geometry(&self) -> Option<(u8, u32, u64)> {
@@ -491,6 +581,18 @@ impl XhciController {
         }
         if self.bios_handoff_done {
             flags |= USB_FLAG_BIOS_HANDOFF_DONE;
+        }
+        let mut bt_slot_online = false;
+        let mut b_idx = 0usize;
+        while b_idx < MAX_SLOTS {
+            if hw.devices[b_idx].active && hw.devices[b_idx].bt.active {
+                bt_slot_online = true;
+                break;
+            }
+            b_idx += 1;
+        }
+        if bt_slot_online {
+            flags |= USB_FLAG_BT_HCI_ONLINE;
         }
         let hdr = UsbInventoryHeader {
             generation: hw.generation,
@@ -568,7 +670,9 @@ impl XhciController {
                     slot_id,
                 } => {
                     self.hw.borrow_mut().completed_trbs += 1;
-                    if !self.try_handle_periodic_intr(slot_id, dci, code, residual_len, sink) {
+                    if !self.try_handle_periodic_intr(slot_id, dci, code, residual_len, sink)
+                        && !self.try_handle_bt_async_rx(trb_iova, slot_id, dci, code, residual_len)
+                    {
                         let _ = self.completions.complete_by_trb(
                             trb_iova,
                             TrbOutcome {
@@ -607,73 +711,99 @@ impl XhciController {
             return false;
         }
         let d_idx = usize::from(slot_id - 1);
-        let pipe = {
+        let (pipe, is_intr0) = {
             let hw = self.hw.borrow();
             let dev = &hw.devices[d_idx];
             if !dev.active {
                 return false;
             }
             if dev.intr0.kind != IntrPipeKind::None && dev.intr0.dci == dci {
-                dev.intr0
+                (dev.intr0, true)
             } else if dev.intr1.kind != IntrPipeKind::None && dev.intr1.dci == dci {
-                dev.intr1
+                (dev.intr1, false)
             } else {
                 return false;
             }
         };
 
-        if code.is_ok() {
-            let actual = usize::from(pipe.xfer_len).saturating_sub(residual as usize);
-            let mut raw = [0u8; 16];
-            let copy_len = actual.min(raw.len());
-            if copy_len > 0 {
-                self.dma.copy_out(pipe.buf_off, &mut raw[..copy_len]);
+        if !code.is_ok() {
+            let mut hw = self.hw.borrow_mut();
+            if is_intr0 {
+                hw.devices[d_idx].intr0_halted = true;
+            } else {
+                hw.devices[d_idx].intr1_halted = true;
             }
-            match pipe.kind {
-                IntrPipeKind::HidKeyboard if copy_len >= 8 => {
-                    let mut events = [HidKeyEvent {
-                        key: 0,
-                        pressed: false,
-                    }; MAX_HID_KEY_EVENTS];
-                    let (count, first_hid) = {
-                        let mut hw = self.hw.borrow_mut();
-                        let prev = hw.hid_events;
-                        let n = hw.devices[d_idx]
-                            .kbd_state
-                            .feed_report(&raw[..8], &mut events);
-                        hw.hid_events = hw.hid_events.saturating_add(n as u64);
-                        (n, prev == 0 && n > 0)
-                    };
-                    if first_hid {
+            hw.intr_halt_mask |= 1u32 << d_idx;
+            return true;
+        }
+
+        let actual = usize::from(pipe.xfer_len).saturating_sub(residual as usize);
+        let mut raw = [0u8; 64];
+        let copy_len = actual.min(raw.len());
+        if copy_len > 0 {
+            self.dma.copy_out(pipe.buf_off, &mut raw[..copy_len]);
+        }
+        match pipe.kind {
+            IntrPipeKind::HidKeyboard if copy_len >= 8 => {
+                let mut events = [HidKeyEvent {
+                    key: 0,
+                    pressed: false,
+                }; MAX_HID_KEY_EVENTS];
+                let (count, first_hid) = {
+                    let mut hw = self.hw.borrow_mut();
+                    let prev = hw.hid_events;
+                    let n = hw.devices[d_idx]
+                        .kbd_state
+                        .feed_report(&raw[..8], &mut events);
+                    hw.hid_events = hw.hid_events.saturating_add(n as u64);
+                    (n, prev == 0 && n > 0)
+                };
+                if first_hid {
+                    println!(
+                        "[driver-host:xhci] first USB HID keyboard report delivered (slot={})",
+                        slot_id
+                    );
+                }
+                let mut saw_release = false;
+                let mut k = 0usize;
+                while k < count {
+                    if !events[k].pressed {
+                        saw_release = true;
+                    }
+                    sink.on_key(events[k].to_wire());
+                    k += 1;
+                }
+                if saw_release {
+                    self.inventory_dirty.set(true);
+                }
+            }
+            IntrPipeKind::HidMouse if copy_len >= 1 => {
+                let decoded = {
+                    let mut hw = self.hw.borrow_mut();
+                    let ev = hw.devices[d_idx]
+                        .mouse_decoder
+                        .decode_report(&raw[..copy_len]);
+                    if ev.is_some() {
+                        hw.hid_events += 1;
+                    }
+                    ev
+                };
+                if let Some(m) = decoded {
+                    static FIRST_MOUSE_LOGGED: core::sync::atomic::AtomicBool =
+                        core::sync::atomic::AtomicBool::new(false);
+                    if !FIRST_MOUSE_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
                         println!(
-                            "[driver-host:xhci] first USB HID keyboard report delivered (slot={})",
+                            "[driver-host:xhci] first USB HID mouse report delivered (slot={})",
                             slot_id
                         );
                     }
-                    let mut saw_release = false;
-                    let mut k = 0usize;
-                    while k < count {
-                        if !events[k].pressed {
-                            saw_release = true;
-                        }
-                        sink.on_key(events[k].to_wire());
-                        k += 1;
-                    }
-                    if saw_release {
-                        self.inventory_dirty.set(true);
-                    }
+                    sink.on_mouse(m.to_wire());
                 }
-                IntrPipeKind::HidMouse if copy_len >= 3 => {
-                    if let Some(m) = HidMouseEvent::decode(&raw[..copy_len]) {
-                        self.hw.borrow_mut().hid_events += 1;
-                        sink.on_mouse(m.to_wire());
-                    }
-                }
-                IntrPipeKind::HubChange => {
-                    self.hw.borrow_mut().hub_dirty_mask |= 1u32 << d_idx;
-                }
-                _ => {}
             }
+            IntrPipeKind::HubChange => {
+                self.hw.borrow_mut().hub_dirty_mask |= 1u32 << d_idx;
+            }
+            _ => {}
         }
 
         self.arm_interrupt_pipe(slot_id, pipe);
@@ -758,6 +888,191 @@ impl XhciController {
         })
     }
 
+    pub fn first_bt_hci_info(&self) -> Option<(u8, u16, u16, bool)> {
+        let hw = self.hw.borrow();
+        let mut i = 0usize;
+        while i < MAX_SLOTS {
+            let dev = &hw.devices[i];
+            if dev.active && dev.bt.active {
+                return Some((
+                    dev.slot_id,
+                    dev.bt.vendor_id,
+                    dev.bt.product_id,
+                    dev.bt.is_realtek,
+                ));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn bt_rx_queued(&self) -> u16 {
+        u16::from(self.hw.borrow().bt_rx_count)
+    }
+
+    pub fn bt_pop_rx(&self, dst: &mut [u8]) -> Option<usize> {
+        let (slot_idx, pkt_len) = {
+            let mut hw = self.hw.borrow_mut();
+            if hw.bt_rx_count == 0 {
+                return None;
+            }
+            let head = usize::from(hw.bt_rx_head) % BT_RX_FIFO_SLOTS;
+            let len = usize::from(hw.bt_rx_lens[head])
+                .min(dst.len())
+                .min(BT_RX_SLOT_STRIDE);
+            hw.bt_rx_head = ((head + 1) % BT_RX_FIFO_SLOTS) as u8;
+            hw.bt_rx_count = hw.bt_rx_count.saturating_sub(1);
+            (head, len)
+        };
+        if pkt_len > 0 {
+            self.dma.copy_out(
+                BT_RX_FIFO_OFF + slot_idx * BT_RX_SLOT_STRIDE,
+                &mut dst[..pkt_len],
+            );
+        }
+        Some(pkt_len)
+    }
+
+    pub fn execute_bt_hci_cmd<F>(
+        &self,
+        slot_id: u8,
+        cmd: &[u8],
+        sink: &mut dyn InputEventSink,
+        mut wait_irq: F,
+    ) -> Result<(), UsbError>
+    where
+        F: FnMut(),
+    {
+        block_on(self.bt_send_cmd_async(slot_id, cmd), || {
+            if self.pump_events(sink) == 0 {
+                wait_irq();
+                let _ = self.pump_events(sink);
+            }
+        })
+    }
+
+    pub fn execute_bt_hci_acl<F>(
+        &self,
+        slot_id: u8,
+        acl: &[u8],
+        sink: &mut dyn InputEventSink,
+        mut wait_irq: F,
+    ) -> Result<(), UsbError>
+    where
+        F: FnMut(),
+    {
+        block_on(self.bt_send_acl_async(slot_id, acl), || {
+            if self.pump_events(sink) == 0 {
+                wait_irq();
+                let _ = self.pump_events(sink);
+            }
+        })
+    }
+
+    fn try_handle_bt_async_rx(
+        &self,
+        trb_iova: u64,
+        slot_id: u8,
+        dci: u8,
+        code: CompletionCode,
+        residual: u32,
+    ) -> bool {
+        if slot_id == 0 || usize::from(slot_id) > MAX_SLOTS {
+            return false;
+        }
+        let d_idx = usize::from(slot_id - 1);
+        let (is_evt, ring_idx, base_off, stride, xfer_len) = {
+            let hw = self.hw.borrow();
+            let dev = &hw.devices[d_idx];
+            if !dev.active || !dev.bt.active {
+                return false;
+            }
+            if dci == dev.bt.evt_in_dci {
+                (
+                    true,
+                    dev.bt.evt_in_ring,
+                    BT_EVT_IN_OFF,
+                    BT_EVT_IN_STRIDE,
+                    BT_EVT_XFER_LEN,
+                )
+            } else if dci == dev.bt.acl_in_dci {
+                (
+                    false,
+                    dev.bt.acl_in_ring,
+                    BT_ACL_IN_OFF,
+                    BT_ACL_IN_STRIDE,
+                    BT_ACL_XFER_LEN,
+                )
+            } else {
+                return false;
+            }
+        };
+
+        let mut src_off = base_off;
+        if trb_iova >= self.dma_phys {
+            let trb_off = (trb_iova - self.dma_phys) as usize;
+            if trb_off + 8 <= MIN_DMA_POOL_BYTES {
+                let mut param_le = [0u8; 8];
+                self.dma.copy_out(trb_off, &mut param_le);
+                let buf_phys = u64::from_le_bytes(param_le);
+                if buf_phys >= self.dma_phys {
+                    let cand = (buf_phys - self.dma_phys) as usize;
+                    if cand >= base_off && cand < base_off + BT_IN_QUEUE_DEPTH * stride {
+                        src_off = cand;
+                    }
+                }
+            }
+        }
+
+        if code.is_ok() {
+            let actual = usize::from(xfer_len)
+                .saturating_sub(residual as usize)
+                .min(BT_RX_SLOT_STRIDE - 1);
+            if actual > 0 {
+                let mut raw = [0u8; BT_RX_SLOT_STRIDE - 1];
+                self.dma.copy_out(src_off, &mut raw[..actual]);
+                let push_slot = {
+                    let mut hw = self.hw.borrow_mut();
+                    if usize::from(hw.bt_rx_count) < BT_RX_FIFO_SLOTS {
+                        let tail = usize::from(hw.bt_rx_tail) % BT_RX_FIFO_SLOTS;
+                        hw.bt_rx_lens[tail] = (1 + actual) as u16;
+                        hw.bt_rx_tail = ((tail + 1) % BT_RX_FIFO_SLOTS) as u8;
+                        hw.bt_rx_count += 1;
+                        Some(tail)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tail) = push_slot {
+                    let dst_off = BT_RX_FIFO_OFF + tail * BT_RX_SLOT_STRIDE;
+                    let h4_tag = [if is_evt { 0x04u8 } else { 0x02u8 }];
+                    self.dma.copy_in(dst_off, &h4_tag);
+                    self.dma.copy_in(dst_off + 1, &raw[..actual]);
+                }
+            }
+        }
+
+        self.arm_bt_rx_pipe(slot_id, dci, ring_idx, src_off, xfer_len);
+        true
+    }
+
+    fn arm_bt_rx_pipe(&self, slot_id: u8, dci: u8, ring_idx: u8, buf_off: usize, xfer_len: u16) {
+        let mut hw = self.hw.borrow_mut();
+        let d_idx = usize::from(slot_id.saturating_sub(1));
+        if d_idx >= MAX_SLOTS || !hw.devices[d_idx].active || !hw.devices[d_idx].bt.active {
+            return;
+        }
+        let r_idx = usize::from(ring_idx);
+        if r_idx >= MAX_XFER_RINGS || !hw.xfer_rings[r_idx].in_use {
+            return;
+        }
+        let buf_phys = self.dma_phys + buf_off as u64;
+        let trb = Trb::xfer_normal(buf_phys, u32::from(xfer_len), true, true, false);
+        let _ = enqueue_xfer_trb(&self.dma, &mut hw.xfer_rings[r_idx], r_idx, trb);
+        drop(hw);
+        self.ring_doorbell(slot_id, dci);
+    }
+
     async fn process_topology_async(&self) {
         let root_mask = {
             let mut hw = self.hw.borrow_mut();
@@ -791,6 +1106,67 @@ impl XhciController {
                 d_idx += 1;
             }
         }
+
+        let halt_mask = {
+            let mut hw = self.hw.borrow_mut();
+            let m = hw.intr_halt_mask;
+            hw.intr_halt_mask = 0;
+            m
+        };
+        if halt_mask != 0 {
+            let mut d_idx = 0usize;
+            while d_idx < MAX_SLOTS {
+                if (halt_mask & (1u32 << d_idx)) != 0 {
+                    let (p0, p1) = {
+                        let mut hw = self.hw.borrow_mut();
+                        let dev = &mut hw.devices[d_idx];
+                        if !dev.active {
+                            (None, None)
+                        } else {
+                            let h0 = if dev.intr0_halted && dev.intr0.kind != IntrPipeKind::None {
+                                dev.intr0_halted = false;
+                                Some(dev.intr0)
+                            } else {
+                                None
+                            };
+                            let h1 = if dev.intr1_halted && dev.intr1.kind != IntrPipeKind::None {
+                                dev.intr1_halted = false;
+                                Some(dev.intr1)
+                            } else {
+                                None
+                            };
+                            (h0, h1)
+                        }
+                    };
+                    let slot_id = (d_idx + 1) as u8;
+                    if let Some(pipe0) = p0 {
+                        self.recover_halted_intr_pipe(slot_id, pipe0).await;
+                    }
+                    if let Some(pipe1) = p1 {
+                        self.recover_halted_intr_pipe(slot_id, pipe1).await;
+                    }
+                }
+                d_idx += 1;
+            }
+        }
+    }
+
+    async fn recover_halted_intr_pipe(&self, slot_id: u8, pipe: IntrPipe) {
+        let _ = self
+            .submit_command(Trb::cmd_reset_endpoint(slot_id, pipe.dci))
+            .await;
+        let deq_with_dcs = self.hw.borrow().xfer_rings[usize::from(pipe.ring_idx)]
+            .ring
+            .current_iova_with_cycle();
+        let _ = self
+            .submit_command(Trb::cmd_set_tr_dequeue(
+                deq_with_dcs & !0xF,
+                (deq_with_dcs & 1) != 0,
+                slot_id,
+                pipe.dci,
+            ))
+            .await;
+        self.arm_interrupt_pipe(slot_id, pipe);
     }
 
     async fn inspect_root_port(&self, port: u8) {
@@ -1185,11 +1561,15 @@ impl XhciController {
         let mut primary_iface = None;
         let mut cur_iface = None;
         let mut hub_ep: Option<(EndpointDescriptor, u8)> = None;
-        let mut kbd_ep: Option<(u8, EndpointDescriptor, u8)> = None;
-        let mut mouse_ep: Option<(u8, EndpointDescriptor, u8)> = None;
+        let mut hid_cands = [HidIfaceCandidate::EMPTY; MAX_HID_CANDIDATES];
+        let mut hid_cand_count = 0usize;
+        let mut cur_hid_idx: Option<usize> = None;
         let mut bot_iface: Option<u8> = None;
         let mut bot_in: Option<(EndpointDescriptor, u8)> = None;
         let mut bot_out: Option<(EndpointDescriptor, u8)> = None;
+        let mut bt_evt_ep: Option<(EndpointDescriptor, u8)> = None;
+        let mut bt_acl_in: Option<(EndpointDescriptor, u8)> = None;
+        let mut bt_acl_out: Option<(EndpointDescriptor, u8)> = None;
         let mut total_eps = 0u8;
 
         let iter = DescriptorIter::new(cfg_blob);
@@ -1197,15 +1577,36 @@ impl XhciController {
         for item in iter {
             match item {
                 ParsedDescriptor::Interface(iface) => {
+                    cur_hid_idx = None;
                     if iface.alternate_setting == 0 {
                         if primary_iface.is_none() {
                             primary_iface = Some(iface);
                         }
                         cur_iface = Some(iface);
+                        if iface.interface_class == USB_CLASS_HID
+                            && hid_cand_count < MAX_HID_CANDIDATES
+                        {
+                            let idx = hid_cand_count;
+                            hid_cands[idx] = HidIfaceCandidate {
+                                iface_num: iface.interface_number,
+                                subclass: iface.interface_subclass,
+                                protocol: iface.interface_protocol,
+                                report_desc_len: 0,
+                                ep: None,
+                                max_burst: 0,
+                            };
+                            hid_cand_count += 1;
+                            cur_hid_idx = Some(idx);
+                        }
                     } else {
                         cur_iface = None;
                     }
                     last_target = 0;
+                }
+                ParsedDescriptor::Hid { report_desc_len } => {
+                    if let Some(h_idx) = cur_hid_idx {
+                        hid_cands[h_idx].report_desc_len = report_desc_len;
+                    }
                 }
                 ParsedDescriptor::Endpoint(ep) => {
                     let Some(iface) = cur_iface else {
@@ -1223,16 +1624,11 @@ impl XhciController {
                     } else if iface.interface_class == USB_CLASS_HID
                         && ep.xhci_ep_type() == Some(XhciEndpointType::InterruptIn)
                     {
-                        if iface.interface_protocol == HID_PROTO_KEYBOARD && kbd_ep.is_none() {
-                            kbd_ep = Some((iface.interface_number, ep, 0));
-                            last_target = 2;
-                        } else if iface.interface_protocol == HID_PROTO_MOUSE && mouse_ep.is_none()
-                        {
-                            mouse_ep = Some((iface.interface_number, ep, 0));
-                            last_target = 3;
-                        } else if kbd_ep.is_none() {
-                            kbd_ep = Some((iface.interface_number, ep, 0));
-                            last_target = 2;
+                        if let Some(h_idx) = cur_hid_idx {
+                            if hid_cands[h_idx].ep.is_none() {
+                                hid_cands[h_idx].ep = Some(ep);
+                                last_target = 10 + (h_idx as u8);
+                            }
                         }
                     } else if iface.interface_class == USB_CLASS_MASS_STORAGE
                         && iface.interface_subclass == MSC_SUBCLASS_SCSI
@@ -1250,22 +1646,35 @@ impl XhciController {
                             }
                             _ => {}
                         }
+                    } else if is_bluetooth_hci_interface(
+                        dev_desc.vendor_id,
+                        dev_desc.product_id,
+                        iface.interface_number,
+                        iface.interface_class,
+                        iface.interface_subclass,
+                        iface.interface_protocol,
+                    ) {
+                        match ep.xhci_ep_type() {
+                            Some(XhciEndpointType::InterruptIn) if bt_evt_ep.is_none() => {
+                                bt_evt_ep = Some((ep, 0));
+                                last_target = 6;
+                            }
+                            Some(XhciEndpointType::BulkIn) if bt_acl_in.is_none() => {
+                                bt_acl_in = Some((ep, 0));
+                                last_target = 7;
+                            }
+                            Some(XhciEndpointType::BulkOut) if bt_acl_out.is_none() => {
+                                bt_acl_out = Some((ep, 0));
+                                last_target = 8;
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 ParsedDescriptor::SsCompanion { max_burst } => match last_target {
                     1 => {
                         if let Some(h) = hub_ep.as_mut() {
                             h.1 = max_burst;
-                        }
-                    }
-                    2 => {
-                        if let Some(k) = kbd_ep.as_mut() {
-                            k.2 = max_burst;
-                        }
-                    }
-                    3 => {
-                        if let Some(m) = mouse_ep.as_mut() {
-                            m.2 = max_burst;
                         }
                     }
                     4 => {
@@ -1276,6 +1685,27 @@ impl XhciController {
                     5 => {
                         if let Some(bo) = bot_out.as_mut() {
                             bo.1 = max_burst;
+                        }
+                    }
+                    6 => {
+                        if let Some(be) = bt_evt_ep.as_mut() {
+                            be.1 = max_burst;
+                        }
+                    }
+                    7 => {
+                        if let Some(bai) = bt_acl_in.as_mut() {
+                            bai.1 = max_burst;
+                        }
+                    }
+                    8 => {
+                        if let Some(bao) = bt_acl_out.as_mut() {
+                            bao.1 = max_burst;
+                        }
+                    }
+                    10..=15 => {
+                        let h_idx = usize::from(last_target - 10);
+                        if h_idx < hid_cand_count {
+                            hid_cands[h_idx].max_burst = max_burst;
                         }
                     }
                     _ => {}
@@ -1312,6 +1742,93 @@ impl XhciController {
             }
         }
 
+        // Inspect HID Report Descriptors (`0x22`) across all HID Interrupt-IN interfaces
+        // so Report-Protocol mice, 12/16-bit gaming mice, touchpads, and composite 2.4GHz
+        // receivers (`bInterfaceProtocol == 0`) bind accurately instead of misrouting to `kbd_ep`.
+        let mut parsed_mice: [Option<HidMouseDecoder>; MAX_HID_CANDIDATES] =
+            [None; MAX_HID_CANDIDATES];
+        let mut parsed_kbds = [false; MAX_HID_CANDIDATES];
+        if hub_desc_opt.is_none() {
+            let mut hi = 0usize;
+            while hi < hid_cand_count {
+                if hid_cands[hi].ep.is_some() {
+                    let (m_dec, is_k) = self
+                        .inspect_hid_report_descriptor(
+                            slot_id,
+                            hid_cands[hi].iface_num,
+                            hid_cands[hi].report_desc_len,
+                        )
+                        .await;
+                    parsed_mice[hi] = m_dec;
+                    parsed_kbds[hi] = is_k;
+                }
+                hi += 1;
+            }
+        }
+
+        let mut mouse_sel: Option<(HidIfaceCandidate, HidMouseDecoder)> = None;
+        {
+            let mut hi = 0usize;
+            while hi < hid_cand_count {
+                if hid_cands[hi].ep.is_some() && hid_cands[hi].protocol == HID_PROTO_MOUSE {
+                    if let Some(dec) = parsed_mice[hi] {
+                        mouse_sel = Some((hid_cands[hi], dec));
+                        break;
+                    }
+                }
+                hi += 1;
+            }
+            if mouse_sel.is_none() {
+                let mut hi = 0usize;
+                while hi < hid_cand_count {
+                    if hid_cands[hi].ep.is_some() {
+                        if let Some(dec) = parsed_mice[hi] {
+                            mouse_sel = Some((hid_cands[hi], dec));
+                            break;
+                        }
+                    }
+                    hi += 1;
+                }
+            }
+            if mouse_sel.is_none() {
+                let mut hi = 0usize;
+                while hi < hid_cand_count {
+                    if hid_cands[hi].ep.is_some() && hid_cands[hi].protocol == HID_PROTO_MOUSE {
+                        mouse_sel = Some((hid_cands[hi], HidMouseDecoder::boot_only()));
+                        break;
+                    }
+                    hi += 1;
+                }
+            }
+        }
+
+        let mouse_dci = mouse_sel.and_then(|(c, _)| c.ep.and_then(|e| e.xhci_dci()));
+        let mut kbd_sel: Option<HidIfaceCandidate> = None;
+        {
+            let mut hi = 0usize;
+            while hi < hid_cand_count {
+                if let Some(ep) = hid_cands[hi].ep {
+                    if ep.xhci_dci() != mouse_dci && hid_cands[hi].protocol == HID_PROTO_KEYBOARD {
+                        kbd_sel = Some(hid_cands[hi]);
+                        break;
+                    }
+                }
+                hi += 1;
+            }
+            if kbd_sel.is_none() {
+                let mut hi = 0usize;
+                while hi < hid_cand_count {
+                    if let Some(ep) = hid_cands[hi].ep {
+                        if ep.xhci_dci() != mouse_dci && parsed_kbds[hi] {
+                            kbd_sel = Some(hid_cands[hi]);
+                            break;
+                        }
+                    }
+                    hi += 1;
+                }
+            }
+        }
+
         let in_ctx_off = IN_CTX_BASE_OFF + d_idx * 0x1000;
         let csz = self.caps.context_size;
         let mut in_ctx = [0u8; 33 * 64];
@@ -1322,6 +1839,7 @@ impl XhciController {
         let mut intr0_pipe = IntrPipe::EMPTY;
         let mut intr1_pipe = IntrPipe::EMPTY;
         let mut bot_state = BotPipeState::EMPTY;
+        let mut bt_state = BtHciPipeState::EMPTY;
 
         if let (Some((ep, burst)), Some(_hub_desc)) = (hub_ep, hub_desc_opt) {
             if let Some((dci, r_idx)) = self.prepare_ep_ctx(
@@ -1343,44 +1861,48 @@ impl XhciController {
                 };
             }
         } else {
-            if let Some((_iface_num, ep, burst)) = kbd_ep {
-                if let Some((dci, r_idx)) = self.prepare_ep_ctx(
-                    slot_id,
-                    speed,
-                    ep,
-                    burst,
-                    &mut in_ctx,
-                    csz,
-                    &mut add_flags,
-                    &mut max_dci,
-                ) {
-                    intr0_pipe = IntrPipe {
-                        kind: IntrPipeKind::HidKeyboard,
-                        dci,
-                        ring_idx: r_idx,
-                        buf_off: slot_buf_base + SLOT_INTR0_BUF_OFF,
-                        xfer_len: ep.base_packet_size().clamp(8, 16),
-                    };
+            if let Some(kcand) = kbd_sel {
+                if let Some(ep) = kcand.ep {
+                    if let Some((dci, r_idx)) = self.prepare_ep_ctx(
+                        slot_id,
+                        speed,
+                        ep,
+                        kcand.max_burst,
+                        &mut in_ctx,
+                        csz,
+                        &mut add_flags,
+                        &mut max_dci,
+                    ) {
+                        intr0_pipe = IntrPipe {
+                            kind: IntrPipeKind::HidKeyboard,
+                            dci,
+                            ring_idx: r_idx,
+                            buf_off: slot_buf_base + SLOT_INTR0_BUF_OFF,
+                            xfer_len: ep.base_packet_size().clamp(8, 64),
+                        };
+                    }
                 }
             }
-            if let Some((_iface_num, ep, burst)) = mouse_ep {
-                if let Some((dci, r_idx)) = self.prepare_ep_ctx(
-                    slot_id,
-                    speed,
-                    ep,
-                    burst,
-                    &mut in_ctx,
-                    csz,
-                    &mut add_flags,
-                    &mut max_dci,
-                ) {
-                    intr1_pipe = IntrPipe {
-                        kind: IntrPipeKind::HidMouse,
-                        dci,
-                        ring_idx: r_idx,
-                        buf_off: slot_buf_base + SLOT_INTR1_BUF_OFF,
-                        xfer_len: ep.base_packet_size().clamp(3, 8),
-                    };
+            if let Some((mcand, _mdec)) = mouse_sel {
+                if let Some(ep) = mcand.ep {
+                    if let Some((dci, r_idx)) = self.prepare_ep_ctx(
+                        slot_id,
+                        speed,
+                        ep,
+                        mcand.max_burst,
+                        &mut in_ctx,
+                        csz,
+                        &mut add_flags,
+                        &mut max_dci,
+                    ) {
+                        intr1_pipe = IntrPipe {
+                            kind: IntrPipeKind::HidMouse,
+                            dci,
+                            ring_idx: r_idx,
+                            buf_off: slot_buf_base + SLOT_INTR1_BUF_OFF,
+                            xfer_len: ep.base_packet_size().clamp(1, 64),
+                        };
+                    }
                 }
             }
         }
@@ -1422,6 +1944,61 @@ impl XhciController {
                     block_size: 0,
                     total_blocks: 0,
                     next_tag: 1,
+                };
+            }
+        }
+
+        if let (Some((ep_evt, b_evt)), Some((ep_ain, b_ain)), Some((ep_aout, b_aout))) =
+            (bt_evt_ep, bt_acl_in, bt_acl_out)
+        {
+            let evt_prep = self.prepare_ep_ctx(
+                slot_id,
+                speed,
+                ep_evt,
+                b_evt,
+                &mut in_ctx,
+                csz,
+                &mut add_flags,
+                &mut max_dci,
+            );
+            let ain_prep = self.prepare_ep_ctx(
+                slot_id,
+                speed,
+                ep_ain,
+                b_ain,
+                &mut in_ctx,
+                csz,
+                &mut add_flags,
+                &mut max_dci,
+            );
+            let aout_prep = self.prepare_ep_ctx(
+                slot_id,
+                speed,
+                ep_aout,
+                b_aout,
+                &mut in_ctx,
+                csz,
+                &mut add_flags,
+                &mut max_dci,
+            );
+            if let (
+                Some((evt_dci, evt_ring)),
+                Some((ain_dci, ain_ring)),
+                Some((aout_dci, aout_ring)),
+            ) = (evt_prep, ain_prep, aout_prep)
+            {
+                bt_state = BtHciPipeState {
+                    active: true,
+                    is_realtek: is_realtek_rtl8821c_bt(dev_desc.vendor_id, dev_desc.product_id),
+                    vendor_id: dev_desc.vendor_id,
+                    product_id: dev_desc.product_id,
+                    evt_in_dci: evt_dci,
+                    evt_in_ring: evt_ring,
+                    acl_in_dci: ain_dci,
+                    acl_in_ring: ain_ring,
+                    acl_out_ep_addr: ep_aout.endpoint_address,
+                    acl_out_dci: aout_dci,
+                    acl_out_ring: aout_ring,
                 };
             }
         }
@@ -1482,25 +2059,42 @@ impl XhciController {
             }
         }
 
-        if let Some((iface_num, _, _)) = kbd_ep {
+        if let Some(kcand) = kbd_sel {
+            if kcand.subclass == HID_SUBCLASS_BOOT {
+                let _ = self
+                    .control_no_data(
+                        slot_id,
+                        SetupPacket::hid_set_protocol(kcand.iface_num, false),
+                    )
+                    .await;
+            }
             let _ = self
-                .control_no_data(slot_id, SetupPacket::hid_set_protocol(iface_num, false))
-                .await;
-            let _ = self
-                .control_no_data(slot_id, SetupPacket::hid_set_idle(iface_num, 0, 0))
+                .control_no_data(slot_id, SetupPacket::hid_set_idle(kcand.iface_num, 0, 0))
                 .await;
             if role == UsbDeviceRole::Generic {
                 role = UsbDeviceRole::HidKeyboard;
             }
         }
-        if let Some((iface_num, _, _)) = mouse_ep {
-            let _ = self
-                .control_no_data(slot_id, SetupPacket::hid_set_protocol(iface_num, false))
-                .await;
-            let _ = self
-                .control_no_data(slot_id, SetupPacket::hid_set_idle(iface_num, 0, 0))
-                .await;
-            if role == UsbDeviceRole::Generic {
+        if let Some((mcand, mdec)) = mouse_sel {
+            if !mdec.uses_report_protocol() {
+                let _ = self
+                    .control_no_data(
+                        slot_id,
+                        SetupPacket::hid_set_protocol(mcand.iface_num, false),
+                    )
+                    .await;
+            } else if mcand.subclass == HID_SUBCLASS_BOOT {
+                let _ = self
+                    .control_no_data(
+                        slot_id,
+                        SetupPacket::hid_set_protocol(mcand.iface_num, true),
+                    )
+                    .await;
+            }
+            if role == UsbDeviceRole::Generic
+                || (role == UsbDeviceRole::HidKeyboard
+                    && primary_iface.is_some_and(|p| p.interface_number == mcand.iface_num))
+            {
                 role = UsbDeviceRole::HidMouse;
             }
         }
@@ -1510,7 +2104,13 @@ impl XhciController {
             let dev = &mut hw.devices[d_idx];
             dev.intr0 = intr0_pipe;
             dev.intr1 = intr1_pipe;
+            dev.intr0_halted = false;
+            dev.intr1_halted = false;
+            if let Some((_, mdec)) = mouse_sel {
+                dev.mouse_decoder = mdec;
+            }
             dev.bot = bot_state;
+            dev.bt = bt_state;
         }
 
         if bot_state.active {
@@ -1519,6 +2119,12 @@ impl XhciController {
             } else {
                 self.hw.borrow_mut().devices[d_idx].bot.active = false;
             }
+        } else if bt_state.active {
+            role = UsbDeviceRole::BluetoothHci;
+            println!(
+                "[driver-host:xhci] USB Bluetooth HCI online slot={} vid={:#06x} pid={:#06x} realtek={}",
+                slot_id, bt_state.vendor_id, bt_state.product_id, bt_state.is_realtek
+            );
         }
 
         {
@@ -1537,7 +2143,13 @@ impl XhciController {
             inv.device_class = dev_desc.device_class;
             inv.device_subclass = dev_desc.device_subclass;
             inv.device_protocol = dev_desc.device_protocol;
-            if let Some(iface) = primary_iface {
+            if role == UsbDeviceRole::HidMouse {
+                if let Some((mcand, _)) = mouse_sel {
+                    inv.interface_class = USB_CLASS_HID;
+                    inv.interface_subclass = mcand.subclass;
+                    inv.interface_protocol = mcand.protocol;
+                }
+            } else if let Some(iface) = primary_iface {
                 inv.interface_class = iface.interface_class;
                 inv.interface_subclass = iface.interface_subclass;
                 inv.interface_protocol = iface.interface_protocol;
@@ -1561,7 +2173,66 @@ impl XhciController {
         if intr1_pipe.kind != IntrPipeKind::None {
             self.arm_interrupt_pipe(slot_id, intr1_pipe);
         }
+        if bt_state.active {
+            let mut q = 0usize;
+            while q < BT_IN_QUEUE_DEPTH {
+                self.arm_bt_rx_pipe(
+                    slot_id,
+                    bt_state.evt_in_dci,
+                    bt_state.evt_in_ring,
+                    BT_EVT_IN_OFF + q * BT_EVT_IN_STRIDE,
+                    BT_EVT_XFER_LEN,
+                );
+                self.arm_bt_rx_pipe(
+                    slot_id,
+                    bt_state.acl_in_dci,
+                    bt_state.acl_in_ring,
+                    BT_ACL_IN_OFF + q * BT_ACL_IN_STRIDE,
+                    BT_ACL_XFER_LEN,
+                );
+                q += 1;
+            }
+        }
         Ok(())
+    }
+
+    async fn inspect_hid_report_descriptor(
+        &self,
+        slot_id: u8,
+        iface_num: u8,
+        declared_len: u16,
+    ) -> (Option<HidMouseDecoder>, bool) {
+        // Match Linux `usbhid_parse`: silence idle report chatter (and activate QEMU's
+        // USB pointer handler) before reading `0x22`; `control_no_data` automatically
+        // recovers EP0 if a device stalls `SET_IDLE`.
+        let _ = self
+            .control_no_data(slot_id, SetupPacket::hid_set_idle(iface_num, 0, 0))
+            .await;
+
+        let req_len = if declared_len > 0 {
+            declared_len.min(1024)
+        } else {
+            256
+        };
+        let mut rep_buf = [0u8; 1024];
+        let dst = &mut rep_buf[..usize::from(req_len)];
+        match self
+            .control_in_bytes(
+                slot_id,
+                SetupPacket::hid_get_report_descriptor(iface_num, req_len),
+                dst,
+            )
+            .await
+        {
+            Ok(actual) if actual > 0 => {
+                let slice = &dst[..actual];
+                (
+                    HidMouseDecoder::parse_report_descriptor(slice),
+                    hid_report_has_keyboard_usage(slice),
+                )
+            }
+            _ => (None, false),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1591,7 +2262,7 @@ impl XhciController {
             max_burst,
             interval: usb_interval_to_xhci(speed, ep.interval, is_intr),
             tr_dequeue_ptr_with_dcs: self.xfer_ring_phys(r_idx) | 1,
-            avg_trb_len: if is_intr { mps.min(16) } else { 1024 },
+            avg_trb_len: if is_intr { mps.min(64) } else { 1024 },
         };
         if !set_input_endpoint_context(in_ctx, csz, &params) {
             return None;
@@ -2190,7 +2861,7 @@ impl XhciController {
                 rem -= step;
             }
             self.completions
-                .register(last_phys, slot_id)
+                .register_ep(last_phys, slot_id, dci)
                 .ok_or(UsbError::NoWaiters)?
         };
         self.ring_doorbell(slot_id, dci);
@@ -2200,6 +2871,31 @@ impl XhciController {
         } else {
             Err(UsbError::TrbFailed(out.code))
         }
+    }
+
+    async fn recover_ep0_stall(&self, slot_id: u8) {
+        let d_idx = usize::from(slot_id.saturating_sub(1));
+        if d_idx >= MAX_SLOTS {
+            return;
+        }
+        let r_idx = usize::from(self.hw.borrow().devices[d_idx].ep0_ring_idx);
+        if r_idx >= MAX_XFER_RINGS {
+            return;
+        }
+        let _ = self
+            .submit_command(Trb::cmd_reset_endpoint(slot_id, 1))
+            .await;
+        let deq_with_dcs = self.hw.borrow().xfer_rings[r_idx]
+            .ring
+            .current_iova_with_cycle();
+        let _ = self
+            .submit_command(Trb::cmd_set_tr_dequeue(
+                deq_with_dcs & !0xF,
+                (deq_with_dcs & 1) != 0,
+                slot_id,
+                1,
+            ))
+            .await;
     }
 
     async fn control_no_data(&self, slot_id: u8, setup: SetupPacket) -> Result<(), UsbError> {
@@ -2216,7 +2912,7 @@ impl XhciController {
             );
             let status_phys = enqueue_xfer_trb(&self.dma, r, r_idx, Trb::xfer_status(true));
             self.completions
-                .register(status_phys, slot_id)
+                .register_ep(status_phys, slot_id, 1)
                 .ok_or(UsbError::NoWaiters)?
         };
         self.ring_doorbell(slot_id, 1);
@@ -2224,6 +2920,7 @@ impl XhciController {
         if out.is_transfer_ok() {
             Ok(())
         } else {
+            self.recover_ep0_stall(slot_id).await;
             Err(UsbError::TrbFailed(out.code))
         }
     }
@@ -2234,6 +2931,16 @@ impl XhciController {
         setup: SetupPacket,
         dst: &mut [u8],
     ) -> Result<(), UsbError> {
+        let _ = self.control_in_bytes(slot_id, setup, dst).await?;
+        Ok(())
+    }
+
+    async fn control_in_bytes(
+        &self,
+        slot_id: u8,
+        setup: SetupPacket,
+        dst: &mut [u8],
+    ) -> Result<usize, UsbError> {
         let d_idx = usize::from(slot_id - 1);
         let buf_off = SLOT_BUF_BASE_OFF + d_idx * 0x1000 + SLOT_CTRL_BUF_OFF;
         let xfer_len = dst.len().min(1024);
@@ -2258,17 +2965,97 @@ impl XhciController {
             );
             let status_phys = enqueue_xfer_trb(&self.dma, r, r_idx, Trb::xfer_status(false));
             self.completions
-                .register(status_phys, slot_id)
+                .register_ep(status_phys, slot_id, 1)
                 .ok_or(UsbError::NoWaiters)?
         };
         self.ring_doorbell(slot_id, 1);
         let out = self.await_ticket(ticket, XFER_TIMEOUT_TICKS).await?;
         if out.is_transfer_ok() {
+            let actual = xfer_len.saturating_sub(out.residual_len as usize);
             self.dma.copy_out(buf_off, &mut dst[..xfer_len]);
-            Ok(())
+            Ok(actual)
         } else {
+            self.recover_ep0_stall(slot_id).await;
             Err(UsbError::TrbFailed(out.code))
         }
+    }
+
+    async fn bt_send_cmd_async(&self, slot_id: u8, cmd: &[u8]) -> Result<(), UsbError> {
+        if cmd.is_empty() || cmd.len() > 1024 {
+            return Err(UsbError::DescriptorInvalid);
+        }
+        let d_idx = usize::from(slot_id.saturating_sub(1));
+        if d_idx >= MAX_SLOTS {
+            return Err(UsbError::DeviceGone);
+        }
+        {
+            let hw = self.hw.borrow();
+            if !hw.devices[d_idx].active || !hw.devices[d_idx].bt.active {
+                return Err(UsbError::DeviceGone);
+            }
+        }
+        self.dma.copy_in(BT_CMD_OUT_OFF, cmd);
+        let setup = SetupPacket::bt_hci_command(cmd.len() as u16);
+        let ticket = {
+            let mut hw = self.hw.borrow_mut();
+            let r_idx = usize::from(hw.devices[d_idx].ep0_ring_idx);
+            let r = &mut hw.xfer_rings[r_idx];
+            let _ = enqueue_xfer_trb(
+                &self.dma,
+                r,
+                r_idx,
+                Trb::xfer_setup(setup.to_le_u64(), ControlTransferType::OutData),
+            );
+            let _ = enqueue_xfer_trb(
+                &self.dma,
+                r,
+                r_idx,
+                Trb::xfer_data(
+                    self.dma_phys + BT_CMD_OUT_OFF as u64,
+                    cmd.len() as u32,
+                    false,
+                ),
+            );
+            let status_phys = enqueue_xfer_trb(&self.dma, r, r_idx, Trb::xfer_status(true));
+            self.completions
+                .register_ep(status_phys, slot_id, 1)
+                .ok_or(UsbError::NoWaiters)?
+        };
+        self.ring_doorbell(slot_id, 1);
+        let out = self.await_ticket(ticket, XFER_TIMEOUT_TICKS).await?;
+        if out.is_transfer_ok() {
+            Ok(())
+        } else {
+            self.recover_ep0_stall(slot_id).await;
+            Err(UsbError::TrbFailed(out.code))
+        }
+    }
+
+    async fn bt_send_acl_async(&self, slot_id: u8, acl: &[u8]) -> Result<(), UsbError> {
+        if acl.is_empty() || acl.len() > usize::from(BT_ACL_XFER_LEN) {
+            return Err(UsbError::DescriptorInvalid);
+        }
+        let d_idx = usize::from(slot_id.saturating_sub(1));
+        if d_idx >= MAX_SLOTS {
+            return Err(UsbError::DeviceGone);
+        }
+        let bt = {
+            let hw = self.hw.borrow();
+            let dev = &hw.devices[d_idx];
+            if !dev.active || !dev.bt.active {
+                return Err(UsbError::DeviceGone);
+            }
+            dev.bt
+        };
+        self.dma.copy_in(BT_ACL_OUT_OFF, acl);
+        self.bulk_xfer_dma(
+            slot_id,
+            bt.acl_out_dci,
+            bt.acl_out_ring,
+            BT_ACL_OUT_OFF,
+            acl.len(),
+        )
+        .await
     }
 
     async fn submit_command(&self, cmd_trb: Trb) -> Result<TrbOutcome, UsbError> {

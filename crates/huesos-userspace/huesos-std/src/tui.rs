@@ -748,12 +748,41 @@ pub struct FrameBuffer {
 }
 
 impl FrameBuffer {
-    /// Allocate a frame buffer for `(cols, rows)` cells.
-    pub fn new(cols: usize, rows: usize) -> Self {
+    /// Zero-allocation placeholder frame buffer (`capacity == 0`).
+    pub const fn empty() -> Self {
         Self {
-            cols: cols.max(40),
-            rows: rows.max(16),
-            buf: String::with_capacity(cols.saturating_mul(rows).saturating_mul(3)),
+            cols: 40,
+            rows: 16,
+            buf: String::new(),
+        }
+    }
+
+    /// Allocate a frame buffer for `(cols, rows)` cells with headroom for TrueColor SGR
+    /// escapes and multi-byte UTF-8 glyphs so full-screen redraws do not reallocate.
+    pub fn new(cols: usize, rows: usize) -> Self {
+        let c = cols.max(40);
+        let r = rows.max(16);
+        Self {
+            cols: c,
+            rows: r,
+            buf: String::with_capacity(c.saturating_mul(r).saturating_mul(10).saturating_add(512)),
+        }
+    }
+
+    /// Clear the assembled frame in-place while retaining the backing `String` allocation
+    /// across frames so interactive TUI loops (`surf`, `htop`, etc.) perform zero large
+    /// heap allocations per keypress.
+    pub fn reset(&mut self, cols: usize, rows: usize) {
+        self.cols = cols.max(40);
+        self.rows = rows.max(16);
+        self.buf.clear();
+        let min_cap = self
+            .cols
+            .saturating_mul(self.rows)
+            .saturating_mul(8)
+            .saturating_add(256);
+        if self.buf.capacity() < min_cap {
+            self.buf.reserve(min_cap - self.buf.capacity());
         }
     }
 
@@ -807,9 +836,10 @@ impl FrameBuffer {
             return;
         }
         let max_w = self.safe_cols(row);
-        let fitted = fit_with_bg(content, max_w, bg);
         use core::fmt::Write as _;
-        let _ = write!(self.buf, "\x1b[{row};1H{fitted}\x1b[0m");
+        let _ = write!(self.buf, "\x1b[{row};1H");
+        fit_with_bg_into(&mut self.buf, content, max_w, bg);
+        self.buf.push_str("\x1b[0m");
     }
 
     /// Flush the entire assembled frame to `out` in one contiguous write.
@@ -821,28 +851,33 @@ impl FrameBuffer {
 
 /// Fit `text` to `width` visible columns while keeping `bg` active across resets.
 pub fn fit_with_bg(text: &str, width: usize, bg: (u8, u8, u8)) -> String {
-    let bg_seq = bg_rgb(bg.0, bg.1, bg.2);
-    let mut out = String::new();
-    out.push_str(&bg_seq);
+    let mut out = String::with_capacity(width.saturating_mul(2).saturating_add(32));
+    fit_with_bg_into(&mut out, text, width, bg);
+    out
+}
+
+fn fit_with_bg_into(out: &mut String, text: &str, width: usize, bg: (u8, u8, u8)) {
+    use core::fmt::Write as _;
+    let _ = write!(out, "\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2);
     let mut seen = 0usize;
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            let mut esc = String::from("\x1b");
+            let esc_start = out.len();
+            out.push('\x1b');
             if chars.peek() == Some(&'[') {
                 if let Some(b) = chars.next() {
-                    esc.push(b);
+                    out.push(b);
                 }
                 for c in chars.by_ref() {
-                    esc.push(c);
+                    out.push(c);
                     if ('@'..='~').contains(&c) {
                         break;
                     }
                 }
             }
-            out.push_str(&esc);
-            if esc == "\x1b[0m" || esc == "\x1b[m" {
-                out.push_str(&bg_seq);
+            if matches!(&out[esc_start..], "\x1b[0m" | "\x1b[m") {
+                let _ = write!(out, "\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2);
             }
             continue;
         }
@@ -857,5 +892,4 @@ pub fn fit_with_bg(text: &str, width: usize, bg: (u8, u8, u8)) -> String {
         seen += 1;
     }
     out.push_str(ansi::RESET);
-    out
 }

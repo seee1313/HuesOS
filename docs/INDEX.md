@@ -9,7 +9,7 @@ treating roadmaps as current feature claims.
 1. [BUILD.md](BUILD.md) — pinned toolchain, build profiles, ISO, and QEMU.
 2. [OPERATIONS.md](OPERATIONS.md) — runtime knobs, structured observations, and `STORAGE_OFF=1`.
 3. [USERSPACE.md](USERSPACE.md) — `huesos-std` vs `libcanvas` and capability rules.
-4. [SHELL_AND_STD.md](SHELL_AND_STD.md) — `hsh`, `@caps` attenuation, `huesos-std`, and the 45 `/bin` utilities & TUIs.
+4. [SHELL_AND_STD.md](SHELL_AND_STD.md) — `hsh`, `@caps` attenuation, `huesos-std`, and the 50 `coreutils` binaries & TUIs.
 5. [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md) — static ELF64, `/lib/ld-huesos.so` dynamic linking, and native Win64 PE32+ (`/lib/ld-pe.so` + system DLLs).
 6. [TESTING.md](TESTING.md) — host, static-safety, sanitizer, QEMU, and hardware test gates.
 7. [HARDWARE.md](HARDWARE.md) — reported bare-metal smoke results and coverage limits.
@@ -35,6 +35,8 @@ treating roadmaps as current feature claims.
   [BOOTFS.md](BOOTFS.md), [ASYNC_RUNTIME.md](ASYNC_RUNTIME.md).
 - [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md) — Stage-Z release checklist (storage remains not production-ready).
 - [NETWORKING.md](NETWORKING.md) — `net-service` (VirtIO TCP/IP), `wlan-service` (`rtw88` 802.11 WPA2-CCMP), and `huesos-tls` (TLS 1.3).
+- [SURF_BROWSER.md](SURF_BROWSER.md) — `/bin/surf.elf` TrueColor HTTPS TUI web browser (`huesos-web` HTML5/CSS/image engine, Reader Mode, forms, and USB mouse UI).
+- [AUDIO_AND_BTL.md](AUDIO_AND_BTL.md) — `/net/btl` Bluetooth Classic (`RTL8821CE` `btrtl` USB-HCI, SSP, L2CAP, SDP, `btsnoop`, PTA coex) and `audio-service` (`VirtIO-Sound` PCIe, `HARB` SPSC VMO mixer, A2DP `SBC` + `AVRCP`, Doom SFX & OPL2).
 - [FRAMEBUFFER_POLICY.md](FRAMEBUFFER_POLICY.md), [TERMINAL_RENDERING.md](TERMINAL_RENDERING.md),
   [SNAKE.md](SNAKE.md), [DOOM.md](DOOM.md), [SHUTDOWN.md](SHUTDOWN.md).
 

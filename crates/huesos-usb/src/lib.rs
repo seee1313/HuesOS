@@ -371,4 +371,210 @@ mod tests {
         assert_eq!(exec.poll(), 2);
         assert!(exec.is_empty());
     }
+
+    #[test]
+    fn bluetooth_usb_hci_and_rtl8821ce_matching() {
+        use super::ch9::{
+            is_bluetooth_hci_interface, is_realtek_rtl8821c_bt, REALTEK_RTL8821CE_BT_PIDS,
+            REALTEK_USB_VENDOR_ID, USB_CLASS_VENDOR_SPEC, USB_CLASS_WIRELESS_CONTROLLER,
+            WL_PROTO_BLUETOOTH_HCI, WL_SUBCLASS_RF,
+        };
+        for pid in REALTEK_RTL8821CE_BT_PIDS {
+            assert!(is_realtek_rtl8821c_bt(REALTEK_USB_VENDOR_ID, pid));
+            assert!(is_bluetooth_hci_interface(
+                REALTEK_USB_VENDOR_ID,
+                pid,
+                0,
+                USB_CLASS_VENDOR_SPEC,
+                0x01,
+                0x01,
+            ));
+        }
+        assert!(!is_realtek_rtl8821c_bt(0x8087, 0x0029));
+        assert!(is_bluetooth_hci_interface(
+            0x8087,
+            0x0029,
+            0,
+            USB_CLASS_WIRELESS_CONTROLLER,
+            WL_SUBCLASS_RF,
+            WL_PROTO_BLUETOOTH_HCI,
+        ));
+        let setup = SetupPacket::bt_hci_command(3);
+        assert_eq!(setup.bm_request_type, 0x20);
+        assert_eq!(setup.w_length, 3);
+    }
+
+    #[test]
+    fn endpoint_context_sets_max_esit_payload_for_periodic_pipes() {
+        let mut ctx = [0u8; 33 * 32];
+        let intr_params = EndpointContextParams {
+            dci: 3,
+            ep_type: XhciEndpointType::InterruptIn,
+            max_packet_size: 16,
+            max_burst: 1,
+            interval: 3,
+            tr_dequeue_ptr_with_dcs: 0x2000_0001,
+            avg_trb_len: 16,
+        };
+        assert!(set_input_endpoint_context(&mut ctx, 32, &intr_params));
+        let off = (3 + 1) * 32;
+        let dw4 = u32::from_le_bytes([ctx[off + 16], ctx[off + 17], ctx[off + 18], ctx[off + 19]]);
+        assert_eq!(dw4 & 0xFFFF, 16);
+        assert_eq!(
+            dw4 >> 16,
+            32,
+            "Max ESIT Payload Lo must equal mps * (burst + 1)"
+        );
+
+        let bulk_params = EndpointContextParams {
+            dci: 4,
+            ep_type: XhciEndpointType::BulkIn,
+            max_packet_size: 512,
+            max_burst: 0,
+            interval: 0,
+            tr_dequeue_ptr_with_dcs: 0x3000_0001,
+            avg_trb_len: 1024,
+        };
+        assert!(set_input_endpoint_context(&mut ctx, 32, &bulk_params));
+        let boff = (4 + 1) * 32;
+        let bdw4 = u32::from_le_bytes([
+            ctx[boff + 16],
+            ctx[boff + 17],
+            ctx[boff + 18],
+            ctx[boff + 19],
+        ]);
+        assert_eq!(bdw4 >> 16, 0);
+    }
+
+    #[test]
+    fn hid_report_descriptor_decodes_16bit_report_id_12bit_and_abs_mice() {
+        use super::hid::{hid_report_has_keyboard_usage, HidMouseDecoder};
+
+        // Composite wireless receiver descriptor:
+        // Report ID 1 = Consumer Control (16-bit usage)
+        // Report ID 2 = Mouse: 5 buttons + 3 pad + 16-bit X + 16-bit Y + 8-bit Wheel
+        let composite_desc: &[u8] = &[
+            0x05, 0x0C, // Usage Page (Consumer)
+            0x09, 0x01, // Usage (Consumer Control)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x01, //   Report ID (1)
+            0x15, 0x00, //   Logical Min (0)
+            0x26, 0xFF, 0x03, // Logical Max (1023)
+            0x75, 0x10, //   Report Size (16)
+            0x95, 0x01, //   Report Count (1)
+            0x81, 0x00, //   Input (Data, Array)
+            0xC0, // End Collection
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x02, // Usage (Mouse)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x02, //   Report ID (2)
+            0x09, 0x01, //   Usage (Pointer)
+            0xA1, 0x00, //   Collection (Physical)
+            0x05, 0x09, //     Usage Page (Button)
+            0x19, 0x01, //     Usage Min (1)
+            0x29, 0x05, //     Usage Max (5)
+            0x15, 0x00, //     Logical Min (0)
+            0x25, 0x01, //     Logical Max (1)
+            0x95, 0x05, //     Report Count (5)
+            0x75, 0x01, //     Report Size (1)
+            0x81, 0x02, //     Input (Data, Var, Abs)
+            0x95, 0x01, //     Report Count (1)
+            0x75, 0x03, //     Report Size (3)
+            0x81, 0x01, //     Input (Const)
+            0x05, 0x01, //     Usage Page (Generic Desktop)
+            0x09, 0x30, //     Usage (X)
+            0x09, 0x31, //     Usage (Y)
+            0x16, 0x01, 0x80, // Logical Min (-32767)
+            0x26, 0xFF, 0x7F, // Logical Max (32767)
+            0x75, 0x10, //     Report Size (16)
+            0x95, 0x02, //     Report Count (2)
+            0x81, 0x06, //     Input (Data, Var, Rel)
+            0x09, 0x38, //     Usage (Wheel)
+            0x15, 0x81, //     Logical Min (-127)
+            0x25, 0x7F, //     Logical Max (127)
+            0x75, 0x08, //     Report Size (8)
+            0x95, 0x01, //     Report Count (1)
+            0x81, 0x06, //     Input (Data, Var, Rel)
+            0xC0, //   End Collection
+            0xC0, // End Collection
+        ];
+
+        assert!(!hid_report_has_keyboard_usage(composite_desc));
+        let Some(mut dec) = HidMouseDecoder::parse_report_descriptor(composite_desc) else {
+            assert!(false);
+            return;
+        };
+        assert!(dec.uses_report_protocol());
+
+        // Consumer report ID 1 must be ignored cleanly
+        assert_eq!(dec.decode_report(&[0x01, 0xE9, 0x00]), None);
+
+        // Mouse report ID 2: Left+Right (0x03), X = -25 (-25i16 = 0xFFE7), Y = +42 (0x002A), Wheel = -1 (0xFF)
+        let Some(ev) = dec.decode_report(&[0x02, 0x03, 0xE7, 0xFF, 0x2A, 0x00, 0xFF]) else {
+            assert!(false);
+            return;
+        };
+        assert_eq!(ev.buttons, 0x03);
+        assert_eq!(ev.dx, -25);
+        assert_eq!(ev.dy, 42);
+        assert_eq!(ev.wheel, -1);
+
+        // Packed 12-bit X/Y wireless mouse (no Report ID):
+        // [buttons:8][X:12][Y:12][Wheel:8] = 5 bytes
+        let mouse_12bit_desc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00,
+            0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x0C,
+            0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01,
+            0x81, 0x06, 0xC0,
+        ];
+        let Some(mut dec12) = HidMouseDecoder::parse_report_descriptor(mouse_12bit_desc) else {
+            assert!(false);
+            return;
+        };
+        // X = +18 (0x012), Y = -10 (0xFF6 -> 12-bit: lo4=0x6, hi8=0xFF)
+        // Packed bytes after buttons=0x01:
+        // byte1 = X[7:0] = 0x12
+        // byte2 = (Y[3:0] << 4) | X[11:8] = 0x60 | 0x00 = 0x60
+        // byte3 = Y[11:4] = 0xFF
+        // byte4 = Wheel = 0x02
+        let Some(ev12) = dec12.decode_report(&[0x01, 0x12, 0x60, 0xFF, 0x02]) else {
+            assert!(false);
+            return;
+        };
+        assert_eq!(ev12.buttons, 0x01);
+        assert_eq!(ev12.dx, 18);
+        assert_eq!(ev12.dy, -10);
+        assert_eq!(ev12.wheel, 2);
+
+        // Absolute tablet (`0..32767`)
+        let tablet_desc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00,
+            0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95,
+            0x02, 0x81, 0x02, 0xC0,
+        ];
+        let Some(mut dec_abs) = HidMouseDecoder::parse_report_descriptor(tablet_desc) else {
+            assert!(false);
+            return;
+        };
+        // Anchor at (16384, 16384) -> (0, 0) idle suppressed
+        assert_eq!(dec_abs.decode_report(&[0x00, 0x00, 0x40, 0x00, 0x40]), None);
+        // Move right & down -> positive delta
+        let Some(ev_abs) = dec_abs.decode_report(&[0x01, 0x00, 0x48, 0x00, 0x48]) else {
+            assert!(false);
+            return;
+        };
+        assert_eq!(ev_abs.buttons, 0x01);
+        assert!(ev_abs.dx > 0 && ev_abs.dy > 0);
+
+        // Keyboard descriptor must be flagged as keyboard and NOT parsed as mouse
+        let kbd_desc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+            0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00,
+            0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
+        ];
+        assert!(hid_report_has_keyboard_usage(kbd_desc));
+        assert!(HidMouseDecoder::parse_report_descriptor(kbd_desc).is_none());
+    }
 }

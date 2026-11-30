@@ -13,6 +13,10 @@ pub const DESC_STRING: u8 = 0x03;
 pub const DESC_INTERFACE: u8 = 0x04;
 /// Standard descriptor type: Endpoint (`5`).
 pub const DESC_ENDPOINT: u8 = 0x05;
+/// Class descriptor type: Human Interface Device (`0x21`).
+pub const DESC_HID: u8 = 0x21;
+/// Class descriptor type: HID Report (`0x22`).
+pub const DESC_HID_REPORT: u8 = 0x22;
 /// Class descriptor type: USB 2.0 Hub (`0x29`).
 pub const DESC_HUB: u8 = 0x29;
 /// Class descriptor type: SuperSpeed USB 3.0 Hub (`0x2A`).
@@ -38,6 +42,52 @@ pub const HID_PROTO_MOUSE: u8 = 0x02;
 pub const MSC_SUBCLASS_SCSI: u8 = 0x06;
 /// Mass Storage protocol: Bulk-Only Transport (`BBB`, `0x50`).
 pub const MSC_PROTO_BULK_ONLY: u8 = 0x50;
+
+/// USB interface/device class: Wireless Controller (`0xE0`).
+pub const USB_CLASS_WIRELESS_CONTROLLER: u8 = 0xE0;
+/// Wireless Controller subclass: RF Controller (`0x01`).
+pub const WL_SUBCLASS_RF: u8 = 0x01;
+/// Wireless Controller protocol: Bluetooth Primary Controller HCI (`0x01`).
+pub const WL_PROTO_BLUETOOTH_HCI: u8 = 0x01;
+/// USB interface/device class: Vendor Specific (`0xFF`).
+pub const USB_CLASS_VENDOR_SPEC: u8 = 0xFF;
+
+/// USB Vendor ID for Realtek Semiconductor Corp. (`0x0BDA`).
+pub const REALTEK_USB_VENDOR_ID: u16 = 0x0BDA;
+
+/// Known Realtek `RTL8821CE` M.2 combo card USB Bluetooth Product IDs.
+pub const REALTEK_RTL8821CE_BT_PIDS: [u16; 5] = [0xC821, 0xB00A, 0xC820, 0x8821, 0xB00C];
+
+/// True if `(vendor_id, product_id)` matches any Realtek `RTL8821CE` Bluetooth USB function.
+pub const fn is_realtek_rtl8821c_bt(vendor_id: u16, product_id: u16) -> bool {
+    if vendor_id != REALTEK_USB_VENDOR_ID {
+        return false;
+    }
+    matches!(product_id, 0xC821 | 0xB00A | 0xC820 | 0x8821 | 0xB00C)
+}
+
+/// True if a USB interface (on a device with `vendor_id:product_id`) is a Primary
+/// Bluetooth HCI transport (`0xE0/0x01/0x01` or Realtek `RTL8821CE` interface `0`).
+pub const fn is_bluetooth_hci_interface(
+    vendor_id: u16,
+    product_id: u16,
+    interface_number: u8,
+    interface_class: u8,
+    interface_subclass: u8,
+    interface_protocol: u8,
+) -> bool {
+    if interface_class == USB_CLASS_WIRELESS_CONTROLLER
+        && interface_subclass == WL_SUBCLASS_RF
+        && interface_protocol == WL_PROTO_BLUETOOTH_HCI
+        && interface_number == 0
+    {
+        return true;
+    }
+    is_realtek_rtl8821c_bt(vendor_id, product_id)
+        && interface_number == 0
+        && (interface_class == USB_CLASS_WIRELESS_CONTROLLER
+            || interface_class == USB_CLASS_VENDOR_SPEC)
+}
 
 /// 8-byte USB Control `Setup` packet (`IDT = 1` immediate payload for xHCI).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +174,28 @@ impl SetupPacket {
             w_value: ((duration_4ms as u16) << 8) | (report_id as u16),
             w_index: interface_num as u16,
             w_length: 0,
+        }
+    }
+
+    /// HID class interface-recipient `GET_DESCRIPTOR(HID Report, 0x22)` (`0x81`, `0x06`).
+    pub const fn hid_get_report_descriptor(interface_num: u8, len: u16) -> Self {
+        Self {
+            bm_request_type: 0x81,
+            b_request: 0x06,
+            w_value: (DESC_HID_REPORT as u16) << 8,
+            w_index: interface_num as u16,
+            w_length: len,
+        }
+    }
+
+    /// Bluetooth USB Primary Controller HCI Command Control OUT (`bmRequestType = 0x20`).
+    pub const fn bt_hci_command(cmd_len: u16) -> Self {
+        Self {
+            bm_request_type: 0x20,
+            b_request: 0x00,
+            w_value: 0,
+            w_index: 0,
+            w_length: cmd_len,
         }
     }
 
@@ -377,6 +449,11 @@ impl EndpointDescriptor {
 pub enum ParsedDescriptor {
     /// Standard Interface Descriptor.
     Interface(InterfaceDescriptor),
+    /// Class-specific HID Descriptor (`0x21`) declaring the `0x22` Report Descriptor length.
+    Hid {
+        /// Byte length of the interface's HID Report Descriptor (`wDescriptorLength`).
+        report_desc_len: u16,
+    },
     /// Standard Endpoint Descriptor.
     Endpoint(EndpointDescriptor),
     /// SuperSpeed Endpoint Companion (`bMaxBurst`).
@@ -425,6 +502,22 @@ impl Iterator for DescriptorIter<'_> {
                         interface_subclass: slice[6],
                         interface_protocol: slice[7],
                     }));
+                }
+                DESC_HID if len >= 9 => {
+                    let num_sub = usize::from(slice[5]);
+                    let mut rep_len = u16::from_le_bytes([slice[7], slice[8]]);
+                    let mut idx = 0usize;
+                    while idx < num_sub && 6 + idx * 3 + 3 <= slice.len() {
+                        let off = 6 + idx * 3;
+                        if slice[off] == DESC_HID_REPORT {
+                            rep_len = u16::from_le_bytes([slice[off + 1], slice[off + 2]]);
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    return Some(ParsedDescriptor::Hid {
+                        report_desc_len: rep_len,
+                    });
                 }
                 DESC_ENDPOINT if len >= 7 => {
                     return Some(ParsedDescriptor::Endpoint(EndpointDescriptor {

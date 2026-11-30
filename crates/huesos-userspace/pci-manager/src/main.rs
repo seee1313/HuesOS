@@ -166,6 +166,7 @@ pub extern "C" fn _start() -> ! {
                     detail: 0,
                 },
             );
+            emit_amd_zen_thermal_if_available(&bootstrap, &authority, hello.manager_generation);
             last_heartbeat = now;
         }
         if did_work {
@@ -2663,6 +2664,7 @@ fn finish_write_authority(
                 bootstrap,
                 Message::write_authority_ready(manager_generation, 1),
             );
+            emit_amd_zen_thermal_if_available(bootstrap, authority, manager_generation);
             drain_deferred_hotplug(bootstrap, authority, manager_generation);
         } else {
             authority.writable = false;
@@ -2721,6 +2723,7 @@ fn finish_write_authority(
                 bootstrap,
                 Message::write_authority_ready(manager_generation, mapped as u32),
             );
+            emit_amd_zen_thermal_if_available(bootstrap, authority, manager_generation);
             drain_deferred_hotplug(bootstrap, authority, manager_generation);
         } else {
             authority.writable = false;
@@ -3487,6 +3490,26 @@ fn run_driver_binding_and_handoff(
             allow_polling_fallback: true,
         },
         DriverManifestSpec {
+            driver_name: "driver-host-eth",
+            match_rule: DeviceMatchRule {
+                vendor_id: None,
+                device_id: None,
+                subsystem_vendor_id: None,
+                subsystem_id: None,
+                revision_id: None,
+                class: Some(ClassMatch {
+                    base: 0x02,
+                    sub: 0x00,
+                    prog_if: None,
+                }),
+                required_capability_id: None,
+            },
+            relocation: RelocationClass::Fixed,
+            irq_preference: IrqPreference::MsiThenIntx,
+            max_vectors: 1,
+            allow_polling_fallback: true,
+        },
+        DriverManifestSpec {
             driver_name: "wlan-service",
             match_rule: DeviceMatchRule {
                 vendor_id: Some(0x10EC),
@@ -3542,6 +3565,38 @@ fn run_driver_binding_and_handoff(
             max_vectors: 1,
             allow_polling_fallback: true,
         },
+        DriverManifestSpec {
+            driver_name: "driver-host-snd",
+            match_rule: DeviceMatchRule {
+                vendor_id: Some(0x1AF4),
+                device_id: Some(0x1059),
+                subsystem_vendor_id: None,
+                subsystem_id: None,
+                revision_id: None,
+                class: None,
+                required_capability_id: None,
+            },
+            relocation: RelocationClass::Fixed,
+            irq_preference: IrqPreference::IntxOnly,
+            max_vectors: 1,
+            allow_polling_fallback: true,
+        },
+        DriverManifestSpec {
+            driver_name: "driver-host-snd",
+            match_rule: DeviceMatchRule {
+                vendor_id: Some(0x1AF4),
+                device_id: Some(0x1018),
+                subsystem_vendor_id: None,
+                subsystem_id: None,
+                revision_id: None,
+                class: None,
+                required_capability_id: None,
+            },
+            relocation: RelocationClass::Fixed,
+            irq_preference: IrqPreference::IntxOnly,
+            max_vectors: 1,
+            allow_polling_fallback: true,
+        },
     ];
 
     let mut transport = ReadWriteTransport {
@@ -3553,6 +3608,7 @@ fn run_driver_binding_and_handoff(
     };
     let mut bound_count = 0u32;
     let mut xhci_handed_off = false;
+    let mut eth_handed_off = false;
     let mut meta_updates: Vec<(
         PciAddress,
         pci_inventory::InventoryIrqMode,
@@ -4244,6 +4300,137 @@ fn run_driver_binding_and_handoff(
                     continue;
                 }
 
+                if manifest.driver_name == "driver-host-snd" {
+                    let max_config_bytes = if cfg!(feature = "force-legacy") {
+                        CONVENTIONAL_CONFIG_BYTES
+                    } else {
+                        ENHANCED_CONFIG_BYTES
+                    };
+                    enable_ancestor_bridges(
+                        &inv.snapshot,
+                        lease.address,
+                        &mut transport,
+                        max_config_bytes,
+                    );
+                    let modern_caps = parse_virtio_modern_caps(&cfg, &caps);
+                    if let Some((common, notify, isr, dev_cfg)) = modern_caps {
+                        let cmd_bits: u32 = 0x0406;
+                        let cmd_req = WriteRequest {
+                            address: lease.address,
+                            header_kind: HeaderKind::Type0Endpoint,
+                            class: WriteClass::CommandControl,
+                            offset: OFFSET_COMMAND,
+                            width: ConfigWidth::Word,
+                            max_config_bytes,
+                            value: u32::from(current_command) | cmd_bits,
+                            write_mask: cmd_bits,
+                            expected_readback_mask: cmd_bits,
+                            allowlist_entry: None,
+                        };
+                        let cmd_ok =
+                            write_policy::execute_checked_write(&mut transport, &cmd_req).is_ok();
+                        let needed_bars = [common.bar, notify.bar, isr.bar, dev_cfg.bar];
+                        let mut minted_bar_mask = 0u8;
+                        let mut all_modern_bars_ok = true;
+                        let mut minted_any = false;
+                        for &b_idx in &needed_bars {
+                            if b_idx == 0xFF || (minted_bar_mask & (1 << b_idx)) != 0 {
+                                continue;
+                            }
+                            let Some(bar_res) =
+                                plan.find(lease.address, ResourceRegister::Bar(b_idx))
+                            else {
+                                all_modern_bars_ok = false;
+                                break;
+                            };
+                            if bar_res.class == ResourceClass::Io || bar_res.len == 0 {
+                                all_modern_bars_ok = false;
+                                break;
+                            }
+                            match libcanvas::device_lease::mint_resource(
+                                &lease.handle,
+                                ResourceKindAbi::Mmio,
+                                lease.generation,
+                                bar_res.cpu_base,
+                                bar_res.len,
+                                true,
+                            ) {
+                                Ok(mmio_h) => {
+                                    let mut label = StackLabel::new();
+                                    let _ = write!(
+                                        label,
+                                        "resource:driver-host-snd:mmio:{:#x}:{:#x}:bar{}",
+                                        bar_res.cpu_base, bar_res.len, b_idx
+                                    );
+                                    let _ = bootstrap.write_handle(label.as_bytes(), mmio_h);
+                                    minted_bar_mask |= 1 << b_idx;
+                                    minted_any = true;
+                                }
+                                Err(_) => {
+                                    all_modern_bars_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_modern_bars_ok && minted_any {
+                            let mut meta = [0u8; 48];
+                            meta[0..4].copy_from_slice(b"VT10");
+                            meta[4] = common.bar;
+                            meta[5] = notify.bar;
+                            meta[6] = isr.bar;
+                            meta[7] = dev_cfg.bar;
+                            meta[8..12].copy_from_slice(&common.offset.to_le_bytes());
+                            meta[12..16].copy_from_slice(&common.length.to_le_bytes());
+                            meta[16..20].copy_from_slice(&notify.offset.to_le_bytes());
+                            meta[20..24].copy_from_slice(&notify.length.to_le_bytes());
+                            meta[24..28].copy_from_slice(&notify.notify_multiplier.to_le_bytes());
+                            meta[28..32].copy_from_slice(&isr.offset.to_le_bytes());
+                            meta[32..36].copy_from_slice(&isr.length.to_le_bytes());
+                            meta[36..40].copy_from_slice(&dev_cfg.offset.to_le_bytes());
+                            meta[40..44].copy_from_slice(&dev_cfg.length.to_le_bytes());
+                            let bdf_packed = pack_pci_address(
+                                lease.address.segment(),
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                            )
+                            .unwrap_or(0) as u32;
+                            meta[44..48].copy_from_slice(&bdf_packed.to_le_bytes());
+                            if let Some(vmo_h) = mint_ro_metadata_vmo(&meta) {
+                                let mut label = StackLabel::new();
+                                let _ = write!(
+                                    label,
+                                    "resource:driver-host-snd:virtio1:{:#x}:48:ro",
+                                    bdf_packed
+                                );
+                                let _ = bootstrap.write_handle(label.as_bytes(), vmo_h);
+                            }
+                            if let Ok(ro_lease) =
+                                lease.handle.duplicate(rights::READ | rights::TRANSFER)
+                            {
+                                let _ = bootstrap
+                                    .write_handle(pci_manager::DEVICE_LEASE_SND_RO_LABEL, ro_lease);
+                            }
+                            if let Ok(rw_lease) = lease
+                                .handle
+                                .duplicate(rights::READ | rights::WRITE | rights::TRANSFER)
+                            {
+                                let _ = bootstrap
+                                    .write_handle(pci_manager::DEVICE_LEASE_SND_RW_LABEL, rw_lease);
+                            }
+                            println!(
+                                "[pci-manager] obs virtio-snd bdf={:02x}:{:02x}.{} cmd_ok={} isolation={} status=handed-off",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                cmd_ok,
+                                isolation_str
+                            );
+                        }
+                    }
+                    continue;
+                }
+
                 if manifest.driver_name == "wlan-service" {
                     let max_config_bytes = if cfg!(feature = "force-legacy") {
                         CONVENTIONAL_CONFIG_BYTES
@@ -4347,6 +4534,116 @@ fn run_driver_binding_and_handoff(
                             );
                             println!(
                                 "[pci-manager] obs wlan bdf={:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} mmio=0x{:x}+0x{:x} cmd_ok={} status=handed-off",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                node.function.vendor_id,
+                                node.function.device_id,
+                                mmio_base,
+                                mmio_len,
+                                cmd_ok
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                if manifest.driver_name == "driver-host-eth" {
+                    if eth_handed_off {
+                        continue;
+                    }
+                    let max_config_bytes = if cfg!(feature = "force-legacy") {
+                        CONVENTIONAL_CONFIG_BYTES
+                    } else {
+                        ENHANCED_CONFIG_BYTES
+                    };
+                    enable_ancestor_bridges(
+                        &inv.snapshot,
+                        lease.address,
+                        &mut transport,
+                        max_config_bytes,
+                    );
+                    // BAR0 on Intel `e1000e`/`I219` (CSR 128 KiB), BAR2 on Realtek `r8169` (BAR0 is I/O).
+                    let mmio_bar = (0..6u8).find_map(|bidx| {
+                        plan.find(lease.address, ResourceRegister::Bar(bidx))
+                            .filter(|r| r.class != ResourceClass::Io && r.len >= 0x1000)
+                    });
+                    if let Some(mmio) = mmio_bar {
+                        let cmd_req = WriteRequest {
+                            address: lease.address,
+                            header_kind: HeaderKind::Type0Endpoint,
+                            class: WriteClass::CommandControl,
+                            offset: OFFSET_COMMAND,
+                            width: ConfigWidth::Word,
+                            max_config_bytes,
+                            value: u32::from(current_command) | 0x0406,
+                            write_mask: 0x0406,
+                            expected_readback_mask: 0x0406,
+                            allowlist_entry: None,
+                        };
+                        let cmd_ok =
+                            write_policy::execute_checked_write(&mut transport, &cmd_req).is_ok();
+                        let mmio_base = mmio.cpu_base;
+                        let mmio_len = mmio.len;
+                        if let Ok(mmio_handle) = libcanvas::device_lease::mint_resource(
+                            &lease.handle,
+                            ResourceKindAbi::Mmio,
+                            lease.generation,
+                            mmio_base,
+                            mmio_len,
+                            true,
+                        ) {
+                            let mut mmio_label = StackLabel::new();
+                            let _ = write!(
+                                mmio_label,
+                                "resource:driver-host-eth:mmio:{:#x}:{:#x}:excl",
+                                mmio_base, mmio_len
+                            );
+                            let _ = bootstrap.write_handle(mmio_label.as_bytes(), mmio_handle);
+                            let vd = (u64::from(node.function.vendor_id) << 16)
+                                | u64::from(node.function.device_id);
+                            let bdf_packed = pack_pci_address(
+                                lease.address.segment(),
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                            )
+                            .unwrap_or(0);
+                            let mut id_bytes = [0u8; 16];
+                            id_bytes[0..8].copy_from_slice(&vd.to_le_bytes());
+                            id_bytes[8..16].copy_from_slice(&bdf_packed.to_le_bytes());
+                            if let Some(id_vmo) = mint_ro_metadata_vmo(&id_bytes) {
+                                let mut id_label = StackLabel::new();
+                                let _ = write!(
+                                    id_label,
+                                    "resource:driver-host-eth:pciid:{:#x}:{:#x}:ro",
+                                    vd, bdf_packed
+                                );
+                                let _ = bootstrap.write_handle(id_label.as_bytes(), id_vmo);
+                            }
+                            if let Ok(ro_lease) =
+                                lease.handle.duplicate(rights::READ | rights::TRANSFER)
+                            {
+                                let _ = bootstrap
+                                    .write_handle(pci_manager::DEVICE_LEASE_ETH_RO_LABEL, ro_lease);
+                            }
+                            if let Ok(rw_lease) = lease
+                                .handle
+                                .duplicate(rights::READ | rights::WRITE | rights::TRANSFER)
+                            {
+                                let _ = bootstrap
+                                    .write_handle(pci_manager::DEVICE_LEASE_ETH_RW_LABEL, rw_lease);
+                            }
+                            eth_handed_off = true;
+                            println!(
+                                "[pci-manager] obs i2-dma bdf={:02x}:{:02x}.{} isolation={}",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                isolation_str
+                            );
+                            println!(
+                                "[pci-manager] obs eth bdf={:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} mmio=0x{:x}+0x{:x} cmd_ok={} status=handed-off",
                                 lease.address.bus(),
                                 lease.address.device(),
                                 lease.address.function(),
@@ -5441,4 +5738,105 @@ fn write_raw_width(
         ConfigWidth::Dword => libcanvas::channel::mmio_store::<u32>(address, value),
     }
     true
+}
+
+fn emit_amd_zen_thermal_if_available(
+    bootstrap: &Channel,
+    authority: &ConfigAuthority,
+    manager_generation: u64,
+) {
+    if let Some(mc) = sample_amd_zen_temp_mc(authority) {
+        let _ = send(
+            bootstrap,
+            Message {
+                opcode: Opcode::ThermalSample,
+                manager_generation,
+                status: Status::Ok,
+                detail: mc as u32,
+            },
+        );
+    }
+}
+
+fn sample_amd_zen_temp_mc(authority: &ConfigAuthority) -> Option<i32> {
+    if !authority.authorized || !authority.writable || authority.write_upgrading {
+        return None;
+    }
+    let id = read_raw_u32(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x00,
+    )?;
+    let vendor = (id & 0xFFFF) as u16;
+    let device = ((id >> 16) & 0xFFFF) as u16;
+    if vendor != 0x1022 {
+        return None;
+    }
+    let class_rev = read_raw_u32(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x08,
+    )?;
+    if ((class_rev >> 16) & 0xFFFF) != 0x0600 {
+        return None;
+    }
+    // AMD Zen Family 17h / 19h (including Ryzen 5 7430U Barcelo-R 0x1630) / 1Ah Root Complexes.
+    let is_zen_root = matches!(
+        device,
+        0x1450 | 0x15d0 | 0x1480 | 0x1630 | 0x14b5 | 0x14d8 | 0x14e8 | 0x14a4 | 0x1122
+    );
+    if !is_zen_root {
+        return None;
+    }
+
+    // Program SMN_INDEX (0x60) = ZEN_REPORTED_TEMP_CTRL_BASE (0x00059800) and read SMN_DATA (0x64).
+    if !write_raw_width(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x60,
+        ConfigWidth::Dword,
+        0x0005_9800,
+    ) {
+        return None;
+    }
+    let regval = read_raw_u32(
+        &authority.windows,
+        authority.windows_len,
+        #[cfg(feature = "force-legacy")]
+        authority.legacy_ioport.as_ref(),
+        0,
+        0,
+        0,
+        0,
+        0x64,
+    )?;
+    if regval == 0 || regval == 0xFFFF_FFFF {
+        return None;
+    }
+    let mut temp_mc = ((regval >> 21) as i32) * 125;
+    if (regval & (1 << 19)) != 0 || (regval & 0x0003_0000) == 0x0003_0000 {
+        temp_mc -= 49_000;
+    }
+    if !(1_000..=150_000).contains(&temp_mc) {
+        return None;
+    }
+    Some(temp_mc)
 }

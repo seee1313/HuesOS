@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "crates/hsh-core",
+    "crates/hsh-linux",
+]
+default-members = ["crates/hsh-linux"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["HuesOS Team"]
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "none"

@@ -688,6 +688,13 @@ struct ActiveTcpBridge {
     data_ch: Channel,
 }
 
+struct ActiveTcpListenerBridge {
+    virtio_listener_id: Option<u32>,
+    wlan_listener_id: Option<u32>,
+    eth0_listener_id: Option<u32>,
+    accept_ch: Channel,
+}
+
 struct ActiveUdpBridge {
     iface: u8,
     sock_id: u32,
@@ -733,21 +740,30 @@ fn in_same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
         && (a.to_u32() & mask.to_u32()) == (b.to_u32() & mask.to_u32())
 }
 
-/// Select the outgoing interface (`iface_id::VIRTIO0` metric 100 vs `iface_id::WLAN0` metric 600).
+/// Select the outgoing interface (`VIRTIO0`/`ETH0` metric 100 vs `WLAN0` metric 600).
 fn select_route_iface(
     dst: Option<Ipv4Addr>,
-    eth_present: bool,
-    eth: &NetStack,
+    virtio_present: bool,
+    virtio: &NetStack,
+    eth0_present: bool,
+    eth0: &NetStack,
     wlan_present: bool,
     wlan: &NetStack,
 ) -> u8 {
-    let eth_ready = eth_present && eth.cfg.link_up && !eth.cfg.ip.is_unspecified();
+    if dst.is_some_and(|ip| ip.is_loopback()) {
+        return iface_id::VIRTIO0;
+    }
+    let virtio_ready = virtio_present && virtio.cfg.link_up && !virtio.cfg.ip.is_unspecified();
+    let eth0_ready = eth0_present && eth0.cfg.link_up && !eth0.cfg.ip.is_unspecified();
     let wlan_ready = wlan_present && wlan.cfg.link_up && !wlan.cfg.ip.is_unspecified();
 
     if let Some(ip) = dst {
         // Direct on-link subnet match wins regardless of default-gateway metric
-        if eth_ready && in_same_subnet(eth.cfg.ip, ip, eth.cfg.subnet_mask) {
+        if virtio_ready && in_same_subnet(virtio.cfg.ip, ip, virtio.cfg.subnet_mask) {
             return iface_id::VIRTIO0;
+        }
+        if eth0_ready && in_same_subnet(eth0.cfg.ip, ip, eth0.cfg.subnet_mask) {
+            return iface_id::ETH0;
         }
         if wlan_ready && in_same_subnet(wlan.cfg.ip, ip, wlan.cfg.subnet_mask) {
             return iface_id::WLAN0;
@@ -755,16 +771,22 @@ fn select_route_iface(
     }
 
     // Default gateway metric: wired Ethernet (100) beats Wi-Fi (600)
-    if eth_ready {
+    if virtio_ready {
         iface_id::VIRTIO0
+    } else if eth0_ready {
+        iface_id::ETH0
     } else if wlan_ready {
         iface_id::WLAN0
-    } else if eth_present && eth.cfg.link_up {
+    } else if virtio_present && virtio.cfg.link_up {
         iface_id::VIRTIO0
+    } else if eth0_present && eth0.cfg.link_up {
+        iface_id::ETH0
     } else if wlan_present && wlan.cfg.link_up {
         iface_id::WLAN0
-    } else if eth_present {
+    } else if virtio_present {
         iface_id::VIRTIO0
+    } else if eth0_present {
+        iface_id::ETH0
     } else if wlan_present {
         iface_id::WLAN0
     } else {
@@ -772,16 +794,76 @@ fn select_route_iface(
     }
 }
 
-fn flush_wlan_tx(wlan_ch: Option<&Channel>, tx_wlan: &mut VecDeque<Vec<u8>>) {
-    let Some(ch) = wlan_ch else {
-        tx_wlan.clear();
+fn flush_uplink_tx(uplink_ch: Option<&Channel>, tx_out: &mut VecDeque<Vec<u8>>) {
+    let Some(ch) = uplink_ch else {
+        tx_out.clear();
         return;
     };
-    while let Some(frame) = tx_wlan.pop_front() {
+    while let Some(frame) = tx_out.pop_front() {
         let mut pkt = alloc::vec![0u8; 1 + frame.len()];
         pkt[0] = UPLINK_OP_ETH_FRAME;
         pkt[1..].copy_from_slice(&frame);
         let _ = ch.write(&pkt);
+    }
+}
+
+fn poll_uplink_rx(
+    uplink_ch: Option<&Channel>,
+    present: &mut bool,
+    stack: &mut NetStack,
+    tx_out: &mut VecDeque<Vec<u8>>,
+    now_ms: u64,
+) {
+    let Some(ch) = uplink_ch else {
+        return;
+    };
+    let mut buf = [0u8; 2048];
+    for _ in 0..16 {
+        match ch.read_into(&mut buf) {
+            Ok(n) if n >= 19 && buf[0] == UPLINK_OP_STATE => {
+                *present = buf[1] != 0;
+                let link_up = buf[2] != 0;
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(&buf[3..9]);
+                let start_dhcp = buf[9] != 0;
+                let static_ip = Ipv4Addr([buf[10], buf[11], buf[12], buf[13]]);
+                let pfx = buf[14];
+                let static_gw = Ipv4Addr([buf[15], buf[16], buf[17], buf[18]]);
+
+                stack.cfg.mac = MacAddr(mac);
+                stack.cfg.link_up = link_up;
+                if !link_up {
+                    stack.cfg.ip = Ipv4Addr::UNSPECIFIED;
+                    stack.cfg.gateway = Ipv4Addr::UNSPECIFIED;
+                    stack.cfg.dhcp_bound = false;
+                } else if !static_ip.is_unspecified() {
+                    stack.configure_static(static_ip, prefix_to_mask(pfx), static_gw, static_gw);
+                } else if start_dhcp {
+                    stack.start_dhcp(now_ms, tx_out);
+                }
+            }
+            Ok(n) if n > 15 && buf[0] == UPLINK_OP_ETH_FRAME => {
+                stack.ingest_frame(now_ms, &buf[1..n], tx_out);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn stack_and_tx_mut<'a>(
+    iface: u8,
+    virtio: &'a mut NetStack,
+    tx_virtio: &'a mut VecDeque<Vec<u8>>,
+    wlan: &'a mut NetStack,
+    tx_wlan: &'a mut VecDeque<Vec<u8>>,
+    eth0: &'a mut NetStack,
+    tx_eth0: &'a mut VecDeque<Vec<u8>>,
+) -> (&'a mut NetStack, &'a mut VecDeque<Vec<u8>>) {
+    match iface {
+        iface_id::WLAN0 => (wlan, tx_wlan),
+        iface_id::ETH0 => (eth0, tx_eth0),
+        _ => (virtio, tx_virtio),
     }
 }
 
@@ -807,6 +889,7 @@ pub extern "C" fn _start() -> ! {
     let mut mmio_bars: [Option<(Handle, u64)>; 6] = [const { None }; 6];
     let mut vt10_info: Option<Vt10CapInfo> = None;
     let mut wlan_uplink_ch: Option<Channel> = None;
+    let mut eth_uplink_ch: Option<Channel> = None;
 
     // Drain manifest/PCI resources until `resource:transfer-complete`
     let mut label_buf = [0u8; 128];
@@ -820,6 +903,10 @@ pub extern "C" fn _start() -> ! {
                 if msg == "uplink:wlan0" {
                     if let Some(h) = handle_opt {
                         wlan_uplink_ch = Some(Channel::from_handle(h));
+                    }
+                } else if msg == "uplink:eth0" {
+                    if let Some(h) = handle_opt {
+                        eth_uplink_ch = Some(Channel::from_handle(h));
                     }
                 } else if let Some(rest) = msg.strip_prefix("resource:net-service:") {
                     let mut parts = rest.split(':');
@@ -929,6 +1016,11 @@ pub extern "C" fn _start() -> ! {
     wlan_stack.cfg.link_up = false;
     let mut tx_wlan_out: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
 
+    let mut pcie_eth_present = false;
+    let mut pcie_eth_stack = NetStack::new(MacAddr::ZERO);
+    pcie_eth_stack.cfg.link_up = false;
+    let mut tx_pcie_eth_out: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
+
     if let Some(n) = nic.as_mut() {
         match &n.transport {
             VirtioTransport::ModernMmio { bdf_packed, .. } => println!(
@@ -944,7 +1036,7 @@ pub extern "C" fn _start() -> ! {
         eth_stack.start_dhcp(0, &mut tx_eth_out);
         n.flush_tx(&mut tx_eth_out);
     } else {
-        println!("[net-service] started without virtio-net NIC (lo + wlan0 uplink ready)");
+        println!("[net-service] started without virtio-net NIC (lo + eth0/wlan0 uplinks ready)");
         eth_stack.cfg.link_up = false;
     }
 
@@ -955,13 +1047,14 @@ pub extern "C" fn _start() -> ! {
     let mut pending_dns: Vec<PendingDnsWait> = Vec::new();
     let mut pending_tcp: Vec<PendingTcpConnect> = Vec::new();
     let mut active_tcp: Vec<ActiveTcpBridge> = Vec::new();
+    let mut active_listeners: Vec<ActiveTcpListenerBridge> = Vec::new();
     let mut active_udp: Vec<ActiveUdpBridge> = Vec::new();
     let mut last_timer_ms = 0u64;
 
     loop {
         let now_ms = rdtsc_ms(boot_tsc);
 
-        // 1. Poll DriverManager bootstrap for newly attached client / wlan0 uplink channels
+        // 1. Poll DriverManager bootstrap for newly attached client / uplink channels
         for _ in 0..8 {
             let mut bmsg = [0u8; 64];
             match bootstrap.read_optional_handle(&mut bmsg) {
@@ -980,6 +1073,8 @@ pub extern "C" fn _start() -> ! {
                         }
                     } else if tag == b"uplink:wlan0" {
                         wlan_uplink_ch = Some(Channel::from_handle(h));
+                    } else if tag == b"uplink:eth0" {
+                        eth_uplink_ch = Some(Channel::from_handle(h));
                     }
                 }
                 Ok(_) => {}
@@ -1002,59 +1097,38 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        // 2b. Poll `wlan0` runtime uplink channel from `wlan-service`
-        if let Some(wch) = wlan_uplink_ch.as_ref() {
-            let mut wbuf = [0u8; 2048];
-            for _ in 0..16 {
-                match wch.read_into(&mut wbuf) {
-                    Ok(n) if n >= 19 && wbuf[0] == UPLINK_OP_STATE => {
-                        wlan_present = wbuf[1] != 0;
-                        let link_up = wbuf[2] != 0;
-                        let mut mac = [0u8; 6];
-                        mac.copy_from_slice(&wbuf[3..9]);
-                        let start_dhcp = wbuf[9] != 0;
-                        let static_ip = Ipv4Addr([wbuf[10], wbuf[11], wbuf[12], wbuf[13]]);
-                        let pfx = wbuf[14];
-                        let static_gw = Ipv4Addr([wbuf[15], wbuf[16], wbuf[17], wbuf[18]]);
+        // 2b. Poll `wlan0` and `eth0` runtime uplink channels
+        poll_uplink_rx(
+            wlan_uplink_ch.as_ref(),
+            &mut wlan_present,
+            &mut wlan_stack,
+            &mut tx_wlan_out,
+            now_ms,
+        );
+        flush_uplink_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
 
-                        wlan_stack.cfg.mac = MacAddr(mac);
-                        wlan_stack.cfg.link_up = link_up;
-                        if !link_up {
-                            wlan_stack.cfg.ip = Ipv4Addr::UNSPECIFIED;
-                            wlan_stack.cfg.gateway = Ipv4Addr::UNSPECIFIED;
-                            wlan_stack.cfg.dhcp_bound = false;
-                        } else if !static_ip.is_unspecified() {
-                            wlan_stack.configure_static(
-                                static_ip,
-                                prefix_to_mask(pfx),
-                                static_gw,
-                                static_gw,
-                            );
-                        } else if start_dhcp {
-                            wlan_stack.start_dhcp(now_ms, &mut tx_wlan_out);
-                        }
-                    }
-                    Ok(n) if n > 15 && wbuf[0] == UPLINK_OP_ETH_FRAME => {
-                        wlan_stack.ingest_frame(now_ms, &wbuf[1..n], &mut tx_wlan_out);
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-            }
-        }
-        flush_wlan_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+        poll_uplink_rx(
+            eth_uplink_ch.as_ref(),
+            &mut pcie_eth_present,
+            &mut pcie_eth_stack,
+            &mut tx_pcie_eth_out,
+            now_ms,
+        );
+        flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
 
         if now_ms.saturating_sub(last_timer_ms) >= 50 {
             last_timer_ms = now_ms;
-            if nic.is_some() {
-                eth_stack.poll_timers(now_ms, &mut tx_eth_out);
-                if let Some(n) = nic.as_mut() {
-                    n.flush_tx(&mut tx_eth_out);
-                }
+            eth_stack.poll_timers(now_ms, &mut tx_eth_out);
+            if let Some(n) = nic.as_mut() {
+                n.flush_tx(&mut tx_eth_out);
             }
             if wlan_stack.cfg.link_up {
                 wlan_stack.poll_timers(now_ms, &mut tx_wlan_out);
-                flush_wlan_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+                flush_uplink_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+            }
+            if pcie_eth_stack.cfg.link_up {
+                pcie_eth_stack.poll_timers(now_ms, &mut tx_pcie_eth_out);
+                flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
             }
         }
 
@@ -1103,6 +1177,8 @@ pub extern "C" fn _start() -> ! {
                         None,
                         nic.is_some(),
                         &eth_stack,
+                        pcie_eth_present,
+                        &pcie_eth_stack,
                         wlan_present,
                         &wlan_stack,
                     );
@@ -1110,8 +1186,14 @@ pub extern "C" fn _start() -> ! {
                         && !wlan_stack.cfg.dns_server.is_unspecified()
                     {
                         wlan_stack.cfg.dns_server.0
+                    } else if active_up == iface_id::ETH0
+                        && !pcie_eth_stack.cfg.dns_server.is_unspecified()
+                    {
+                        pcie_eth_stack.cfg.dns_server.0
                     } else if !eth_stack.cfg.dns_server.is_unspecified() {
                         eth_stack.cfg.dns_server.0
+                    } else if !pcie_eth_stack.cfg.dns_server.is_unspecified() {
+                        pcie_eth_stack.cfg.dns_server.0
                     } else {
                         wlan_stack.cfg.dns_server.0
                     };
@@ -1119,7 +1201,8 @@ pub extern "C" fn _start() -> ! {
                     let mut snap = NetStatusSnapshot {
                         dns_server: active_dns,
                         active_uplink: active_up,
-                        active_tcp_sockets: active_tcp.len().min(255) as u8,
+                        active_tcp_sockets: (active_tcp.len() + active_listeners.len()).min(255)
+                            as u8,
                         active_udp_sockets: active_udp.len().min(255) as u8,
                         free_packet_buffers: (RX_SLOTS + TX_SLOTS) as u16,
                         total_packet_buffers: (RX_SLOTS + TX_SLOTS) as u16,
@@ -1157,7 +1240,20 @@ pub extern "C" fn _start() -> ! {
                     snap.ifaces[2].rx_bytes = wlan_stack.stats.rx_bytes;
                     snap.ifaces[2].tx_bytes = wlan_stack.stats.tx_bytes;
 
-                    let mut out = [0u8; 256];
+                    snap.ifaces[3].name[..4].copy_from_slice(b"eth0");
+                    snap.ifaces[3].present = pcie_eth_present;
+                    snap.ifaces[3].link_up = pcie_eth_present && pcie_eth_stack.cfg.link_up;
+                    snap.ifaces[3].dhcp_enabled = pcie_eth_stack.cfg.dhcp_bound;
+                    snap.ifaces[3].prefix_len = mask_to_prefix(pcie_eth_stack.cfg.subnet_mask);
+                    snap.ifaces[3].mac = pcie_eth_stack.cfg.mac.0;
+                    snap.ifaces[3].ipv4 = pcie_eth_stack.cfg.ip.0;
+                    snap.ifaces[3].gateway = pcie_eth_stack.cfg.gateway.0;
+                    snap.ifaces[3].rx_packets = pcie_eth_stack.stats.rx_packets;
+                    snap.ifaces[3].tx_packets = pcie_eth_stack.stats.tx_packets;
+                    snap.ifaces[3].rx_bytes = pcie_eth_stack.stats.rx_bytes;
+                    snap.ifaces[3].tx_bytes = pcie_eth_stack.stats.tx_bytes;
+
+                    let mut out = [0u8; 320];
                     if let (Some(n), Some(c)) = (snap.encode_reply(&mut out), clients[idx].as_ref())
                     {
                         let _ = c.ch.write(&out[..n]);
@@ -1185,32 +1281,39 @@ pub extern "C" fn _start() -> ! {
                         Some(dst),
                         nic.is_some(),
                         &eth_stack,
+                        pcie_eth_present,
+                        &pcie_eth_stack,
                         wlan_present,
                         &wlan_stack,
                     );
-                    let send_ok = if route_if == iface_id::WLAN0 && !dst.is_loopback() {
-                        let ok = wlan_stack
-                            .ping_send(now_ms, dst, ident, seq, plen, &mut tx_wlan_out)
-                            .is_ok();
-                        flush_wlan_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
-                        ok
+                    let eff_if = if dst.is_loopback() {
+                        iface_id::VIRTIO0
+                    } else if matches!(route_if, iface_id::WLAN0 | iface_id::ETH0) {
+                        route_if
                     } else {
-                        let ok = eth_stack
-                            .ping_send(now_ms, dst, ident, seq, plen, &mut tx_eth_out)
-                            .is_ok();
-                        if let Some(n) = nic.as_mut() {
-                            n.flush_tx(&mut tx_eth_out);
-                        }
-                        ok
+                        iface_id::VIRTIO0
                     };
+                    let send_ok = {
+                        let (st, txq) = stack_and_tx_mut(
+                            eff_if,
+                            &mut eth_stack,
+                            &mut tx_eth_out,
+                            &mut wlan_stack,
+                            &mut tx_wlan_out,
+                            &mut pcie_eth_stack,
+                            &mut tx_pcie_eth_out,
+                        );
+                        st.ping_send(now_ms, dst, ident, seq, plen, txq).is_ok()
+                    };
+                    if let Some(n) = nic.as_mut() {
+                        n.flush_tx(&mut tx_eth_out);
+                    }
+                    flush_uplink_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+                    flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
 
                     if send_ok {
                         pending_pings.push(PendingPingWait {
-                            iface: if route_if == iface_id::WLAN0 && !dst.is_loopback() {
-                                iface_id::WLAN0
-                            } else {
-                                iface_id::VIRTIO0
-                            },
+                            iface: eff_if,
                             client_idx: idx,
                             target_ip: dst.0,
                             ident,
@@ -1221,6 +1324,9 @@ pub extern "C" fn _start() -> ! {
                         let stack_up = (nic.is_some()
                             && eth_stack.cfg.link_up
                             && !eth_stack.cfg.ip.is_unspecified())
+                            || (pcie_eth_present
+                                && pcie_eth_stack.cfg.link_up
+                                && !pcie_eth_stack.cfg.ip.is_unspecified())
                             || (wlan_present
                                 && wlan_stack.cfg.link_up
                                 && !wlan_stack.cfg.ip.is_unspecified());
@@ -1246,20 +1352,33 @@ pub extern "C" fn _start() -> ! {
                         None,
                         nic.is_some(),
                         &eth_stack,
+                        pcie_eth_present,
+                        &pcie_eth_stack,
                         wlan_present,
                         &wlan_stack,
                     );
-                    let dns_res = if route_if == iface_id::WLAN0 {
-                        let r = wlan_stack.dns_start(now_ms, host, &mut tx_wlan_out);
-                        flush_wlan_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
-                        r
+                    let eff_if = if matches!(route_if, iface_id::WLAN0 | iface_id::ETH0) {
+                        route_if
                     } else {
-                        let r = eth_stack.dns_start(now_ms, host, &mut tx_eth_out);
-                        if let Some(n) = nic.as_mut() {
-                            n.flush_tx(&mut tx_eth_out);
-                        }
-                        r
+                        iface_id::VIRTIO0
                     };
+                    let dns_res = {
+                        let (st, txq) = stack_and_tx_mut(
+                            eff_if,
+                            &mut eth_stack,
+                            &mut tx_eth_out,
+                            &mut wlan_stack,
+                            &mut tx_wlan_out,
+                            &mut pcie_eth_stack,
+                            &mut tx_pcie_eth_out,
+                        );
+                        st.dns_start(now_ms, host, txq)
+                    };
+                    if let Some(n) = nic.as_mut() {
+                        n.flush_tx(&mut tx_eth_out);
+                    }
+                    flush_uplink_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+                    flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
 
                     match dns_res {
                         Ok(Ok(ip)) => {
@@ -1273,11 +1392,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         Ok(Err(txid)) => {
                             pending_dns.push(PendingDnsWait {
-                                iface: if route_if == iface_id::WLAN0 {
-                                    iface_id::WLAN0
-                                } else {
-                                    iface_id::VIRTIO0
-                                },
+                                iface: eff_if,
                                 client_idx: idx,
                                 txid,
                                 deadline_ms: now_ms + 3_000,
@@ -1287,6 +1402,9 @@ pub extern "C" fn _start() -> ! {
                             let stack_up = (nic.is_some()
                                 && eth_stack.cfg.link_up
                                 && !eth_stack.cfg.ip.is_unspecified())
+                                || (pcie_eth_present
+                                    && pcie_eth_stack.cfg.link_up
+                                    && !pcie_eth_stack.cfg.ip.is_unspecified())
                                 || (wlan_present
                                     && wlan_stack.cfg.link_up
                                     && !wlan_stack.cfg.ip.is_unspecified());
@@ -1315,38 +1433,40 @@ pub extern "C" fn _start() -> ! {
                         Some(dst),
                         nic.is_some(),
                         &eth_stack,
+                        pcie_eth_present,
+                        &pcie_eth_stack,
                         wlan_present,
                         &wlan_stack,
                     );
-                    let use_wlan = route_if == iface_id::WLAN0 && !dst.is_loopback();
-                    let conn_res = if use_wlan {
-                        let r = wlan_stack.tcp_connect(
-                            now_ms,
-                            SocketAddrV4 { ip: dst, port },
-                            &mut tx_wlan_out,
-                        );
-                        flush_wlan_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
-                        r
+                    let eff_if = if dst.is_loopback() {
+                        iface_id::VIRTIO0
+                    } else if matches!(route_if, iface_id::WLAN0 | iface_id::ETH0) {
+                        route_if
                     } else {
-                        let r = eth_stack.tcp_connect(
-                            now_ms,
-                            SocketAddrV4 { ip: dst, port },
-                            &mut tx_eth_out,
-                        );
-                        if let Some(n) = nic.as_mut() {
-                            n.flush_tx(&mut tx_eth_out);
-                        }
-                        r
+                        iface_id::VIRTIO0
                     };
+                    let conn_res = {
+                        let (st, txq) = stack_and_tx_mut(
+                            eff_if,
+                            &mut eth_stack,
+                            &mut tx_eth_out,
+                            &mut wlan_stack,
+                            &mut tx_wlan_out,
+                            &mut pcie_eth_stack,
+                            &mut tx_pcie_eth_out,
+                        );
+                        st.tcp_connect(now_ms, SocketAddrV4 { ip: dst, port }, txq)
+                    };
+                    if let Some(n) = nic.as_mut() {
+                        n.flush_tx(&mut tx_eth_out);
+                    }
+                    flush_uplink_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+                    flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
 
                     match conn_res {
                         Ok(sock_id) => {
                             pending_tcp.push(PendingTcpConnect {
-                                iface: if use_wlan {
-                                    iface_id::WLAN0
-                                } else {
-                                    iface_id::VIRTIO0
-                                },
+                                iface: eff_if,
                                 client_idx: idx,
                                 sock_id,
                                 deadline_ms: now_ms + u64::from(timeout_ms.clamp(200, 15_000)),
@@ -1357,6 +1477,9 @@ pub extern "C" fn _start() -> ! {
                                 || (nic.is_some()
                                     && eth_stack.cfg.link_up
                                     && !eth_stack.cfg.ip.is_unspecified())
+                                || (pcie_eth_present
+                                    && pcie_eth_stack.cfg.link_up
+                                    && !pcie_eth_stack.cfg.ip.is_unspecified())
                                 || (wlan_present
                                     && wlan_stack.cfg.link_up
                                     && !wlan_stack.cfg.ip.is_unspecified());
@@ -1373,6 +1496,71 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
+                NetOp::ListenTcp => {
+                    let req_port = if payload.len() >= 2 {
+                        u16::from_le_bytes([payload[0], payload[1]])
+                    } else {
+                        0
+                    };
+                    let backlog = payload.get(2).copied().unwrap_or(8).clamp(1, 32);
+                    let iface_hint = payload.get(3).copied().unwrap_or(0xFF);
+
+                    let primary_bind = match iface_hint {
+                        iface_id::WLAN0 => wlan_stack.tcp_listen_backlog(req_port, backlog),
+                        iface_id::ETH0 => pcie_eth_stack.tcp_listen_backlog(req_port, backlog),
+                        _ => eth_stack.tcp_listen_backlog(req_port, backlog),
+                    };
+                    match (primary_bind, Channel::pair()) {
+                        (Ok((primary_id, bound_port)), Ok((srv_ch, cli_ch))) => {
+                            let (virtio_listener_id, wlan_listener_id, eth0_listener_id) =
+                                match iface_hint {
+                                    iface_id::WLAN0 => (None, Some(primary_id), None),
+                                    iface_id::ETH0 => (None, None, Some(primary_id)),
+                                    iface_id::VIRTIO0 | iface_id::LO => {
+                                        (Some(primary_id), None, None)
+                                    }
+                                    _ => {
+                                        let w_id = wlan_stack
+                                            .tcp_listen_backlog(bound_port, backlog)
+                                            .ok()
+                                            .map(|(id, _)| id);
+                                        let e_id = pcie_eth_stack
+                                            .tcp_listen_backlog(bound_port, backlog)
+                                            .ok()
+                                            .map(|(id, _)| id);
+                                        (Some(primary_id), w_id, e_id)
+                                    }
+                                };
+                            let rep = net::encode_listen_tcp_reply(NetStatus::Ok, bound_port);
+                            if let Some(c) = clients[idx].as_ref() {
+                                if c.ch.write_handle(&rep, cli_ch.into_handle()).is_ok() {
+                                    active_listeners.push(ActiveTcpListenerBridge {
+                                        virtio_listener_id,
+                                        wlan_listener_id,
+                                        eth0_listener_id,
+                                        accept_ch: srv_ch,
+                                    });
+                                } else {
+                                    if let Some(id) = virtio_listener_id {
+                                        eth_stack.tcp_close(now_ms, id, &mut tx_eth_out);
+                                    }
+                                    if let Some(id) = wlan_listener_id {
+                                        wlan_stack.tcp_close(now_ms, id, &mut tx_wlan_out);
+                                    }
+                                    if let Some(id) = eth0_listener_id {
+                                        pcie_eth_stack.tcp_close(now_ms, id, &mut tx_pcie_eth_out);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let rep = net::encode_listen_tcp_reply(NetStatus::Busy, 0);
+                            if let Some(c) = clients[idx].as_ref() {
+                                let _ = c.ch.write(&rep);
+                            }
+                        }
+                    }
+                }
                 NetOp::OpenUdp => {
                     let req_port = if payload.len() >= 2 {
                         u16::from_le_bytes([payload[0], payload[1]])
@@ -1383,14 +1571,20 @@ pub extern "C" fn _start() -> ! {
                         None,
                         nic.is_some(),
                         &eth_stack,
+                        pcie_eth_present,
+                        &pcie_eth_stack,
                         wlan_present,
                         &wlan_stack,
                     );
-                    let use_wlan = route_if == iface_id::WLAN0;
-                    let bind_res = if use_wlan {
-                        wlan_stack.udp_bind(req_port)
+                    let eff_if = if matches!(route_if, iface_id::WLAN0 | iface_id::ETH0) {
+                        route_if
                     } else {
-                        eth_stack.udp_bind(req_port)
+                        iface_id::VIRTIO0
+                    };
+                    let bind_res = match eff_if {
+                        iface_id::WLAN0 => wlan_stack.udp_bind(req_port),
+                        iface_id::ETH0 => pcie_eth_stack.udp_bind(req_port),
+                        _ => eth_stack.udp_bind(req_port),
                     };
                     match (bind_res, Channel::pair()) {
                         (Ok((sock_id, bound_port)), Ok((srv_ch, cli_ch))) => {
@@ -1400,18 +1594,22 @@ pub extern "C" fn _start() -> ! {
                             if let Some(c) = clients[idx].as_ref() {
                                 if c.ch.write_handle(&rep, cli_ch.into_handle()).is_ok() {
                                     active_udp.push(ActiveUdpBridge {
-                                        iface: if use_wlan {
-                                            iface_id::WLAN0
-                                        } else {
-                                            iface_id::VIRTIO0
-                                        },
+                                        iface: eff_if,
                                         sock_id,
                                         ch: srv_ch,
                                     });
-                                } else if use_wlan {
-                                    wlan_stack.udp_close(sock_id);
                                 } else {
-                                    eth_stack.udp_close(sock_id);
+                                    match eff_if {
+                                        iface_id::WLAN0 => {
+                                            wlan_stack.udp_close(sock_id);
+                                        }
+                                        iface_id::ETH0 => {
+                                            pcie_eth_stack.udp_close(sock_id);
+                                        }
+                                        _ => {
+                                            eth_stack.udp_close(sock_id);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1430,9 +1628,16 @@ pub extern "C" fn _start() -> ! {
                     if target_if == iface_id::WLAN0 {
                         if enable {
                             wlan_stack.start_dhcp(now_ms, &mut tx_wlan_out);
-                            flush_wlan_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+                            flush_uplink_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
                         } else {
                             wlan_stack.cfg.dhcp_bound = false;
+                        }
+                    } else if target_if == iface_id::ETH0 {
+                        if enable {
+                            pcie_eth_stack.start_dhcp(now_ms, &mut tx_pcie_eth_out);
+                            flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
+                        } else {
+                            pcie_eth_stack.cfg.dhcp_bound = false;
                         }
                     } else if enable {
                         eth_stack.start_dhcp(now_ms, &mut tx_eth_out);
@@ -1461,6 +1666,13 @@ pub extern "C" fn _start() -> ! {
                                 wlan_stack.cfg.dns_server
                             };
                             wlan_stack.configure_static(ip, prefix_to_mask(prefix), gw, dns);
+                        } else if target_if == iface_id::ETH0 {
+                            let dns = if pcie_eth_stack.cfg.dns_server.is_unspecified() {
+                                gw
+                            } else {
+                                pcie_eth_stack.cfg.dns_server
+                            };
+                            pcie_eth_stack.configure_static(ip, prefix_to_mask(prefix), gw, dns);
                         } else {
                             let dns = if eth_stack.cfg.dns_server.is_unspecified() {
                                 gw
@@ -1481,6 +1693,7 @@ pub extern "C" fn _start() -> ! {
                         let dns = Ipv4Addr([payload[0], payload[1], payload[2], payload[3]]);
                         eth_stack.cfg.dns_server = dns;
                         wlan_stack.cfg.dns_server = dns;
+                        pcie_eth_stack.cfg.dns_server = dns;
                     }
                     let mut rep = [0u8; 8];
                     net::write_header(&mut rep, NetOp::SetDns, NetStatus::Ok);
@@ -1489,24 +1702,33 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 NetOp::QueryArp => {
-                    let mut rep = [0u8; 9];
+                    let mut entries = [(Ipv4Addr::UNSPECIFIED, MacAddr::ZERO); 24];
+                    let mut count = eth_stack.arp_entries(now_ms, &mut entries[..8]);
+                    count += pcie_eth_stack.arp_entries(now_ms, &mut entries[count..16]);
+                    count += wlan_stack.arp_entries(now_ms, &mut entries[count..24]);
+                    let mut rep = [0u8; 9 + 24 * 10];
                     net::write_header(&mut rep, NetOp::QueryArp, NetStatus::Ok);
-                    rep[8] = 0;
+                    rep[8] = count as u8;
+                    for (i, (ip, mac)) in entries.iter().take(count).enumerate() {
+                        let off = 9 + i * 10;
+                        rep[off..off + 4].copy_from_slice(&ip.0);
+                        rep[off + 4..off + 10].copy_from_slice(&mac.0);
+                    }
                     if let Some(c) = clients[idx].as_ref() {
-                        let _ = c.ch.write(&rep);
+                        let _ = c.ch.write(&rep[..9 + count * 10]);
                     }
                 }
             }
         }
 
-        // 4. Complete pending Ping / DNS / TCP-Connect waits across both stacks
+        // 4. Complete pending Ping / DNS / TCP-Connect waits across all stacks
         let mut p_idx = 0usize;
         while p_idx < pending_pings.len() {
             let pw = &pending_pings[p_idx];
-            let done_opt = if pw.iface == iface_id::WLAN0 {
-                wlan_stack.ping_poll(pw.ident, pw.seq)
-            } else {
-                eth_stack.ping_poll(pw.ident, pw.seq)
+            let done_opt = match pw.iface {
+                iface_id::WLAN0 => wlan_stack.ping_poll(pw.ident, pw.seq),
+                iface_id::ETH0 => pcie_eth_stack.ping_poll(pw.ident, pw.seq),
+                _ => eth_stack.ping_poll(pw.ident, pw.seq),
             };
             if let Some(done) = done_opt {
                 let res = AbiPingResult {
@@ -1536,10 +1758,10 @@ pub extern "C" fn _start() -> ! {
         let mut d_idx = 0usize;
         while d_idx < pending_dns.len() {
             let dw = &pending_dns[d_idx];
-            let res_opt = if dw.iface == iface_id::WLAN0 {
-                wlan_stack.dns_poll(dw.txid)
-            } else {
-                eth_stack.dns_poll(dw.txid)
+            let res_opt = match dw.iface {
+                iface_id::WLAN0 => wlan_stack.dns_poll(dw.txid),
+                iface_id::ETH0 => pcie_eth_stack.dns_poll(dw.txid),
+                _ => eth_stack.dns_poll(dw.txid),
             };
             if let Some(res) = res_opt {
                 let mut rep = [0u8; 16];
@@ -1572,10 +1794,10 @@ pub extern "C" fn _start() -> ! {
         let mut c_idx = 0usize;
         while c_idx < pending_tcp.len() {
             let cw = &pending_tcp[c_idx];
-            let st_opt = if cw.iface == iface_id::WLAN0 {
-                wlan_stack.tcp_state(cw.sock_id)
-            } else {
-                eth_stack.tcp_state(cw.sock_id)
+            let st_opt = match cw.iface {
+                iface_id::WLAN0 => wlan_stack.tcp_state(cw.sock_id),
+                iface_id::ETH0 => pcie_eth_stack.tcp_state(cw.sock_id),
+                _ => eth_stack.tcp_state(cw.sock_id),
             };
             match st_opt {
                 Some((TcpState::Established | TcpState::CloseWait, false)) => {
@@ -1589,10 +1811,17 @@ pub extern "C" fn _start() -> ! {
                                     sock_id: cw.sock_id,
                                     data_ch: srv_ch,
                                 });
-                            } else if cw.iface == iface_id::WLAN0 {
-                                wlan_stack.tcp_close(now_ms, cw.sock_id, &mut tx_wlan_out);
                             } else {
-                                eth_stack.tcp_close(now_ms, cw.sock_id, &mut tx_eth_out);
+                                let (st, txq) = stack_and_tx_mut(
+                                    cw.iface,
+                                    &mut eth_stack,
+                                    &mut tx_eth_out,
+                                    &mut wlan_stack,
+                                    &mut tx_wlan_out,
+                                    &mut pcie_eth_stack,
+                                    &mut tx_pcie_eth_out,
+                                );
+                                st.tcp_close(now_ms, cw.sock_id, txq);
                             }
                         }
                     }
@@ -1607,11 +1836,16 @@ pub extern "C" fn _start() -> ! {
                     let _ = pending_tcp.swap_remove(c_idx);
                 }
                 _ if now_ms >= cw.deadline_ms => {
-                    if cw.iface == iface_id::WLAN0 {
-                        wlan_stack.tcp_close(now_ms, cw.sock_id, &mut tx_wlan_out);
-                    } else {
-                        eth_stack.tcp_close(now_ms, cw.sock_id, &mut tx_eth_out);
-                    }
+                    let (st, txq) = stack_and_tx_mut(
+                        cw.iface,
+                        &mut eth_stack,
+                        &mut tx_eth_out,
+                        &mut wlan_stack,
+                        &mut tx_wlan_out,
+                        &mut pcie_eth_stack,
+                        &mut tx_pcie_eth_out,
+                    );
+                    st.tcp_close(now_ms, cw.sock_id, txq);
                     let mut rep = [0u8; 8];
                     net::write_header(&mut rep, NetOp::OpenTcp, NetStatus::TimedOut);
                     if let Some(Some(c)) = clients.get(cw.client_idx) {
@@ -1623,38 +1857,135 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        // 5. Pump active TCP & UDP data channels across both stacks
+        // 4b. Pump passive TCP listeners (`accept_ch`) across all stacks
+        let mut l_idx = 0usize;
+        let mut lprobe = [0u8; 8];
+        while l_idx < active_listeners.len() {
+            let mut drop_listener = matches!(
+                active_listeners[l_idx].accept_ch.read_into(&mut lprobe),
+                Err(ErrorCode::PeerClosed)
+            );
+            if !drop_listener {
+                let v_id = active_listeners[l_idx].virtio_listener_id;
+                let w_id = active_listeners[l_idx].wlan_listener_id;
+                let e_id = active_listeners[l_idx].eth0_listener_id;
+                for (if_id, lid_opt) in [
+                    (iface_id::VIRTIO0, v_id),
+                    (iface_id::ETH0, e_id),
+                    (iface_id::WLAN0, w_id),
+                ] {
+                    let Some(lid) = lid_opt else {
+                        continue;
+                    };
+                    while let Ok((child_sock, peer)) = match if_id {
+                        iface_id::WLAN0 => wlan_stack.tcp_accept(lid),
+                        iface_id::ETH0 => pcie_eth_stack.tcp_accept(lid),
+                        _ => eth_stack.tcp_accept(lid),
+                    } {
+                        if let Ok((srv_ch, cli_ch)) = Channel::pair() {
+                            let mut msg = [0u8; 6];
+                            msg[0..4].copy_from_slice(&peer.ip.0);
+                            msg[4..6].copy_from_slice(&peer.port.to_le_bytes());
+                            if active_listeners[l_idx]
+                                .accept_ch
+                                .write_handle(&msg, cli_ch.into_handle())
+                                .is_ok()
+                            {
+                                active_tcp.push(ActiveTcpBridge {
+                                    iface: if_id,
+                                    sock_id: child_sock,
+                                    data_ch: srv_ch,
+                                });
+                            } else {
+                                let (st, txq) = stack_and_tx_mut(
+                                    if_id,
+                                    &mut eth_stack,
+                                    &mut tx_eth_out,
+                                    &mut wlan_stack,
+                                    &mut tx_wlan_out,
+                                    &mut pcie_eth_stack,
+                                    &mut tx_pcie_eth_out,
+                                );
+                                st.tcp_close(now_ms, child_sock, txq);
+                                drop_listener = true;
+                                break;
+                            }
+                        } else {
+                            let (st, txq) = stack_and_tx_mut(
+                                if_id,
+                                &mut eth_stack,
+                                &mut tx_eth_out,
+                                &mut wlan_stack,
+                                &mut tx_wlan_out,
+                                &mut pcie_eth_stack,
+                                &mut tx_pcie_eth_out,
+                            );
+                            st.tcp_close(now_ms, child_sock, txq);
+                        }
+                    }
+                    if drop_listener {
+                        break;
+                    }
+                }
+            }
+            if drop_listener {
+                if let Some(id) = active_listeners[l_idx].virtio_listener_id {
+                    eth_stack.tcp_close(now_ms, id, &mut tx_eth_out);
+                }
+                if let Some(id) = active_listeners[l_idx].wlan_listener_id {
+                    wlan_stack.tcp_close(now_ms, id, &mut tx_wlan_out);
+                }
+                if let Some(id) = active_listeners[l_idx].eth0_listener_id {
+                    pcie_eth_stack.tcp_close(now_ms, id, &mut tx_pcie_eth_out);
+                }
+                let _ = active_listeners.swap_remove(l_idx);
+            } else {
+                l_idx += 1;
+            }
+        }
+
+        // 5. Pump active TCP & UDP data channels across all stacks
         let mut t_idx = 0usize;
         let mut sbuf = [0u8; 1460];
         while t_idx < active_tcp.len() {
             let sock_id = active_tcp[t_idx].sock_id;
-            let is_wlan = active_tcp[t_idx].iface == iface_id::WLAN0;
+            let sock_iface = active_tcp[t_idx].iface;
             let mut close_bridge = false;
 
             match active_tcp[t_idx].data_ch.read_into(&mut sbuf) {
                 Ok(n) if n > 0 => {
-                    if is_wlan {
-                        let _ = wlan_stack.tcp_send(now_ms, sock_id, &sbuf[..n], &mut tx_wlan_out);
-                    } else {
-                        let _ = eth_stack.tcp_send(now_ms, sock_id, &sbuf[..n], &mut tx_eth_out);
-                    }
+                    let (st, txq) = stack_and_tx_mut(
+                        sock_iface,
+                        &mut eth_stack,
+                        &mut tx_eth_out,
+                        &mut wlan_stack,
+                        &mut tx_wlan_out,
+                        &mut pcie_eth_stack,
+                        &mut tx_pcie_eth_out,
+                    );
+                    let _ = st.tcp_send(now_ms, sock_id, &sbuf[..n], txq);
                 }
                 Ok(_) | Err(ErrorCode::ShouldWait) => {}
                 Err(ErrorCode::PeerClosed) | Err(_) => {
-                    if is_wlan {
-                        wlan_stack.tcp_close(now_ms, sock_id, &mut tx_wlan_out);
-                    } else {
-                        eth_stack.tcp_close(now_ms, sock_id, &mut tx_eth_out);
-                    }
+                    let (st, txq) = stack_and_tx_mut(
+                        sock_iface,
+                        &mut eth_stack,
+                        &mut tx_eth_out,
+                        &mut wlan_stack,
+                        &mut tx_wlan_out,
+                        &mut pcie_eth_stack,
+                        &mut tx_pcie_eth_out,
+                    );
+                    st.tcp_close(now_ms, sock_id, txq);
                     close_bridge = true;
                 }
             }
 
             if !close_bridge {
-                let recv_res = if is_wlan {
-                    wlan_stack.tcp_recv(sock_id, &mut sbuf)
-                } else {
-                    eth_stack.tcp_recv(sock_id, &mut sbuf)
+                let recv_res = match sock_iface {
+                    iface_id::WLAN0 => wlan_stack.tcp_recv(sock_id, &mut sbuf),
+                    iface_id::ETH0 => pcie_eth_stack.tcp_recv(sock_id, &mut sbuf),
+                    _ => eth_stack.tcp_recv(sock_id, &mut sbuf),
                 };
                 match recv_res {
                     Ok(0) => {
@@ -1662,11 +1993,16 @@ pub extern "C" fn _start() -> ! {
                     }
                     Ok(n) => {
                         if active_tcp[t_idx].data_ch.write(&sbuf[..n]).is_err() {
-                            if is_wlan {
-                                wlan_stack.tcp_close(now_ms, sock_id, &mut tx_wlan_out);
-                            } else {
-                                eth_stack.tcp_close(now_ms, sock_id, &mut tx_eth_out);
-                            }
+                            let (st, txq) = stack_and_tx_mut(
+                                sock_iface,
+                                &mut eth_stack,
+                                &mut tx_eth_out,
+                                &mut wlan_stack,
+                                &mut tx_wlan_out,
+                                &mut pcie_eth_stack,
+                                &mut tx_pcie_eth_out,
+                            );
+                            st.tcp_close(now_ms, sock_id, txq);
                             close_bridge = true;
                         }
                     }
@@ -1688,7 +2024,7 @@ pub extern "C" fn _start() -> ! {
         let mut ubuf = [0u8; 1500];
         while u_idx < active_udp.len() {
             let sock_id = active_udp[u_idx].sock_id;
-            let is_wlan = active_udp[u_idx].iface == iface_id::WLAN0;
+            let sock_iface = active_udp[u_idx].iface;
             let mut close_udp = false;
             match active_udp[u_idx].ch.read_into(&mut ubuf) {
                 Ok(n) if n >= 6 => {
@@ -1696,39 +2032,38 @@ pub extern "C" fn _start() -> ! {
                         ip: Ipv4Addr([ubuf[0], ubuf[1], ubuf[2], ubuf[3]]),
                         port: u16::from_le_bytes([ubuf[4], ubuf[5]]),
                     };
-                    if is_wlan {
-                        let _ = wlan_stack.udp_send_to(
-                            now_ms,
-                            sock_id,
-                            dst,
-                            &ubuf[6..n],
-                            &mut tx_wlan_out,
-                        );
-                    } else {
-                        let _ = eth_stack.udp_send_to(
-                            now_ms,
-                            sock_id,
-                            dst,
-                            &ubuf[6..n],
-                            &mut tx_eth_out,
-                        );
-                    }
+                    let (st, txq) = stack_and_tx_mut(
+                        sock_iface,
+                        &mut eth_stack,
+                        &mut tx_eth_out,
+                        &mut wlan_stack,
+                        &mut tx_wlan_out,
+                        &mut pcie_eth_stack,
+                        &mut tx_pcie_eth_out,
+                    );
+                    let _ = st.udp_send_to(now_ms, sock_id, dst, &ubuf[6..n], txq);
                 }
                 Ok(_) | Err(ErrorCode::ShouldWait) => {}
                 Err(_) => {
-                    if is_wlan {
-                        wlan_stack.udp_close(sock_id);
-                    } else {
-                        eth_stack.udp_close(sock_id);
+                    match sock_iface {
+                        iface_id::WLAN0 => {
+                            wlan_stack.udp_close(sock_id);
+                        }
+                        iface_id::ETH0 => {
+                            pcie_eth_stack.udp_close(sock_id);
+                        }
+                        _ => {
+                            eth_stack.udp_close(sock_id);
+                        }
                     }
                     close_udp = true;
                 }
             }
             if !close_udp {
-                let dgram_res = if is_wlan {
-                    wlan_stack.udp_recv_from(sock_id)
-                } else {
-                    eth_stack.udp_recv_from(sock_id)
+                let dgram_res = match sock_iface {
+                    iface_id::WLAN0 => wlan_stack.udp_recv_from(sock_id),
+                    iface_id::ETH0 => pcie_eth_stack.udp_recv_from(sock_id),
+                    _ => eth_stack.udp_recv_from(sock_id),
                 };
                 if let Ok(dgram) = dgram_res {
                     let mut msg = alloc::vec![0u8; 6 + dgram.data.len()];
@@ -1748,14 +2083,21 @@ pub extern "C" fn _start() -> ! {
         if let Some(n) = nic.as_mut() {
             n.flush_tx(&mut tx_eth_out);
         }
-        flush_wlan_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+        flush_uplink_tx(wlan_uplink_ch.as_ref(), &mut tx_wlan_out);
+        flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
 
         let awaited = libcanvas::Signals::READABLE | libcanvas::Signals::PEER_CLOSED;
         let mut items = [libcanvas::WaitItem::new(bootstrap.handle().raw(), awaited, 0); 16];
         let mut count = 1usize;
         if let Some(up) = wlan_uplink_ch.as_ref() {
-            items[count] = libcanvas::WaitItem::new(up.handle().raw(), awaited, 1);
+            items[count] = libcanvas::WaitItem::new(up.handle().raw(), awaited, count as u64);
             count += 1;
+        }
+        if let Some(up) = eth_uplink_ch.as_ref() {
+            if count < items.len() {
+                items[count] = libcanvas::WaitItem::new(up.handle().raw(), awaited, count as u64);
+                count += 1;
+            }
         }
         for c in clients.iter().flatten() {
             if count >= items.len() {
@@ -1772,6 +2114,14 @@ pub extern "C" fn _start() -> ! {
                 libcanvas::WaitItem::new(t.data_ch.handle().raw(), awaited, count as u64);
             count += 1;
         }
+        for l in &active_listeners {
+            if count >= items.len() {
+                break;
+            }
+            items[count] =
+                libcanvas::WaitItem::new(l.accept_ch.handle().raw(), awaited, count as u64);
+            count += 1;
+        }
         for u in &active_udp {
             if count >= items.len() {
                 break;
@@ -1781,7 +2131,9 @@ pub extern "C" fn _start() -> ! {
         }
         let has_active_net = nic.is_some()
             || wlan_stack.cfg.link_up
+            || pcie_eth_stack.cfg.link_up
             || !active_tcp.is_empty()
+            || !active_listeners.is_empty()
             || !active_udp.is_empty();
         let timeout_ticks = if has_active_net { 1 } else { 20 };
         if let Err(err) = libcanvas::wait_any(&items[..count], timeout_ticks) {

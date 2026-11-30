@@ -6,7 +6,7 @@
 
 use crate::{LockRank, RankedIrqSafeTicketLock};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use x86_64::registers::control::{Cr3, Cr3Flags};
+use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
     FrameAllocator, FrameDeallocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
     PhysFrame, Size4KiB,
@@ -26,10 +26,25 @@ static TLB_REQ_SEQ: AtomicU64 = AtomicU64::new(0);
 static TLB_SEQ: AtomicU64 = AtomicU64::new(0);
 static TLB_START: AtomicU64 = AtomicU64::new(0);
 static TLB_END: AtomicU64 = AtomicU64::new(0);
+static TLB_ALL_PCIDS: AtomicU64 = AtomicU64::new(0);
+static TLB_TARGET_PCID: AtomicU64 = AtomicU64::new(0);
 static TLB_ACKS: AtomicUsize = AtomicUsize::new(0);
 static TLB_TARGET_MASK: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
 static ACTIVE_CPU_CR3: [AtomicU64; huesos_sched::MAX_CPUS] =
     [const { AtomicU64::new(0) }; huesos_sched::MAX_CPUS];
+
+const HW_PCID_SLOTS: usize = 4096;
+const CPU_PCID_CACHE_SLOTS: usize = 256;
+const EPOCH_MASK_52: u64 = (1u64 << 52) - 1;
+
+static KERNEL_CR3_PHYS: AtomicU64 = AtomicU64::new(0);
+static PCID_TABLE: RankedIrqSafeTicketLock<huesos_sched::PcidTable<HW_PCID_SLOTS>> =
+    RankedIrqSafeTicketLock::new(huesos_sched::PcidTable::new(), LockRank::ALLOCATOR);
+static NEXT_TLB_EPOCH: AtomicU64 = AtomicU64::new(2);
+static PCID_CURRENT_EPOCH: [AtomicU64; HW_PCID_SLOTS] =
+    [const { AtomicU64::new(1) }; HW_PCID_SLOTS];
+static CPU_PCID_CACHE: [[AtomicU64; CPU_PCID_CACHE_SLOTS]; huesos_sched::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; CPU_PCID_CACHE_SLOTS] }; huesos_sched::MAX_CPUS];
 
 const KERNEL_STACK_ARENA_PML4_INDEX: usize = 509;
 const KERNEL_STACK_ARENA_START: u64 = 0xffff_fe80_0000_0000;
@@ -49,14 +64,148 @@ fn local_cpu_index() -> Option<usize> {
     }
 }
 
+#[inline]
+fn alloc_tlb_epoch() -> u64 {
+    let raw = NEXT_TLB_EPOCH.fetch_add(1, Ordering::Relaxed) & EPOCH_MASK_52;
+    if raw == 0 {
+        NEXT_TLB_EPOCH.fetch_add(1, Ordering::Relaxed) & EPOCH_MASK_52
+    } else {
+        raw
+    }
+}
+
+#[inline]
+const fn pack_pcid_epoch(pcid: u16, epoch: u64) -> u64 {
+    ((pcid as u64 & 0xfff) << 52) | (epoch & EPOCH_MASK_52)
+}
+
+#[inline]
+fn lookup_cpu_pcid_epoch(cpu: usize, pcid: u16) -> u64 {
+    if cpu >= huesos_sched::MAX_CPUS || pcid == 0 {
+        return 0;
+    }
+    let packed =
+        CPU_PCID_CACHE[cpu][(pcid as usize) & (CPU_PCID_CACHE_SLOTS - 1)].load(Ordering::Acquire);
+    let cached_pcid = ((packed >> 52) & 0xfff) as u16;
+    if cached_pcid == (pcid & 0xfff) {
+        packed & EPOCH_MASK_52
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn record_cpu_pcid_epoch(cpu: usize, pcid: u16, epoch: u64) {
+    if cpu < huesos_sched::MAX_CPUS && pcid != 0 {
+        CPU_PCID_CACHE[cpu][(pcid as usize) & (CPU_PCID_CACHE_SLOTS - 1)]
+            .store(pack_pcid_epoch(pcid, epoch), Ordering::Release);
+    }
+}
+
+#[inline]
+fn cas_cpu_pcid_epoch(cpu: usize, pcid: u16, expected_epoch: u64, next_epoch: u64) {
+    if cpu < huesos_sched::MAX_CPUS && pcid != 0 && expected_epoch != 0 {
+        let _ = CPU_PCID_CACHE[cpu][(pcid as usize) & (CPU_PCID_CACHE_SLOTS - 1)].compare_exchange(
+            pack_pcid_epoch(pcid, expected_epoch),
+            pack_pcid_epoch(pcid, next_epoch),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Return the raw hardware `CR3` register value (`pml4_phys | pcid`, bit 63 = 0).
+#[inline]
+pub fn read_cr3_raw() -> u64 {
+    let val: u64;
+    // SAFETY: reading `CR3` in Ring 0 has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+#[inline]
+fn write_cr3_raw(val: u64) {
+    // SAFETY: callers only pass a validated PML4 physical base with optional
+    // 12-bit PCID and `CR3_NOFLUSH_BIT` when `CR4.PCIDE` is active.
+    unsafe {
+        core::arch::asm!("mov cr3, {}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Physical base address of the shared boot kernel PML4 (`PCID = 0`).
+#[inline]
+pub fn kernel_cr3_phys() -> u64 {
+    KERNEL_CR3_PHYS.load(Ordering::Acquire)
+}
+
 /// Record the active PML4 physical address on `cpu` so user-address-space TLB
 /// shootdowns only IPI CPUs that actually hold active translations for that CR3.
 #[inline]
 pub fn note_cpu_active_cr3(cpu: usize, cr3_phys: u64) {
     if cpu < huesos_sched::MAX_CPUS {
-        let masked = cr3_phys & !0xfff;
+        let masked = cr3_phys & !0xfff & !huesos_sched::CR3_NOFLUSH_BIT;
         if ACTIVE_CPU_CR3[cpu].load(Ordering::Relaxed) != masked {
             ACTIVE_CPU_CR3[cpu].store(masked, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Prepare a context-switch `CR3` command on `cpu` for incoming `target_cr3`.
+///
+/// Updates per-CPU `ACTIVE_CPU_CR3` and the local PCID epoch cache, returning
+/// `0` when the active hardware `CR3` already matches `target_cr3` or the exact
+/// 64-bit operand (with `CR3_NOFLUSH_BIT` when safe) to load into `CR3`.
+#[inline]
+pub fn prepare_cr3_switch(cpu: usize, target_cr3: u64) -> u64 {
+    let target_pml4 = target_cr3 & !0xfff & !huesos_sched::CR3_NOFLUSH_BIT;
+    if target_pml4 == 0 {
+        return 0;
+    }
+    note_cpu_active_cr3(cpu, target_pml4);
+
+    let hw_cr3 = read_cr3_raw();
+    let pcid_on = crate::x86_64::cpu::pcid_enabled();
+    let target_pcid = if pcid_on {
+        (target_cr3 & 0xfff) as u16
+    } else {
+        0
+    };
+
+    // Kernel/idle tasks carry `target_pcid == 0` with `target_pml4 == kernel_cr3_phys()`.
+    // Because the shared kernel PML4 maps no lower-half user pages, switching to
+    // it with `CR3_NOFLUSH_BIT` preserves both `PCID 0` kernel entries and warm
+    // user `PCID 1..4095` entries across `User -> Idle -> User`.
+    if pcid_on && target_pcid == 0 && target_pml4 == kernel_cr3_phys() {
+        if (hw_cr3 & !huesos_sched::CR3_NOFLUSH_BIT) == target_pml4 {
+            return 0;
+        }
+        return target_pml4 | huesos_sched::CR3_NOFLUSH_BIT;
+    }
+
+    let (req_epoch, cached_epoch) = if pcid_on && target_pcid != 0 {
+        let req = PCID_CURRENT_EPOCH[target_pcid as usize].load(Ordering::SeqCst);
+        let cached = lookup_cpu_pcid_epoch(cpu, target_pcid);
+        (req, cached)
+    } else {
+        (0, 0)
+    };
+
+    let decision = huesos_sched::decide_cr3_switch(
+        pcid_on,
+        hw_cr3,
+        target_pml4 | u64::from(target_pcid),
+        req_epoch,
+        cached_epoch,
+    );
+    match decision.cr3_write {
+        None => 0,
+        Some(cmd) => {
+            if pcid_on && target_pcid != 0 && !decision.noflush {
+                record_cpu_pcid_epoch(cpu, target_pcid, decision.new_cpu_epoch);
+            }
+            cmd
         }
     }
 }
@@ -76,18 +225,25 @@ pub fn handle_tlb_shootdown() {
             }
         }
     }
-    let mut page = TLB_START.load(Ordering::Acquire);
+    let start = TLB_START.load(Ordering::Acquire);
     let end = TLB_END.load(Ordering::Acquire);
-    while page < end {
-        crate::x86_64::cpu::invlpg(page);
-        page = page.saturating_add(4096);
+    let all_pcids = TLB_ALL_PCIDS.load(Ordering::Acquire) != 0;
+    let target_pcid = TLB_TARGET_PCID.load(Ordering::Acquire) as u16;
+    if all_pcids {
+        crate::x86_64::cpu::invalidate_all_pcids_local(start, end);
+    } else {
+        let mut page = start;
+        while page < end {
+            crate::x86_64::cpu::invalidate_pcid_page(target_pcid, page);
+            page = page.saturating_add(4096);
+        }
     }
     if TLB_REQ_SEQ.load(Ordering::Acquire) == seq {
         TLB_ACKS.fetch_add(1, Ordering::Release);
     }
 }
 
-/// Invalidate a virtual-address range on every online CPU.
+/// Invalidate a virtual-address range across all PCIDs on every online CPU.
 ///
 /// The caller supplies the number of remote online CPUs expected to
 /// acknowledge the IPI and must hold **no** ranked IRQ-disabling locks.
@@ -102,11 +258,7 @@ pub fn shootdown_range(start: u64, end: u64, expected_remote: usize) {
     }
 
     if expected_remote == 0 {
-        let mut page = start;
-        while page < end {
-            crate::x86_64::cpu::invlpg(page);
-            page = page.saturating_add(4096);
-        }
+        crate::x86_64::cpu::invalidate_all_pcids_local(start, end);
         return;
     }
 
@@ -136,15 +288,13 @@ pub fn shootdown_range(start: u64, end: u64, expected_remote: usize) {
     }
     TLB_START.store(start, Ordering::Relaxed);
     TLB_END.store(end, Ordering::Relaxed);
+    TLB_ALL_PCIDS.store(1, Ordering::Relaxed);
+    TLB_TARGET_PCID.store(0, Ordering::Relaxed);
     TLB_ACKS.store(0, Ordering::Relaxed);
     TLB_REQ_SEQ.store(seq, Ordering::Release);
 
     crate::x86_64::lapic::broadcast_excluding_self(TLB_SHOOTDOWN_VECTOR);
-    let mut page = start;
-    while page < end {
-        crate::x86_64::cpu::invlpg(page);
-        page = page.saturating_add(4096);
-    }
+    crate::x86_64::cpu::invalidate_all_pcids_local(start, end);
     // Wait for every remote CPU to acknowledge THIS request. If the
     // in-flight seq changes underneath us, a concurrent shootdown broke
     // the serialization contract: stop waiting on a foreign ack counter
@@ -179,18 +329,30 @@ pub fn shootdown_range(start: u64, end: u64, expected_remote: usize) {
     }
 }
 
-/// Invalidate `[start, end)` only on CPUs whose active CR3 matches `pml4_phys`.
+/// Invalidate `[start, end)` for user address space `cr3_val` (`pml4_phys | pcid`).
 ///
-/// Single-CPU processes pay zero cross-CPU IPIs and zero global shootdown-lock
-/// contention; multi-threaded processes send unicast shootdown IPIs solely to
-/// sibling CPUs actively executing in `pml4_phys`.
-pub fn shootdown_range_for_cr3(pml4_phys: u64, start: u64, end: u64) {
+/// Advances `PCID_CURRENT_EPOCH[pcid]` (`SeqCst`) so CPUs not currently running
+/// `cr3_val` lazily flush `pcid` upon next context switch, while sending unicast
+/// shootdown IPIs solely to sibling CPUs actively executing in `pml4_phys`.
+pub fn shootdown_range_for_cr3(cr3_val: u64, start: u64, end: u64) {
     let start = start & !0xfff;
     let end = end.saturating_add(0xfff) & !0xfff;
     if start >= end {
         return;
     }
-    let target_cr3 = pml4_phys & !0xfff;
+    let target_cr3 = cr3_val & !0xfff & !huesos_sched::CR3_NOFLUSH_BIT;
+    let target_pcid = if crate::x86_64::cpu::pcid_enabled() {
+        (cr3_val & 0xfff) as u16
+    } else {
+        0
+    };
+    let (prev_ep, next_ep) = if target_pcid != 0 {
+        let next = alloc_tlb_epoch();
+        let prev = PCID_CURRENT_EPOCH[target_pcid as usize].swap(next, Ordering::SeqCst);
+        (prev, next)
+    } else {
+        (0, 0)
+    };
     core::sync::atomic::fence(Ordering::SeqCst);
 
     let self_cpu = local_cpu_index();
@@ -213,11 +375,17 @@ pub fn shootdown_range_for_cr3(pml4_phys: u64, start: u64, end: u64) {
 
     if remote_count == 0 {
         let active_local = Cr3::read_raw().0.start_address().as_u64() & !0xfff;
-        if active_local == target_cr3 {
+        if active_local == target_cr3 || (target_pcid != 0 && crate::x86_64::cpu::invpcid_enabled())
+        {
             let mut page = start;
             while page < end {
-                crate::x86_64::cpu::invlpg(page);
+                crate::x86_64::cpu::invalidate_pcid_page(target_pcid, page);
                 page = page.saturating_add(4096);
+            }
+            if active_local == target_cr3 {
+                if let Some(cpu) = self_cpu {
+                    cas_cpu_pcid_epoch(cpu, target_pcid, prev_ep, next_ep);
+                }
             }
         }
         return;
@@ -246,6 +414,8 @@ pub fn shootdown_range_for_cr3(pml4_phys: u64, start: u64, end: u64) {
     }
     TLB_START.store(start, Ordering::Relaxed);
     TLB_END.store(end, Ordering::Relaxed);
+    TLB_ALL_PCIDS.store(0, Ordering::Relaxed);
+    TLB_TARGET_PCID.store(u64::from(target_pcid), Ordering::Relaxed);
     TLB_ACKS.store(0, Ordering::Relaxed);
     TLB_REQ_SEQ.store(seq, Ordering::Release);
 
@@ -255,8 +425,14 @@ pub fn shootdown_range_for_cr3(pml4_phys: u64, start: u64, end: u64) {
 
     let mut page = start;
     while page < end {
-        crate::x86_64::cpu::invlpg(page);
+        crate::x86_64::cpu::invalidate_pcid_page(target_pcid, page);
         page = page.saturating_add(4096);
+    }
+    let active_local = Cr3::read_raw().0.start_address().as_u64() & !0xfff;
+    if active_local == target_cr3 {
+        if let Some(cpu) = self_cpu {
+            cas_cpu_pcid_epoch(cpu, target_pcid, prev_ep, next_ep);
+        }
     }
 
     while TLB_REQ_SEQ.load(Ordering::Acquire) == seq
@@ -313,7 +489,9 @@ impl FrameDeallocator<Size4KiB> for PmmFrameAllocator {
 pub unsafe fn init(phys_offset: VirtAddr) {
     HHDM_OFFSET.store(phys_offset.as_u64(), Ordering::Release);
     let (level_4_frame, _) = Cr3::read_raw();
-    note_cpu_active_cr3(0, level_4_frame.start_address().as_u64());
+    let boot_cr3 = level_4_frame.start_address().as_u64();
+    KERNEL_CR3_PHYS.store(boot_cr3, Ordering::Release);
+    note_cpu_active_cr3(0, boot_cr3);
     let level_4_table = unsafe {
         let phys = level_4_frame.start_address();
         let virt = phys_offset + phys.as_u64();
@@ -793,6 +971,8 @@ pub enum UserPageError {
 /// higher-half mappings but with an independent lower half for userspace.
 pub struct AddressSpace {
     pml4_frame: PhysFrame<Size4KiB>,
+    pcid: u16,
+    pcid_generation: u64,
     /// User pages allocated via [`Self::map_new_user_page`] (e.g. stacks).
     /// Freed on [`Self::destroy`]. Frames mapped from VMOs are *not* listed
     /// here — the VMO owns those and frees them on Drop.
@@ -808,8 +988,13 @@ impl AddressSpace {
             .allocate_frame()
             .ok_or(UserPageError::OutOfMemory)?;
         let virt = phys_to_virt(pml4_frame.start_address().as_u64());
-        let (current_frame, _) = Cr3::read_raw();
-        let current_virt = phys_to_virt(current_frame.start_address().as_u64());
+        let boot_cr3 = kernel_cr3_phys();
+        let src_phys = if boot_cr3 != 0 {
+            boot_cr3
+        } else {
+            Cr3::read_raw().0.start_address().as_u64()
+        };
+        let current_virt = phys_to_virt(src_phys);
         let new_table: &mut PageTable = unsafe {
             let dst = &mut *virt.as_mut_ptr::<PageTable>();
             dst.zero();
@@ -821,8 +1006,25 @@ impl AddressSpace {
         };
         let _ = new_table;
 
+        let (pcid, pcid_generation) = if crate::x86_64::cpu::pcid_enabled() {
+            let owner_cpu = local_cpu_index().unwrap_or(0);
+            let mut table = PCID_TABLE.lock();
+            if let Ok((slot, gen)) = table.allocate() {
+                let fresh_ep = alloc_tlb_epoch();
+                PCID_CURRENT_EPOCH[slot].store(fresh_ep, Ordering::SeqCst);
+                let _ = table.activate(slot, gen, owner_cpu);
+                (slot as u16, gen)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+
         Ok(Self {
             pml4_frame,
+            pcid,
+            pcid_generation,
             owned_frames: alloc::vec::Vec::new(),
         })
     }
@@ -837,19 +1039,19 @@ impl AddressSpace {
         use x86_64::structures::paging::mapper::MapToError;
 
         let virt = phys_to_virt(self.pml4_frame.start_address().as_u64());
-        // SAFETY: pml4_frame is owned by this AddressSpace and HHDM maps every
-        // page-table frame for its full lifetime.
-        let table: &mut PageTable = unsafe { &mut *virt.as_mut_ptr() };
         let phys_offset = VirtAddr::new(hhdm_offset());
-        // SAFETY: table is the unique mutable PML4 owned behind &mut self.
-        let mut mapper = unsafe { OffsetPageTable::new(table, phys_offset) };
-        let flush = unsafe { mapper.map_to(page, frame, flags, &mut PmmFrameAllocator) }.map_err(
-            |error| match error {
-                MapToError::FrameAllocationFailed => UserPageError::OutOfMemory,
-                MapToError::PageAlreadyMapped(_) => UserPageError::AlreadyMapped,
-                MapToError::ParentEntryHugePage => UserPageError::ParentHugePage,
-            },
-        )?;
+        // SAFETY: pml4_frame is uniquely owned behind &mut self and HHDM maps
+        // every page-table frame for its full lifetime.
+        let flush = unsafe {
+            let table: &mut PageTable = &mut *virt.as_mut_ptr();
+            let mut mapper = OffsetPageTable::new(table, phys_offset);
+            mapper.map_to(page, frame, flags, &mut PmmFrameAllocator)
+        }
+        .map_err(|error| match error {
+            MapToError::FrameAllocationFailed => UserPageError::OutOfMemory,
+            MapToError::PageAlreadyMapped(_) => UserPageError::AlreadyMapped,
+            MapToError::ParentEntryHugePage => UserPageError::ParentHugePage,
+        })?;
         // The child CR3 is inactive, so it cannot contain a stale TLB entry.
         flush.ignore();
         Ok(())
@@ -864,11 +1066,12 @@ impl AddressSpace {
         use x86_64::structures::paging::mapper::UnmapError;
 
         let virt = phys_to_virt(self.pml4_frame.start_address().as_u64());
-        // SAFETY: identical unique-PML4 invariant to try_map_user_page.
-        let table: &mut PageTable = unsafe { &mut *virt.as_mut_ptr() };
         let phys_offset = VirtAddr::new(hhdm_offset());
-        // SAFETY: table and physical offset describe this owned address space.
-        let mut mapper = unsafe { OffsetPageTable::new(table, phys_offset) };
+        // SAFETY: identical unique-PML4 invariant to try_map_user_page.
+        let mut mapper = unsafe {
+            let table: &mut PageTable = &mut *virt.as_mut_ptr();
+            OffsetPageTable::new(table, phys_offset)
+        };
         let (_, flush) = mapper.unmap(page).map_err(|error| match error {
             UnmapError::PageNotMapped => UserPageError::NotMapped,
             UnmapError::ParentEntryHugePage => UserPageError::ParentHugePage,
@@ -899,11 +1102,12 @@ impl AddressSpace {
         use x86_64::structures::paging::mapper::UnmapError;
 
         let virt = phys_to_virt(self.pml4_frame.start_address().as_u64());
-        // SAFETY: identical unique-PML4 invariant to try_map_user_page.
-        let table: &mut PageTable = unsafe { &mut *virt.as_mut_ptr() };
         let phys_offset = VirtAddr::new(hhdm_offset());
-        // SAFETY: table and physical offset describe this owned address space.
-        let mut mapper = unsafe { OffsetPageTable::new(table, phys_offset) };
+        // SAFETY: identical unique-PML4 invariant to try_map_user_page.
+        let mut mapper = unsafe {
+            let table: &mut PageTable = &mut *virt.as_mut_ptr();
+            OffsetPageTable::new(table, phys_offset)
+        };
         let (frame, flush) = mapper.unmap(page).map_err(|error| match error {
             UnmapError::PageNotMapped => UserPageError::NotMapped,
             UnmapError::ParentEntryHugePage => UserPageError::ParentHugePage,
@@ -933,13 +1137,14 @@ impl AddressSpace {
         use x86_64::structures::paging::Translate;
 
         let virt = phys_to_virt(self.pml4_frame.start_address().as_u64());
+        let phys_offset = VirtAddr::new(hhdm_offset());
         // SAFETY: pml4_frame is owned by this AddressSpace and HHDM maps
         // every page-table frame for its full lifetime. The mapper is
         // used read-only here.
-        let table: &mut PageTable = unsafe { &mut *virt.as_mut_ptr() };
-        let phys_offset = VirtAddr::new(hhdm_offset());
-        // SAFETY: table is the PML4 owned by this address space.
-        let mapper = unsafe { OffsetPageTable::new(table, phys_offset) };
+        let mapper = unsafe {
+            let table: &mut PageTable = &mut *virt.as_mut_ptr();
+            OffsetPageTable::new(table, phys_offset)
+        };
         !matches!(
             mapper.translate(page.start_address()),
             TranslateResult::NotMapped
@@ -953,13 +1158,11 @@ impl AddressSpace {
         flags: PageTableFlags,
     ) -> Result<(), UserPageError> {
         let virt = phys_to_virt(self.pml4_frame.start_address().as_u64());
-        // SAFETY: pml4_frame is owned by this AddressSpace and HHDM maps every
-        // page-table frame for its full lifetime.
-        let table: &mut PageTable = unsafe { &mut *virt.as_mut_ptr() };
         let phys_offset = VirtAddr::new(hhdm_offset());
         // SAFETY: table is the unique mutable PML4 owned behind &mut self;
         // update_flags changes only the validated page in that table.
         let flush = unsafe {
+            let table: &mut PageTable = &mut *virt.as_mut_ptr();
             let mut mapper = OffsetPageTable::new(table, phys_offset);
             mapper.update_flags(page, flags)
         }
@@ -991,9 +1194,21 @@ impl AddressSpace {
         Ok(frame)
     }
 
-    /// Physical address of this address space's PML4, suitable for CR3.
+    /// Physical address of this address space's PML4 (`bits 51:12`, zero PCID).
     pub fn phys_addr(&self) -> PhysAddr {
         self.pml4_frame.start_address()
+    }
+
+    /// Hardware PCID assigned to this address space (`0` when `CR4.PCIDE` is off).
+    #[inline]
+    pub fn pcid(&self) -> u16 {
+        self.pcid
+    }
+
+    /// Composite `CR3` scheduling value (`pml4_phys | pcid`, with `NOFLUSH = 0`).
+    #[inline]
+    pub fn cr3_value(&self) -> u64 {
+        self.pml4_frame.start_address().as_u64() | u64::from(self.pcid & 0xfff)
     }
 
     /// Switch the CPU to this address space.
@@ -1003,9 +1218,9 @@ impl AddressSpace {
     /// keep working) and must outlive the switch.
     pub unsafe fn activate(&self) {
         let cpu_idx = local_cpu_index().unwrap_or(0);
-        note_cpu_active_cr3(cpu_idx, self.pml4_frame.start_address().as_u64());
-        unsafe {
-            Cr3::write(self.pml4_frame, Cr3Flags::empty());
+        let cmd = prepare_cr3_switch(cpu_idx, self.cr3_value());
+        if cmd != 0 {
+            write_cr3_raw(cmd);
         }
     }
 
@@ -1016,6 +1231,15 @@ impl AddressSpace {
     /// # Safety
     /// No CPU may still have this PML4 loaded in CR3 (switch away first).
     pub unsafe fn destroy(mut self) {
+        if self.pcid != 0 {
+            let fresh_ep = alloc_tlb_epoch();
+            PCID_CURRENT_EPOCH[self.pcid as usize].store(fresh_ep, Ordering::SeqCst);
+            crate::x86_64::cpu::invalidate_pcid_context(self.pcid);
+            let _ = PCID_TABLE
+                .lock()
+                .release(self.pcid as usize, self.pcid_generation);
+        }
+
         let pml4_phys = self.pml4_frame.start_address().as_u64();
         let pml4: &mut PageTable =
             unsafe { &mut *phys_to_virt(pml4_phys).as_mut_ptr::<PageTable>() };
@@ -1042,7 +1266,7 @@ impl AddressSpace {
             pml4[i].set_unused();
         }
 
-        for f in self.owned_frames.drain(..) {
+        for f in core::mem::take(&mut self.owned_frames) {
             huesos_pmm::free_frame(f);
         }
         huesos_pmm::free_frame(pml4_phys);

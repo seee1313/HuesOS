@@ -56,6 +56,14 @@ name = "acpi"
 path = "src/bin/acpi.rs"
 
 [[bin]]
+name = "poweroff"
+path = "src/bin/poweroff.rs"
+
+[[bin]]
+name = "reboot"
+path = "src/bin/reboot.rs"
+
+[[bin]]
 name = "ps"
 path = "src/bin/ps.rs"
 
@@ -191,6 +199,22 @@ path = "src/bin/netctl.rs"
 name = "wlanctl"
 path = "src/bin/wlanctl.rs"
 
+[[bin]]
+name = "btctl"
+path = "src/bin/btctl.rs"
+
+[[bin]]
+name = "audioctl"
+path = "src/bin/audioctl.rs"
+
+[[bin]]
+name = "aplay"
+path = "src/bin/aplay.rs"
+
+[[bin]]
+name = "surf"
+path = "src/bin/surf.rs"
+
 [dependencies]
 libcanvas = { path = "../libcanvas", default-features = false, features = ["dyn-client"] }
 huesos-abi = { path = "../../huesos-abi" }
@@ -199,6 +223,7 @@ huesos-fat = { path = "../../huesos-fat" }
 huesos-gpt = { path = "../../huesos-gpt" }
 huesos-hxfs = { path = "../../huesos-hxfs", features = ["writer"] }
 huesos-tls = { path = "../../huesos-tls" }
+huesos-web = { path = "../../huesos-web" }
 spin = "0.9.9"
 
 [profile.release]

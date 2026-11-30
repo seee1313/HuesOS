@@ -381,21 +381,24 @@ pub extern "C" fn _start() -> ! {
     );
     let mut supervisor_message = [0u8; 64];
     let mut doom_process: Option<Process> = None;
+    let mut pending_doom_audio: Option<Channel> = None;
     loop {
         let _keep_services_alive = (&driver_manager, &key_broker);
         if let Some((_, channel)) = &terminal {
             match channel.read_optional_handle(&mut supervisor_message) {
                 Ok((n, None)) if &supervisor_message[..n] == b"system:shutdown" => {
                     init_logln!(logger, "[init] terminal requested orderly shutdown");
+                    let (s5_valid, typa, typb) = quiesce_driver_manager(
+                        driver_manager.as_ref().map(|(_, ch)| ch),
+                        true,
+                        &mut logger,
+                    );
                     if let Some((_, broker_channel)) = &shutdown_broker {
-                        // Preferred path: forward to shutdown-broker.
-                        // The broker performs 8042 quiesce over its
-                        // IoPort resource and then invokes sys_hard_halt
-                        // via its PowerControl resource. It never
-                        // returns, so we do not read for an ack —
-                        // this write is the last thing init does on
-                        // this path.
-                        if let Err(error) = broker_channel.write(b"shutdown") {
+                        let mut cmd = [0u8; 11];
+                        cmd[..9].copy_from_slice(b"poweroff:");
+                        cmd[9] = (u8::from(s5_valid) << 7) | (typa & 0x7);
+                        cmd[10] = typb & 0x7;
+                        if let Err(error) = broker_channel.write(&cmd) {
                             init_logln!(
                                 logger,
                                 "[init] shutdown-broker forward failed: {}; falling back",
@@ -411,16 +414,41 @@ pub extern "C" fn _start() -> ! {
                         fallback_legacy_shutdown(&mut logger);
                     }
                 }
+                Ok((n, None)) if &supervisor_message[..n] == b"system:reboot" => {
+                    init_logln!(logger, "[init] terminal requested system reboot");
+                    let _ = quiesce_driver_manager(
+                        driver_manager.as_ref().map(|(_, ch)| ch),
+                        false,
+                        &mut logger,
+                    );
+                    if let Some((_, broker_channel)) = &shutdown_broker {
+                        if let Err(error) = broker_channel.write(b"reboot") {
+                            init_logln!(
+                                logger,
+                                "[init] shutdown-broker reboot forward failed: {}; falling back",
+                                error.as_str()
+                            );
+                            fallback_legacy_shutdown(&mut logger);
+                        }
+                    } else {
+                        fallback_legacy_shutdown(&mut logger);
+                    }
+                }
+                Ok((n, Some(handle))) if &supervisor_message[..n] == b"system:doom-audio" => {
+                    pending_doom_audio = Some(Channel::from_handle(handle));
+                }
                 Ok((n, Some(handle))) if &supervisor_message[..n] == b"system:launch-doom" => {
                     if doom_process.is_none() {
                         doom_process = launch_doom(
                             &mut logger,
                             channel,
                             Channel::from_handle(handle),
+                            pending_doom_audio.take(),
                             &bootfs,
                             &frame_draw,
                         );
                     } else {
+                        pending_doom_audio = None;
                         init_logln!(logger, "[init] Doom is already running");
                         let _ = channel.write(b"doom:error:busy");
                     }
@@ -464,6 +492,7 @@ fn launch_doom(
     logger: &mut InitLogger,
     terminal: &Channel,
     keyboard: Channel,
+    audio: Option<Channel>,
     bootfs: &Vmo,
     frame_draw: &libcanvas::handle::Handle,
 ) -> Option<Process> {
@@ -477,6 +506,10 @@ fn launch_doom(
         bootstrap
             .write_handle(b"keyboard", keyboard.into_handle())
             .map_err(|(error, _handle)| error)?;
+
+        if let Some(audio_ch) = audio {
+            let _ = bootstrap.write_handle(b"audio", audio_ch.into_handle());
+        }
 
         let wad_vmo = bootfs.duplicate(libcanvas::rights::READ | libcanvas::rights::TRANSFER)?;
         let mut metadata = [0u8; 20];
@@ -798,8 +831,9 @@ fn send_boot_dma_pool_grant(
     }
 
     // Carve isolated `[64..68 MiB)` (`net-service`), `[68..72 MiB)` (`wlan-service`),
-    // and `[72..76 MiB)` (`driver-host-xhci`) regardless of `init.storage=off` so
-    // networking, Wi-Fi, USB HID, and USB BOT work on Live ISO / ramdisk boots too.
+    // `[72..76 MiB)` (`driver-host-xhci`), and `[76..80 MiB)` (`driver-host-snd`)
+    // regardless of `init.storage=off` so networking, Wi-Fi, USB HID/BOT/BT, and
+    // VirtIO-Sound work on Live ISO / ramdisk boots too.
     if info.dma_pool.len >= storage_boot::NET_DMA_OFFSET + storage_boot::NET_DMA_LEN {
         let net_grant = ResourceGrant {
             kind: kind::DMA_POOL,
@@ -891,6 +925,70 @@ fn send_boot_dma_pool_grant(
                     "[init] driver-host-xhci DMA pool transferred: dma={:#x}+{:#x}",
                     xhci_grant.base,
                     xhci_grant.len
+                );
+            }
+        }
+    }
+
+    if info.dma_pool.len >= storage_boot::AUDIO_DMA_OFFSET + storage_boot::AUDIO_DMA_LEN {
+        let snd_grant = ResourceGrant {
+            kind: kind::DMA_POOL,
+            base: info.dma_pool.base + storage_boot::AUDIO_DMA_OFFSET,
+            len: storage_boot::AUDIO_DMA_LEN,
+            exclusive: true,
+        };
+        if let Ok(res) = Resource::create(
+            snd_grant.kind,
+            snd_grant.base,
+            snd_grant.len,
+            snd_grant.exclusive,
+        ) {
+            let mut label = [0u8; 96];
+            let n = format_grant_label(&mut label, "driver-host-snd", &snd_grant);
+            if dm_bootstrap
+                .write_handle(&label[..n.min(label.len())], res.into_handle())
+                .is_ok()
+            {
+                let mut done = [0u8; 64];
+                let dn = format_grants_complete_label(&mut done, "driver-host-snd");
+                let _ = dm_bootstrap.write(&done[..dn.min(done.len())]);
+                init_logln!(
+                    logger,
+                    "[init] driver-host-snd DMA pool transferred: dma={:#x}+{:#x}",
+                    snd_grant.base,
+                    snd_grant.len
+                );
+            }
+        }
+    }
+
+    if info.dma_pool.len >= storage_boot::ETH_DMA_OFFSET + storage_boot::ETH_DMA_LEN {
+        let eth_grant = ResourceGrant {
+            kind: kind::DMA_POOL,
+            base: info.dma_pool.base + storage_boot::ETH_DMA_OFFSET,
+            len: storage_boot::ETH_DMA_LEN,
+            exclusive: true,
+        };
+        if let Ok(res) = Resource::create(
+            eth_grant.kind,
+            eth_grant.base,
+            eth_grant.len,
+            eth_grant.exclusive,
+        ) {
+            let mut label = [0u8; 96];
+            let n = format_grant_label(&mut label, "driver-host-eth", &eth_grant);
+            if dm_bootstrap
+                .write_handle(&label[..n.min(label.len())], res.into_handle())
+                .is_ok()
+            {
+                let mut done = [0u8; 64];
+                let dn = format_grants_complete_label(&mut done, "driver-host-eth");
+                let _ = dm_bootstrap.write(&done[..dn.min(done.len())]);
+                init_logln!(
+                    logger,
+                    "[init] driver-host-eth DMA pool transferred: dma={:#x}+{:#x}",
+                    eth_grant.base,
+                    eth_grant.len
                 );
             }
         }
@@ -1656,6 +1754,46 @@ fn send_frame_draw_capability(
             error.as_str()
         ),
     }
+}
+
+fn quiesce_driver_manager(
+    dm_channel: Option<&Channel>,
+    is_poweroff: bool,
+    logger: &mut InitLogger,
+) -> (bool, u8, u8) {
+    let Some(dm) = dm_channel else {
+        return (false, 0, 0);
+    };
+    let req: &[u8] = if is_poweroff {
+        b"system:quiesce:poweroff"
+    } else {
+        b"system:quiesce:reboot"
+    };
+    if dm.write(req).is_err() {
+        return (false, 0, 0);
+    }
+    let mut buf = [0u8; 64];
+    for _ in 0..32 {
+        match dm.read_optional_handle_timeout(&mut buf, 400) {
+            Ok((_n, Some(h))) => drop(h),
+            Ok((n, None)) if n == 14 && buf.starts_with(b"quiesce:ok:") => {
+                let s5_valid = buf[11] != 0;
+                let typa = buf[12] & 0x7;
+                let typb = buf[13] & 0x7;
+                init_logln!(
+                    logger,
+                    "[init] driver-manager quiesced (s5={}, slp_typ={}/{})",
+                    s5_valid,
+                    typa,
+                    typb
+                );
+                return (s5_valid, typa, typb);
+            }
+            Ok((_n, None)) => continue,
+            Err(_) => break,
+        }
+    }
+    (false, 0, 0)
 }
 
 fn fallback_legacy_shutdown(logger: &mut InitLogger) {

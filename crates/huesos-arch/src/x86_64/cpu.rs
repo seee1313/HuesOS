@@ -4,6 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static SMEP_ENABLED: AtomicBool = AtomicBool::new(false);
 static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
+static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
+static INVPCID_ENABLED: AtomicBool = AtomicBool::new(false);
 static XSAVE_ENABLED: AtomicBool = AtomicBool::new(false);
 static XSAVEOPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SIMD_SAVE_BYTES: AtomicUsize = AtomicUsize::new(512);
@@ -159,13 +161,34 @@ pub fn enable_sse() {
 }
 
 /// Enable architectural supervisor-memory protections supported by this CPU
-/// and synchronize `IA32_PAT` from the BSP to every AP so Write-Combining (`WC`)
+/// (`SMEP`, `SMAP`, `CR0.WP`, `EFER.NXE`, `CR4.PCIDE` when advertised) and
+/// synchronize `IA32_PAT` from the BSP to every AP so Write-Combining (`WC`)
 /// framebuffer mappings work identically across all cores.
 pub fn enable_memory_protection() -> MemoryProtectionStatus {
+    let leaf1 = core::arch::x86_64::__cpuid(1);
     let features = core::arch::x86_64::__cpuid_count(7, 0).ebx;
     let smep = features & (1 << 7) != 0;
     let smap = features & (1 << 20) != 0;
+    let hw_pcid = (leaf1.ecx & (1 << 17)) != 0;
+    let hw_invpcid = hw_pcid && (features & (1 << 10)) != 0;
     let is_first_cpu = !BSP_IA32_PAT_LATCHED.swap(true, Ordering::AcqRel);
+    let enable_pcid = if is_first_cpu {
+        PCID_ENABLED.store(hw_pcid, Ordering::Release);
+        INVPCID_ENABLED.store(hw_invpcid, Ordering::Release);
+        hw_pcid
+    } else {
+        let bsp_pcid = PCID_ENABLED.load(Ordering::Acquire);
+        if bsp_pcid && !hw_pcid {
+            PCID_ENABLED.store(false, Ordering::Release);
+            INVPCID_ENABLED.store(false, Ordering::Release);
+            false
+        } else {
+            if !hw_invpcid {
+                INVPCID_ENABLED.store(false, Ordering::Release);
+            }
+            bsp_pcid && hw_pcid
+        }
+    };
     // SAFETY: this runs in ring0 once per CPU. EFER.NXE is OR-ed in via the
     // typed x86_64 crate, which preserves SCE/LMA/LME. CR0.WP and CPUID-
     // supported CR4 features are OR-ed via inline asm; existing control-
@@ -189,6 +212,13 @@ pub fn enable_memory_protection() -> MemoryProtectionStatus {
             }
         }
 
+        if enable_pcid {
+            let (frame, raw_flags) = Cr3::read_raw();
+            if raw_flags != 0 {
+                Cr3::write_raw(frame, 0);
+            }
+        }
+
         core::arch::asm!(
             "mov rax, cr0",
             "or rax, 0x10000",
@@ -196,13 +226,16 @@ pub fn enable_memory_protection() -> MemoryProtectionStatus {
             out("rax") _,
             options(nostack, preserves_flags),
         );
-        if smep || smap {
+        if smep || smap || enable_pcid {
             let mut add = 0u64;
             if smep {
                 add |= 1 << 20;
             }
             if smap {
                 add |= 1 << 21;
+            }
+            if enable_pcid {
+                add |= (1 << 7) | (1 << 17); // CR4.PGE | CR4.PCIDE
             }
             core::arch::asm!(
                 "mov rax, cr4",
@@ -217,6 +250,18 @@ pub fn enable_memory_protection() -> MemoryProtectionStatus {
     SMEP_ENABLED.store(smep, Ordering::Release);
     SMAP_ENABLED.store(smap, Ordering::Release);
     MemoryProtectionStatus { smep, smap }
+}
+
+/// True when `CR4.PCIDE` has been enabled across all online CPUs.
+#[inline]
+pub fn pcid_enabled() -> bool {
+    PCID_ENABLED.load(Ordering::Acquire)
+}
+
+/// True when `INVPCID` is supported and `CR4.PCIDE` is active across all online CPUs.
+#[inline]
+pub fn invpcid_enabled() -> bool {
+    INVPCID_ENABLED.load(Ordering::Acquire)
 }
 
 /// Read the status published by [`enable_memory_protection`] on this CPU.
@@ -284,9 +329,198 @@ impl Drop for UserAccessGuard {
     }
 }
 
-/// Invalidate TLB entry for `addr`.
-pub fn invlpg(addr: u64) {
+#[repr(C, align(16))]
+struct InvpcidDescriptor {
+    pcid: u64,
+    addr: u64,
+}
+
+#[inline]
+fn is_canonical_addr(addr: u64) -> bool {
+    let sign = ((addr as i64) >> 47) as u64;
+    sign == 0 || sign == u64::MAX
+}
+
+#[inline]
+fn tlb_hw_op(op: u32, pcid: u16, addr: u64) {
+    let desc = InvpcidDescriptor {
+        pcid: u64::from(pcid & 0xfff),
+        addr,
+    };
+    let kind = u64::from(op.wrapping_sub(1));
+    // SAFETY: `op == 0` executes `invlpg`; `op == 1..=3` executes `invpcid`
+    // only after `INVPCID_ENABLED` verified `CPUID.(EAX=07H,ECX=0H):EBX[10]`
+    // and `CR4.PCIDE`, with a 12-bit PCID and canonical linear address;
+    // `op == 4` toggles `CR4.PGE` twice in Ring 0 to invalidate all PCIDs.
     unsafe {
-        core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        match op {
+            0 => {
+                core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+            }
+            1..=3 => {
+                core::arch::asm!(
+                    "invpcid {kind:r}, [{desc}]",
+                    kind = in(reg) kind,
+                    desc = in(reg) &desc,
+                    options(nostack, preserves_flags),
+                );
+            }
+            4 => {
+                core::arch::asm!(
+                    "mov {tmp}, cr4",
+                    "xor {tmp}, 0x80",
+                    "mov cr4, {tmp}",
+                    "xor {tmp}, 0x80",
+                    "mov cr4, {tmp}",
+                    tmp = out(reg) _,
+                    options(nostack, preserves_flags),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Invalidate TLB entry for `addr` in the currently active address space.
+#[inline]
+pub fn invlpg(addr: u64) {
+    tlb_hw_op(0, 0, addr);
+}
+
+/// Invalidate one 4 KiB linear `addr` for `pcid` using `INVPCID` Type 0 when
+/// supported, falling back to `invlpg` on the currently active `CR3`.
+#[inline]
+pub fn invalidate_pcid_page(pcid: u16, addr: u64) {
+    if !is_canonical_addr(addr) {
+        return;
+    }
+    if invpcid_enabled() && pcid != 0 {
+        tlb_hw_op(1, pcid & 0xfff, addr);
+    } else {
+        tlb_hw_op(0, 0, addr);
+    }
+}
+
+/// Invalidate all non-global TLB translations cached for `pcid` on the local CPU
+/// using `INVPCID` Type 1 when supported.
+#[inline]
+pub fn invalidate_pcid_context(pcid: u16) {
+    if invpcid_enabled() && pcid != 0 {
+        tlb_hw_op(2, pcid & 0xfff, 0);
+    }
+}
+
+/// Invalidate TLB translations across all 4096 PCIDs on the local CPU (`INVPCID`
+/// Type 2 when available, or architectural `CR4.PGE` toggle when `CR4.PCIDE = 1`).
+#[inline]
+pub fn invalidate_all_pcids_local(start: u64, end: u64) {
+    if invpcid_enabled() {
+        tlb_hw_op(3, 0, 0);
+    } else if pcid_enabled() {
+        tlb_hw_op(4, 0, 0);
+    } else {
+        let mut page = start;
+        while page < end {
+            tlb_hw_op(0, 0, page);
+            page = page.saturating_add(4096);
+        }
+    }
+}
+
+/// Return `true` when `CPUID.01H:ECX[31]` advertises a hypervisor environment.
+pub fn is_hypervisor() -> bool {
+    (core::arch::x86_64::__cpuid(1).ecx & (1 << 31)) != 0
+}
+
+/// Sample bare-metal CPU Digital Thermal Sensor (`IA32_PACKAGE_THERM_STATUS` /
+/// `IA32_THERM_STATUS`) when advertised by `CPUID.06H` on non-hypervisor hardware.
+///
+/// Under hypervisors (`CPUID.01H:ECX[31] == 1`, e.g. QEMU/KVM) or on AMD CPUs
+/// (whose Zen `THM_TCON_CUR_TMP` sensor resides in PCI `00:00.0` SMN space owned
+/// by Ring-3 `pci-manager`), this returns `valid = 0` without executing `RDMSR`.
+pub fn sample_cpu_thermal() -> huesos_abi::power::CpuThermalInfo {
+    let leaf0 = core::arch::x86_64::__cpuid(0);
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    let hypervisor = (leaf1.ecx & (1 << 31)) != 0;
+
+    let base_family = ((leaf1.eax >> 8) & 0x0f) as u8;
+    let ext_family = ((leaf1.eax >> 20) & 0xff) as u8;
+    let cpu_family = if base_family == 0x0f {
+        base_family.saturating_add(ext_family)
+    } else {
+        base_family
+    };
+
+    let mut info = huesos_abi::power::CpuThermalInfo {
+        valid: 0,
+        source: 0,
+        cpu_family,
+        hypervisor: u8::from(hypervisor),
+        temp_mc: 0,
+        tjmax_mc: 0,
+        reserved: 0,
+    };
+
+    // GenuineIntel = ebx:"Genu", edx:"ineI", ecx:"ntel"
+    let is_intel = leaf0.ebx == 0x756e_6547 && leaf0.edx == 0x4965_6e69 && leaf0.ecx == 0x6c65_746e;
+    if hypervisor || !is_intel || leaf0.eax < 6 {
+        return info;
+    }
+
+    let leaf6 = core::arch::x86_64::__cpuid(6);
+    let has_dts = (leaf6.eax & (1 << 0)) != 0;
+    let has_ptm = (leaf6.eax & (1 << 6)) != 0;
+    if !has_dts && !has_ptm {
+        return info;
+    }
+
+    // IA32_TEMPERATURE_TARGET (0x1A2) bits [23:16] hold TjMax in degrees C;
+    // IA32_PACKAGE_THERM_STATUS (0x1B1) or IA32_THERM_STATUS (0x19C) holds DTS.
+    let therm_msr = if has_ptm { 0x1b1u32 } else { 0x19cu32 };
+    // SAFETY: CPUID.01H confirmed non-hypervisor GenuineIntel and CPUID.06H
+    // advertised DTS/PTM architectural thermal MSRs.
+    let (target_raw, status_raw) = unsafe {
+        let target = x86_64::registers::model_specific::Msr::new(0x1a2).read();
+        let status = x86_64::registers::model_specific::Msr::new(therm_msr).read();
+        (target, status)
+    };
+    let tjmax_raw = ((target_raw >> 16) & 0xff) as i32;
+    let tjmax_c = if (60..=125).contains(&tjmax_raw) {
+        tjmax_raw
+    } else {
+        100
+    };
+    if (status_raw & (1 << 31)) == 0 {
+        return info;
+    }
+    let readout = ((status_raw >> 16) & 0x7f) as i32;
+    info.valid = 1;
+    info.source = huesos_abi::power::ThermalSource::CpuIntelDts as u8;
+    info.tjmax_mc = tjmax_c * 1000;
+    info.temp_mc = (tjmax_c - readout).max(0) * 1000;
+    info
+}
+
+/// Trigger an immediate architectural triple fault by loading a zero-limit IDTR
+/// and raising an exception. Used only as the final fallback of hardware reboot.
+pub fn trigger_triple_fault_reset() -> ! {
+    #[repr(C, packed)]
+    struct NullIdtr {
+        limit: u16,
+        base: u64,
+    }
+    let null_idtr = NullIdtr { limit: 0, base: 0 };
+    // SAFETY: Caller holds PowerControl and already disabled interrupts and
+    // halted peer CPUs for a deliberate platform reset.
+    unsafe {
+        core::arch::asm!(
+            "lidt [{idtr}]",
+            "int3",
+            idtr = in(reg) &null_idtr,
+            options(nostack)
+        );
+    }
+    loop {
+        crate::hlt();
     }
 }

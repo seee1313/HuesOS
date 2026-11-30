@@ -45,6 +45,8 @@ struct WaitSlot {
     generation: u32,
     trb_iova: u64,
     slot_filter: u8,
+    dci_filter: u8,
+    short_residual: u32,
     outcome: Option<TrbOutcome>,
     waker: Option<Waker>,
 }
@@ -56,6 +58,8 @@ impl WaitSlot {
             generation: 1,
             trb_iova: 0,
             slot_filter: 0,
+            dci_filter: 0,
+            short_residual: 0,
             outcome: None,
             waker: None,
         }
@@ -90,6 +94,18 @@ impl<const N: usize> TrbCompletionTable<N> {
 
     /// Reserve a waiter slot watching for a completion event referencing `trb_iova`.
     pub fn register(&self, trb_iova: u64, slot_filter: u8) -> Option<WaitTicket> {
+        self.register_ep(trb_iova, slot_filter, 0)
+    }
+
+    /// Reserve a waiter slot watching `trb_iova` on `(slot_filter, dci_filter)` so
+    /// mid-transfer endpoint errors or Data-stage short packets on multi-TRB transfers
+    /// propagate accurately to the awaiting future.
+    pub fn register_ep(
+        &self,
+        trb_iova: u64,
+        slot_filter: u8,
+        dci_filter: u8,
+    ) -> Option<WaitTicket> {
         let mut slots = self.slots.borrow_mut();
         let mut idx = 0usize;
         while idx < N {
@@ -98,6 +114,8 @@ impl<const N: usize> TrbCompletionTable<N> {
                 slots[idx].in_use = true;
                 slots[idx].trb_iova = trb_iova & !0xF;
                 slots[idx].slot_filter = slot_filter;
+                slots[idx].dci_filter = dci_filter;
+                slots[idx].short_residual = 0;
                 slots[idx].outcome = None;
                 slots[idx].waker = None;
                 return Some(WaitTicket {
@@ -119,32 +137,63 @@ impl<const N: usize> TrbCompletionTable<N> {
         }
     }
 
-    /// Deliver a completion event matching `trb_iova`. Returns `true` if a waiter
-    /// matched and was woken.
-    pub fn complete_by_trb(&self, trb_iova: u64, outcome: TrbOutcome) -> bool {
+    /// Deliver a completion event matching `trb_iova` (or an earlier TRB error / short
+    /// packet on the same `(slot_id, dci)` multi-TRB transfer). Returns `true` if a
+    /// waiter matched or recorded the event.
+    pub fn complete_by_trb(&self, trb_iova: u64, mut outcome: TrbOutcome) -> bool {
         let target = trb_iova & !0xF;
-        let waker = {
+        let (matched, waker) = {
             let mut slots = self.slots.borrow_mut();
-            let mut found = None;
+            let mut found_waker = None;
+            let mut did_match = false;
             let mut idx = 0usize;
             while idx < N {
                 if slots[idx].in_use
                     && slots[idx].trb_iova == target
                     && slots[idx].outcome.is_none()
                 {
+                    if outcome.residual_len == 0 && slots[idx].short_residual != 0 {
+                        outcome.residual_len = slots[idx].short_residual;
+                    }
                     slots[idx].outcome = Some(outcome);
-                    found = slots[idx].waker.take();
+                    found_waker = slots[idx].waker.take();
+                    did_match = true;
                     break;
                 }
                 idx += 1;
             }
-            found
+
+            // If no final TRB matched directly, handle multi-TRB Control/Bulk stages:
+            // - `ShortPacket` on a Data Stage records `short_residual` while waiting for Status.
+            // - `!is_ok()` (`StallError`, `BabbleDetected`, `UsbTransactionError`) halts the
+            //   endpoint immediately so the final Status/Normal TRB will never run; wake now.
+            if !did_match && outcome.slot_id != 0 && outcome.dci != 0 {
+                let mut e_idx = 0usize;
+                while e_idx < N {
+                    if slots[e_idx].in_use
+                        && slots[e_idx].slot_filter == outcome.slot_id
+                        && slots[e_idx].dci_filter == outcome.dci
+                        && slots[e_idx].outcome.is_none()
+                    {
+                        if outcome.code == CompletionCode::ShortPacket {
+                            slots[e_idx].short_residual = outcome.residual_len;
+                            did_match = true;
+                        } else if !outcome.code.is_ok() {
+                            slots[e_idx].outcome = Some(outcome);
+                            found_waker = slots[e_idx].waker.take();
+                            did_match = true;
+                        }
+                        break;
+                    }
+                    e_idx += 1;
+                }
+            }
+            (did_match, found_waker)
         };
         if let Some(w) = waker {
             w.wake();
-            return true;
         }
-        false
+        matched
     }
 
     /// Cancel all in-flight Transfer Ring waiters belonging to `slot_id` (e.g. when a

@@ -136,6 +136,12 @@ def main() -> int:
     if run(["cargo", "fmt", "--all", "--"] + fmt_flags, cwd=root) != 0:
         failures.append("workspace (cargo fmt --all)")
 
+    hsh_workspace = root / "hsh"
+    if (hsh_workspace / "Cargo.toml").is_file():
+        print("\nFormatting standalone hsh workspace...")
+        if run(["cargo", "fmt", "--all", "--"] + fmt_flags, cwd=hsh_workspace) != 0:
+            failures.append("hsh")
+
     if standalone:
         print(f"\nFormatting {len(standalone)} standalone userspace crate(s)...")
     for crate in standalone:

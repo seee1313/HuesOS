@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "hsh-core"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-abi"
 version = "0.1.0"
 
@@ -21,6 +25,7 @@ dependencies = [
 name = "huesos-hsh"
 version = "0.1.0"
 dependencies = [
+ "hsh-core",
  "huesos-abi",
 ]
 

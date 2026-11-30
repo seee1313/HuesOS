@@ -14,8 +14,8 @@ use huesos_abi::auxv::caps_mask;
 use huesos_abi::hxfs::rights as hxfs_rights;
 use huesos_abi::term_ipc::{hsh_to_term, put_u16, term_to_hsh, MAX_WRITE_CHUNK};
 use huesos_hsh::{
-    CapsSpec, ExecOutcome, FbAccess, HostPathKind, HxfsAccess, NetAccess, PipelineCommand,
-    ShellHost, Table, Value, WlanAccess,
+    AudioAccess, BtlAccess, CapsSpec, ExecOutcome, FbAccess, HostPathKind, HxfsAccess, NetAccess,
+    PipelineCommand, ShellHost, Table, Value, WlanAccess,
 };
 use libcanvas::process::{spawn_elf_from_vmo_with_caps, Process, SpawnCaps};
 use libcanvas::{wait_any, Channel, ErrorCode, Handle, Hxfs, Signals, Vmo, WaitItem};
@@ -42,6 +42,7 @@ pub enum DelegatedAction {
     Doom,
     Snake { hard: bool },
     Shutdown,
+    Reboot,
     Font(u8),
 }
 
@@ -108,10 +109,14 @@ pub struct HshHost {
     pub block_dev: Option<Channel>,
     pub net_svc: Option<Channel>,
     pub wlan_svc: Option<Channel>,
+    pub btl_svc: Option<Channel>,
+    pub audio_svc: Option<Channel>,
     block_unavailable: bool,
     hxfs_unavailable: bool,
     net_unavailable: bool,
     wlan_unavailable: bool,
+    btl_unavailable: bool,
+    audio_unavailable: bool,
     pub bootfs: Option<Vmo>,
     pub frame_draw: Option<Handle>,
     pub pwd: String,
@@ -184,7 +189,7 @@ fn packet_is_ctrl_c(packet: &[u8]) -> bool {
 }
 
 /// Translate a terminal key packet into VT100 stdin bytes for a foreground child.
-fn packet_to_vt100(packet: &[u8]) -> Option<&'static [u8]> {
+fn packet_to_vt100(packet: &[u8]) -> Option<&[u8]> {
     if packet.first() != Some(&term_to_hsh::TAG_KEY_EVENT) || packet.len() < 2 {
         return None;
     }
@@ -201,6 +206,7 @@ fn packet_to_vt100(packet: &[u8]) -> Option<&'static [u8]> {
         [b'k', 1, 0x86] => Some(b"\x1b[3~"),
         [b'k', 1, 0x87] => Some(b"\x1b[5~"),
         [b'k', 1, 0x88] => Some(b"\x1b[6~"),
+        [b'm', rest @ ..] if !rest.is_empty() => Some(rest),
         b"enter" => Some(b"\r"),
         b"backspace" => Some(b"\x08"),
         _ => None,
@@ -286,12 +292,39 @@ fn arg_touches_usb_mount(arg: &str) -> bool {
         || arg == "/dev/usb0"
 }
 
+fn arg_touches_net_vfs(arg: &str) -> bool {
+    arg == "/net"
+        || (arg.starts_with("/net/")
+            && !arg.starts_with("/net/btl")
+            && !arg.starts_with("/net/wlan"))
+}
+
+fn arg_touches_wlan_vfs(arg: &str) -> bool {
+    arg == "/net" || arg == "/net/wlan" || arg.starts_with("/net/wlan/")
+}
+
+fn arg_touches_btl_vfs(arg: &str) -> bool {
+    arg == "/net" || arg == "/net/btl" || arg.starts_with("/net/btl/")
+}
+
+fn arg_touches_audio_vfs(arg: &str) -> bool {
+    arg == "/dev" || arg == "/dev/audio" || arg.starts_with("/dev/audio/")
+}
+
 fn command_uses_net_service(resolved: &str) -> bool {
     let base = resolved.rsplit('/').next().unwrap_or(resolved);
     let stem = strip_exec_ext(base);
     matches!(
         stem,
-        "ping" | "curl" | "netctl" | "wlanctl" | "btop" | "hsh" | "std_smoke" | "std-smoke"
+        "ping"
+            | "curl"
+            | "surf"
+            | "netctl"
+            | "wlanctl"
+            | "btop"
+            | "hsh"
+            | "std_smoke"
+            | "std-smoke"
     )
 }
 
@@ -304,13 +337,35 @@ fn command_uses_wlan_service(resolved: &str) -> bool {
     )
 }
 
+fn command_uses_btl_service(resolved: &str) -> bool {
+    let base = resolved.rsplit('/').next().unwrap_or(resolved);
+    let stem = strip_exec_ext(base);
+    matches!(
+        stem,
+        "btctl" | "audioctl" | "netctl" | "btop" | "hsh" | "std_smoke" | "std-smoke"
+    )
+}
+
+fn command_uses_audio_service(resolved: &str) -> bool {
+    let base = resolved.rsplit('/').next().unwrap_or(resolved);
+    let stem = strip_exec_ext(base);
+    matches!(
+        stem,
+        "btctl" | "audioctl" | "aplay" | "btop" | "hsh" | "std_smoke" | "std-smoke"
+    )
+}
+
 /// True when an unpiped interactive run should still capture TSV stdout so
 /// `ShellEnv` pretty-prints aligned table headers/dividers instead of raw tabs.
 fn command_emits_tsv_table(resolved: &str, args: &[String]) -> bool {
     let base = resolved.rsplit('/').next().unwrap_or(resolved);
     let stem = base.strip_suffix(".elf").unwrap_or(base);
     match stem {
-        "ls" | "stat" | "hxfs" | "pci" | "acpi" | "ps" => true,
+        "ls" | "stat" | "hxfs" | "pci" | "ps" => true,
+        "acpi" => matches!(
+            args.first().map(String::as_str),
+            Some("tables" | "--tables" | "--tsv")
+        ),
         "lsusb" => args.is_empty(),
         "fdisk" => matches!(args.first().map(String::as_str), Some("list" | "--list")),
         _ => false,
@@ -342,10 +397,14 @@ impl HshHost {
             block_dev,
             net_svc: None,
             wlan_svc: None,
+            btl_svc: None,
+            audio_svc: None,
             block_unavailable: false,
             hxfs_unavailable: false,
             net_unavailable: false,
             wlan_unavailable: false,
+            btl_unavailable: false,
+            audio_unavailable: false,
             bootfs,
             frame_draw,
             pwd: String::from("/"),
@@ -373,6 +432,11 @@ impl HshHost {
     pub fn set_net_wlan_caps(&mut self, net_svc: Option<Channel>, wlan_svc: Option<Channel>) {
         self.net_svc = net_svc;
         self.wlan_svc = wlan_svc;
+    }
+
+    pub fn set_btl_audio_caps(&mut self, btl_svc: Option<Channel>, audio_svc: Option<Channel>) {
+        self.btl_svc = btl_svc;
+        self.audio_svc = audio_svc;
     }
 
     pub fn caps_summary(&mut self) -> String {
@@ -656,6 +720,76 @@ impl HshHost {
         }
     }
 
+    pub(crate) fn open_btl_fresh(&mut self, read_only: bool) -> Option<Channel> {
+        let req: &[u8] = if read_only {
+            b"open:btl:ro"
+        } else {
+            b"open:btl"
+        };
+        if !self.btl_unavailable {
+            if let Some(reg) = self.registry.as_ref() {
+                self.drain_registry();
+                if reg.write(req).is_ok() {
+                    let mut buf = [0u8; 64];
+                    for _ in 0..HANDSHAKE_READS {
+                        match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
+                            Ok((n, Some(handle))) if &buf[..n] == b"service:btl:channel" => {
+                                return Some(Channel::from_handle(handle));
+                            }
+                            Ok((n, None)) if buf[..n].starts_with(b"err:btl") => {
+                                break;
+                            }
+                            Ok((_n, Some(handle))) => drop(handle),
+                            Ok((_n, None)) => {}
+                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+        if read_only {
+            None
+        } else {
+            self.btl_svc.as_ref().and_then(|ch| ch.duplicate().ok())
+        }
+    }
+
+    pub(crate) fn open_audio_fresh(&mut self, read_only: bool) -> Option<Channel> {
+        let req: &[u8] = if read_only {
+            b"open:audio:ro"
+        } else {
+            b"open:audio"
+        };
+        if !self.audio_unavailable {
+            if let Some(reg) = self.registry.as_ref() {
+                self.drain_registry();
+                if reg.write(req).is_ok() {
+                    let mut buf = [0u8; 64];
+                    for _ in 0..HANDSHAKE_READS {
+                        match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
+                            Ok((n, Some(handle))) if &buf[..n] == b"service:audio:channel" => {
+                                return Some(Channel::from_handle(handle));
+                            }
+                            Ok((n, None)) if buf[..n].starts_with(b"err:audio") => {
+                                break;
+                            }
+                            Ok((_n, Some(handle))) => drop(handle),
+                            Ok((_n, None)) => {}
+                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+        if read_only {
+            None
+        } else {
+            self.audio_svc.as_ref().and_then(|ch| ch.duplicate().ok())
+        }
+    }
+
     pub fn iter_bootfs_entries(&self) -> Vec<(String, u64, u64)> {
         let mut entries = Vec::new();
         let Some(vmo) = self.bootfs.as_ref() else {
@@ -858,6 +992,8 @@ impl HshHost {
             "pci",
             "lsusb",
             "acpi",
+            "poweroff",
+            "reboot",
             "ps",
             "sleep",
             "schedctl",
@@ -866,8 +1002,12 @@ impl HshHost {
             "dirname",
             "ping",
             "curl",
+            "surf",
+            "web",
             "netctl",
             "wlanctl",
+            "btctl",
+            "audioctl",
             "win-hello",
             "win-threads",
             "win-bench",
@@ -1086,6 +1226,31 @@ impl HshHost {
                 && (self.pwd == "/mnt"
                     || self.pwd.starts_with("/mnt/")
                     || owned_args.iter().any(|a| arg_touches_usb_mount(a))));
+        let needs_net = command_uses_net_service(&resolved)
+            || (!dir_confined
+                && (self.pwd == "/net"
+                    || (self.pwd.starts_with("/net/")
+                        && !self.pwd.starts_with("/net/btl")
+                        && !self.pwd.starts_with("/net/wlan"))
+                    || owned_args.iter().any(|a| arg_touches_net_vfs(a))));
+        let needs_wlan = command_uses_wlan_service(&resolved)
+            || (!dir_confined
+                && (self.pwd == "/net"
+                    || self.pwd == "/net/wlan"
+                    || self.pwd.starts_with("/net/wlan/")
+                    || owned_args.iter().any(|a| arg_touches_wlan_vfs(a))));
+        let needs_btl = command_uses_btl_service(&resolved)
+            || (!dir_confined
+                && (self.pwd == "/net"
+                    || self.pwd == "/net/btl"
+                    || self.pwd.starts_with("/net/btl/")
+                    || owned_args.iter().any(|a| arg_touches_btl_vfs(a))));
+        let needs_audio = command_uses_audio_service(&resolved)
+            || (!dir_confined
+                && (self.pwd == "/dev"
+                    || self.pwd == "/dev/audio"
+                    || self.pwd.starts_with("/dev/audio/")
+                    || owned_args.iter().any(|a| arg_touches_audio_vfs(a))));
 
         let mask = caps.map_or(caps_mask::ALL_DEFAULT, CapsSpec::to_caps_mask);
         self.try_connect_hxfs();
@@ -1095,16 +1260,19 @@ impl HshHost {
         let mut query_holder: Option<Channel> = None;
         let mut net_holder: Option<Channel> = None;
         let mut wlan_holder: Option<Channel> = None;
+        let mut btl_holder: Option<Channel> = None;
+        let mut audio_holder: Option<Channel> = None;
 
         if let Some(spec) = caps {
             if let Some(dir_grant) = &spec.dir {
+                let norm_dir = self.normalize_path(&dir_grant.path);
                 if let Some(hxfs) = self.hxfs.as_ref() {
                     let rights = if dir_grant.read_only {
                         hxfs_rights::READ
                     } else {
                         hxfs_rights::ALL
                     };
-                    if let Ok(d) = hxfs.open_dir_with_rights(&dir_grant.path, rights) {
+                    if let Ok(d) = hxfs.open_dir_with_rights(&norm_dir, rights) {
                         dir_holder = Some(d);
                     }
                 }
@@ -1128,11 +1296,17 @@ impl HshHost {
             if (mask & caps_mask::QUERY_RO) != 0 && needs_query {
                 query_holder = self.open_query_fresh();
             }
-            if spec.net != NetAccess::None && command_uses_net_service(&resolved) {
+            if spec.net != NetAccess::None && needs_net {
                 net_holder = self.open_net_fresh(spec.net == NetAccess::ReadOnly);
             }
-            if spec.wlan != WlanAccess::None && command_uses_wlan_service(&resolved) {
+            if spec.wlan != WlanAccess::None && needs_wlan {
                 wlan_holder = self.open_wlan_fresh(spec.wlan == WlanAccess::ReadOnly);
+            }
+            if spec.btl != BtlAccess::None && needs_btl {
+                btl_holder = self.open_btl_fresh(spec.btl == BtlAccess::ReadOnly);
+            }
+            if spec.audio != AudioAccess::None && needs_audio {
+                audio_holder = self.open_audio_fresh(spec.audio == AudioAccess::ReadOnly);
             }
         } else {
             if let Some(hxfs) = self.hxfs.as_ref() {
@@ -1147,11 +1321,17 @@ impl HshHost {
             if needs_query {
                 query_holder = self.open_query_fresh();
             }
-            if command_uses_net_service(&resolved) {
+            if needs_net {
                 net_holder = self.open_net_fresh(false);
             }
-            if command_uses_wlan_service(&resolved) {
+            if needs_wlan {
                 wlan_holder = self.open_wlan_fresh(false);
+            }
+            if needs_btl {
+                btl_holder = self.open_btl_fresh(false);
+            }
+            if needs_audio {
+                audio_holder = self.open_audio_fresh(false);
             }
         }
 
@@ -1187,6 +1367,8 @@ impl HshHost {
         spawn_caps.registry = query_holder.as_ref();
         spawn_caps.net_service = net_holder.as_ref();
         spawn_caps.wlan_service = wlan_holder.as_ref();
+        spawn_caps.btl_service = btl_holder.as_ref();
+        spawn_caps.audio_service = audio_holder.as_ref();
 
         let spawned =
             spawn_elf_from_vmo_with_caps(&resolved, &elf_vmo, off, len, lib_vmo, &spawn_caps);
@@ -1196,6 +1378,8 @@ impl HshHost {
         drop(query_holder);
         drop(net_holder);
         drop(wlan_holder);
+        drop(btl_holder);
+        drop(audio_holder);
         drop(elf_vmo);
 
         let (process, child_bootstrap) = spawned.map_err(|error| {
@@ -1422,10 +1606,16 @@ impl HshHost {
 
         if stream_direct {
             if interrupted {
-                self.forward_stream_bytes(None, b"\x1b[?25h\x1b[0m");
+                self.forward_stream_bytes(
+                    None,
+                    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m",
+                );
                 self.forward_stream_bytes(Some((255, 110, 110)), b"\n^C\n");
             } else {
-                self.forward_stream_bytes(None, b"\x1b[?25h\x1b[0m");
+                self.forward_stream_bytes(
+                    None,
+                    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m",
+                );
                 if streamed_any && last_stream_byte != b'\n' {
                     self.forward_stream_bytes(None, b"\n");
                 }
@@ -2564,7 +2754,7 @@ impl HshHost {
                 } else if let Some(byte) = packet_single_byte(&packet) {
                     let _ = stdin_w.write(&[byte]);
                 }
-            } else {
+            } else if packet.get(2) != Some(&b'm') {
                 self.pending_packets.push(packet);
             }
         }
@@ -2699,13 +2889,14 @@ impl ShellHost for HshHost {
                 "  pipes: | where <col> <op> <val> | select <cols> | sort [--desc] [col] | head [n] | tail [n] | count | grep <pat>\n",
                 "  jobs:  command & | jobs | fg [%job] | wait [%job|koid] | kill <%job|koid>\n",
                 "  lang:  let x = ...; x = $((x + 1)); if/elif/else; while ... { break; continue }; for x in [...]; fn f(a) { ... }\n",
-                "  caps:  @caps(hxfs=none|ro|rw, bootfs=ro|none, fb=none|ro, net=none|ro|rw, wlan=none|ro|admin, dir=/sub:ro) <cmd>\n",
-                "  apps:  doom | snake [hard] | btop | wlanctl | nano <file> | font <cozette|tty|compact> | shutdown\n",
+                "  caps:  @caps(hxfs=none|ro|rw, bootfs=ro|none, fb=none|ro, net=none|ro|rw, wlan=none|ro|admin, btl=none|ro|rw|admin, audio=none|ro|rw|admin, dir=/sub:ro) <cmd>\n",
+                "  apps:  surf [url] | doom | snake [hard] | btop | acpi | wlanctl | btctl | audioctl | aplay <wav> | nano <file> | font <cozette|tty|compact> | poweroff | reboot | shutdown\n",
                 "external /bin/*.{elf,exe} utilities:\n",
                 "  ls | cat | stat | touch | mkdir | rm | mv | cp | ln | chmod | readlink | write | find | grep | head | tail | wc | sort | uniq\n",
                 "  seq | tee | basename | dirname | sha256sum | tar | hexdump | dd | df | du | lsblk | fdisk | mkfs | fsck | hxfs | ps | schedctl | pci | acpi | sleep\n",
-                "  ping | curl | netctl | wlanctl"
+                "  ping | curl | surf | netctl | wlanctl | btctl | audioctl | aplay"
             )),
+            "web" => self.exec_command_ex(caps, "surf", args, stdin, capture_output, separate_stderr),
             "pwd" => ExecOutcome::ok_text(self.pwd.clone()),
             "cd" => {
                 let target = args.first().map(String::as_str).unwrap_or("/");
@@ -2753,8 +2944,17 @@ impl ShellHost for HshHost {
                 self.delegated = Some(DelegatedAction::Snake { hard });
                 ExecOutcome::ok(Value::Empty)
             }
-            "shutdown" => {
-                self.delegated = Some(DelegatedAction::Shutdown);
+            "shutdown" | "poweroff" | "/bin/poweroff" | "/bin/poweroff.elf" => {
+                let reboot = args.iter().any(|a| a == "-r" || a == "--reboot");
+                self.delegated = Some(if reboot {
+                    DelegatedAction::Reboot
+                } else {
+                    DelegatedAction::Shutdown
+                });
+                ExecOutcome::ok(Value::Empty)
+            }
+            "reboot" | "/bin/reboot" | "/bin/reboot.elf" => {
+                self.delegated = Some(DelegatedAction::Reboot);
                 ExecOutcome::ok(Value::Empty)
             }
             _ => self.spawn_external(caps, name, args, stdin, capture_output, separate_stderr),
@@ -2780,6 +2980,20 @@ impl ShellHost for HshHost {
 
     fn write_file(&mut self, path: &str, data: &[u8], append: bool) -> Result<(), String> {
         let abs = self.normalize_path(path);
+        if abs.starts_with("/net/btl/") || abs.starts_with("/dev/audio/") {
+            let mut args = Vec::with_capacity(2);
+            if append {
+                args.push(String::from("-a"));
+            }
+            args.push(abs.clone());
+            let val = Value::Text(String::from_utf8_lossy(data).into_owned());
+            let out = self.spawn_external(None, "tee", &args, Some(&val), true, false);
+            return if out.status == 0 {
+                Ok(())
+            } else {
+                Err(format!("write '{abs}' failed (status={})", out.status))
+            };
+        }
         if let Some(rel) = split_usb0_rel(&abs) {
             return self.usb_write_file(&rel, data, append);
         }
@@ -2815,6 +3029,15 @@ impl ShellHost for HshHost {
 
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
         let abs = self.normalize_path(path);
+        if abs.starts_with("/net/btl/") || abs.starts_with("/dev/audio/") {
+            let out =
+                self.spawn_external(None, "cat", core::slice::from_ref(&abs), None, true, false);
+            return if out.status == 0 {
+                Ok(out.output.into_text().into_bytes())
+            } else {
+                Err(format!("read '{abs}' failed (status={})", out.status))
+            };
+        }
         if let Some(rel) = split_usb0_rel(&abs) {
             return self.usb_read_file(&rel);
         }

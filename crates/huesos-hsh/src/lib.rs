@@ -10,22 +10,32 @@
 
 extern crate alloc;
 
-pub mod ast;
-pub mod eval;
-pub mod lexer;
-pub mod parser;
-pub mod value;
+pub use hsh_core::*;
 
-pub use ast::{
-    BootfsAccess, CapsSpec, ChainOp, CmpOp, DirGrant, FbAccess, HxfsAccess, NetAccess, Stmt,
-    WlanAccess,
+// Compile-time guarantee that `hsh-core::caps_bits` stays bit-identical to
+// `huesos-abi::auxv::caps_mask`.
+const _: () = {
+    use huesos_abi::auxv::caps_mask;
+    assert!(caps_bits::BOOTFS_RO == caps_mask::BOOTFS_RO);
+    assert!(caps_bits::HXFS_RO == caps_mask::HXFS_RO);
+    assert!(caps_bits::HXFS_RW == caps_mask::HXFS_RW);
+    assert!(caps_bits::FB_RO == caps_mask::FB_RO);
+    assert!(caps_bits::BLOCK_RO == caps_mask::BLOCK_RO);
+    assert!(caps_bits::BLOCK_RW == caps_mask::BLOCK_RW);
+    assert!(caps_bits::HXFS_DIR_SCOPED == caps_mask::HXFS_DIR_SCOPED);
+    assert!(caps_bits::QUERY_RO == caps_mask::QUERY_RO);
+    assert!(caps_bits::NET_RO == caps_mask::NET_RO);
+    assert!(caps_bits::NET_RW == caps_mask::NET_RW);
+    assert!(caps_bits::WLAN_RO == caps_mask::WLAN_RO);
+    assert!(caps_bits::WLAN_ADMIN == caps_mask::WLAN_ADMIN);
+    assert!(caps_bits::BTL_RO == caps_mask::BTL_RO);
+    assert!(caps_bits::BTL_RW == caps_mask::BTL_RW);
+    assert!(caps_bits::BTL_ADMIN == caps_mask::BTL_ADMIN);
+    assert!(caps_bits::AUDIO_RO == caps_mask::AUDIO_RO);
+    assert!(caps_bits::AUDIO_RW == caps_mask::AUDIO_RW);
+    assert!(caps_bits::AUDIO_ADMIN == caps_mask::AUDIO_ADMIN);
+    assert!(caps_bits::ALL_DEFAULT == caps_mask::ALL_DEFAULT);
 };
-pub use eval::{
-    EvalAction, EvalResult, ExecOutcome, HostPathKind, PipelineCommand, ShellEnv, ShellHost,
-};
-pub use lexer::{highlight_line, HighlightKind, HighlightSpan};
-pub use parser::{parse_script, ParseError};
-pub use value::{Table, Value};
 
 #[cfg(test)]
 mod tests {
@@ -323,29 +333,61 @@ mod tests {
                 | huesos_abi::auxv::caps_mask::NET_RW
                 | huesos_abi::auxv::caps_mask::WLAN_RO
                 | huesos_abi::auxv::caps_mask::WLAN_ADMIN
+                | huesos_abi::auxv::caps_mask::BTL_RO
+                | huesos_abi::auxv::caps_mask::BTL_RW
+                | huesos_abi::auxv::caps_mask::BTL_ADMIN
+                | huesos_abi::auxv::caps_mask::AUDIO_RO
+                | huesos_abi::auxv::caps_mask::AUDIO_RW
+                | huesos_abi::auxv::caps_mask::AUDIO_ADMIN
         );
     }
 
     #[test]
     fn test_caps_net_and_wlan_attenuation() {
-        let Ok(ro) = CapsSpec::parse("hxfs=none, bootfs=none, fb=none, net=ro, wlan=ro") else {
-            assert!(false, "parse net=ro, wlan=ro");
+        let Ok(ro) =
+            CapsSpec::parse("hxfs=none, bootfs=none, fb=none, net=ro, wlan=ro, btl=ro, audio=ro")
+        else {
+            assert!(false, "parse net=ro, wlan=ro, btl=ro, audio=ro");
             return;
         };
         assert_eq!(ro.net, NetAccess::ReadOnly);
         assert_eq!(ro.wlan, WlanAccess::ReadOnly);
+        assert_eq!(ro.btl, BtlAccess::ReadOnly);
+        assert_eq!(ro.audio, AudioAccess::ReadOnly);
         assert_eq!(
             ro.to_caps_mask(),
-            huesos_abi::auxv::caps_mask::NET_RO | huesos_abi::auxv::caps_mask::WLAN_RO
+            huesos_abi::auxv::caps_mask::NET_RO
+                | huesos_abi::auxv::caps_mask::WLAN_RO
+                | huesos_abi::auxv::caps_mask::BTL_RO
+                | huesos_abi::auxv::caps_mask::AUDIO_RO
         );
 
-        let Ok(none) = CapsSpec::parse("hxfs=none, bootfs=none, fb=none, net=none, wlan=none")
-        else {
-            assert!(false, "parse net=none, wlan=none");
+        let Ok(rw) = CapsSpec::parse(
+            "hxfs=none, bootfs=none, fb=none, net=none, wlan=none, btl=rw, audio=rw",
+        ) else {
+            assert!(false, "parse btl=rw, audio=rw");
+            return;
+        };
+        assert_eq!(rw.btl, BtlAccess::ReadWrite);
+        assert_eq!(rw.audio, AudioAccess::ReadWrite);
+        assert_eq!(
+            rw.to_caps_mask(),
+            huesos_abi::auxv::caps_mask::BTL_RO
+                | huesos_abi::auxv::caps_mask::BTL_RW
+                | huesos_abi::auxv::caps_mask::AUDIO_RO
+                | huesos_abi::auxv::caps_mask::AUDIO_RW
+        );
+
+        let Ok(none) = CapsSpec::parse(
+            "hxfs=none, bootfs=none, fb=none, net=none, wlan=none, btl=none, audio=none",
+        ) else {
+            assert!(false, "parse net=none, wlan=none, btl=none, audio=none");
             return;
         };
         assert_eq!(none.net, NetAccess::None);
         assert_eq!(none.wlan, WlanAccess::None);
+        assert_eq!(none.btl, BtlAccess::None);
+        assert_eq!(none.audio, AudioAccess::None);
         assert_eq!(none.to_caps_mask(), 0);
     }
 

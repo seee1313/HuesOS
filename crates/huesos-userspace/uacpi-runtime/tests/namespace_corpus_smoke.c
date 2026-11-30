@@ -16,6 +16,64 @@ extern int hues_uacpi_initialize_namespace(
     uacpi_u32 loop_timeout_secs,
     uacpi_u32 max_stack_depth,
     int *out_pic_status);
+extern uacpi_i64 hues_uacpi_namespace_phase(
+    uacpi_u32 phase,
+    uacpi_u32 loop_timeout_secs,
+    uacpi_u32 max_stack_depth);
+
+uacpi_status hues_uacpi_dispatch_sci(void)
+{
+    return UACPI_STATUS_OK;
+}
+
+int hues_uacpi_install_hotplug_notify(void)
+{
+    return (int)UACPI_STATUS_OK;
+}
+
+struct HuesBatteryRaw {
+    uacpi_u8 present;
+    uacpi_u8 state;
+    uacpi_u8 power_unit;
+    uacpi_u8 _pad;
+    uacpi_u32 design_capacity;
+    uacpi_u32 full_charge_capacity;
+    uacpi_u32 remaining_capacity;
+    uacpi_u32 present_rate;
+    uacpi_u32 design_voltage;
+    uacpi_u32 present_voltage;
+    uacpi_u8 name[8];
+    uacpi_u8 model[24];
+    uacpi_u8 oem[16];
+};
+
+struct HuesThermalRaw {
+    uacpi_i32 temp_mc;
+    uacpi_i32 crit_mc;
+    uacpi_i32 hot_mc;
+    uacpi_i32 psv_mc;
+    uacpi_u8 label[12];
+};
+
+struct HuesPowerOut {
+    uacpi_u8 ac_present;
+    uacpi_u8 ac_online;
+    uacpi_u8 s5_available;
+    uacpi_u8 s5_slp_typa;
+    uacpi_u8 s5_slp_typb;
+    uacpi_u8 reset_reg_available;
+    uacpi_u8 ec_active;
+    uacpi_u8 battery_count;
+    uacpi_u8 thermal_count;
+    uacpi_u8 _pad[7];
+    struct HuesBatteryRaw batteries[4];
+    struct HuesThermalRaw thermals[8];
+};
+
+extern int hues_uacpi_collect_power(
+    uacpi_u32 loop_timeout_secs,
+    uacpi_u32 max_stack_depth,
+    struct HuesPowerOut *out);
 
 typedef struct HuesPciRootDesc {
     uacpi_u16 segment;
@@ -956,6 +1014,87 @@ int main(void)
         return 1;
     }
     uacpi_state_reset();
+
+    /* Case 10: _S5_, ACPI0003 AC adapter (_PSR), PNP0C0A battery (BAT0 _STA/_BIF/_BST),
+     * and ThermalZone (TZ00 _TMP/_CRT) + phase 4 S5 preparation. */
+    {
+        static const uint8_t power_aml[] = {
+            /* Name (_S5_, Package (0x02) { 0x05, 0x05 }) */
+            0x08, '_', 'S', '5', '_',
+            0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x05,
+            /* Method (_PTS, 1) { Return (0) } */
+            0x14, 0x08, '_', 'P', 'T', 'S', 0x01, 0xA4, 0x00,
+            /* Device (ADP1) { Name (_HID, "ACPI0003") Method (_PSR, 0) { Return (1) } } */
+            0x5B, 0x82, 0x1D, 'A', 'D', 'P', '1',
+                0x08, '_', 'H', 'I', 'D', 0x0D, 'A', 'C', 'P', 'I', '0', '0', '0', '3', 0x00,
+                0x14, 0x08, '_', 'P', 'S', 'R', 0x00, 0xA4, 0x01,
+            /* Device (BAT0) {
+             *   Name (_HID, EISAID("PNP0C0A")) -> string "PNP0C0A"
+             *   Method (_STA, 0) { Return (0x1F) }
+             *   Name (_BIF, Package(13) { 0, 50000, 48000, 1, 11550, 2000, 500, 100, 100, "YL51A5", "0001", "LION", "Infinix" })
+             *   Name (_BST, Package(4) { 2, 15000, 40800, 12100 })
+             * } */
+            0x5B, 0x82, 0x48, 0x06, 'B', 'A', 'T', '0',
+                0x08, '_', 'H', 'I', 'D', 0x0D, 'P', 'N', 'P', '0', 'C', '0', 'A', 0x00,
+                0x14, 0x09, '_', 'S', 'T', 'A', 0x00, 0xA4, 0x0A, 0x1F,
+                0x08, '_', 'B', 'I', 'F',
+                0x12, 0x31, 0x0D,
+                    0x00,
+                    0x0B, 0x50, 0xC3, /* 50000 */
+                    0x0B, 0x80, 0xBB, /* 48000 */
+                    0x01,
+                    0x0B, 0x1E, 0x2D, /* 11550 */
+                    0x0B, 0xD0, 0x07,
+                    0x0B, 0xF4, 0x01,
+                    0x0A, 0x64,
+                    0x0A, 0x64,
+                    0x0D, 'Y', 'L', '5', '1', 'A', '5', 0x00,
+                    0x0D, '0', '0', '0', '1', 0x00,
+                    0x0D, 'L', 'I', 'O', 'N', 0x00,
+                    0x0D, 'I', 'n', 'f', 'x', 0x00,
+                0x08, '_', 'B', 'S', 'T',
+                0x12, 0x0D, 0x04,
+                    0x0A, 0x02,       /* Charging */
+                    0x0B, 0x98, 0x3A, /* 15000 mW */
+                    0x0B, 0x60, 0x9F, /* 40800 mWh */
+                    0x0B, 0x44, 0x2F, /* 12100 mV */
+            /* ThermalZone (TZ00) { Method (_TMP, 0) { Return (3197) } Method (_CRT, 0) { Return (3782) } } */
+            0x5B, 0x85, 0x1B, 'T', 'Z', '0', '0',
+                0x14, 0x0A, '_', 'T', 'M', 'P', 0x00, 0xA4, 0x0B, 0x7D, 0x0C,
+                0x14, 0x0A, '_', 'C', 'R', 'T', 0x00, 0xA4, 0x0B, 0xC6, 0x0E,
+        };
+        struct HuesPowerOut pwr;
+        setup_corpus(power_aml, sizeof(power_aml));
+        if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
+            hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
+            hues_uacpi_collect_power(5, 64, &pwr) != UACPI_STATUS_OK) {
+            fprintf(stderr, "Power corpus collection failed\n");
+            return 1;
+        }
+        if (pwr.ac_present != 1 || pwr.ac_online != 1 ||
+            pwr.s5_available != 1 || pwr.s5_slp_typa != 5 || pwr.s5_slp_typb != 5 ||
+            pwr.battery_count != 1 || pwr.batteries[0].present != 1 ||
+            pwr.batteries[0].state != 2 || pwr.batteries[0].full_charge_capacity != 48000 ||
+            pwr.batteries[0].remaining_capacity != 40800 || pwr.batteries[0].present_rate != 15000 ||
+            strcmp((const char *)pwr.batteries[0].name, "BAT0") != 0 ||
+            strcmp((const char *)pwr.batteries[0].model, "YL51A5") != 0 ||
+            pwr.thermal_count != 1 || pwr.thermals[0].temp_mc != 46500 ||
+            pwr.thermals[0].crit_mc != 105000 ||
+            strcmp((const char *)pwr.thermals[0].label, "TZ00") != 0) {
+            fprintf(stderr, "Power corpus assertions failed: ac=%u/%u s5=%u/%u/%u bat=%u (%s %u/%u) tz=%u (%d)\n",
+                    pwr.ac_present, pwr.ac_online, pwr.s5_available, pwr.s5_slp_typa, pwr.s5_slp_typb,
+                    pwr.battery_count, (const char *)pwr.batteries[0].name,
+                    pwr.batteries[0].remaining_capacity, pwr.batteries[0].full_charge_capacity,
+                    pwr.thermal_count, pwr.thermals[0].temp_mc);
+            return 1;
+        }
+        uacpi_i64 s5_prep = hues_uacpi_namespace_phase(4, 5, 64);
+        if (s5_prep != ((1 << 16) | (5 << 8) | 5)) {
+            fprintf(stderr, "Phase 4 S5 prepare failed: 0x%llx\n", (unsigned long long)s5_prep);
+            return 1;
+        }
+        uacpi_state_reset();
+    }
 
     return 0;
 }

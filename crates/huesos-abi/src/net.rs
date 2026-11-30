@@ -11,8 +11,8 @@
 pub const MAGIC: u32 = 0x5445_4E48;
 /// Current protocol version.
 pub const VERSION: u16 = 1;
-/// Number of logical network interfaces tracked by `net-service` (`lo`, `virtio0`, `wlan0`).
-pub const MAX_IFACES: usize = 3;
+/// Number of logical network interfaces tracked by `net-service` (`lo`, `virtio0`, `wlan0`, `eth0`).
+pub const MAX_IFACES: usize = 4;
 /// Maximum ARP entries returned in one diagnostic snapshot.
 pub const MAX_ARP_RECORDS: usize = 16;
 /// Maximum hostname bytes in a DNS query.
@@ -26,6 +26,8 @@ pub mod iface_id {
     pub const VIRTIO0: u8 = 1;
     /// Wireless 802.11 STA/SoftAP uplink (`wlan0`, Realtek `10ec:c821`).
     pub const WLAN0: u8 = 2;
+    /// Wired PCIe Gigabit Ethernet uplink (`eth0`, Intel `e1000e` / Realtek `r8169`).
+    pub const ETH0: u8 = 3;
 }
 
 /// Request opcodes sent to `net-service`.
@@ -50,6 +52,8 @@ pub enum NetOp {
     SetDns = 8,
     /// Read the active ARP neighbor cache.
     QueryArp = 9,
+    /// Bind a passive TCP listener on `local_port` (`0` = ephemeral) and return its accept channel.
+    ListenTcp = 10,
 }
 
 impl NetOp {
@@ -65,6 +69,7 @@ impl NetOp {
             7 => Self::SetStaticIp,
             8 => Self::SetDns,
             9 => Self::QueryArp,
+            10 => Self::ListenTcp,
             _ => return None,
         })
     }
@@ -79,6 +84,7 @@ impl NetOp {
                 | Self::SetDhcp
                 | Self::SetStaticIp
                 | Self::SetDns
+                | Self::ListenTcp
         )
     }
 }
@@ -448,6 +454,33 @@ pub fn encode_tcp_connect(remote_ipv4: [u8; 4], remote_port: u16, timeout_ms: u3
     buf
 }
 
+/// Encode a [`NetOp::ListenTcp`] request (`[header:8, local_port:2, backlog:1, iface_hint:1]`).
+pub fn encode_listen_tcp_request(local_port: u16, backlog: u8, iface_hint: u8) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    write_header(&mut buf, NetOp::ListenTcp, NetStatus::Ok);
+    buf[8..10].copy_from_slice(&local_port.to_le_bytes());
+    buf[10] = backlog;
+    buf[11] = iface_hint;
+    buf
+}
+
+/// Encode a [`NetOp::ListenTcp`] reply (`[header:8, bound_port:2]`).
+pub fn encode_listen_tcp_reply(status: NetStatus, bound_port: u16) -> [u8; 10] {
+    let mut buf = [0u8; 10];
+    write_header(&mut buf, NetOp::ListenTcp, status);
+    buf[8..10].copy_from_slice(&bound_port.to_le_bytes());
+    buf
+}
+
+/// Decode a [`NetOp::ListenTcp`] reply, returning `bound_port`.
+pub fn decode_listen_tcp_reply(bytes: &[u8]) -> Result<u16, NetStatus> {
+    let status = check_header(bytes, NetOp::ListenTcp)?;
+    if status != NetStatus::Ok {
+        return Err(status);
+    }
+    read_u16(bytes, 8).ok_or(NetStatus::InvalidRequest)
+}
+
 fn read_u16(b: &[u8], off: usize) -> Option<u16> {
     let s = b.get(off..off + 2)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
@@ -489,7 +522,11 @@ mod tests {
         snap.ifaces[1].gateway = [10, 0, 2, 2];
         snap.ifaces[1].rx_packets = 42;
 
-        let mut wire = [0u8; 256];
+        snap.ifaces[3].name[..4].copy_from_slice(b"eth0");
+        snap.ifaces[3].present = true;
+        snap.ifaces[3].link_up = true;
+
+        let mut wire = [0u8; 320];
         let n = snap.encode_reply(&mut wire).unwrap_or(0);
         assert_eq!(NetStatusSnapshot::decode_reply(&wire[..n]), Ok(snap));
 
@@ -502,5 +539,10 @@ mod tests {
         };
         let pwire = encode_ping_reply(NetStatus::Ok, &pr);
         assert_eq!(decode_ping_reply(&pwire), Ok(pr));
+
+        let lreq = encode_listen_tcp_request(8080, 8, 0xFF);
+        assert_eq!(parse_request(&lreq), Some((NetOp::ListenTcp, &lreq[8..])));
+        let lrep = encode_listen_tcp_reply(NetStatus::Ok, 8080);
+        assert_eq!(decode_listen_tcp_reply(&lrep), Ok(8080));
     }
 }

@@ -71,7 +71,7 @@ impl ProcessRuntime {
     pub fn cr3(&self) -> Option<u64> {
         self.address_space
             .as_ref()
-            .map(|address_space| address_space.phys_addr().as_u64())
+            .map(|address_space| address_space.cr3_value())
     }
 
     fn address_space_mut(&mut self) -> Option<&mut AddressSpace> {
@@ -512,7 +512,7 @@ pub fn unmap_resource_from_current(
         remap_resource_pages(address_space, args.addr, phys_base, page_flags, page_count)?;
         return Err(ErrorCode::Internal);
     }
-    let target_cr3 = address_space.phys_addr().as_u64();
+    let target_cr3 = address_space.cr3_value();
     drop(runtime_guard);
     drop(_memory_guard);
 
@@ -1128,7 +1128,7 @@ pub fn heap_extend_current(args: huesos_abi::HeapExtendArgs) -> Result<u64, Erro
         // partially committed.
         let _ = address_space.unmap_and_release_user_page(page);
     }
-    let target_cr3 = address_space.phys_addr().as_u64();
+    let target_cr3 = address_space.cr3_value();
     drop(runtime_guard);
     drop(_memory_guard);
     // Removing mappings *does* require invalidating other CPUs that actively
@@ -1191,12 +1191,7 @@ fn start_thread_with_args(
             .as_mut()
             .and_then(|runtime| runtime.downcast_mut::<ProcessRuntime>())
             .ok_or(ErrorCode::BadHandle)?;
-        runtime
-            .address_space
-            .as_ref()
-            .ok_or(ErrorCode::BadHandle)?
-            .phys_addr()
-            .as_u64()
+        runtime.cr3().ok_or(ErrorCode::BadHandle)?
     };
 
     let mut task_name = [0u8; 32];

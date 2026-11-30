@@ -26,6 +26,16 @@ const RESOURCE_LABEL_PREFIX: &[u8] = b"resource:";
 const CRITICAL_INTENT_LABEL_PREFIX: &[u8] = b"resource:mark-critical:";
 const NVME_DRIVER_NAME: &[u8] = b"driver-host-nvme";
 
+struct QuiesceState {
+    hxfs_done: bool,
+    hxfs_channel: Option<Channel>,
+    acpi_done: bool,
+    s5_valid: bool,
+    typa: u8,
+    typb: u8,
+    deadline_ticks: u64,
+}
+
 #[derive(Clone, Copy)]
 struct BootDriverSpec {
     elf_path: [u8; hbi_boot::PATH_BYTES],
@@ -130,12 +140,36 @@ pub struct DriverManager {
     xhci_generation: u64,
     xhci_failed: bool,
     xhci_ready: bool,
+    snd_host: Option<ManagedHost>,
+    snd_generation: u64,
+    snd_failed: bool,
+    snd_ready: bool,
+    eth_host: Option<ManagedHost>,
+    eth_generation: u64,
+    eth_failed: bool,
+    eth_ready: bool,
+    btl_service: Option<ManagedHost>,
+    btl_generation: u64,
+    btl_failed: bool,
+    btl_ready: bool,
+    audio_service: Option<ManagedHost>,
+    audio_generation: u64,
+    audio_failed: bool,
+    audio_ready: bool,
     usb_inventory_vmo: Option<Vmo>,
     active_keyboard_tx: Option<Channel>,
     ps2_kbd_rx: Option<Channel>,
     usb_kbd_rx: Option<Channel>,
+    active_mouse_tx: Option<Channel>,
+    usb_mouse_rx: Option<Channel>,
     net_wlan_bridged: bool,
+    net_eth_bridged: bool,
     wlan_hxfs_attached: bool,
+    xhci_btl_bridged: bool,
+    btl_wlan_coex_bridged: bool,
+    btl_hxfs_attached: bool,
+    snd_audio_bridged: bool,
+    audio_btl_bridged: bool,
     pci_bindings_settled: bool,
     /// Unique generation-grant authority delegated by init.
     key_broker: Option<Channel>,
@@ -225,6 +259,15 @@ pub struct DriverManager {
     /// Validated `HIOM` IOMMU discovery snapshot received from the current
     /// ACPI manager generation (Stages N.1 & N.3).
     hiom: Option<Vmo>,
+    /// Live `HPWR` v1 power, battery, AC, and thermal snapshot VMO published
+    /// by the current ACPI manager generation.
+    hpwr: Option<Vmo>,
+    /// Latest AMD Zen SMN `THM_TCON_CUR_TMP` temperature in millidegrees C
+    /// reported by PCI Manager (`Opcode::ThermalSample`).
+    amd_zen_temp_mc: Option<i32>,
+    /// Asynchronous poweroff/reboot quiesce state (`HxFS` checkpoint + `_PTS(5)`)
+    /// driven cooperatively so `self.volume` keeps servicing NVMe flushes.
+    pending_quiesce: Option<QuiesceState>,
     /// Validated `HPIN` read-only PCI inventory VMO published by PCI Manager
     /// for zero-bus-traffic `pci` CLI inspection (Stage D.3).
     pci_inventory_vmo: Option<Vmo>,
@@ -293,12 +336,16 @@ pub struct DriverManager {
     wlan_lease_rw: Option<Handle>,
     xhci_lease_ro: Option<Handle>,
     xhci_lease_rw: Option<Handle>,
+    snd_lease_ro: Option<Handle>,
+    snd_lease_rw: Option<Handle>,
+    eth_lease_ro: Option<Handle>,
+    eth_lease_rw: Option<Handle>,
     nvme_boot_driver: Option<BootDriverSpec>,
     /// Resource handles received from init but not yet forwarded to
     /// their target drivers. Indexed implicitly by driver name via a
     /// linear scan; the number of drivers is small in the MVP so no
     /// hash-map is warranted.
-    pending_resources: [PendingResources; 16],
+    pending_resources: [PendingResources; 24],
     pending_resource_count: usize,
     /// Driver names for which init has signalled that every
     /// declared resource grant has been transferred. Populated by
@@ -313,7 +360,7 @@ pub struct DriverManager {
     grants_ready_count: usize,
 }
 
-const MAX_TRACKED_HOSTS: usize = 16;
+const MAX_TRACKED_HOSTS: usize = 24;
 
 /// Messages one channel may be served per main-loop tick.
 ///
@@ -517,12 +564,36 @@ impl DriverManager {
             xhci_generation: 0,
             xhci_failed: false,
             xhci_ready: false,
+            snd_host: None,
+            snd_generation: 0,
+            snd_failed: false,
+            snd_ready: false,
+            eth_host: None,
+            eth_generation: 0,
+            eth_failed: false,
+            eth_ready: false,
+            btl_service: None,
+            btl_generation: 0,
+            btl_failed: false,
+            btl_ready: false,
+            audio_service: None,
+            audio_generation: 0,
+            audio_failed: false,
+            audio_ready: false,
             usb_inventory_vmo: None,
             active_keyboard_tx: None,
             ps2_kbd_rx: None,
             usb_kbd_rx: None,
+            active_mouse_tx: None,
+            usb_mouse_rx: None,
             net_wlan_bridged: false,
+            net_eth_bridged: false,
             wlan_hxfs_attached: false,
+            xhci_btl_bridged: false,
+            btl_wlan_coex_bridged: false,
+            btl_hxfs_attached: false,
+            snd_audio_bridged: false,
+            audio_btl_bridged: false,
             pci_bindings_settled: false,
             key_broker: None,
             hxfs_generation: 0,
@@ -563,6 +634,9 @@ impl DriverManager {
             hmcf: None,
             hpci: None,
             hiom: None,
+            hpwr: None,
+            amd_zen_temp_mc: None,
+            pending_quiesce: None,
             pci_inventory_vmo: None,
             config_mint: None,
             device_lease_authority: None,
@@ -601,8 +675,12 @@ impl DriverManager {
             wlan_lease_rw: None,
             xhci_lease_ro: None,
             xhci_lease_rw: None,
+            snd_lease_ro: None,
+            snd_lease_rw: None,
+            eth_lease_ro: None,
+            eth_lease_rw: None,
             nvme_boot_driver: None,
-            pending_resources: [const { PendingResources::empty() }; 16],
+            pending_resources: [const { PendingResources::empty() }; 24],
             pending_resource_count: 0,
             grants_ready: [[0; 32]; MAX_TRACKED_HOSTS],
             grants_ready_len: [0; MAX_TRACKED_HOSTS],
@@ -666,6 +744,10 @@ impl DriverManager {
         self.try_start_net_service();
         self.try_start_wlan_service();
         self.try_start_xhci_host();
+        self.try_start_snd_host();
+        self.try_start_eth_host();
+        self.try_start_btl_service();
+        self.try_start_audio_service();
     }
 
     fn record_resource_handle(&mut self, label: &[u8], handle: Handle) {
@@ -994,6 +1076,10 @@ impl DriverManager {
             self.try_start_net_service();
             self.try_start_wlan_service();
             self.try_start_xhci_host();
+            self.try_start_snd_host();
+            self.try_start_eth_host();
+            self.try_start_btl_service();
+            self.try_start_audio_service();
             self.blobfs.poll(
                 &mut self.volume,
                 self.nvme_host.as_ref().map(|host| &host.bootstrap),
@@ -1009,11 +1095,16 @@ impl DriverManager {
             );
             self.poll_input_host();
             self.poll_xhci_host();
+            self.poll_snd_host();
+            self.poll_eth_host();
             self.poll_keyboard_mux();
+            self.poll_mouse_mux();
             self.poll_nvme_host();
             self.poll_hxfs_service();
             self.poll_net_service();
             self.poll_wlan_service();
+            self.poll_btl_service();
+            self.poll_audio_service();
             self.probe_package_resolving();
             self.poll_acpi_manager();
             self.try_start_acpi_manager();
@@ -1022,6 +1113,7 @@ impl DriverManager {
             self.try_start_pci_manager();
             #[cfg(feature = "hotplug-test")]
             self.poll_pci_hotplug_test();
+            self.poll_quiesce(&init_bootstrap);
             self.flush_storage_progress(&init_bootstrap);
             self.wait_until_active(&init_bootstrap);
         }
@@ -1054,12 +1146,22 @@ impl DriverManager {
         push_ch(self.nvme_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.input_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.xhci_host.as_ref().map(|h| &h.bootstrap));
+        push_ch(self.snd_host.as_ref().map(|h| &h.bootstrap));
+        push_ch(self.eth_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.ps2_kbd_rx.as_ref());
         push_ch(self.usb_kbd_rx.as_ref());
+        push_ch(self.usb_mouse_rx.as_ref());
         push_ch(self.hxfs_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.net_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.wlan_service.as_ref().map(|h| &h.bootstrap));
+        push_ch(self.btl_service.as_ref().map(|h| &h.bootstrap));
+        push_ch(self.audio_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.hxfs_client.as_ref());
+        push_ch(
+            self.pending_quiesce
+                .as_ref()
+                .and_then(|q| q.hxfs_channel.as_ref()),
+        );
         for slot in &self.query_channels {
             push_ch(slot.as_ref());
         }
@@ -1277,6 +1379,7 @@ impl DriverManager {
         );
         self.net_service = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_net_and_wlan();
+        self.maybe_bridge_net_and_eth();
     }
 
     fn try_start_wlan_service(&mut self) {
@@ -1325,6 +1428,7 @@ impl DriverManager {
         self.wlan_service = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_net_and_wlan();
         self.maybe_attach_wlan_hxfs();
+        self.maybe_bridge_btl_and_wlan_coex();
     }
 
     fn try_start_xhci_host(&mut self) {
@@ -1372,6 +1476,326 @@ impl DriverManager {
         if self.active_keyboard_tx.is_some() {
             self.attach_usb_keyboard_stream();
         }
+        if self.active_mouse_tx.is_some() {
+            self.attach_usb_mouse_stream();
+        }
+        self.maybe_bridge_xhci_and_btl();
+    }
+
+    fn try_start_snd_host(&mut self) {
+        if self.snd_host.is_some()
+            || self.snd_failed
+            || !self.bootfs_loaded
+            || !self.pci_bindings_settled
+            || self.snd_lease_ro.is_none()
+            || !self.driver_grants_ready(b"driver-host-snd")
+        {
+            return;
+        }
+        let Some(bootfs) = self.fs.bootfs() else {
+            return;
+        };
+        let Ok(Some(entry)) = bootfs.get_entry("/drivers/driver-host-snd.elf") else {
+            println!("[driver-manager] driver-host-snd ELF missing from BOOTFS");
+            self.snd_failed = true;
+            return;
+        };
+        let Some(bootfs_vmo) = self.fs.vmo() else {
+            return;
+        };
+        let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
+            "driver-host-snd",
+            bootfs_vmo,
+            entry.offset,
+            entry.len,
+            huesos_abi::USER_STACK_HXFS_SIZE,
+        ) else {
+            println!("[driver-manager] failed to launch driver-host-snd");
+            self.snd_failed = true;
+            return;
+        };
+        self.snd_generation = self.snd_generation.saturating_add(1);
+        if let Some(ro_lease) = self.snd_lease_ro.take() {
+            let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_SND_RO_LABEL, ro_lease);
+        }
+        self.forward_pending_resources("driver-host-snd", &bootstrap, &process);
+        println!(
+            "[driver-manager] launched driver-host-snd gen={}",
+            self.snd_generation
+        );
+        self.snd_host = Some(ManagedHost { process, bootstrap });
+        self.maybe_bridge_snd_and_audio();
+    }
+
+    fn try_start_eth_host(&mut self) {
+        if self.eth_host.is_some()
+            || self.eth_failed
+            || !self.bootfs_loaded
+            || !self.pci_bindings_settled
+            || self.eth_lease_ro.is_none()
+            || !self.driver_grants_ready(b"driver-host-eth")
+        {
+            return;
+        }
+        let Some(bootfs) = self.fs.bootfs() else {
+            return;
+        };
+        let Ok(Some(entry)) = bootfs.get_entry("/drivers/driver-host-eth.elf") else {
+            println!("[driver-manager] driver-host-eth ELF missing from BOOTFS");
+            self.eth_failed = true;
+            return;
+        };
+        let Some(bootfs_vmo) = self.fs.vmo() else {
+            return;
+        };
+        let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
+            "driver-host-eth",
+            bootfs_vmo,
+            entry.offset,
+            entry.len,
+            huesos_abi::USER_STACK_HXFS_SIZE,
+        ) else {
+            println!("[driver-manager] failed to launch driver-host-eth");
+            self.eth_failed = true;
+            return;
+        };
+        self.eth_generation = self.eth_generation.saturating_add(1);
+        if let Some(ro_lease) = self.eth_lease_ro.take() {
+            let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_ETH_RO_LABEL, ro_lease);
+        }
+        self.forward_pending_resources("driver-host-eth", &bootstrap, &process);
+        println!(
+            "[driver-manager] launched driver-host-eth gen={}",
+            self.eth_generation
+        );
+        self.eth_host = Some(ManagedHost { process, bootstrap });
+        self.maybe_bridge_net_and_eth();
+    }
+
+    fn try_start_btl_service(&mut self) {
+        if self.btl_service.is_some()
+            || self.btl_failed
+            || !self.bootfs_loaded
+            || !self.pci_bindings_settled
+        {
+            return;
+        }
+        let Some(bootfs) = self.fs.bootfs() else {
+            return;
+        };
+        let Ok(Some(entry)) = bootfs.get_entry("/services/btl.elf") else {
+            println!("[driver-manager] btl-service ELF missing from BOOTFS");
+            self.btl_failed = true;
+            return;
+        };
+        let Some(bootfs_vmo) = self.fs.vmo() else {
+            return;
+        };
+        let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
+            "btl-service",
+            bootfs_vmo,
+            entry.offset,
+            entry.len,
+            huesos_abi::USER_STACK_HXFS_SIZE,
+        ) else {
+            println!("[driver-manager] failed to launch btl-service");
+            self.btl_failed = true;
+            return;
+        };
+        if let Ok(ro_bootfs) = bootfs_vmo.duplicate(
+            huesos_abi::rights::READ | huesos_abi::rights::DUPLICATE | huesos_abi::rights::TRANSFER,
+        ) {
+            let _ =
+                bootstrap.write_handle(protocol::BOOTFS_VMO.as_bytes(), ro_bootfs.into_handle());
+        }
+        self.btl_generation = self.btl_generation.saturating_add(1);
+        println!(
+            "[driver-manager] launched btl-service gen={}",
+            self.btl_generation
+        );
+        self.btl_service = Some(ManagedHost { process, bootstrap });
+        self.maybe_bridge_xhci_and_btl();
+        self.maybe_bridge_btl_and_wlan_coex();
+        self.maybe_attach_btl_hxfs();
+        self.maybe_bridge_audio_and_btl();
+    }
+
+    fn try_start_audio_service(&mut self) {
+        if self.audio_service.is_some()
+            || self.audio_failed
+            || !self.bootfs_loaded
+            || !self.pci_bindings_settled
+        {
+            return;
+        }
+        if self.btl_service.is_none() && !self.btl_failed {
+            return;
+        }
+        let Some(bootfs) = self.fs.bootfs() else {
+            return;
+        };
+        let Ok(Some(entry)) = bootfs.get_entry("/services/audio.elf") else {
+            println!("[driver-manager] audio-service ELF missing from BOOTFS");
+            self.audio_failed = true;
+            return;
+        };
+        let Some(bootfs_vmo) = self.fs.vmo() else {
+            return;
+        };
+        let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
+            "audio-service",
+            bootfs_vmo,
+            entry.offset,
+            entry.len,
+            huesos_abi::USER_STACK_HXFS_SIZE,
+        ) else {
+            println!("[driver-manager] failed to launch audio-service");
+            self.audio_failed = true;
+            return;
+        };
+        self.audio_generation = self.audio_generation.saturating_add(1);
+        println!(
+            "[driver-manager] launched audio-service gen={}",
+            self.audio_generation
+        );
+        self.audio_service = Some(ManagedHost { process, bootstrap });
+        self.maybe_bridge_snd_and_audio();
+        self.maybe_bridge_audio_and_btl();
+    }
+
+    fn maybe_bridge_xhci_and_btl(&mut self) {
+        if self.xhci_btl_bridged || !self.xhci_ready {
+            return;
+        }
+        let (Some(xhci), Some(btl)) = (self.xhci_host.as_ref(), self.btl_service.as_ref()) else {
+            return;
+        };
+        let Ok((xhci_end, btl_end)) = Channel::pair() else {
+            return;
+        };
+        if xhci
+            .bootstrap
+            .write_handle(
+                protocol::ATTACH_USB_BT_CLIENT.as_bytes(),
+                xhci_end.into_handle(),
+            )
+            .is_ok()
+            && btl
+                .bootstrap
+                .write_handle(b"usb-bt-hci", btl_end.into_handle())
+                .is_ok()
+        {
+            self.xhci_btl_bridged = true;
+            println!("[driver-manager] bridged driver-host-xhci <-> btl-service USB-HCI");
+        }
+    }
+
+    fn maybe_bridge_btl_and_wlan_coex(&mut self) {
+        if self.btl_wlan_coex_bridged {
+            return;
+        }
+        let (Some(wlan), Some(btl)) = (self.wlan_service.as_ref(), self.btl_service.as_ref())
+        else {
+            return;
+        };
+        let Ok((wlan_end, btl_end)) = Channel::pair() else {
+            return;
+        };
+        if wlan
+            .bootstrap
+            .write_handle(b"coex:btl", wlan_end.into_handle())
+            .is_ok()
+            && btl
+                .bootstrap
+                .write_handle(b"coex:wlan", btl_end.into_handle())
+                .is_ok()
+        {
+            self.btl_wlan_coex_bridged = true;
+            println!("[driver-manager] bridged btl-service <-> wlan-service 2.4 GHz PTA coex");
+        }
+    }
+
+    fn maybe_attach_btl_hxfs(&mut self) {
+        if self.btl_hxfs_attached || !self.hxfs_ready {
+            return;
+        }
+        let (Some(hxfs), Some(btl)) = (self.hxfs_service.as_ref(), self.btl_service.as_ref())
+        else {
+            return;
+        };
+        let Ok((client_end, server_end)) = Channel::pair() else {
+            return;
+        };
+        if hxfs
+            .bootstrap
+            .write_handle(
+                protocol::ATTACH_HXFS_CLIENT.as_bytes(),
+                server_end.into_handle(),
+            )
+            .is_ok()
+            && btl
+                .bootstrap
+                .write_handle(b"hxfs:client", client_end.into_handle())
+                .is_ok()
+        {
+            self.btl_hxfs_attached = true;
+            println!("[driver-manager] attached HxFS persistence channel to btl-service");
+        }
+    }
+
+    fn maybe_bridge_snd_and_audio(&mut self) {
+        if self.snd_audio_bridged || !self.snd_ready {
+            return;
+        }
+        let (Some(snd), Some(audio)) = (self.snd_host.as_ref(), self.audio_service.as_ref()) else {
+            return;
+        };
+        let Ok((snd_end, audio_end)) = Channel::pair() else {
+            return;
+        };
+        if snd
+            .bootstrap
+            .write_handle(
+                protocol::ATTACH_SND_CLIENT.as_bytes(),
+                snd_end.into_handle(),
+            )
+            .is_ok()
+            && audio
+                .bootstrap
+                .write_handle(b"snd-driver", audio_end.into_handle())
+                .is_ok()
+        {
+            self.snd_audio_bridged = true;
+            println!("[driver-manager] bridged driver-host-snd <-> audio-service HSND");
+        }
+    }
+
+    fn maybe_bridge_audio_and_btl(&mut self) {
+        if self.audio_btl_bridged {
+            return;
+        }
+        let (Some(btl), Some(audio)) = (self.btl_service.as_ref(), self.audio_service.as_ref())
+        else {
+            return;
+        };
+        let Ok((btl_end, audio_end)) = Channel::pair() else {
+            return;
+        };
+        if btl
+            .bootstrap
+            .write_handle(
+                protocol::ATTACH_BTL_CLIENT.as_bytes(),
+                btl_end.into_handle(),
+            )
+            .is_ok()
+            && audio
+                .bootstrap
+                .write_handle(b"btl-transport", audio_end.into_handle())
+                .is_ok()
+        {
+            self.audio_btl_bridged = true;
+            println!("[driver-manager] bridged audio-service <-> btl-service /net/btl L2CAP");
+        }
     }
 
     fn attach_usb_keyboard_stream(&mut self) {
@@ -1391,6 +1815,26 @@ impl DriverManager {
         {
             self.usb_kbd_rx = Some(usb_rx);
             println!("[driver-manager] attached USB HID keyboard stream to mux");
+        }
+    }
+
+    fn attach_usb_mouse_stream(&mut self) {
+        let Some(xhci) = self.xhci_host.as_ref() else {
+            return;
+        };
+        let Ok((usb_rx, usb_tx)) = Channel::pair() else {
+            return;
+        };
+        if xhci
+            .bootstrap
+            .write_handle(
+                protocol::ATTACH_MOUSE_CLIENT.as_bytes(),
+                usb_tx.into_handle(),
+            )
+            .is_ok()
+        {
+            self.usb_mouse_rx = Some(usb_rx);
+            println!("[driver-manager] attached USB HID mouse stream to mux");
         }
     }
 
@@ -1416,6 +1860,30 @@ impl DriverManager {
         {
             self.net_wlan_bridged = true;
             println!("[driver-manager] bridged net-service <-> wlan-service L2 uplink");
+        }
+    }
+
+    fn maybe_bridge_net_and_eth(&mut self) {
+        if self.net_eth_bridged || !self.eth_ready {
+            return;
+        }
+        let (Some(net), Some(eth)) = (self.net_service.as_ref(), self.eth_host.as_ref()) else {
+            return;
+        };
+        let Ok((net_end, eth_end)) = Channel::pair() else {
+            return;
+        };
+        if net
+            .bootstrap
+            .write_handle(b"uplink:eth0", net_end.into_handle())
+            .is_ok()
+            && eth
+                .bootstrap
+                .write_handle(b"uplink:net", eth_end.into_handle())
+                .is_ok()
+        {
+            self.net_eth_bridged = true;
+            println!("[driver-manager] bridged net-service <-> driver-host-eth L2 uplink");
         }
     }
 
@@ -1714,6 +2182,10 @@ impl DriverManager {
             self.pci_bindings_settled = true;
             self.try_start_net_service();
             self.try_start_wlan_service();
+            self.try_start_snd_host();
+            self.try_start_eth_host();
+            self.try_start_btl_service();
+            self.try_start_audio_service();
             return;
         }
         println!(
@@ -1964,6 +2436,7 @@ impl DriverManager {
                 self.acpi_manager_generation
             );
         }
+        let _ = self.hpwr.take();
         self.notify_pci_acpi_frozen(false);
         self.acpi_authority_settled = false;
         self.acpi_availability.record_runtime_failure();
@@ -2131,6 +2604,8 @@ impl DriverManager {
             "net-service" => self.net_lease_rw.as_ref(),
             "wlan-service" => self.wlan_lease_rw.as_ref(),
             "driver-host-xhci" => self.xhci_lease_rw.as_ref(),
+            "driver-host-snd" => self.snd_lease_rw.as_ref(),
+            "driver-host-eth" => self.eth_lease_rw.as_ref(),
             _ => None,
         };
         let Some(lease_rw) = lease_slot else {
@@ -2161,6 +2636,8 @@ impl DriverManager {
             "net-service" => self.net_lease_rw.take(),
             "wlan-service" => self.wlan_lease_rw.take(),
             "driver-host-xhci" => self.xhci_lease_rw.take(),
+            "driver-host-snd" => self.snd_lease_rw.take(),
+            "driver-host-eth" => self.eth_lease_rw.take(),
             _ => None,
         };
         let Some(lease_rw) = lease_opt else {
@@ -2311,6 +2788,12 @@ impl DriverManager {
                     self.mark_driver_grants_ready(driver);
                     self.try_start_pending_hosts();
                 }
+                Ok((n, None)) if &buf[..n] == protocol::SYSTEM_QUIESCE_POWEROFF.as_bytes() => {
+                    self.start_quiesce(true);
+                }
+                Ok((n, None)) if &buf[..n] == protocol::SYSTEM_QUIESCE_REBOOT.as_bytes() => {
+                    self.start_quiesce(false);
+                }
                 Ok((n, None)) => println!(
                     "[driver-manager] unrecognised init control message ({} B)",
                     n
@@ -2373,6 +2856,24 @@ impl DriverManager {
                 Ok(n) if &buf[..n] == protocol::OPEN_WLAN_RO.as_bytes() => {
                     self.open_wlan_service(true);
                 }
+                Ok(n) if &buf[..n] == protocol::OPEN_BTL.as_bytes() => {
+                    self.open_btl_service(protocol::ATTACH_BTL_CLIENT.as_bytes());
+                }
+                Ok(n) if &buf[..n] == protocol::OPEN_BTL_RW.as_bytes() => {
+                    self.open_btl_service(protocol::ATTACH_BTL_CLIENT_RW.as_bytes());
+                }
+                Ok(n) if &buf[..n] == protocol::OPEN_BTL_RO.as_bytes() => {
+                    self.open_btl_service(protocol::ATTACH_BTL_CLIENT_RO.as_bytes());
+                }
+                Ok(n) if &buf[..n] == protocol::OPEN_AUDIO.as_bytes() => {
+                    self.open_audio_service(protocol::ATTACH_AUDIO_CLIENT.as_bytes());
+                }
+                Ok(n) if &buf[..n] == protocol::OPEN_AUDIO_RW.as_bytes() => {
+                    self.open_audio_service(protocol::ATTACH_AUDIO_CLIENT_RW.as_bytes());
+                }
+                Ok(n) if &buf[..n] == protocol::OPEN_AUDIO_RO.as_bytes() => {
+                    self.open_audio_service(protocol::ATTACH_AUDIO_CLIENT_RO.as_bytes());
+                }
                 Ok(n) if &buf[..n] == protocol::QUERY_PCI.as_bytes() => {
                     if let Some(reg) = self.registry_channel.as_ref() {
                         self.reply_query_pci_on(reg);
@@ -2396,6 +2897,11 @@ impl DriverManager {
                 Ok(n) if &buf[..n] == protocol::QUERY_ACPI.as_bytes() => {
                     if let Some(reg) = self.registry_channel.as_ref() {
                         self.reply_query_acpi_on(reg);
+                    }
+                }
+                Ok(n) if &buf[..n] == protocol::QUERY_POWER.as_bytes() => {
+                    if let Some(reg) = self.registry_channel.as_ref() {
+                        self.reply_query_power_on(reg);
                     }
                 }
                 Ok(n) if &buf[..n] == protocol::QUERY_PS.as_bytes() => {
@@ -3012,6 +3518,96 @@ impl DriverManager {
         );
     }
 
+    fn open_btl_service_on(
+        btl_service: Option<&ManagedHost>,
+        btl_failed: bool,
+        reply_ch: &Channel,
+        attach_lbl: &[u8],
+    ) {
+        if btl_failed {
+            let _ = reply_ch.write(protocol::BTL_UNAVAILABLE.as_bytes());
+            return;
+        }
+        let Some(btl) = btl_service else {
+            let _ = reply_ch.write(protocol::BTL_UNAVAILABLE.as_bytes());
+            return;
+        };
+        match Channel::pair() {
+            Ok((client_end, server_end)) => {
+                if btl
+                    .bootstrap
+                    .write_handle(attach_lbl, server_end.into_handle())
+                    .is_err()
+                {
+                    let _ = reply_ch.write(protocol::BTL_UNAVAILABLE.as_bytes());
+                    return;
+                }
+                let _ = reply_ch
+                    .write_handle(protocol::BTL_CHANNEL.as_bytes(), client_end.into_handle());
+            }
+            Err(_) => {
+                let _ = reply_ch.write(protocol::BTL_UNAVAILABLE.as_bytes());
+            }
+        }
+    }
+
+    fn open_btl_service(&mut self, attach_lbl: &[u8]) {
+        let Some(registry) = self.registry_channel.as_ref() else {
+            return;
+        };
+        Self::open_btl_service_on(
+            self.btl_service.as_ref(),
+            self.btl_failed,
+            registry,
+            attach_lbl,
+        );
+    }
+
+    fn open_audio_service_on(
+        audio_service: Option<&ManagedHost>,
+        audio_failed: bool,
+        reply_ch: &Channel,
+        attach_lbl: &[u8],
+    ) {
+        if audio_failed {
+            let _ = reply_ch.write(protocol::AUDIO_UNAVAILABLE.as_bytes());
+            return;
+        }
+        let Some(audio) = audio_service else {
+            let _ = reply_ch.write(protocol::AUDIO_UNAVAILABLE.as_bytes());
+            return;
+        };
+        match Channel::pair() {
+            Ok((client_end, server_end)) => {
+                if audio
+                    .bootstrap
+                    .write_handle(attach_lbl, server_end.into_handle())
+                    .is_err()
+                {
+                    let _ = reply_ch.write(protocol::AUDIO_UNAVAILABLE.as_bytes());
+                    return;
+                }
+                let _ = reply_ch
+                    .write_handle(protocol::AUDIO_CHANNEL.as_bytes(), client_end.into_handle());
+            }
+            Err(_) => {
+                let _ = reply_ch.write(protocol::AUDIO_UNAVAILABLE.as_bytes());
+            }
+        }
+    }
+
+    fn open_audio_service(&mut self, attach_lbl: &[u8]) {
+        let Some(registry) = self.registry_channel.as_ref() else {
+            return;
+        };
+        Self::open_audio_service_on(
+            self.audio_service.as_ref(),
+            self.audio_failed,
+            registry,
+            attach_lbl,
+        );
+    }
+
     fn open_query_channel(&mut self) {
         if !self.query_channels.iter().any(|c| c.is_none()) {
             self.poll_query_channels();
@@ -3080,6 +3676,10 @@ impl DriverManager {
                             self.reply_query_acpi_on(ch);
                             served = true;
                         }
+                        Ok(n) if &buf[..n] == protocol::QUERY_POWER.as_bytes() => {
+                            self.reply_query_power_on(ch);
+                            served = true;
+                        }
                         Ok(n) if &buf[..n] == protocol::QUERY_PS.as_bytes() => {
                             self.reply_query_ps_on(ch);
                             served = true;
@@ -3117,6 +3717,60 @@ impl DriverManager {
                                 self.wlan_failed,
                                 ch,
                                 true,
+                            );
+                            served = true;
+                        }
+                        Ok(n) if &buf[..n] == protocol::OPEN_BTL.as_bytes() => {
+                            Self::open_btl_service_on(
+                                self.btl_service.as_ref(),
+                                self.btl_failed,
+                                ch,
+                                protocol::ATTACH_BTL_CLIENT.as_bytes(),
+                            );
+                            served = true;
+                        }
+                        Ok(n) if &buf[..n] == protocol::OPEN_BTL_RW.as_bytes() => {
+                            Self::open_btl_service_on(
+                                self.btl_service.as_ref(),
+                                self.btl_failed,
+                                ch,
+                                protocol::ATTACH_BTL_CLIENT_RW.as_bytes(),
+                            );
+                            served = true;
+                        }
+                        Ok(n) if &buf[..n] == protocol::OPEN_BTL_RO.as_bytes() => {
+                            Self::open_btl_service_on(
+                                self.btl_service.as_ref(),
+                                self.btl_failed,
+                                ch,
+                                protocol::ATTACH_BTL_CLIENT_RO.as_bytes(),
+                            );
+                            served = true;
+                        }
+                        Ok(n) if &buf[..n] == protocol::OPEN_AUDIO.as_bytes() => {
+                            Self::open_audio_service_on(
+                                self.audio_service.as_ref(),
+                                self.audio_failed,
+                                ch,
+                                protocol::ATTACH_AUDIO_CLIENT.as_bytes(),
+                            );
+                            served = true;
+                        }
+                        Ok(n) if &buf[..n] == protocol::OPEN_AUDIO_RW.as_bytes() => {
+                            Self::open_audio_service_on(
+                                self.audio_service.as_ref(),
+                                self.audio_failed,
+                                ch,
+                                protocol::ATTACH_AUDIO_CLIENT_RW.as_bytes(),
+                            );
+                            served = true;
+                        }
+                        Ok(n) if &buf[..n] == protocol::OPEN_AUDIO_RO.as_bytes() => {
+                            Self::open_audio_service_on(
+                                self.audio_service.as_ref(),
+                                self.audio_failed,
+                                ch,
+                                protocol::ATTACH_AUDIO_CLIENT_RO.as_bytes(),
                             );
                             served = true;
                         }
@@ -3392,6 +4046,214 @@ impl DriverManager {
         let _ = registry.write(out.as_bytes());
     }
 
+    fn retain_hpwr(&mut self, handle: Handle) {
+        let vmo = Vmo::from_handle(handle);
+        let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES];
+        if vmo.read(0, &mut buf) == Ok(huesos_abi::power::PAYLOAD_BYTES) {
+            if let Some(snap) = huesos_abi::power::decode_snapshot(&buf) {
+                println!(
+                    "[driver-manager] retained HPWR: batteries={}, thermals={}, s5={}, ec={}, gen {}",
+                    snap.battery_count,
+                    snap.thermal_count,
+                    snap.s5_available(),
+                    snap.ec_active(),
+                    self.acpi_manager_generation
+                );
+            }
+        }
+        self.hpwr = Some(vmo);
+    }
+
+    fn read_hpwr_snapshot(&self) -> huesos_abi::power::PowerSnapshot {
+        if let Some(vmo) = self.hpwr.as_ref() {
+            let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES];
+            for _ in 0..4 {
+                if vmo.read(0, &mut buf) == Ok(huesos_abi::power::PAYLOAD_BYTES) {
+                    if let Some(snap) = huesos_abi::power::decode_snapshot(&buf) {
+                        return snap;
+                    }
+                }
+                libcanvas::process::yield_now();
+            }
+        }
+        huesos_abi::power::PowerSnapshot::default()
+    }
+
+    fn reply_query_power_on(&self, channel: &Channel) {
+        use huesos_abi::power::{
+            encode_snapshot, ThermalRecord, ThermalSource, MAX_THERMAL_ZONES, PAYLOAD_BYTES,
+        };
+        let mut snap = self.read_hpwr_snapshot();
+        let mut merged = [ThermalRecord::default(); MAX_THERMAL_ZONES];
+        let mut count = 0usize;
+
+        if let Some(amd_mc) = self.amd_zen_temp_mc {
+            if count < MAX_THERMAL_ZONES {
+                let mut label = [0u8; 12];
+                label[..8].copy_from_slice(b"CPU Tctl");
+                merged[count] = ThermalRecord {
+                    source: ThermalSource::CpuAmdZenSmn,
+                    flags: 0,
+                    temp_mc: amd_mc,
+                    crit_mc: 100_000,
+                    hot_mc: 95_000,
+                    psv_mc: 0,
+                    label,
+                };
+                count += 1;
+            }
+        }
+
+        if let Ok(dts) = libcanvas::system::cpu_thermal() {
+            if dts.valid != 0 && dts.temp_mc > 0 && count < MAX_THERMAL_ZONES {
+                let mut label = [0u8; 12];
+                label[..7].copy_from_slice(b"CPU Pkg");
+                merged[count] = ThermalRecord {
+                    source: ThermalSource::CpuIntelDts,
+                    flags: 0,
+                    temp_mc: dts.temp_mc,
+                    crit_mc: dts.tjmax_mc,
+                    hot_mc: 0,
+                    psv_mc: 0,
+                    label,
+                };
+                count += 1;
+            }
+        }
+
+        let acpi_count = usize::from(snap.thermal_count).min(MAX_THERMAL_ZONES);
+        for rec in snap.thermals.iter().take(acpi_count) {
+            if count >= MAX_THERMAL_ZONES {
+                break;
+            }
+            merged[count] = *rec;
+            count += 1;
+        }
+        snap.thermals = merged;
+        snap.thermal_count = count as u8;
+
+        let seq = snap.seq.max(2) & !1;
+        let mut out = [0u8; PAYLOAD_BYTES];
+        if encode_snapshot(&snap, seq, &mut out).is_some() {
+            let _ = channel.write(&out);
+        }
+    }
+
+    fn start_quiesce(&mut self, is_poweroff: bool) {
+        let mut hxfs_done = true;
+        let mut hxfs_channel = None;
+        if self.hxfs_ready {
+            if let Some(hxfs) = self.hxfs_service.as_ref() {
+                if let Ok((client_end, server_end)) = Channel::pair() {
+                    if hxfs
+                        .bootstrap
+                        .write_handle(
+                            protocol::ATTACH_HXFS_CLIENT.as_bytes(),
+                            server_end.into_handle(),
+                        )
+                        .is_ok()
+                    {
+                        let req = huesos_abi::hxfs::HxfsRequest {
+                            version: huesos_abi::hxfs::HXFS_PROTOCOL_VERSION,
+                            reserved0: 0,
+                            op: huesos_abi::hxfs::HxfsOp::Checkpoint,
+                            flags: 0,
+                            request_id: 0x5155_4945,
+                            handle_id: 0,
+                            handle_kind: huesos_abi::hxfs::HxfsHandleKind::Volume,
+                            rights: huesos_abi::hxfs::rights::ALL,
+                            arg0: 0,
+                            arg1: 0,
+                            payload_len: 0,
+                            reserved1: 0,
+                        }
+                        .encode();
+                        if client_end.write(&req).is_ok() {
+                            hxfs_done = false;
+                            hxfs_channel = Some(client_end);
+                        }
+                    }
+                }
+            }
+        }
+
+        let cached = self.read_hpwr_snapshot();
+        let s5_valid = cached.s5_available();
+        let typa = cached.s5_slp_typa & 0x7;
+        let typb = cached.s5_slp_typb & 0x7;
+
+        let mut acpi_done = true;
+        if is_poweroff && self.acpi_namespace_initialized {
+            if let Some(acpi) = self.acpi_manager.as_ref() {
+                let msg = acpi_manager::Message {
+                    opcode: acpi_manager::Opcode::PreparePowerOff,
+                    manager_generation: self.acpi_manager_generation,
+                    status: acpi_manager::Status::Ok,
+                    detail: 0,
+                };
+                let mut msg_bytes = [0u8; acpi_manager::MESSAGE_BYTES];
+                if acpi_manager::encode(msg, &mut msg_bytes).is_some()
+                    && acpi.bootstrap.write(&msg_bytes).is_ok()
+                {
+                    acpi_done = false;
+                }
+            }
+        }
+
+        let now = libcanvas::system::monotonic_ticks().unwrap_or(0);
+        self.pending_quiesce = Some(QuiesceState {
+            hxfs_done,
+            hxfs_channel,
+            acpi_done,
+            s5_valid,
+            typa,
+            typb,
+            deadline_ticks: now.saturating_add(300),
+        });
+    }
+
+    fn poll_quiesce(&mut self, init_bootstrap: &Channel) {
+        let Some(q) = self.pending_quiesce.as_mut() else {
+            return;
+        };
+
+        if !q.hxfs_done {
+            if let Some(ch) = q.hxfs_channel.as_ref() {
+                let mut resp = [0u8; huesos_abi::hxfs::HXFS_RESPONSE_BYTES];
+                match ch.read_into(&mut resp) {
+                    Ok(_) => {
+                        println!(
+                            "[driver-manager] HxFS checkpoint flushed before power transition"
+                        );
+                        q.hxfs_channel = None;
+                        q.hxfs_done = true;
+                    }
+                    Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+                    Err(_) => {
+                        q.hxfs_channel = None;
+                        q.hxfs_done = true;
+                    }
+                }
+            } else {
+                q.hxfs_done = true;
+            }
+        }
+
+        let now = libcanvas::system::monotonic_ticks().unwrap_or(q.deadline_ticks);
+        if (q.hxfs_done && q.acpi_done) || now >= q.deadline_ticks {
+            let s5_valid = q.s5_valid;
+            let typa = q.typa & 0x7;
+            let typb = q.typb & 0x7;
+            self.pending_quiesce = None;
+            let mut reply = [0u8; 14];
+            reply[..11].copy_from_slice(protocol::QUIESCE_OK_PREFIX);
+            reply[11] = u8::from(s5_valid);
+            reply[12] = typa;
+            reply[13] = typb;
+            let _ = init_bootstrap.write(&reply);
+        }
+    }
+
     fn reply_query_ps_on(&self, registry: &Channel) {
         use core::fmt::Write;
         let mut out = QueryBuf::<2048>::new();
@@ -3512,6 +4374,66 @@ impl DriverManager {
                 self.xhci_generation
             );
         }
+        if let Some(h) = self.snd_host.as_ref() {
+            let _ = writeln!(
+                out,
+                "{:#x}\tdriver-host-snd\t{}\t{}\t0",
+                h.process.koid().unwrap_or(0),
+                if self.snd_ready {
+                    "online"
+                } else if self.snd_failed {
+                    "failed"
+                } else {
+                    "starting"
+                },
+                self.snd_generation
+            );
+        }
+        if let Some(h) = self.eth_host.as_ref() {
+            let _ = writeln!(
+                out,
+                "{:#x}\tdriver-host-eth\t{}\t{}\t0",
+                h.process.koid().unwrap_or(0),
+                if self.eth_ready {
+                    "online"
+                } else if self.eth_failed {
+                    "failed"
+                } else {
+                    "starting"
+                },
+                self.eth_generation
+            );
+        }
+        if let Some(h) = self.btl_service.as_ref() {
+            let _ = writeln!(
+                out,
+                "{:#x}\tbtl-service\t{}\t{}\t0",
+                h.process.koid().unwrap_or(0),
+                if self.btl_ready {
+                    "online"
+                } else if self.btl_failed {
+                    "failed"
+                } else {
+                    "starting"
+                },
+                self.btl_generation
+            );
+        }
+        if let Some(h) = self.audio_service.as_ref() {
+            let _ = writeln!(
+                out,
+                "{:#x}\taudio-service\t{}\t{}\t0",
+                h.process.koid().unwrap_or(0),
+                if self.audio_ready {
+                    "online"
+                } else if self.audio_failed {
+                    "failed"
+                } else {
+                    "starting"
+                },
+                self.audio_generation
+            );
+        }
         let _ = registry.write(out.as_bytes());
     }
 
@@ -3626,28 +4548,50 @@ impl DriverManager {
         let Some(registry) = self.registry_channel.as_ref() else {
             return;
         };
-        let Some(xhci) = self.xhci_host.as_ref() else {
+        let Ok((app_tx, client_end)) = Channel::pair() else {
             let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
             return;
         };
-        match Channel::pair() {
-            Ok((client_end, driver_end)) => {
-                if xhci
-                    .bootstrap
-                    .write_handle(
-                        protocol::ATTACH_MOUSE_CLIENT.as_bytes(),
-                        driver_end.into_handle(),
-                    )
-                    .is_err()
-                {
-                    let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
-                    return;
+        if self.xhci_host.is_some() && self.usb_mouse_rx.is_none() {
+            self.attach_usb_mouse_stream();
+        }
+        let Some(registry) = self.registry_channel.as_ref() else {
+            return;
+        };
+        if registry
+            .write_handle(protocol::MOUSE_CHANNEL.as_bytes(), client_end.into_handle())
+            .is_ok()
+        {
+            self.active_mouse_tx = Some(app_tx);
+            println!("[driver-manager] opened multiplexed USB HID mouse channel");
+        }
+    }
+
+    fn poll_mouse_mux(&mut self) {
+        let mut buf = [0u8; 32];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            budget = match budget.checked_sub(1) {
+                Some(rem) => rem,
+                None => break,
+            };
+            let Some(rx) = self.usb_mouse_rx.as_ref() else {
+                break;
+            };
+            match rx.read_into(&mut buf) {
+                Ok(n) if n >= 5 && buf[0] == b'm' => {
+                    if let Some(tx) = self.active_mouse_tx.as_ref() {
+                        if tx.write(&buf[..5]) == Err(ErrorCode::PeerClosed) {
+                            self.active_mouse_tx = None;
+                        }
+                    }
                 }
-                let _ = registry
-                    .write_handle(protocol::MOUSE_CHANNEL.as_bytes(), client_end.into_handle());
-            }
-            Err(_) => {
-                let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) => break,
+                Err(_) => {
+                    self.usb_mouse_rx = None;
+                    break;
+                }
             }
         }
     }
@@ -3709,6 +4653,7 @@ impl DriverManager {
                 Some(remaining) => remaining,
                 None => {
                     self.xhci_host = Some(host);
+                    self.maybe_bridge_xhci_and_btl();
                     return;
                 }
             };
@@ -3736,6 +4681,9 @@ impl DriverManager {
                     } else if msg == protocol::BLOCK_USB_READY.as_bytes() {
                         self.registry.mark_online("block:usb");
                         println!("[driver-manager] USB BOT BlockDevice service online");
+                    } else if msg == protocol::USB_BT_READY.as_bytes() {
+                        self.registry.mark_online("bt:usb");
+                        println!("[driver-manager] USB Wireless Bluetooth HCI bridge online");
                     } else if msg == protocol::USB_BRINGUP_FAILED.as_bytes()
                         || msg == protocol::USB_MISSING_RESOURCES.as_bytes()
                         || msg == protocol::USB_DEVICE_GONE.as_bytes()
@@ -3751,6 +4699,7 @@ impl DriverManager {
                 }
                 Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
                     self.xhci_host = Some(host);
+                    self.maybe_bridge_xhci_and_btl();
                     return;
                 }
                 Err(error) => {
@@ -3867,6 +4816,7 @@ impl DriverManager {
                     self.storage_milestone(100);
                     self.attach_own_hxfs_client();
                     self.maybe_attach_wlan_hxfs();
+                    self.maybe_attach_btl_hxfs();
                     #[cfg(feature = "key-broker-fail-smoke")]
                     self.probe_key_broker_fail_closed();
                     return;
@@ -3969,6 +4919,190 @@ impl DriverManager {
                     self.revoke_driver_lease("wlan-service");
                     self.wlan_failed = true;
                     self.wlan_ready = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn poll_snd_host(&mut self) {
+        let Some(host) = self.snd_host.take() else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            let Some(rem) = budget.checked_sub(1) else {
+                self.snd_host = Some(host);
+                return;
+            };
+            budget = rem;
+            match host.bootstrap.read_into(&mut buf) {
+                Ok(n) if &buf[..n] == protocol::SND_HOST_READY.as_bytes() => {
+                    println!("[driver-manager] driver-host-snd reported ready");
+                    self.snd_ready = true;
+                    self.snd_failed = false;
+                    self.registry.mark_online("audio:snd");
+                    self.snd_host = Some(host);
+                    self.maybe_bridge_snd_and_audio();
+                    self.try_start_audio_service();
+                    return;
+                }
+                Ok(n) if &buf[..n] == protocol::SND_HOST_DEGRADED.as_bytes() => {
+                    println!("[driver-manager] driver-host-snd reported degraded");
+                    self.snd_ready = false;
+                    self.snd_failed = true;
+                    self.snd_host = Some(host);
+                    self.try_start_audio_service();
+                    return;
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                    self.snd_host = Some(host);
+                    return;
+                }
+                Err(err) => {
+                    println!(
+                        "[driver-manager] driver-host-snd channel closed: {}",
+                        err.as_str()
+                    );
+                    self.registry.mark_failed("audio:snd");
+                    self.revoke_driver_lease("driver-host-snd");
+                    self.snd_failed = true;
+                    self.snd_ready = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn poll_eth_host(&mut self) {
+        let Some(host) = self.eth_host.take() else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            let Some(rem) = budget.checked_sub(1) else {
+                self.eth_host = Some(host);
+                return;
+            };
+            budget = rem;
+            match host.bootstrap.read_into(&mut buf) {
+                Ok(n) if &buf[..n] == protocol::ETH_HOST_READY.as_bytes() => {
+                    println!("[driver-manager] driver-host-eth reported ready");
+                    self.eth_ready = true;
+                    self.eth_failed = false;
+                    self.registry.mark_online("net:eth0");
+                    self.eth_host = Some(host);
+                    self.maybe_bridge_net_and_eth();
+                    return;
+                }
+                Ok(n) if &buf[..n] == protocol::ETH_HOST_DEGRADED.as_bytes() => {
+                    println!("[driver-manager] driver-host-eth reported degraded");
+                    self.eth_ready = false;
+                    self.eth_failed = true;
+                    self.eth_host = Some(host);
+                    return;
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                    self.eth_host = Some(host);
+                    return;
+                }
+                Err(err) => {
+                    println!(
+                        "[driver-manager] driver-host-eth channel closed: {}",
+                        err.as_str()
+                    );
+                    self.registry.mark_failed("net:eth0");
+                    self.revoke_driver_lease("driver-host-eth");
+                    self.eth_failed = true;
+                    self.eth_ready = false;
+                    self.net_eth_bridged = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn poll_btl_service(&mut self) {
+        let Some(host) = self.btl_service.take() else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            let Some(rem) = budget.checked_sub(1) else {
+                self.btl_service = Some(host);
+                return;
+            };
+            budget = rem;
+            match host.bootstrap.read_into(&mut buf) {
+                Ok(n) if &buf[..n] == protocol::BTL_READY.as_bytes() => {
+                    println!("[driver-manager] btl-service reported ready");
+                    self.btl_ready = true;
+                    self.btl_failed = false;
+                    self.btl_service = Some(host);
+                    self.maybe_bridge_xhci_and_btl();
+                    self.maybe_bridge_btl_and_wlan_coex();
+                    self.maybe_attach_btl_hxfs();
+                    self.maybe_bridge_audio_and_btl();
+                    self.try_start_audio_service();
+                    return;
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                    self.btl_service = Some(host);
+                    return;
+                }
+                Err(err) => {
+                    println!(
+                        "[driver-manager] btl-service channel closed: {}",
+                        err.as_str()
+                    );
+                    self.btl_failed = true;
+                    self.btl_ready = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn poll_audio_service(&mut self) {
+        let Some(host) = self.audio_service.take() else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            let Some(rem) = budget.checked_sub(1) else {
+                self.audio_service = Some(host);
+                return;
+            };
+            budget = rem;
+            match host.bootstrap.read_into(&mut buf) {
+                Ok(n) if &buf[..n] == protocol::AUDIO_READY.as_bytes() => {
+                    println!("[driver-manager] audio-service reported ready");
+                    self.audio_ready = true;
+                    self.audio_failed = false;
+                    self.audio_service = Some(host);
+                    self.maybe_bridge_snd_and_audio();
+                    self.maybe_bridge_audio_and_btl();
+                    return;
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                    self.audio_service = Some(host);
+                    return;
+                }
+                Err(err) => {
+                    println!(
+                        "[driver-manager] audio-service channel closed: {}",
+                        err.as_str()
+                    );
+                    self.audio_failed = true;
+                    self.audio_ready = false;
                     return;
                 }
             }
@@ -4697,6 +5831,30 @@ impl DriverManager {
                         } else {
                             drop(handle);
                         }
+                    } else if label == pci_manager::DEVICE_LEASE_SND_RO_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.snd_lease_ro = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if label == pci_manager::DEVICE_LEASE_SND_RW_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.snd_lease_rw = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if label == pci_manager::DEVICE_LEASE_ETH_RO_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.eth_lease_ro = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if label == pci_manager::DEVICE_LEASE_ETH_RW_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.eth_lease_rw = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
                     } else if label.starts_with(RESOURCE_LABEL_PREFIX) {
                         self.record_resource_handle(label, handle);
                     } else if label == pci_manager::LEASE_RESOURCE_LABEL {
@@ -4847,6 +6005,12 @@ impl DriverManager {
                             self.try_start_pending_hosts();
                         }
                         (pci_manager::Opcode::Heartbeat, _) => {}
+                        (pci_manager::Opcode::ThermalSample, pci_manager::Status::Ok) => {
+                            let mc = message.detail as i32;
+                            if (1_000..=150_000).contains(&mc) {
+                                self.amd_zen_temp_mc = Some(mc);
+                            }
+                        }
                         _ => println!("[driver-manager] unexpected PCI manager control message"),
                     }
                 }
@@ -5701,6 +6865,10 @@ impl DriverManager {
                     self.retain_hiom(handle);
                     continue;
                 }
+                Ok((length, Some(handle))) if &bytes[..length] == acpi_manager::POWER_VMO_LABEL => {
+                    self.retain_hpwr(handle);
+                    continue;
+                }
                 Ok((_length, Some(handle))) => {
                     println!("[driver-manager] unexpected ACPI manager handle message");
                     drop(handle);
@@ -5766,6 +6934,17 @@ impl DriverManager {
                         }
                         (acpi_manager::Opcode::Heartbeat, acpi_manager::Status::Ok) => {
                             self.acpi_heartbeat_count = self.acpi_heartbeat_count.wrapping_add(1);
+                        }
+                        (acpi_manager::Opcode::PowerOffPrepared, _) => {
+                            if let Some(q) = self.pending_quiesce.as_mut() {
+                                let (v, a, b) = huesos_abi::power::unpack_s5_detail(message.detail);
+                                if v {
+                                    q.s5_valid = true;
+                                    q.typa = a;
+                                    q.typb = b;
+                                }
+                                q.acpi_done = true;
+                            }
                         }
                         (acpi_manager::Opcode::Failed, status) => {
                             println!(

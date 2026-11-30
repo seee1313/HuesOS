@@ -1,0 +1,17 @@
+[package]
+name = "hsh-linux"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Cross-platform Linux host for hsh with Landlock + Seccomp-BPF @caps(...) sandboxing, Fish-style TTY UX, and structured Table pipelines"
+
+[lib]
+name = "hsh_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hsh"
+path = "src/main.rs"
+
+[dependencies]
+hsh-core = { path = "../hsh-core" }

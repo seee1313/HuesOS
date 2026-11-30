@@ -1,7 +1,7 @@
 # Scheduler v2 production design
 
 Status: **core runtime implemented and integrated (`huesos-sched` + `huesos-kernel`, PRs #280, #281, #287)**.
-Two-level `Job`→`Thread` request-based EEVDF (`O(1)` rollover, `yield_now()` slice forfeiture), CBS reservations over `TscClock`, 256-CPU / 8192-task capacities, single-writer per-CPU runqueues + bitmap `TaskInbox`, topology-aware placement/idle pull, and `SystemSchedStats`/`SystemTaskQuery` observability are active in the kernel. Hardware `CR3` PCID/`INVPCID` activation (`PcidTable` is policy-tested in `huesos-sched`), cross-SMT core-scheduling barriers (`SmtCoreGate` is policy-tested in `huesos-sched`), and multi-platform bare-metal latency qualification ([STATUS.md](STATUS.md)) remain open.
+Two-level `Job`→`Thread` request-based EEVDF (`O(1)` rollover, `yield_now()` slice forfeiture), CBS reservations over `TscClock`, 256-CPU / 8192-task capacities, single-writer per-CPU runqueues + bitmap `TaskInbox`, topology-aware placement/idle pull, `CR4.PCIDE` + `INVPCID` + `PcidTable` (`1..=4095`) + `tlb_gen` lazy shootdown (`ci-qemu-e1000e-pcid-smoke.sh`), and `SystemSchedStats`/`SystemTaskQuery` observability are active in the kernel. Cross-SMT core-scheduling barriers (`SmtCoreGate` is policy-tested in `huesos-sched`) and multi-platform bare-metal latency qualification ([STATUS.md](STATUS.md)) remain open.
 
 This document is normative for the Scheduler/SMP v2 implementation. It
 separates fixed architecture decisions from tunable values that still require

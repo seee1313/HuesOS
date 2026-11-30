@@ -14,10 +14,11 @@ const MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
 const MEMMAP_ACPI_NVS: u64 = 3;
 /// Some Limine builds also expose this as type 8 (ACPI tables / mapped reserved).
 const MEMMAP_ACPI_TABLES_OR_MAPPED_RESERVED: u64 = 8;
-/// Stage-A storage + network/WLAN/USB target plus four bounded live-hotplug
-/// slices: the ABI-defined physically contiguous `< 4 GiB` DMA pool
+/// Stage-A storage + network/WLAN/USB/audio/eth target plus four bounded
+/// live-hotplug slices: the ABI-defined physically contiguous `< 4 GiB` DMA pool
 /// (`[0..64 MiB)` NVMe, `[64..68 MiB)` virtio-net, `[68..72 MiB)` rtw88,
-/// `[72..76 MiB)` xHCI USB 3.x, `[76..92 MiB)` live NVMe hotplug).
+/// `[72..76 MiB)` xHCI USB 3.x, `[76..80 MiB)` virtio-snd, `[80..84 MiB)`
+/// PCIe GbE `driver-host-eth`, `[84..100 MiB)` live PCIe hotplug).
 const BOOT_DMA_POOL_LEN: u64 = huesos_abi::storage_boot::BOOT_DMA_POOL_LEN;
 /// Prefer a 2 MiB-aligned base so later huge-page/IOMMU mappings can reuse the
 /// same aperture without moving the pool.
@@ -245,6 +246,8 @@ pub fn syscall_init() {
     // syscall only checks the caller's PowerControl capability; the
     // actual arch-specific stop-CPUs-and-hlt sequence lives here.
     huesos_syscalls::resource::set_hard_halt_fn(crate::shutdown::hard_halt);
+    huesos_syscalls::resource::set_power_transition_fn(crate::shutdown::power_transition);
+    huesos_syscalls::set_cpu_thermal_fn(huesos_arch::cpu::sample_cpu_thermal);
     huesos_syscalls::set_vmar_map_fn(crate::process::map_vmo_into_vmar);
     huesos_syscalls::set_vmar_unmap_fn(crate::process::unmap_vmar_mapping);
     huesos_syscalls::set_vmar_protect_fn(crate::process::protect_vmar_mapping);

@@ -50,8 +50,10 @@ extern "C" fn terminal_main() -> ! {
             }
         }
     };
+    let mouse = open_service(&registry, b"open:mouse", b"service:mouse:channel").ok();
 
-    let mut session = TerminalSession::new(keyboard, registry, bootfs, bootstrap, frame_draw);
+    let mut session =
+        TerminalSession::new(keyboard, mouse, registry, bootfs, bootstrap, frame_draw);
     #[cfg(feature = "boot-selftest")]
     session.trigger_startup_smokes();
     println!("[terminal] keyboard service online, starting /bin/hsh.elf session");

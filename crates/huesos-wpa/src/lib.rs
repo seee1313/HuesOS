@@ -457,12 +457,13 @@ fn verify_eapol_mic(kck: &[u8; 16], raw: &[u8]) -> Result<(), WpaError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_eapol_key_frame(
+fn build_eapol_key_frame_with_rsc(
     eapol_version: u8,
     key_info: u16,
     key_len: u16,
     replay_counter: u64,
     nonce: &[u8; 32],
+    key_rsc: &[u8; 6],
     key_data: &[u8],
     kck_for_mic: Option<&[u8; 16]>,
 ) -> Vec<u8> {
@@ -477,7 +478,8 @@ fn build_eapol_key_frame(
     out[7..9].copy_from_slice(&key_len.to_be_bytes());
     out[9..17].copy_from_slice(&replay_counter.to_be_bytes());
     out[17..49].copy_from_slice(nonce);
-    // Key IV [49..65], Key RSC [65..73], Reserved [73..81], MIC [81..97] = 0
+    // Key IV [49..65] = 0, Key RSC [65..71] = 48-bit LE PN, [71..73] = 0, Reserved [73..81] = 0
+    out[65..71].copy_from_slice(key_rsc);
     out[97..99].copy_from_slice(&(key_data.len() as u16).to_be_bytes());
     out[99..total_len].copy_from_slice(key_data);
 
@@ -488,15 +490,38 @@ fn build_eapol_key_frame(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_eapol_key_frame(
+    eapol_version: u8,
+    key_info: u16,
+    key_len: u16,
+    replay_counter: u64,
+    nonce: &[u8; 32],
+    key_data: &[u8],
+    kck_for_mic: Option<&[u8; 16]>,
+) -> Vec<u8> {
+    build_eapol_key_frame_with_rsc(
+        eapol_version,
+        key_info,
+        key_len,
+        replay_counter,
+        nonce,
+        &[0u8; 6],
+        key_data,
+        kck_for_mic,
+    )
+}
+
 /// Completed key material produced once the 4-way handshake finishes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InstalledWpa2Keys {
     pub ptk: Ptk,
     pub gtk: [u8; 16],
     pub gtk_idx: u8,
+    pub gtk_rsc: [u8; 6],
 }
 
-/// WPA2-PSK Supplicant (STA) 4-way handshake state machine.
+/// WPA2-PSK Supplicant (STA) 4-way + 2-way GTK handshake state machine.
 pub struct Supplicant4Way {
     pmk: [u8; 32],
     bssid: [u8; 6],
@@ -507,6 +532,7 @@ pub struct Supplicant4Way {
     last_replay: Option<u64>,
     ptk: Option<Ptk>,
     installed: Option<InstalledWpa2Keys>,
+    pending_gtk_rekey: Option<([u8; 16], u8, [u8; 6])>,
 }
 
 impl Supplicant4Way {
@@ -531,6 +557,7 @@ impl Supplicant4Way {
             last_replay: None,
             ptk: None,
             installed: None,
+            pending_gtk_rekey: None,
         }
     }
 
@@ -538,8 +565,14 @@ impl Supplicant4Way {
         self.installed.as_ref()
     }
 
-    /// Process an inbound EAPOL-Key frame (Msg 1/4 or Msg 3/4) from the AP and
-    /// return the outbound reply EAPOL-Key frame (Msg 2/4 or Msg 4/4).
+    /// Consume a pending 2-way Group Key Handshake rotation `(gtk, gtk_idx, rsc_pn)`,
+    /// allowing the STA to rotate only its group cipher without resetting pairwise PNs.
+    pub fn take_gtk_rekey(&mut self) -> Option<([u8; 16], u8, [u8; 6])> {
+        self.pending_gtk_rekey.take()
+    }
+
+    /// Process an inbound EAPOL-Key frame (Pairwise Msg 1/4, Msg 3/4, or Group
+    /// Msg 1/2) from the AP and return the outbound reply EAPOL-Key frame.
     pub fn on_eapol_frame(&mut self, raw: &[u8]) -> Result<Vec<u8>, WpaError> {
         if raw.len() < EAPOL_KEY_FIXED_LEN {
             return Err(WpaError::Truncated);
@@ -580,8 +613,44 @@ impl Supplicant4Way {
         let has_ack = (key_info & KEY_INFO_ACK) != 0;
         let has_mic = (key_info & KEY_INFO_MIC) != 0;
         let is_pairwise = (key_info & KEY_INFO_PAIRWISE) != 0;
-        if !has_ack || !is_pairwise {
+        if !has_ack {
             return Err(WpaError::UnexpectedHandshakeStep);
+        }
+        let mut key_rsc = [0u8; 6];
+        key_rsc.copy_from_slice(&frame[65..71]);
+
+        if !is_pairwise {
+            // IEEE 802.11-2020 §12.7.7: 2-Way Group Key Handshake Message 1/2.
+            let group_flags_ok = has_mic
+                && (key_info & KEY_INFO_SECURE) != 0
+                && (key_info & KEY_INFO_ENCRYPTED_DATA) != 0;
+            if !group_flags_ok {
+                return Err(WpaError::UnexpectedHandshakeStep);
+            }
+            let prev = self.installed.ok_or(WpaError::UnexpectedHandshakeStep)?;
+            verify_eapol_mic(&prev.ptk.kck, frame)?;
+            let plain_kde = aes_key_unwrap(&prev.ptk.kek, key_data)?;
+            let (gtk_idx, gtk) = parse_gtk_kde(&plain_kde).ok_or(WpaError::Malformed)?;
+
+            self.last_replay = Some(replay);
+            self.installed = Some(InstalledWpa2Keys {
+                ptk: prev.ptk,
+                gtk,
+                gtk_idx,
+                gtk_rsc: key_rsc,
+            });
+            self.pending_gtk_rekey = Some((gtk, gtk_idx, key_rsc));
+
+            let g2_info = desc_ver | KEY_INFO_MIC | KEY_INFO_SECURE;
+            return Ok(build_eapol_key_frame(
+                EAPOL_VERSION_1,
+                g2_info,
+                0,
+                replay,
+                &[0u8; 32],
+                &[],
+                Some(&prev.ptk.kck),
+            ));
         }
 
         if !has_mic {
@@ -597,6 +666,7 @@ impl Supplicant4Way {
             );
             self.ptk = Some(ptk);
             self.last_replay = Some(replay);
+            self.pending_gtk_rekey = None;
             let m2_info = desc_ver | KEY_INFO_PAIRWISE | KEY_INFO_MIC;
             Ok(build_eapol_key_frame(
                 EAPOL_VERSION_1,
@@ -624,7 +694,13 @@ impl Supplicant4Way {
                 }
             }
             self.last_replay = Some(replay);
-            self.installed = Some(InstalledWpa2Keys { ptk, gtk, gtk_idx });
+            self.pending_gtk_rekey = None;
+            self.installed = Some(InstalledWpa2Keys {
+                ptk,
+                gtk,
+                gtk_idx,
+                gtk_rsc: key_rsc,
+            });
             let m4_info = desc_ver | KEY_INFO_PAIRWISE | KEY_INFO_MIC | KEY_INFO_SECURE;
             Ok(build_eapol_key_frame(
                 EAPOL_VERSION_1,
@@ -757,12 +833,48 @@ impl Authenticator4Way {
                 Some(&ptk.kck),
             )))
         } else {
-            // Message 4/4
+            // Message 4/4 or Group Message 2/2
             let ptk = self.ptk.ok_or(WpaError::UnexpectedHandshakeStep)?;
             verify_eapol_mic(&ptk.kck, frame)?;
             self.complete = true;
             Ok(None)
         }
+    }
+
+    /// Build a 2-Way Group Key Handshake Message 1/2 rotating `new_gtk` at `gtk_idx` (`1..=3`)
+    /// with initial 48-bit little-endian `key_rsc`.
+    pub fn build_group_msg1(
+        &mut self,
+        new_gtk: [u8; 16],
+        gtk_idx: u8,
+        key_rsc: [u8; 6],
+    ) -> Result<Vec<u8>, WpaError> {
+        let ptk = self.ptk.ok_or(WpaError::UnexpectedHandshakeStep)?;
+        if !self.complete {
+            return Err(WpaError::UnexpectedHandshakeStep);
+        }
+        self.gtk = new_gtk;
+        self.replay_counter += 1;
+
+        let mut kde = Vec::with_capacity(24);
+        kde.extend_from_slice(&[0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, gtk_idx & 0x03, 0x00]);
+        kde.extend_from_slice(&new_gtk);
+        let wrapped = aes_key_wrap(&ptk.kek, &kde)?;
+        let g1_info = KEY_INFO_TYPE_HMAC_SHA1_AES
+            | KEY_INFO_ACK
+            | KEY_INFO_MIC
+            | KEY_INFO_SECURE
+            | KEY_INFO_ENCRYPTED_DATA;
+        Ok(build_eapol_key_frame_with_rsc(
+            EAPOL_VERSION_2,
+            g1_info,
+            16,
+            self.replay_counter,
+            &[0u8; 32],
+            &key_rsc,
+            &wrapped,
+            Some(&ptk.kck),
+        ))
     }
 
     pub fn is_complete(&self) -> bool {
@@ -789,11 +901,19 @@ pub struct CcmpContext {
 
 impl CcmpContext {
     pub fn new(tk: [u8; 16], key_id: u8) -> Self {
+        Self::new_with_rsc(tk, key_id, [0u8; 6])
+    }
+
+    /// Construct a CCMP context seeded with an EAPOL `Key RSC` 48-bit LE packet number
+    /// so group frames with `PN <= key_rsc` (when `key_rsc > 0`) are rejected as replays.
+    pub fn new_with_rsc(tk: [u8; 16], key_id: u8, rsc_pn: [u8; 6]) -> Self {
+        let rsc = pn_from_6bytes(&rsc_pn);
+        let seed = if rsc > 0 { Some(rsc) } else { None };
         Self {
             tk,
             key_id: key_id & 0x03,
-            tx_pn: 0,
-            rx_max_pn: [None; 17],
+            tx_pn: rsc,
+            rx_max_pn: [seed; 17],
         }
     }
 
@@ -1256,5 +1376,63 @@ mod tests {
             0x28, 0x7c,
         ];
         assert_eq!(aes128_cmac(&key, &m16), exp16);
+    }
+
+    #[test]
+    fn group_2way_gtk_rekey_preserves_pairwise_and_enforces_rsc() {
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let sta = [0x52, 0x54, 0x00, 0x44, 0x55, 0x66];
+        let pmk = derive_wpa2_psk(b"huesos-wifi-2026", b"HuesOS-Lab-5G").unwrap_or([0u8; 32]);
+        let anonce = [0x31u8; 32];
+        let snonce = [0x42u8; 32];
+        let gtk1 = [0x55u8; 16];
+        let gtk2 = [0x99u8; 16];
+
+        let mut auth = Authenticator4Way::new(pmk, bssid, sta, anonce, gtk1);
+        let mut supp = Supplicant4Way::new(pmk, bssid, sta, snonce);
+
+        let m1 = auth.build_msg1();
+        let m2 = supp.on_eapol_frame(&m1).unwrap_or_default();
+        let m3 = auth
+            .on_supplicant_eapol(&m2)
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let m4 = supp.on_eapol_frame(&m3).unwrap_or_default();
+        assert_eq!(auth.on_supplicant_eapol(&m4), Ok(None));
+        assert!(supp.take_gtk_rekey().is_none());
+
+        // Rotate GTK via 2-way Group Key Handshake with Key RSC = 5.
+        let rsc = [5, 0, 0, 0, 0, 0];
+        let g1 = auth.build_group_msg1(gtk2, 2, rsc).unwrap_or_default();
+        let g2 = supp.on_eapol_frame(&g1).unwrap_or_default();
+        assert!(!g2.is_empty());
+        assert_eq!(auth.on_supplicant_eapol(&g2), Ok(None));
+        assert_eq!(supp.take_gtk_rekey(), Some((gtk2, 2, rsc)));
+
+        let mut ap_grp_old = CcmpContext::new(gtk2, 2); // starts at PN=1 (<= RSC 5)
+        let mut ap_grp_cur = CcmpContext::new_with_rsc(gtk2, 2, rsc); // emits PN=6
+        let mut sta_grp_rx = CcmpContext::new_with_rsc(gtk2, 2, rsc);
+
+        let mut grp_hdr = [0u8; 24];
+        let _ = build_data_frame(false, true, bssid, [0xFF; 6], bssid, 7, &[], &mut grp_hdr);
+        let bcast_payload = b"\xAA\xAA\x03\x00\x00\x00\x08\x06arp-broadcast";
+
+        // Pre-RSC PN=1 must be rejected as replay!
+        let stale_mpdu = ap_grp_old
+            .encrypt_mpdu(&grp_hdr, bcast_payload)
+            .unwrap_or_default();
+        assert_eq!(
+            sta_grp_rx.decrypt_mpdu(&stale_mpdu),
+            Err(WpaError::ReplayDetected)
+        );
+
+        // Fresh PN=6 (> RSC 5) decrypts cleanly!
+        let valid_mpdu = ap_grp_cur
+            .encrypt_mpdu(&grp_hdr, bcast_payload)
+            .unwrap_or_default();
+        assert_eq!(
+            sta_grp_rx.decrypt_mpdu(&valid_mpdu).as_deref(),
+            Ok(&bcast_payload[..])
+        );
     }
 }

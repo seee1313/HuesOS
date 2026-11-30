@@ -3214,3 +3214,31 @@ boundary adds eleven audited `unsafe` blocks (zero `unsafe fn`, zero
   PMM-allocated test frames (`auth_phys`, `canary_phys`) used by the
   `iommu_test=1` hardware isolation smoke.
 
+## Laptop power management (`ACPI S5`, hardware `reboot`, EC battery & CPU thermal telemetry)
+
+All `HPWR` v1 wire codecs (`crates/huesos-abi/src/power.rs`), AMD Zen SMN
+`THM_TCON_CUR_TMP` (`0x00059800`) sampling in `pci-manager`, `HPWR` VMO
+seqlock publication in `acpi-manager`, pre-shutdown `HxFS` checkpoint + `_PTS(5)`
+quiesce in `driver-manager` / `init`, and `PowerControl` invocation in
+`shutdown-broker` are implemented in 100% safe Rust. Four localized `unsafe`
+blocks (zero `unsafe fn`, zero `unsafe impl`, zero `unwrap`/`expect`/`panic!`,
+measured `unsafe_blocks` `1036 <= 1037`) cross hardware/FFI boundaries:
+
+- `crates/huesos-arch/src/x86_64/cpu.rs` (`2` additional unsafe blocks, file
+  total `8`):
+  - `sample_cpu_thermal` (`1` block): `Msr::read` on `IA32_TEMPERATURE_TARGET`
+    (`0x1A2`), `IA32_PACKAGE_THERM_STATUS` (`0x1B1`), and `IA32_THERM_STATUS`
+    (`0x19C`) strictly gated on `!hypervisor_bit`, `GenuineIntel` vendor ID,
+    and `CPUID.06H.EAX[0]` / `[6]` architectural feature bits.
+  - `trigger_triple_fault_reset` (`1` block): terminal `cli` + zero-limit
+    `lidt` + `int3` fallback executed only after `FADT RESET_REG`, `0x0CF9`
+    PCI reset, and `8042` `0xFE` reset fail to reset the platform.
+- `crates/huesos-kernel/src/shutdown.rs` (`1` unsafe block, file total `1`):
+  `execute_hw_transition` writes FADT-latched `PM1a_CNT`/`PM1b_CNT` (`SLP_TYP`
+  + `SLP_EN`) for `PowerOffS5` or `FADT RESET_REG` / `0x0CF9` / `0x64` for
+  `Reboot`, reachable exclusively after `ResourceKind::PowerControl` capability
+  verification and all-CPU SMP halt.
+- `crates/huesos-userspace/uacpi-runtime/src/power.rs` (`1` unsafe block, file
+  total `1`): calls `hues_uacpi_collect_power` over a stack-owned `#[repr(C)]`
+  `RawPowerOut` buffer matching `struct HuesPowerOut` in `uacpi_shim.c`.
+

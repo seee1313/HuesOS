@@ -35,12 +35,16 @@ const COL_GHOST: Color = (95, 115, 145);
 
 const KEY_WAIT_KEY: u64 = 1;
 const HSH_WAIT_KEY: u64 = 2;
+const MOUSE_WAIT_KEY: u64 = 3;
 
 pub struct TerminalSession {
     screen: Screen,
     keyboard: Channel,
+    mouse: Option<Channel>,
+    mouse_buttons: u8,
     supervisor: Channel,
     registry: Channel,
+    power_query: Option<Channel>,
     bootfs: Option<Vmo>,
     frame_draw: Option<Handle>,
     hsh_proc: Option<Process>,
@@ -49,11 +53,13 @@ pub struct TerminalSession {
     prompt_row: usize,
     cursor_visible: bool,
     next_blink_tick: u64,
+    power_poll_counter: u8,
 }
 
 impl TerminalSession {
     pub fn new(
         keyboard: Channel,
+        mouse: Option<Channel>,
         registry: Channel,
         bootfs: Option<Vmo>,
         supervisor: Channel,
@@ -67,11 +73,19 @@ impl TerminalSession {
         screen.render();
 
         let now = libcanvas::system::monotonic_ticks().unwrap_or(0);
+        let power_query = if screen.has_framebuffer() {
+            Self::open_query_channel(&registry)
+        } else {
+            None
+        };
         let mut sess = Self {
             screen,
             keyboard,
+            mouse,
+            mouse_buttons: 0,
             supervisor,
             registry,
+            power_query,
             bootfs,
             frame_draw,
             hsh_proc: None,
@@ -80,6 +94,7 @@ impl TerminalSession {
             prompt_row: 0,
             cursor_visible: true,
             next_blink_tick: now.saturating_add(BLINK_TICKS),
+            power_poll_counter: 0,
         };
         sess.spawn_hsh();
         sess
@@ -204,6 +219,11 @@ impl TerminalSession {
             if now >= self.next_blink_tick {
                 self.cursor_visible = !self.cursor_visible;
                 self.screen.set_cursor_visible(self.cursor_visible);
+                self.power_poll_counter = self.power_poll_counter.wrapping_add(1);
+                if self.power_poll_counter >= 4 {
+                    self.power_poll_counter = 0;
+                    self.refresh_power_badge();
+                }
                 self.screen.render();
                 self.next_blink_tick = now.saturating_add(BLINK_TICKS);
 
@@ -221,30 +241,31 @@ impl TerminalSession {
             }
 
             let wait_ticks = self.next_blink_tick.saturating_sub(now).max(1);
-            let items_both;
-            let items_key;
-            let wait_slice: &[WaitItem] = if let Some(hsh_out) = self.hsh_out.as_ref() {
-                items_both = [
-                    WaitItem::new(
-                        self.keyboard.handle().raw(),
-                        Signals::READABLE,
-                        KEY_WAIT_KEY,
-                    ),
-                    WaitItem::new(
-                        hsh_out.handle().raw(),
-                        Signals::READABLE | Signals::PEER_CLOSED,
-                        HSH_WAIT_KEY,
-                    ),
-                ];
-                &items_both
-            } else {
-                items_key = [WaitItem::new(
-                    self.keyboard.handle().raw(),
-                    Signals::READABLE,
-                    KEY_WAIT_KEY,
-                )];
-                &items_key
-            };
+            let mut items = [WaitItem::new(0, Signals::NONE, 0); 3];
+            let mut item_count = 0usize;
+            items[item_count] = WaitItem::new(
+                self.keyboard.handle().raw(),
+                Signals::READABLE,
+                KEY_WAIT_KEY,
+            );
+            item_count += 1;
+            if let Some(hsh_out) = self.hsh_out.as_ref() {
+                items[item_count] = WaitItem::new(
+                    hsh_out.handle().raw(),
+                    Signals::READABLE | Signals::PEER_CLOSED,
+                    HSH_WAIT_KEY,
+                );
+                item_count += 1;
+            }
+            if let Some(mouse_ch) = self.mouse.as_ref() {
+                items[item_count] = WaitItem::new(
+                    mouse_ch.handle().raw(),
+                    Signals::READABLE | Signals::PEER_CLOSED,
+                    MOUSE_WAIT_KEY,
+                );
+                item_count += 1;
+            }
+            let wait_slice = &items[..item_count];
 
             match wait_any(wait_slice, wait_ticks) {
                 Ok(outcome) => {
@@ -259,6 +280,13 @@ impl TerminalSession {
                             }
                             HSH_WAIT_KEY => {
                                 self.drain_hsh_out();
+                            }
+                            MOUSE_WAIT_KEY => {
+                                #[cfg(feature = "soak-shutdown")]
+                                {
+                                    idle_blinks = 0;
+                                }
+                                self.drain_mouse();
                             }
                             _ => {}
                         }
@@ -294,15 +322,19 @@ impl TerminalSession {
                     self.next_blink_tick = now.saturating_add(BLINK_TICKS);
 
                     // Local terminal scrollback hotkeys: PageUp (0x87) / PageDown (0x88)
-                    if buf[..n] == [b'k', 1, 0x87] {
-                        self.screen.scroll_up(12);
-                        self.screen.render();
-                        continue;
-                    }
-                    if buf[..n] == [b'k', 1, 0x88] {
-                        self.screen.scroll_down(12);
-                        self.screen.render();
-                        continue;
+                    // Only intercept at the shell prompt; fullscreen apps (`surf`, `nano`, `less`)
+                    // need PageUp/PageDown forwarded as VT100 `\x1b[5~` / `\x1b[6~`.
+                    if !self.screen.is_app_fullscreen() {
+                        if buf[..n] == [b'k', 1, 0x87] {
+                            self.screen.scroll_up(12);
+                            self.screen.render();
+                            continue;
+                        }
+                        if buf[..n] == [b'k', 1, 0x88] {
+                            self.screen.scroll_down(12);
+                            self.screen.render();
+                            continue;
+                        }
                     }
 
                     self.screen.reset_scrollback();
@@ -314,6 +346,102 @@ impl TerminalSession {
                     self.send_to_hsh(&pkt[..2 + klen]);
                 }
             }
+        }
+    }
+
+    fn send_sgr_mouse(&self, cb: u8, col: usize, row: usize, pressed: bool) {
+        let suffix = if pressed { 'M' } else { 'm' };
+        let seq = alloc::format!("\x1b[<{cb};{col};{row}{suffix}");
+        let bytes = seq.as_bytes();
+        if bytes.len() > 26 {
+            return;
+        }
+        let mut pkt = [0u8; 30];
+        pkt[0] = term_to_hsh::TAG_KEY_EVENT;
+        pkt[1] = (1 + bytes.len()) as u8;
+        pkt[2] = b'm';
+        pkt[3..3 + bytes.len()].copy_from_slice(bytes);
+        self.send_to_hsh(&pkt[..3 + bytes.len()]);
+    }
+
+    fn drain_mouse(&mut self) {
+        let mut buf = [0u8; 16];
+        let mut moved_px = false;
+        let mut prev_cell = self.screen.mouse_cell();
+
+        while let Some(read_res) = self.mouse.as_ref().map(|ch| ch.read_into(&mut buf)) {
+            match read_res {
+                Ok(0) | Err(ErrorCode::ShouldWait) => break,
+                Err(ErrorCode::PeerClosed) => {
+                    self.mouse = None;
+                    break;
+                }
+                Err(_) => break,
+                Ok(n) => {
+                    if n < 5 || buf[0] != b'm' {
+                        continue;
+                    }
+                    let buttons = buf[1] & 0x07;
+                    let dx = i32::from(buf[2] as i8);
+                    let dy = i32::from(buf[3] as i8);
+                    let wheel = buf[4] as i8;
+
+                    if dx != 0 || dy != 0 {
+                        let _ = self.screen.move_mouse(dx, dy);
+                        moved_px = true;
+                    } else {
+                        // Ensure pointer becomes visible on click/wheel even before motion
+                        let _ = self.screen.move_mouse(0, 0);
+                        moved_px = true;
+                    }
+
+                    let (col, row) = self.screen.mouse_cell();
+                    let old_btns = self.mouse_buttons;
+                    self.mouse_buttons = buttons;
+
+                    if self.screen.mouse_tracking_enabled() {
+                        // Button transitions: HID bit0=Left(0), bit2=Middle(1), bit1=Right(2)
+                        const MAP: [(u8, u8); 3] = [(0x01, 0), (0x04, 1), (0x02, 2)];
+                        for (mask, sgr_btn) in MAP {
+                            let was = (old_btns & mask) != 0;
+                            let now = (buttons & mask) != 0;
+                            if !was && now {
+                                self.send_sgr_mouse(sgr_btn, col, row, true);
+                            } else if was && !now {
+                                self.send_sgr_mouse(sgr_btn, col, row, false);
+                            }
+                        }
+                        if wheel > 0 {
+                            self.send_sgr_mouse(64, col, row, true);
+                        } else if wheel < 0 {
+                            self.send_sgr_mouse(65, col, row, true);
+                        } else if (col, row) != prev_cell && buttons == old_btns {
+                            let motion_cb = if (buttons & 0x01) != 0 {
+                                32
+                            } else if (buttons & 0x04) != 0 {
+                                33
+                            } else if (buttons & 0x02) != 0 {
+                                34
+                            } else {
+                                35
+                            };
+                            self.send_sgr_mouse(motion_cb, col, row, true);
+                        }
+                    } else if wheel > 0 {
+                        self.screen.scroll_up(3);
+                        self.screen.render();
+                    } else if wheel < 0 {
+                        self.screen.scroll_down(3);
+                        self.screen.render();
+                    }
+
+                    prev_cell = (col, row);
+                }
+            }
+        }
+
+        if moved_px {
+            self.screen.render_mouse_only();
         }
     }
 
@@ -398,6 +526,9 @@ impl TerminalSession {
             }
             hsh_to_term::TAG_REQUEST_SHUTDOWN => {
                 self.request_shutdown();
+            }
+            hsh_to_term::TAG_REQUEST_REBOOT => {
+                self.request_reboot();
             }
             hsh_to_term::TAG_SET_FONT if msg.len() >= 2 => match msg[1] {
                 0 => self.screen.use_cozette_font(),
@@ -509,6 +640,21 @@ impl TerminalSession {
         self.screen.render();
 
         let result = (|| -> libcanvas::Result<()> {
+            if self.registry.write(b"open:audio:rw").is_ok() {
+                let mut rbuf = [0u8; 64];
+                for _ in 0..60 {
+                    match self.registry.read_optional_handle_timeout(&mut rbuf, 4) {
+                        Ok((n, Some(audio_h))) if &rbuf[..n] == b"service:audio:channel" => {
+                            let _ = self.supervisor.write_handle(b"system:doom-audio", audio_h);
+                            break;
+                        }
+                        Ok((n, None)) if rbuf[..n].starts_with(b"err:audio") => break,
+                        Ok((_, Some(other))) => drop(other),
+                        Ok(_) | Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
             let keyboard = self.keyboard.duplicate()?;
             self.supervisor
                 .write_handle(b"system:launch-doom", keyboard.into_handle())
@@ -549,5 +695,111 @@ impl TerminalSession {
             self.screen.write_line(error.as_str());
             self.screen.render();
         }
+    }
+
+    fn request_reboot(&mut self) {
+        self.screen.clear();
+        self.screen.write_line("HuesOS hardware reboot requested");
+        self.screen
+            .write_line("Flushing HxFS checkpoint and resetting hardware...");
+        self.screen.render();
+        if let Err(error) = self.supervisor.write(b"system:reboot") {
+            self.screen.write_str("reboot request failed: ");
+            self.screen.write_line(error.as_str());
+            self.screen.render();
+        }
+    }
+
+    fn open_query_channel(registry: &Channel) -> Option<Channel> {
+        if registry.write(b"open:query").is_err() {
+            return None;
+        }
+        let mut buf = [0u8; 64];
+        let awaited = Signals::READABLE | Signals::PEER_CLOSED;
+        let items = [WaitItem::new(registry.handle().raw(), awaited, 0)];
+        for _ in 0..6 {
+            let _ = wait_any(&items, 50);
+            match registry.read_optional_handle(&mut buf) {
+                Ok((len, Some(h))) if &buf[..len] == b"service:query:channel" => {
+                    return Some(Channel::from_handle(h));
+                }
+                Ok((_, Some(h))) => drop(h),
+                Ok(_) => continue,
+                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => continue,
+                Err(_) => break,
+            }
+        }
+        None
+    }
+
+    fn refresh_power_badge(&mut self) {
+        use alloc::format;
+        use alloc::string::String;
+        use huesos_abi::power::{BatteryState, BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN};
+
+        let Some(ref qch) = self.power_query else {
+            return;
+        };
+        let Ok(snap) = libcanvas::system::query_power(qch) else {
+            return;
+        };
+        let mut parts: [String; 2] = [String::new(), String::new()];
+        let mut plen = 0usize;
+
+        let tcount = usize::from(snap.thermal_count).min(snap.thermals.len());
+        if tcount > 0 && snap.thermals[0].temp_mc > 0 {
+            let tc = snap.thermals[0].temp_mc / 1000;
+            let tf = (snap.thermals[0].temp_mc.abs() % 1000) / 100;
+            parts[plen] = format!("CPU {}.{}C", tc, tf);
+            plen += 1;
+        }
+
+        let bcount = usize::from(snap.battery_count).min(snap.batteries.len());
+        if let Some(bat) = snap.batteries[..bcount].iter().find(|b| b.present) {
+            let pct_txt = if bat.capacity_pct != BATTERY_PCT_UNKNOWN {
+                format!("{}%", bat.capacity_pct)
+            } else {
+                String::from("?%")
+            };
+            let state_tag = match bat.state {
+                BatteryState::Charging => "+",
+                BatteryState::Discharging | BatteryState::Critical => "-",
+                BatteryState::Full => "FULL",
+                BatteryState::Unknown => "",
+            };
+            let detail =
+                if bat.present_rate_mw >= 100 && !state_tag.is_empty() && state_tag != "FULL" {
+                    let w = bat.present_rate_mw / 1000;
+                    let wf = (bat.present_rate_mw % 1000) / 100;
+                    if bat.eta_minutes != BATTERY_ETA_UNKNOWN && bat.eta_minutes > 0 {
+                        format!(
+                            " {}{}.{}W {}h{:02}m",
+                            state_tag,
+                            w,
+                            wf,
+                            bat.eta_minutes / 60,
+                            bat.eta_minutes % 60
+                        )
+                    } else {
+                        format!(" {}{}.{}W", state_tag, w, wf)
+                    }
+                } else if snap.ac_online() {
+                    String::from(" AC")
+                } else {
+                    String::new()
+                };
+            parts[plen] = format!("{} {}{}", bat.name_str(), pct_txt, detail);
+            plen += 1;
+        } else if snap.ac_present() {
+            parts[plen] = String::from(if snap.ac_online() { "AC" } else { "BAT" });
+            plen += 1;
+        }
+
+        let badge = match plen {
+            0 => String::new(),
+            1 => parts[0].clone(),
+            _ => format!("{}  |  {}", parts[0], parts[1]),
+        };
+        self.screen.set_power_badge(&badge);
     }
 }
