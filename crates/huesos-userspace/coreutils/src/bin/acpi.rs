@@ -199,7 +199,7 @@ fn run() -> i32 {
         }
     }
 
-    if (show_all || only_ac) && (snap.ac_present() || only_ac) {
+    if only_ac || (show_all && snap.ac_present()) {
         printed_any = true;
         let st = if !snap.ac_present() {
             "not present"

@@ -2165,6 +2165,8 @@ mod tests {
         assert_eq!(Syscall::DeviceLeaseAttachDma as u64, 96);
         assert_eq!(Syscall::SystemIommuStatus as u64, 97);
         assert_eq!(Syscall::PciHotplugTrigger as u64, 98);
+        assert_eq!(Syscall::PowerTransition as u64, 99);
+        assert_eq!(Syscall::SystemCpuThermal as u64, 100);
         assert_eq!(Syscall::ProcessTerminate as u64, 83);
         assert_eq!(Syscall::FutexWait as u64, 84);
         assert_eq!(Syscall::FutexWake as u64, 85);
@@ -2296,8 +2298,10 @@ mod tests {
         assert_eq!(Syscall::from_raw(96), Some(Syscall::DeviceLeaseAttachDma));
         assert_eq!(Syscall::from_raw(97), Some(Syscall::SystemIommuStatus));
         assert_eq!(Syscall::from_raw(98), Some(Syscall::PciHotplugTrigger));
+        assert_eq!(Syscall::from_raw(99), Some(Syscall::PowerTransition));
+        assert_eq!(Syscall::from_raw(100), Some(Syscall::SystemCpuThermal));
         // Append-only: the next number past the newest syscall stays unmapped.
-        assert_eq!(Syscall::from_raw(99), None);
+        assert_eq!(Syscall::from_raw(101), None);
     }
 
     #[test]
