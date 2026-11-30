@@ -4080,9 +4080,11 @@ impl DriverManager {
                     manager_generation: self.acpi_manager_generation,
                     status: acpi_manager::Status::Ok,
                     detail: 0,
-                }
-                .encode();
-                if acpi.bootstrap.write(&msg).is_ok() {
+                };
+                let mut msg_bytes = [0u8; acpi_manager::MESSAGE_BYTES];
+                if acpi_manager::encode(msg, &mut msg_bytes).is_some()
+                    && acpi.bootstrap.write(&msg_bytes).is_ok()
+                {
                     let awaited = libcanvas::Signals::READABLE | libcanvas::Signals::PEER_CLOSED;
                     let items = [libcanvas::WaitItem::new(
                         acpi.bootstrap.handle().raw(),

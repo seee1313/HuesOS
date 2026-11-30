@@ -199,18 +199,16 @@ fn run() -> i32 {
         }
     }
 
-    if show_all || only_ac {
-        if snap.ac_present() || only_ac {
-            printed_any = true;
-            let st = if !snap.ac_present() {
-                "not present"
-            } else if snap.ac_online() {
-                "on-line"
-            } else {
-                "off-line"
-            };
-            cu::outln(&format!("Adapter 0: {}", st));
-        }
+    if (show_all || only_ac) && (snap.ac_present() || only_ac) {
+        printed_any = true;
+        let st = if !snap.ac_present() {
+            "not present"
+        } else if snap.ac_online() {
+            "on-line"
+        } else {
+            "off-line"
+        };
+        cu::outln(&format!("Adapter 0: {}", st));
     }
 
     if show_all || only_therm {
