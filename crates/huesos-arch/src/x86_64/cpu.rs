@@ -91,10 +91,10 @@ pub fn detect_topology() -> huesos_sched::CpuTopology {
 /// `context_switch`. When `XSAVE` is absent (for example QEMU `-cpu qemu64`),
 /// this cleanly stays on 512-byte `FXSAVE64`/`FXRSTOR64` without touching
 /// `CR4.OSXSAVE` or `XCR0`.
-pub fn enable_sse() {
+pub fn enable_sse(enable_xsave: bool) {
     let max_basic = core::arch::x86_64::__cpuid(0).eax;
     let leaf1 = core::arch::x86_64::__cpuid(1);
-    let has_xsave_hw = max_basic >= 0xD && (leaf1.ecx & (1 << 26)) != 0;
+    let has_xsave_hw = enable_xsave && max_basic >= 0xD && (leaf1.ecx & (1 << 26)) != 0;
     let xsave_layout = if has_xsave_hw {
         let d0 = core::arch::x86_64::__cpuid_count(0xD, 0);
         let supported_xcr0 = ((d0.edx as u64) << 32) | (d0.eax as u64);
