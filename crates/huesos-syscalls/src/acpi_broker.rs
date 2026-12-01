@@ -134,6 +134,21 @@ fn execute(request: &huesos_abi::acpi_broker::ValidRequest) -> (Status, u64) {
             }
         }
         Opcode::MmioRead | Opcode::MmioWrite => {
+            // Map the approved MMIO range into the HHDM before access.
+            // Limine's HHDM covers only usable/reclaimable memory, so MMIO
+            // ranges (FADT registers, GPE blocks, device BARs) must be
+            // explicitly mapped with NO_CACHE before `phys_to_virt` access.
+            use x86_64::structures::paging::PageTableFlags;
+            let flags = PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::NO_CACHE
+                | PageTableFlags::NO_EXECUTE;
+            let map_len = (validated.width as u64).next_power_of_two().max(0x1000);
+            let _ = huesos_arch::paging::map_hhdm_range_flags(
+                validated.address & !0xfff,
+                map_len,
+                flags,
+            );
             let virt = huesos_arch::paging::phys_to_virt(request.address).as_u64();
             if virt == 0 {
                 return (Status::Internal, 0);

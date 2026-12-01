@@ -26,12 +26,13 @@ annotate_failure() {
     local reason="$1"
     printf '::error::ci-qemu-e1000e-pcid-smoke: %s (profile=%s smp=%s)\n' \
         "$reason" "$profile" "$cpus"
-    # Print the kernel panic section directly — tail may miss it if QEMU
-    # buffers serial output after the panic.
+    # Extract and include key panic info directly in error annotations.
     if [[ -f "$log_path" ]]; then
-        while IFS= read -r line; do
-            printf '::warning::panic| %s\n' "$line"
-        done < <(grep -A 20 'KERNEL PANIC\|PANIC' "$log_path" | head -30)
+        local panic_info
+        panic_info=$(grep -A 15 'KERNEL PANIC' "$log_path" | head -16 | tr '\n' '|')
+        if [[ -n "$panic_info" ]]; then
+            printf '::error::panic-report| %s\n' "$panic_info"
+        fi
     fi
     while IFS= read -r line; do
         printf '::warning::serial| %s\n' "$line"
