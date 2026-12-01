@@ -53,7 +53,7 @@ python3 tools/mkhxfs.py --output "$nvme_img" --blocks 16384 >/dev/null
 echo "[e1000e-pcid-smoke] booting Q35 + +pcid,+invpcid + intel-iommu + e1000e (8086:10d3)"
 set +e
 timeout "${timeout_seconds}s" qemu-system-x86_64 \
-    -machine q35 -cpu Haswell -smp "$cpus" -m 512M \
+    -machine q35 -cpu Broadwell -smp "$cpus" -m 512M \
     -device intel-iommu,intremap=off,caching-mode=on \
     -bios third_party/ovmf/OVMF.fd -cdrom build/huesos.iso \
     -drive "id=nvme0,if=none,format=raw,file=${nvme_img}" \
