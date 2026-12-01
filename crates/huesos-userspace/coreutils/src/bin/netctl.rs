@@ -155,7 +155,7 @@ fn run() -> i32 {
                     1
                 }
             }
-        }
+        },
         "static" => {
             let (if_id, if_name, cidr_opt, gw_opt) = match args.get(1).map(String::as_str) {
                 Some("wlan0") => (iface_id::WLAN0, "wlan0", args.get(2), args.get(3)),
@@ -192,7 +192,7 @@ fn run() -> i32 {
                     1
                 }
             }
-        }
+        },
         "dns" => {
             let Some(ip_str) = args.get(1) else {
                 usage();
@@ -212,7 +212,7 @@ fn run() -> i32 {
                     1
                 }
             }
-        }
+        },
         "resolve" => {
             let Some(host) = args.get(1) else {
                 usage();
@@ -228,7 +228,7 @@ fn run() -> i32 {
                     1
                 }
             }
-        }
+        },
         "arp" => match net::query_arp() {
             Ok(entries) => {
                 if entries.is_empty() {
@@ -310,11 +310,11 @@ fn run() -> i32 {
             }
             cu::outln(&format!("tcp-selftest: port={} clients=2 accept+echo OK", port));
             0
-        }
+        },
         "-h" | "--help" | "help" => {
             usage();
             0
-        }
+        },
         other => {
             cu::errln(&format!("netctl: unknown subcommand '{other}'"));
             usage();
