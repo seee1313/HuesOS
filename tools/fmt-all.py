@@ -87,6 +87,11 @@ def run(command: list[str], cwd: Path) -> int:
             for line in (diff_headers or lines)[:10]:
                 if line.strip():
                     print(f"::error::fmt({rel})| {line}", flush=True)
+            # Also print the actual diff content for debugging
+            diff_content = [l for l in lines if l.startswith("    -") or l.startswith("    +")]
+            for line in diff_content[:30]:
+                if line.strip():
+                    print(f"::error::fmt({rel})| DIFF: {line}", flush=True)
         return result.returncode
     result = subprocess.run(command, cwd=cwd)
     return result.returncode
