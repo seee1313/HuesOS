@@ -92,6 +92,13 @@ def run(command: list[str], cwd: Path) -> int:
             for line in diff_content[:40]:
                 if line.strip():
                     print(f"::warning::fmt({rel})| DIFF: {line}", flush=True)
+            # Print all lines around each "Diff in" header for debugging
+            for idx, l in enumerate(lines):
+                if l.startswith("Diff in"):
+                    start = max(0, idx - 1)
+                    end = min(len(lines), idx + 15)
+                    for j in range(start, end):
+                        print(f"::warning::fmt({rel})| CTX[{j}]: {lines[j][:120]}", flush=True)
         return result.returncode
     result = subprocess.run(command, cwd=cwd)
     return result.returncode

@@ -308,7 +308,10 @@ fn run() -> i32 {
                 cu::errln("netctl: client reply mismatch");
                 return 1;
             }
-            cu::outln(&format!("tcp-selftest: port={} clients=2 accept+echo OK", port));
+            cu::outln(&format!(
+                "tcp-selftest: port={} clients=2 accept+echo OK",
+                port
+            ));
             0
         }
         "-h" | "--help" | "help" => {
