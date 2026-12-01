@@ -146,16 +146,16 @@ fn run() -> i32 {
                         } else {
                             "disabled"
                         },
-                        if_name
+                        if_name,
                     ));
                     0
-                },
+                }
                 Err(e) => {
                     cu::errln(&format!("netctl: dhcp failed: {e}"));
                     1
-                },
+                }
             }
-        },
+        }
         "static" => {
             let (if_id, if_name, cidr_opt, gw_opt) = match args.get(1).map(String::as_str) {
                 Some("wlan0") => (iface_id::WLAN0, "wlan0", args.get(2), args.get(3)),
@@ -183,16 +183,16 @@ fn run() -> i32 {
                         if_name,
                         fmt_ip(ip),
                         pfx.min(32),
-                        fmt_ip(gw)
+                        fmt_ip(gw),
                     ));
                     0
-                },
+                }
                 Err(e) => {
                     cu::errln(&format!("netctl: static ip failed: {e}"));
                     1
-                },
+                }
             }
-        },
+        }
         "dns" => {
             let Some(ip_str) = args.get(1) else {
                 usage();
@@ -206,13 +206,13 @@ fn run() -> i32 {
                 Ok(()) => {
                     cu::outln(&format!("netctl: upstream DNS set to {}", fmt_ip(ip)));
                     0
-                },
+                }
                 Err(e) => {
                     cu::errln(&format!("netctl: set dns failed: {e}"));
                     1
-                },
+                }
             }
-        },
+        }
         "resolve" => {
             let Some(host) = args.get(1) else {
                 usage();
@@ -222,13 +222,13 @@ fn run() -> i32 {
                 Ok(ip) => {
                     cu::outln(&format!("{} -> {}", host, fmt_ip(ip)));
                     0
-                },
+                }
                 Err(e) => {
                     cu::errln(&format!("netctl: resolve '{}' failed: {}", host, e));
                     1
-                },
+                }
             }
-        },
+        }
         "arp" => match net::query_arp() {
             Ok(entries) => {
                 if entries.is_empty() {
@@ -239,12 +239,12 @@ fn run() -> i32 {
                     }
                 }
                 0
-            },
+            }
             Err(e) => {
                 cu::errln(&format!("netctl: arp failed: {e}"));
                 1
-            },
-        },
+            }
+        }
         "tcp-selftest" => {
             let listener = match net::TcpListener::bind(0) {
                 Ok(l) => l,
@@ -310,11 +310,11 @@ fn run() -> i32 {
             }
             cu::outln(&format!("tcp-selftest: port={} clients=2 accept+echo OK", port));
             0
-        },
+        }
         "-h" | "--help" | "help" => {
             usage();
             0
-        },
+        }
         other => {
             cu::errln(&format!("netctl: unknown subcommand '{other}'"));
             usage();
