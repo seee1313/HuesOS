@@ -143,7 +143,9 @@ pub fn map_firmware_tables(
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_CACHE
             | PageTableFlags::NO_EXECUTE;
-        let _ = huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x1000, flags);
+        // Map 16 MiB around the observed fault range to cover the
+        // sequential write.  A 1.5 GiB mapping upset QEMU TCG (SIGABRT).
+        let _ = huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x100_0000, flags);
     }
 
     if let Some(rsdp) = rsdp_addr {
