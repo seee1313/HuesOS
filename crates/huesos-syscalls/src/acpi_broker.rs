@@ -139,15 +139,13 @@ fn execute(request: &huesos_abi::acpi_broker::ValidRequest) -> (Status, u64) {
             // ranges (FADT registers, GPE blocks, device BARs) must be
             // explicitly mapped with NO_CACHE before `phys_to_virt` access.
             use x86_64::structures::paging::PageTableFlags;
-            let flags = PageTableFlags::PRESENT
-                | PageTableFlags::WRITABLE
-                | PageTableFlags::NO_CACHE
-                | PageTableFlags::NO_EXECUTE;
-            let map_len = (request.width as u64).next_power_of_two().max(0x1000);
             let _ = huesos_arch::paging::map_hhdm_range_flags(
                 request.address & !0xfff,
-                map_len,
-                flags,
+                (request.width as u64).next_power_of_two().max(0x1000),
+                PageTableFlags::PRESENT
+                    | PageTableFlags::WRITABLE
+                    | PageTableFlags::NO_CACHE
+                    | PageTableFlags::NO_EXECUTE,
             );
             let virt = huesos_arch::paging::phys_to_virt(request.address).as_u64();
             if virt == 0 {
