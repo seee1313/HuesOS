@@ -132,6 +132,21 @@ pub fn map_firmware_tables(
         }
     }
 
+    // Unconditionally map the PCI hole (above the first 512 MiB) as UC.
+    // The firmware memory map may not report the PCI hole as RESERVED, but
+    // kernel code (acpi_broker, iommu_probe, DMA zeroing) can still access
+    // it via phys_to_virt().  UC is safe for MMIO; a no-op for RAM pages
+    // that Limine already mapped WB only if PageAlreadyMapped update works.
+    {
+        use x86_64::structures::paging::PageTableFlags;
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::NO_EXECUTE;
+        // 512 MiB .. 2 GiB covers the standard Q35 PCI hole.
+        let _ = huesos_arch::paging::map_hhdm_range_flags(0x2000_0000, 0x6000_0000, flags);
+    }
+
     if let Some(rsdp) = rsdp_addr {
         // Always cover the RSDP page (and a couple of neighbours) even if
         // its memmap type was unexpected.
