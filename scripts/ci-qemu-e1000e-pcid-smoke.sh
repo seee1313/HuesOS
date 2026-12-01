@@ -26,9 +26,11 @@ annotate_failure() {
     local reason="$1"
     printf '::error::ci-qemu-e1000e-pcid-smoke: %s (profile=%s smp=%s)\n' \
         "$reason" "$profile" "$cpus"
+    # Use ::warning:: for serial lines — error annotations cap at 10 per step,
+    # which truncates the kernel panic report. Warnings allow 50.
     while IFS= read -r line; do
-        printf '::error::serial| %s\n' "$line"
-    done < <(tail -n 20 "$log_path" 2>/dev/null || true)
+        printf '::warning::serial| %s\n' "$line"
+    done < <(tail -n 40 "$log_path" 2>/dev/null || true)
 }
 
 build_log="build/e1000e-pcid-build.log"
