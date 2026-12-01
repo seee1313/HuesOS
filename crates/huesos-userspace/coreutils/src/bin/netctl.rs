@@ -149,11 +149,11 @@ fn run() -> i32 {
                         if_name
                     ));
                     0
-                }
+                },
                 Err(e) => {
                     cu::errln(&format!("netctl: dhcp failed: {e}"));
                     1
-                }
+                },
             }
         },
         "static" => {
@@ -186,11 +186,11 @@ fn run() -> i32 {
                         fmt_ip(gw)
                     ));
                     0
-                }
+                },
                 Err(e) => {
                     cu::errln(&format!("netctl: static ip failed: {e}"));
                     1
-                }
+                },
             }
         },
         "dns" => {
@@ -206,11 +206,11 @@ fn run() -> i32 {
                 Ok(()) => {
                     cu::outln(&format!("netctl: upstream DNS set to {}", fmt_ip(ip)));
                     0
-                }
+                },
                 Err(e) => {
                     cu::errln(&format!("netctl: set dns failed: {e}"));
                     1
-                }
+                },
             }
         },
         "resolve" => {
@@ -222,11 +222,11 @@ fn run() -> i32 {
                 Ok(ip) => {
                     cu::outln(&format!("{} -> {}", host, fmt_ip(ip)));
                     0
-                }
+                },
                 Err(e) => {
                     cu::errln(&format!("netctl: resolve '{}' failed: {}", host, e));
                     1
-                }
+                },
             }
         },
         "arp" => match net::query_arp() {
@@ -239,11 +239,11 @@ fn run() -> i32 {
                     }
                 }
                 0
-            }
+            },
             Err(e) => {
                 cu::errln(&format!("netctl: arp failed: {e}"));
                 1
-            }
+            },
         },
         "tcp-selftest" => {
             let listener = match net::TcpListener::bind(0) {
