@@ -10,6 +10,7 @@ const HEAP_VIRT_START: u64 = 0xffff_ff00_0000_0000;
 /// but that firmware tables (RSDP/XSDT/MADT/…) live in. Matches the Limine
 /// protocol constants; we hardcode the values so huesos-kernel does not
 /// depend on the limine crate.
+const MEMMAP_RESERVED: u64 = 1;
 const MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
 const MEMMAP_ACPI_NVS: u64 = 3;
 /// Some Limine builds also expose this as type 8 (ACPI tables / mapped reserved).
@@ -100,17 +101,34 @@ pub fn map_firmware_tables(
     rsdp_addr: Option<u64>,
 ) -> Result<(), huesos_arch::paging::KernelPageError> {
     for r in regions {
-        // Do NOT map general RESERVED: that includes MMIO (LAPIC/IOAPIC/PCI)
-        // and a WB map of the LAPIC page would make later NO_CACHE remap a
-        // no-op (PageAlreadyMapped) and hang on ICR writes under TCG.
-        let needs_map = matches!(
+        // Do NOT map general RESERVED as WB: that includes MMIO
+        // (LAPIC/IOAPIC/PCI) and a WB map of the LAPIC page would make later
+        // NO_CACHE remap a no-op (PageAlreadyMapped) and hang on ICR writes
+        // under TCG. Map RESERVED as NO_CACHE (UC) instead — safe for MMIO.
+        let is_acpi = matches!(
             r.kind,
             MEMMAP_ACPI_RECLAIMABLE | MEMMAP_ACPI_NVS | MEMMAP_ACPI_TABLES_OR_MAPPED_RESERVED
         );
-        if needs_map && r.length > 0 {
+        let is_reserved = r.kind == MEMMAP_RESERVED;
+        if (is_acpi || is_reserved) && r.length > 0 {
             // ACPI tables are tiny; cap so a mis-typed region cannot explode.
-            let len = core::cmp::min(r.length, 4 * 1024 * 1024);
-            huesos_arch::paging::map_hhdm_range(r.base, len)?;
+            // RESERVED (PCI hole) can be large — cap at 1 GiB.
+            let cap: u64 = if is_acpi {
+                4 * 1024 * 1024
+            } else {
+                1024 * 1024 * 1024
+            };
+            let len = core::cmp::min(r.length, cap);
+            if is_reserved {
+                use x86_64::structures::paging::PageTableFlags;
+                let flags = PageTableFlags::PRESENT
+                    | PageTableFlags::WRITABLE
+                    | PageTableFlags::NO_CACHE
+                    | PageTableFlags::NO_EXECUTE;
+                huesos_arch::paging::map_hhdm_range_flags(r.base, len, flags)?;
+            } else {
+                huesos_arch::paging::map_hhdm_range(r.base, len)?;
+            }
         }
     }
 
