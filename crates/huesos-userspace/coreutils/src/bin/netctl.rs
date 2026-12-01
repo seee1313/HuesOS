@@ -244,7 +244,7 @@ fn run() -> i32 {
                 cu::errln(&format!("netctl: arp failed: {e}"));
                 1
             }
-        }
+        },
         "tcp-selftest" => {
             let listener = match net::TcpListener::bind(0) {
                 Ok(l) => l,
