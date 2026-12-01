@@ -143,9 +143,9 @@ fn execute(request: &huesos_abi::acpi_broker::ValidRequest) -> (Status, u64) {
                 | PageTableFlags::WRITABLE
                 | PageTableFlags::NO_CACHE
                 | PageTableFlags::NO_EXECUTE;
-            let map_len = (validated.width as u64).next_power_of_two().max(0x1000);
+            let map_len = (request.width as u64).next_power_of_two().max(0x1000);
             let _ = huesos_arch::paging::map_hhdm_range_flags(
-                validated.address & !0xfff,
+                request.address & !0xfff,
                 map_len,
                 flags,
             );
