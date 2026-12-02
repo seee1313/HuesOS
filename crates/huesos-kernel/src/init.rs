@@ -70,12 +70,30 @@ pub fn reserve_boot_dma_pool() -> Option<BootDmaPool> {
         }
     };
 
+    // Ensure the pool pages are mapped in the HHDM before zeroing.  Limine's
+    // HHDM covers usable RAM but the firmware memory map may place usable
+    // regions at addresses the HHDM does not map (observed: a PAGE FAULT at
+    // HHDM+0x3800_0000 during the zeroing loop).
+    {
+        use x86_64::structures::paging::PageTableFlags;
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE;
+        if huesos_arch::paging::map_hhdm_range_flags(base, BOOT_DMA_POOL_LEN, flags).is_err() {
+            use core::fmt::Write;
+            let mut writer = huesos_arch::serial::SerialWriter;
+            let _ = writeln!(
+                writer,
+                "[storage] WARNING: DMA pool map_hhdm_range failed for phys={:#x}",
+                base
+            );
+            return None;
+        }
+    }
     let virt = huesos_arch::paging::phys_to_virt(base).as_mut_ptr::<u8>();
     // SAFETY: `alloc_contiguous_aligned` returned a run of ordinary physical
-    // RAM that is now exclusively reserved in the PMM. Limine's HHDM covers
-    // usable RAM on this boot path, and paging initialization has already
-    // published `phys_to_virt`, so zeroing the newly reserved pool through the
-    // HHDM cannot alias a live allocation.
+    // RAM that is now exclusively reserved in the PMM, and the range has been
+    // explicitly mapped in the HHDM above.
     unsafe { core::ptr::write_bytes(virt, 0, BOOT_DMA_POOL_LEN as usize) };
 
     use core::fmt::Write;
@@ -132,21 +150,6 @@ pub fn map_firmware_tables(
         }
     }
 
-    // Unconditionally map the faulting PCI-hole page as UC.
-    // The firmware memory map may not report the PCI hole as RESERVED, but
-    // kernel code can still access it via phys_to_virt().  UC is safe for
-    // MMIO.  Map only the observed fault page — a large range upsets QEMU
-    // TCG (SIGABRT).
-    {
-        use x86_64::structures::paging::PageTableFlags;
-        let flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_CACHE
-            | PageTableFlags::NO_EXECUTE;
-        // Map 16 MiB around the observed fault range to cover the
-        // sequential write.  A 1.5 GiB mapping upset QEMU TCG (SIGABRT).
-        let _ = huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x100_0000, flags);
-    }
 
     if let Some(rsdp) = rsdp_addr {
         // Always cover the RSDP page (and a couple of neighbours) even if
