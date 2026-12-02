@@ -79,7 +79,8 @@ pub fn reserve_boot_dma_pool() -> Option<BootDmaPool> {
         let flags = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_EXECUTE;
-        if huesos_arch::paging::map_hhdm_range_flags(base, BOOT_DMA_POOL_LEN, flags).is_err() {
+        let mapped = huesos_arch::paging::map_hhdm_range_flags(base, BOOT_DMA_POOL_LEN, flags);
+        if mapped.is_err() {
             use core::fmt::Write;
             let mut writer = huesos_arch::serial::SerialWriter;
             let _ = writeln!(
@@ -149,7 +150,6 @@ pub fn map_firmware_tables(
             }
         }
     }
-
 
     if let Some(rsdp) = rsdp_addr {
         // Always cover the RSDP page (and a couple of neighbours) even if
