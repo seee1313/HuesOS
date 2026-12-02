@@ -523,7 +523,7 @@ pub fn phys_to_virt(phys: u64) -> VirtAddr {
         }
         let mut w = crate::serial::SerialWriter;
         use core::fmt::Write;
-        let _ = write!(&mut w, "[pv] phys={:#x} ret={:#x}\n", phys, ret);
+        let _ = writeln!(&mut w, "[pv] phys={:#x} ret={:#x}", phys, ret);
     }
     VirtAddr::new(hhdm_offset() + phys)
 }
