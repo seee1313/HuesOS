@@ -104,6 +104,15 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
     } else {
         dbg("[security] BSP degraded: SMEP/SMAP unavailable on this CPU\n");
     }
+    // Debug: log memory map entries
+    dbg("[memmap] entries:");
+    for r in boot_info.memory_regions.iter().take(10) {
+        dbg("  base="); dbg_num(r.base);
+        dbg(" len="); dbg_num(r.length);
+        dbg(" kind="); dbg_num(r.kind);
+        dbg(" usable="); dbg_num(r.usable as u64);
+        dbg("\n");
+    }
     if let Err(error) = init::pmm_init(boot_info.memory_regions, boot_info.hhdm_offset) {
         // PMM init runs before heap, panic handler, and framebuffer are
         // ready, so surface the diagnostic on early serial and halt the
