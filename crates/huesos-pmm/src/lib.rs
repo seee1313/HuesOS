@@ -271,29 +271,7 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
         .map(|r| r.base.saturating_add(r.length))
         .max()
         .unwrap_or(0);
-    // Debug: log first 6 memory map entries to COM1
-    unsafe fn com1(bytes: &[u8]) {
-        for &b in bytes {
-            core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") b);
-        }
-    }
-    unsafe fn com1_hex(v: u64) {
-        com1(b"0x");
-        for i in (0..16).rev() {
-            let nib = ((v >> (i * 4)) & 0xf) as u8;
-            let c = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
-            com1(&[c]);
-        }
-    }
-    unsafe {
-        com1(b"[pmm] map:");
-        for r in regions.iter().take(6) {
-            com1(b" ["); com1_hex(r.base);
-            com1(b"+"); com1_hex(r.length);
-            com1(b" k"); com1(&[b'0' + r.kind as u8]);
-        }
-        com1(b"]\n");
-    }
+
     let frame_count = (highest.div_ceil(FRAME_SIZE)) as usize;
     let bitmap_bytes = frame_count.div_ceil(8);
     let bitmap_frames = (bitmap_bytes as u64).div_ceil(FRAME_SIZE);
