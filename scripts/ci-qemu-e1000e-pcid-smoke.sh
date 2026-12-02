@@ -33,6 +33,11 @@ annotate_failure() {
         if [[ -n "$panic_info" ]]; then
             printf '::error::panic-report| %s\n' "$panic_info"
         fi
+        local memmap_info
+        memmap_info=$(grep -i 'memmap\|\[pmm\]\|\[memmap\]' "$log_path" | head -12 | tr '\n' '|')
+        if [[ -n "$memmap_info" ]]; then
+            printf '::error::memmap| %s\n' "$memmap_info"
+        fi
     fi
     while IFS= read -r line; do
         printf '::warning::serial| %s\n' "$line"
