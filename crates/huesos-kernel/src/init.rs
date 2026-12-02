@@ -55,12 +55,12 @@ fn map_dma_pool_pages(base: u64) -> Result<(), huesos_arch::paging::KernelPageEr
     huesos_arch::paging::map_hhdm_range(base, BOOT_DMA_POOL_LEN)
 }
 
-/// Map the observed fault range (0x3800_0000, 64 MiB) as UC.
+/// Map the observed fault range (0x3800_0000, 256 MiB) as UC.
 fn map_fault_range() -> Result<(), huesos_arch::paging::KernelPageError> {
     use x86_64::structures::paging::PageTableFlags;
     huesos_arch::paging::map_hhdm_range_flags(
         0x3800_0000,
-        0x400_0000,
+        0x1000_0000,
         PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_CACHE
