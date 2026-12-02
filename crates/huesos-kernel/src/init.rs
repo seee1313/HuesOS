@@ -76,10 +76,13 @@ pub fn reserve_boot_dma_pool() -> Option<BootDmaPool> {
     // HHDM+0x3800_0000 during the zeroing loop).
     {
         use x86_64::structures::paging::PageTableFlags;
-        let flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_EXECUTE;
-        let mapped = huesos_arch::paging::map_hhdm_range_flags(base, BOOT_DMA_POOL_LEN, flags);
+        let mapped = huesos_arch::paging::map_hhdm_range_flags(
+            base,
+            BOOT_DMA_POOL_LEN,
+            PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::NO_EXECUTE,
+        );
         if mapped.is_err() {
             use core::fmt::Write;
             let mut writer = huesos_arch::serial::SerialWriter;
