@@ -52,14 +52,7 @@ pub unsafe fn pmm_init(
 /// Map the boot DMA pool pages into the HHDM (KERNEL_RW) so the zeroing
 /// loop below can safely touch them.  Handles Limine huge pages gracefully.
 fn map_dma_pool_pages(base: u64) -> Result<(), huesos_arch::paging::KernelPageError> {
-    use x86_64::structures::paging::PageTableFlags;
-    huesos_arch::paging::map_hhdm_range_flags(
-        base,
-        BOOT_DMA_POOL_LEN,
-        PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_EXECUTE,
-    )
+    huesos_arch::paging::map_hhdm_range(base, BOOT_DMA_POOL_LEN)
 }
 
 /// Reserve and zero the Stage-A boot DMA pool before the kernel heap consumes
