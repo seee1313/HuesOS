@@ -515,6 +515,16 @@ pub unsafe fn init(phys_offset: VirtAddr) {
 /// Translate a physical address to a kernel-accessible virtual address via
 /// the HHDM.
 pub fn phys_to_virt(phys: u64) -> VirtAddr {
+    if phys > 0x2000_0000 {
+        // Debug: log high-phys access with caller return address
+        let ret: u64;
+        unsafe {
+            core::arch::asm!("mov {}, [rsp]", out(reg) ret);
+        }
+        let mut w = crate::serial::SerialWriter;
+        use core::fmt::Write;
+        let _ = write!(&mut w, "[pv] phys={:#x} ret={:#x}\n", phys, ret);
+    }
     VirtAddr::new(hhdm_offset() + phys)
 }
 
