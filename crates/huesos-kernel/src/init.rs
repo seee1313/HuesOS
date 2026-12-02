@@ -49,6 +49,19 @@ pub unsafe fn pmm_init(
     unsafe { huesos_pmm::init(regions, hhdm_offset) }
 }
 
+/// Map the boot DMA pool pages into the HHDM (KERNEL_RW) so the zeroing
+/// loop below can safely touch them.  Handles Limine huge pages gracefully.
+fn map_dma_pool_pages(base: u64) -> Result<(), huesos_arch::paging::KernelPageError> {
+    use x86_64::structures::paging::PageTableFlags;
+    huesos_arch::paging::map_hhdm_range_flags(
+        base,
+        BOOT_DMA_POOL_LEN,
+        PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE,
+    )
+}
+
 /// Reserve and zero the Stage-A boot DMA pool before the kernel heap consumes
 /// normal PMM frames.
 pub fn reserve_boot_dma_pool() -> Option<BootDmaPool> {
@@ -70,29 +83,15 @@ pub fn reserve_boot_dma_pool() -> Option<BootDmaPool> {
         }
     };
 
-    // Ensure the pool pages are mapped in the HHDM before zeroing.  Limine's
-    // HHDM covers usable RAM but the firmware memory map may place usable
-    // regions at addresses the HHDM does not map (observed: a PAGE FAULT at
-    // HHDM+0x3800_0000 during the zeroing loop).
-    {
-        use x86_64::structures::paging::PageTableFlags;
-        let mapped = huesos_arch::paging::map_hhdm_range_flags(
-            base,
-            BOOT_DMA_POOL_LEN,
-            PageTableFlags::PRESENT
-                | PageTableFlags::WRITABLE
-                | PageTableFlags::NO_EXECUTE,
+    if map_dma_pool_pages(base).is_err() {
+        use core::fmt::Write;
+        let mut writer = huesos_arch::serial::SerialWriter;
+        let _ = writeln!(
+            writer,
+            "[storage] WARNING: DMA pool map_hhdm_range failed for phys={:#x}",
+            base
         );
-        if mapped.is_err() {
-            use core::fmt::Write;
-            let mut writer = huesos_arch::serial::SerialWriter;
-            let _ = writeln!(
-                writer,
-                "[storage] WARNING: DMA pool map_hhdm_range failed for phys={:#x}",
-                base
-            );
-            return None;
-        }
+        return None;
     }
     let virt = huesos_arch::paging::phys_to_virt(base).as_mut_ptr::<u8>();
     // SAFETY: `alloc_contiguous_aligned` returned a run of ordinary physical
