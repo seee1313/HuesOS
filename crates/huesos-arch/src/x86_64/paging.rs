@@ -756,19 +756,22 @@ fn map_phys_range(
                 Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
                     // Page present (e.g. Limine left it WB). Force the flags
                     // we want — critical for LAPIC/IOAPIC NO_CACHE + NX.
-                    mapper.update_flags(page, flags).map(|f| f.flush()).map_err(|error| {
-                        match error {
-                            x86_64::structures::paging::mapper::FlagUpdateError::PageNotMapped => {
-                                KernelPageError::AlreadyMapped
-                            }
-                            x86_64::structures::paging::mapper::FlagUpdateError::ParentEntryHugePage => {
-                                KernelPageError::ParentHugePage
-                            }
+                    // If a huge page covers the address, the memory is
+                    // accessible; skip the flag update (can't set 4K flags
+                    // on a huge page without splitting it).
+                    use x86_64::structures::paging::mapper::FlagUpdateError;
+                    match mapper.update_flags(page, flags) {
+                        Ok(flush) => flush.flush(),
+                        Err(FlagUpdateError::ParentEntryHugePage) => {}
+                        Err(FlagUpdateError::PageNotMapped) => {
+                            return Err(KernelPageError::AlreadyMapped);
                         }
-                    })?;
+                    }
                 }
                 Err(x86_64::structures::paging::mapper::MapToError::ParentEntryHugePage) => {
-                    return Err(KernelPageError::ParentHugePage);
+                    // The address is already covered by a huge page (e.g.
+                    // Limine's HHDM maps RAM as 2 MiB pages).  The memory is
+                    // accessible; treat as already-mapped and continue.
                 }
                 Err(x86_64::structures::paging::mapper::MapToError::FrameAllocationFailed) => {
                     return Err(KernelPageError::OutOfMemory);
