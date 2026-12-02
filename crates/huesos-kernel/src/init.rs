@@ -55,17 +55,16 @@ fn map_dma_pool_pages(base: u64) -> Result<(), huesos_arch::paging::KernelPageEr
     huesos_arch::paging::map_hhdm_range(base, BOOT_DMA_POOL_LEN)
 }
 
-/// Map the observed fault range (0x3800_0000, 256 MiB) as UC.
+/// Map the observed fault range (0x3800_0000 .. 0x4000_0000) as UC.
+/// Split into 64 MiB chunks — a single 256 MiB mapping upsets QEMU TCG.
 fn map_fault_range() -> Result<(), huesos_arch::paging::KernelPageError> {
     use x86_64::structures::paging::PageTableFlags;
-    huesos_arch::paging::map_hhdm_range_flags(
-        0x3800_0000,
-        0x1000_0000,
-        PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_CACHE
-            | PageTableFlags::NO_EXECUTE,
-    )
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::NO_EXECUTE;
+    huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x400_0000, flags)?;
+    huesos_arch::paging::map_hhdm_range_flags(0x3c00_0000, 0x400_0000, flags)
 }
 
 /// Reserve and zero the Stage-A boot DMA pool before the kernel heap consumes
