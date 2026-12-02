@@ -124,6 +124,14 @@ pub fn map_firmware_tables(
             MEMMAP_ACPI_RECLAIMABLE | MEMMAP_ACPI_NVS | MEMMAP_ACPI_TABLES_OR_MAPPED_RESERVED
         );
         let is_reserved = r.kind == MEMMAP_RESERVED;
+        if r.usable && r.length > 0 {
+            // Explicitly map usable regions in the HHDM.  Limine normally
+            // covers them, but the firmware memory map can place usable
+            // regions at addresses the HHDM does not map (observed: PAGE
+            // FAULT at HHDM+0x3800_0000 from VMO/DMA zeroing).  Huge pages
+            // are handled by map_phys_range (ParentEntryHugePage = ok).
+            huesos_arch::paging::map_hhdm_range(r.base, r.length)?;
+        }
         if (is_acpi || is_reserved) && r.length > 0 {
             // ACPI tables are tiny; cap so a mis-typed region cannot explode.
             // RESERVED (PCI hole) can be large — cap at 1 GiB.
