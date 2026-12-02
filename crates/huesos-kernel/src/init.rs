@@ -55,6 +55,19 @@ fn map_dma_pool_pages(base: u64) -> Result<(), huesos_arch::paging::KernelPageEr
     huesos_arch::paging::map_hhdm_range(base, BOOT_DMA_POOL_LEN)
 }
 
+/// Map the observed fault range (0x3800_0000, 64 MiB) as UC.
+fn map_fault_range() -> Result<(), huesos_arch::paging::KernelPageError> {
+    use x86_64::structures::paging::PageTableFlags;
+    huesos_arch::paging::map_hhdm_range_flags(
+        0x3800_0000,
+        0x400_0000,
+        PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::NO_EXECUTE,
+    )
+}
+
 /// Reserve and zero the Stage-A boot DMA pool before the kernel heap consumes
 /// normal PMM frames.
 pub fn reserve_boot_dma_pool() -> Option<BootDmaPool> {
@@ -158,14 +171,7 @@ pub fn map_firmware_tables(
     // kernel code (page-table walks, PMM bitmap) accesses physical
     // addresses in the PCI hole.  64 MiB covers the sequential write
     // observed at 0x3800_0000.
-    {
-        use x86_64::structures::paging::PageTableFlags;
-        let flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_CACHE
-            | PageTableFlags::NO_EXECUTE;
-        let _ = huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x400_0000, flags);
-    }
+    let _ = map_fault_range();
 
     if let Some(rsdp) = rsdp_addr {
         // Always cover the RSDP page (and a couple of neighbours) even if
