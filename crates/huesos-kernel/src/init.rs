@@ -154,6 +154,19 @@ pub fn map_firmware_tables(
         }
     }
 
+    // Map the observed fault range as UC to prevent page faults when
+    // kernel code (page-table walks, PMM bitmap) accesses physical
+    // addresses in the PCI hole.  64 MiB covers the sequential write
+    // observed at 0x3800_0000.
+    {
+        use x86_64::structures::paging::PageTableFlags;
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::NO_EXECUTE;
+        let _ = huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x400_0000, flags);
+    }
+
     if let Some(rsdp) = rsdp_addr {
         // Always cover the RSDP page (and a couple of neighbours) even if
         // its memmap type was unexpected.
