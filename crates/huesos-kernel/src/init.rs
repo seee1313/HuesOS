@@ -64,8 +64,7 @@ fn map_fault_range() -> Result<(), huesos_arch::paging::KernelPageError> {
         | PageTableFlags::NO_CACHE
         | PageTableFlags::NO_EXECUTE;
     huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x400_0000, flags)?;
-    huesos_arch::paging::map_hhdm_range_flags(0x3c00_0000, 0x400_0000, flags)?;
-    huesos_arch::paging::map_hhdm_range_flags(0x4000_0000, 0x400_0000, flags)
+    huesos_arch::paging::map_hhdm_range_flags(0x3c00_0000, 0x410_0000, flags)
 }
 
 /// Reserve and zero the Stage-A boot DMA pool before the kernel heap consumes
