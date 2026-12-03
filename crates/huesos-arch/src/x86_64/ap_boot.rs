@@ -18,6 +18,16 @@ extern "C" {
 pub const AP_BOOT_INFO_PHYS: u64 = 0x7000;
 /// Physical address where the trampoline is copied before SIPI.
 pub const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
+/// Size of the fixed low-memory zone used for AP bring-up: the
+/// [`ApBootInfo`] page ([`AP_BOOT_INFO_PHYS`]) plus the trampoline page
+/// ([`AP_TRAMPOLINE_PHYS`]), whose temporary real-mode/protected-mode stack
+/// grows down from 0x8FF0 inside the same page.
+///
+/// The BSP writes these pages *after* the PMM is live, so the PMM must keep
+/// its frame bitmap off them and never allocate them
+/// (`huesos_pmm::set_reserved_boot_zone`). Overlapping them corrupts bitmap
+/// bits and mints phantom frames — the PR #304 `qemu-e1000e-pcid` panic.
+pub const AP_BOOT_ZONE_LEN: u64 = 0x2000;
 
 /// Data exchanged between BSP and AP during bring-up.
 ///

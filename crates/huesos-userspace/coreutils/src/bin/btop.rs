@@ -1166,11 +1166,18 @@ fn build_net_wlan_box(
         FG_MINT,
     ));
     if let Some(ns) = net_st {
-        let v = &ns.ifaces[1];
+        let v = if ns.ifaces[1].present {
+            &ns.ifaces[1]
+        } else if ns.ifaces[3].present {
+            &ns.ifaces[3]
+        } else {
+            &ns.ifaces[1]
+        };
         out.push(box_line(
             &format!(
-                " {}virtio0:{} {}{}.{}.{}.{}/{}{}  gw {}.{}.{}.{}",
+                " {}{}:{} {}{}.{}.{}.{}/{}{}  gw {}.{}.{}.{}",
                 fg_rgb(FG_MUTED.0, FG_MUTED.1, FG_MUTED.2),
+                v.name_str(),
                 ansi::RESET,
                 fg_rgb(FG_CYAN.0, FG_CYAN.1, FG_CYAN.2),
                 v.ipv4[0],

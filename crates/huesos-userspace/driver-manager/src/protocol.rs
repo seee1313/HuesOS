@@ -249,6 +249,11 @@ pub const SND_HOST_DEGRADED: &str = "driver-host:snd:degraded";
 /// DriverManager attaches `audio-service` to `driver-host-snd`.
 pub const ATTACH_SND_CLIENT: &str = "snd-client";
 
+/// PCIe Gigabit Ethernet (`driver-host-eth`) reported ready.
+pub const ETH_HOST_READY: &str = "driver-host:eth:ready";
+/// PCIe Gigabit Ethernet (`driver-host-eth`) started without hardware.
+pub const ETH_HOST_DEGRADED: &str = "driver-host:eth:degraded";
+
 /// Client asks DriverManager to open an admin (`btl=admin`) `/net/btl` channel.
 pub const OPEN_BTL: &str = "open:btl";
 /// Client asks DriverManager to open an L2CAP/SDP (`btl=rw`) `/net/btl` channel.

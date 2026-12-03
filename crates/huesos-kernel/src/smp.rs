@@ -215,7 +215,7 @@ pub unsafe extern "C" fn ap_entry() -> ! {
     }
 
     // Per-CPU SIMD (`XSAVE`/`FXSAVE`), `IA32_PAT` (`WC`), SMEP/SMAP, and `NX`.
-    huesos_arch::cpu::enable_sse();
+    huesos_arch::cpu::enable_sse(false);
     let protection = huesos_arch::cpu::enable_memory_protection();
     log_line("[security] AP ");
     log_num(lapic_id as u64);

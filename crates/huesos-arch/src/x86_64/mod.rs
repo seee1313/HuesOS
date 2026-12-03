@@ -29,7 +29,7 @@ pub mod vtd;
 /// Must be called exactly once per CPU before entering Rust code.
 pub unsafe fn init_early() {
     serial::init();
-    cpu::enable_sse();
+    cpu::enable_sse(true);
     gdt::init();
     idt::init();
 

@@ -14,10 +14,11 @@ const MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
 const MEMMAP_ACPI_NVS: u64 = 3;
 /// Some Limine builds also expose this as type 8 (ACPI tables / mapped reserved).
 const MEMMAP_ACPI_TABLES_OR_MAPPED_RESERVED: u64 = 8;
-/// Stage-A storage + network/WLAN/USB target plus four bounded live-hotplug
-/// slices: the ABI-defined physically contiguous `< 4 GiB` DMA pool
+/// Stage-A storage + network/WLAN/USB/audio/eth target plus four bounded
+/// live-hotplug slices: the ABI-defined physically contiguous `< 4 GiB` DMA pool
 /// (`[0..64 MiB)` NVMe, `[64..68 MiB)` virtio-net, `[68..72 MiB)` rtw88,
-/// `[72..76 MiB)` xHCI USB 3.x, `[76..92 MiB)` live NVMe hotplug).
+/// `[72..76 MiB)` xHCI USB 3.x, `[76..80 MiB)` virtio-snd, `[80..84 MiB)`
+/// PCIe GbE `driver-host-eth`, `[84..100 MiB)` live PCIe hotplug).
 const BOOT_DMA_POOL_LEN: u64 = huesos_abi::storage_boot::BOOT_DMA_POOL_LEN;
 /// Prefer a 2 MiB-aligned base so later huge-page/IOMMU mappings can reuse the
 /// same aperture without moving the pool.
@@ -44,7 +45,21 @@ pub unsafe fn pmm_init(
     regions: &[MemoryRegion],
     hhdm_offset: u64,
 ) -> Result<(), huesos_pmm::PmmInitError> {
+    // Keep the PMM away from the fixed AP bring-up pages (ApBootInfo @0x7000,
+    // trampoline @0x8000): `ap_boot` writes them *after* PMM init, and an
+    // overlapping frame bitmap would have those writes flip allocator bits
+    // and mint phantom frames (PR #304 PAGE FAULT at HHDM+0x4010_0000).
+    huesos_pmm::set_reserved_boot_zone(
+        huesos_arch::ap_boot::AP_BOOT_INFO_PHYS,
+        huesos_arch::ap_boot::AP_BOOT_ZONE_LEN,
+    );
     unsafe { huesos_pmm::init(regions, hhdm_offset) }
+}
+
+/// Map the boot DMA pool pages into the HHDM (KERNEL_RW) so the zeroing
+/// loop below can safely touch them.  Handles Limine huge pages gracefully.
+fn map_dma_pool_pages(base: u64) -> Result<(), huesos_arch::paging::KernelPageError> {
+    huesos_arch::paging::map_hhdm_range(base, BOOT_DMA_POOL_LEN)
 }
 
 /// Reserve and zero the Stage-A boot DMA pool before the kernel heap consumes
@@ -68,12 +83,20 @@ pub fn reserve_boot_dma_pool() -> Option<BootDmaPool> {
         }
     };
 
+    if map_dma_pool_pages(base).is_err() {
+        use core::fmt::Write;
+        let mut writer = huesos_arch::serial::SerialWriter;
+        let _ = writeln!(
+            writer,
+            "[storage] WARNING: DMA pool map_hhdm_range failed for phys={:#x}",
+            base
+        );
+        return None;
+    }
     let virt = huesos_arch::paging::phys_to_virt(base).as_mut_ptr::<u8>();
     // SAFETY: `alloc_contiguous_aligned` returned a run of ordinary physical
-    // RAM that is now exclusively reserved in the PMM. Limine's HHDM covers
-    // usable RAM on this boot path, and paging initialization has already
-    // published `phys_to_virt`, so zeroing the newly reserved pool through the
-    // HHDM cannot alias a live allocation.
+    // RAM that is now exclusively reserved in the PMM, and the range has been
+    // explicitly mapped in the HHDM above.
     unsafe { core::ptr::write_bytes(virt, 0, BOOT_DMA_POOL_LEN as usize) };
 
     use core::fmt::Write;
@@ -99,9 +122,10 @@ pub fn map_firmware_tables(
     rsdp_addr: Option<u64>,
 ) -> Result<(), huesos_arch::paging::KernelPageError> {
     for r in regions {
-        // Do NOT map general RESERVED: that includes MMIO (LAPIC/IOAPIC/PCI)
-        // and a WB map of the LAPIC page would make later NO_CACHE remap a
-        // no-op (PageAlreadyMapped) and hang on ICR writes under TCG.
+        // Do NOT map general RESERVED: that includes MMIO
+        // (LAPIC/IOAPIC/PCI) and a WB map of the LAPIC page would make later
+        // NO_CACHE remap a no-op (PageAlreadyMapped) and hang on ICR writes
+        // under TCG.
         let needs_map = matches!(
             r.kind,
             MEMMAP_ACPI_RECLAIMABLE | MEMMAP_ACPI_NVS | MEMMAP_ACPI_TABLES_OR_MAPPED_RESERVED

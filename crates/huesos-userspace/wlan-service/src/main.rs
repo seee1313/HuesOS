@@ -919,6 +919,11 @@ struct WlanRuntime {
     softap: Option<SoftApState>,
     local_net: NetStack,
     last_autoconnect_try_ms: u64,
+    last_sta_rx_ms: u64,
+    last_keepalive_probe_ms: u64,
+    reconnect_ssid: [u8; MAX_SSID_LEN],
+    reconnect_ssid_len: u8,
+    reconnect_backoff_ms: u64,
 }
 
 impl WlanRuntime {
@@ -1104,7 +1109,33 @@ impl WlanRuntime {
         ) && self.state_deadline_ms != 0
             && now_ms > self.state_deadline_ms
         {
-            self.disconnect(now_ms);
+            self.disconnect_link_lost(now_ms);
+        }
+
+        // Beacon-loss keepalive probe (5s) and dead-link recovery (8s) on hardware RF
+        if self.state == WlanStateCode::Connected
+            && self.hal.is_hardware_radio()
+            && self.last_sta_rx_ms != 0
+        {
+            let idle_ms = now_ms.saturating_sub(self.last_sta_rx_ms);
+            if idle_ms > 8_000 {
+                self.disconnect_link_lost(now_ms);
+            } else if idle_ms > 5_000
+                && now_ms.saturating_sub(self.last_keepalive_probe_ms) >= 1_000
+            {
+                self.last_keepalive_probe_ms = now_ms;
+                let mut pbuf = [0u8; 128];
+                let seq = self.next_seq();
+                if let Ok(n) = build_probe_request_band(
+                    self.active_mac,
+                    &self.ssid[..self.ssid_len as usize],
+                    self.channel > 14,
+                    seq,
+                    &mut pbuf,
+                ) {
+                    self.tx_mpdu(now_ms, &pbuf[..n]);
+                }
+            }
         }
 
         for _ in 0..32 {
@@ -1132,6 +1163,7 @@ impl WlanRuntime {
                         if channel_allowed(self.reg_domain, bss.channel) {
                             if self.state == WlanStateCode::Connected && bss.bssid == self.bssid {
                                 self.rssi_dbm = rssi;
+                                self.last_sta_rx_ms = now_ms;
                             }
                             self.scan_table.upsert(bss);
                         }
@@ -1212,7 +1244,7 @@ impl WlanRuntime {
                             self.last_fail_status = Some(WlanStatus::AuthFailed);
                         }
                         WlanStateCode::Connected => {
-                            self.disconnect(now_ms);
+                            self.disconnect_link_lost(now_ms);
                         }
                         _ => {}
                     }
@@ -1279,24 +1311,45 @@ impl WlanRuntime {
                     return;
                 };
                 if ethertype == ETHERTYPE_EAPOL {
+                    self.last_sta_rx_ms = now_ms;
                     if let Some(supp) = self.supp.as_mut() {
                         if let Ok(reply_eapol) = supp.on_eapol_frame(l3) {
+                            let gtk_rekey = supp.take_gtk_rekey();
                             let installed = supp.installed_keys().copied();
                             let bssid = self.bssid;
+                            let encrypt_reply = self.tx_ccmp.is_some();
                             self.send_sta_llc_data(
                                 now_ms,
                                 bssid,
                                 ETHERTYPE_EAPOL,
                                 &reply_eapol,
-                                false,
+                                encrypt_reply,
                             );
-                            if let Some(keys) = installed {
+                            if let Some((new_gtk, new_gtk_idx, new_gtk_rsc)) = gtk_rekey {
+                                // IEEE 802.11-2020 §12.7.7: 2-Way Group Key rotation updates ONLY
+                                // the group cipher and its RSC anti-replay window; pairwise TX/RX
+                                // CCMP contexts MUST keep their monotonic packet numbers.
+                                self.gtk_raw = new_gtk;
+                                self.rx_gtk_ccmp = if new_gtk != [0u8; 16] {
+                                    Some(CcmpContext::new_with_rsc(
+                                        new_gtk,
+                                        new_gtk_idx,
+                                        new_gtk_rsc,
+                                    ))
+                                } else {
+                                    None
+                                };
+                            } else if let Some(keys) = installed {
                                 let was_connected = self.state == WlanStateCode::Connected;
                                 self.tx_ccmp = Some(CcmpContext::new(keys.ptk.tk, 0));
                                 self.rx_ccmp = Some(CcmpContext::new(keys.ptk.tk, 0));
                                 self.gtk_raw = keys.gtk;
                                 self.rx_gtk_ccmp = if keys.gtk != [0u8; 16] {
-                                    Some(CcmpContext::new(keys.gtk, keys.gtk_idx))
+                                    Some(CcmpContext::new_with_rsc(
+                                        keys.gtk,
+                                        keys.gtk_idx,
+                                        keys.gtk_rsc,
+                                    ))
                                 } else {
                                     None
                                 };
@@ -1309,6 +1362,7 @@ impl WlanRuntime {
                         }
                     }
                 } else if self.state == WlanStateCode::Connected {
+                    self.last_sta_rx_ms = now_ms;
                     let dst_mac = if (hdr.addr1[0] & 1) != 0 {
                         hdr.addr1
                     } else {
@@ -1720,6 +1774,11 @@ impl WlanRuntime {
     }
 
     fn on_sta_link_established(&mut self, now_ms: u64) {
+        self.last_sta_rx_ms = now_ms;
+        self.last_keepalive_probe_ms = now_ms;
+        self.reconnect_ssid = self.ssid;
+        self.reconnect_ssid_len = self.ssid_len;
+        self.reconnect_backoff_ms = 1_000;
         self.notify_net_uplink(true, true, None);
         if self.uplink_ch.is_none() {
             self.local_net.cfg.mac = MacAddr(self.active_mac);
@@ -1968,7 +2027,7 @@ impl WlanRuntime {
             WlanStateCode::Handshaking4Way => WlanStatus::HandshakeFailed,
             _ => WlanStatus::AuthFailed,
         });
-        self.disconnect(now_ms + 4_000);
+        self.teardown_link(now_ms + 4_000, false);
         fail_st
     }
 
@@ -2036,10 +2095,35 @@ impl WlanRuntime {
     }
 
     fn maybe_try_autoconnect(&mut self, now_ms: u64) {
+        if self.state != WlanStateCode::Idle || !self.radio_operational() {
+            return;
+        }
+
+        // Priority 1: Exponential-backoff recovery for an unexpectedly dropped STA link
+        if self.reconnect_ssid_len > 0 {
+            let wait_ms = self.reconnect_backoff_ms.clamp(1_000, 30_000);
+            if now_ms.saturating_sub(self.last_autoconnect_try_ms) < wait_ms {
+                return;
+            }
+            self.last_autoconnect_try_ms = now_ms;
+            let slen = usize::from(self.reconnect_ssid_len).min(MAX_SSID_LEN);
+            let mut ssid_copy = [0u8; MAX_SSID_LEN];
+            ssid_copy[..slen].copy_from_slice(&self.reconnect_ssid[..slen]);
+            if self.scan_table.find_by_ssid(&ssid_copy[..slen]).is_none() {
+                self.run_scan(now_ms);
+            }
+            if self.scan_table.find_by_ssid(&ssid_copy[..slen]).is_some()
+                && self.connect_ssid(now_ms, &ssid_copy[..slen], b"") == WlanStatus::Ok
+            {
+                return;
+            }
+            self.reconnect_backoff_ms = (wait_ms.saturating_mul(2)).min(30_000);
+            return;
+        }
+
+        // Priority 2: Normal saved-profile autoconnect
         if !self.autoconnect
-            || self.state != WlanStateCode::Idle
             || self.profiles.is_empty()
-            || !self.radio_operational()
             || now_ms.saturating_sub(self.last_autoconnect_try_ms) < 5_000
         {
             return;
@@ -2062,11 +2146,23 @@ impl WlanRuntime {
     }
 
     fn disconnect(&mut self, now_ms: u64) {
+        self.reconnect_ssid.fill(0);
+        self.reconnect_ssid_len = 0;
+        self.reconnect_backoff_ms = 1_000;
+        self.teardown_link(now_ms, true);
+    }
+
+    fn disconnect_link_lost(&mut self, now_ms: u64) {
+        self.last_autoconnect_try_ms = now_ms;
+        self.teardown_link(now_ms, false);
+    }
+
+    fn teardown_link(&mut self, now_ms: u64, send_deauth_frame: bool) {
         if matches!(
             self.state,
             WlanStateCode::Connected | WlanStateCode::Handshaking4Way | WlanStateCode::Associating
         ) {
-            if self.state == WlanStateCode::Connected {
+            if send_deauth_frame && self.state == WlanStateCode::Connected {
                 let mut buf = [0u8; 64];
                 let seq = self.next_seq();
                 if let Ok(n) =
@@ -2104,6 +2200,7 @@ impl WlanRuntime {
         self.channel = 0;
         self.rssi_dbm = -127;
         self.state_deadline_ms = 0;
+        self.last_sta_rx_ms = 0;
         self.notify_net_uplink(false, false, None);
         self.state = if self.hal.is_present() || self.has_virtual_selftest {
             if self.radio_operational() {
@@ -2501,6 +2598,11 @@ pub extern "C" fn _start() -> ! {
         softap: None,
         local_net: NetStack::new(MacAddr(factory_mac)),
         last_autoconnect_try_ms: 0,
+        last_sta_rx_ms: 0,
+        last_keepalive_probe_ms: 0,
+        reconnect_ssid: [0u8; MAX_SSID_LEN],
+        reconnect_ssid_len: 0,
+        reconnect_backoff_ms: 1_000,
     };
 
     if let Some(ch) = init_hxfs_ch {

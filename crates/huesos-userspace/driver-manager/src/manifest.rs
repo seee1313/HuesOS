@@ -320,6 +320,12 @@ pub const AUDIO_SND_SERVICE: ServiceManifest = ServiceManifest {
     required: false,
 };
 
+/// PCIe Gigabit Ethernet (`Intel e1000e` / `Realtek r8169`) uplink service manifest.
+pub const NET_ETH_SERVICE: ServiceManifest = ServiceManifest {
+    name: "net:eth0",
+    required: false,
+};
+
 /// Input DriverHost manifest.
 ///
 /// 8042 port ownership split (kept in sync with the BOOTFS-embedded
@@ -380,5 +386,16 @@ pub const SND_HOST: DriverHostManifest = DriverHostManifest {
     critical: false,
 };
 
+/// PCIe Gigabit Ethernet (`driver-host-eth`) DriverHost manifest shell.
+pub const ETH_HOST: DriverHostManifest = DriverHostManifest {
+    name: "driver-host-eth",
+    services: &[NET_ETH_SERVICE],
+    irqs: &[],
+    io_ports: &[],
+    resources: &[],
+    critical: false,
+};
+
 /// Static DriverHost manifest table.
-pub const DRIVER_HOSTS: &[DriverHostManifest] = &[INPUT_HOST, NVME_HOST, XHCI_HOST, SND_HOST];
+pub const DRIVER_HOSTS: &[DriverHostManifest] =
+    &[INPUT_HOST, NVME_HOST, XHCI_HOST, SND_HOST, ETH_HOST];

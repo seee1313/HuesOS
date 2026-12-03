@@ -333,6 +333,25 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
         dbg("[ACPI] validated table access unavailable; continuing uniprocessor\n");
     }
 
+    {
+        use core::fmt::Write;
+        let mut writer = huesos_arch::serial::SerialWriter;
+        let _ = writeln!(
+            writer,
+            "[tlb] CR4.PCIDE={} INVPCID={}",
+            if huesos_arch::cpu::pcid_enabled() {
+                "true"
+            } else {
+                "false"
+            },
+            if huesos_arch::cpu::invpcid_enabled() {
+                "true"
+            } else {
+                "false"
+            }
+        );
+    }
+
     let bootfs_image = match verified_hbi.get_module(boot::hbi::ModuleType::Bootfs) {
         Ok(bootfs) => {
             dbg("HBI v2.2 parsed. Entries: ");

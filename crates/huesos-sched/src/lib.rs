@@ -18,7 +18,10 @@ pub mod eevdf;
 pub mod hw;
 pub mod job;
 
-pub use hw::{CpuLocation, CpuTopology, XsaveLayout, XsaveModel};
+pub use hw::{
+    decide_cr3_switch, CpuLocation, CpuTopology, Cr3SwitchDecision, PcidError, PcidTable,
+    XsaveLayout, XsaveModel, CR3_NOFLUSH_BIT, CR3_PCID_MASK,
+};
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 

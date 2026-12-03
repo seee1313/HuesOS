@@ -4,6 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static SMEP_ENABLED: AtomicBool = AtomicBool::new(false);
 static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
+static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
+static INVPCID_ENABLED: AtomicBool = AtomicBool::new(false);
 static XSAVE_ENABLED: AtomicBool = AtomicBool::new(false);
 static XSAVEOPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SIMD_SAVE_BYTES: AtomicUsize = AtomicUsize::new(512);
@@ -89,10 +91,10 @@ pub fn detect_topology() -> huesos_sched::CpuTopology {
 /// `context_switch`. When `XSAVE` is absent (for example QEMU `-cpu qemu64`),
 /// this cleanly stays on 512-byte `FXSAVE64`/`FXRSTOR64` without touching
 /// `CR4.OSXSAVE` or `XCR0`.
-pub fn enable_sse() {
+pub fn enable_sse(enable_xsave: bool) {
     let max_basic = core::arch::x86_64::__cpuid(0).eax;
     let leaf1 = core::arch::x86_64::__cpuid(1);
-    let has_xsave_hw = max_basic >= 0xD && (leaf1.ecx & (1 << 26)) != 0;
+    let has_xsave_hw = enable_xsave && max_basic >= 0xD && (leaf1.ecx & (1 << 26)) != 0;
     let xsave_layout = if has_xsave_hw {
         let d0 = core::arch::x86_64::__cpuid_count(0xD, 0);
         let supported_xcr0 = ((d0.edx as u64) << 32) | (d0.eax as u64);
@@ -159,13 +161,34 @@ pub fn enable_sse() {
 }
 
 /// Enable architectural supervisor-memory protections supported by this CPU
-/// and synchronize `IA32_PAT` from the BSP to every AP so Write-Combining (`WC`)
+/// (`SMEP`, `SMAP`, `CR0.WP`, `EFER.NXE`, `CR4.PCIDE` when advertised) and
+/// synchronize `IA32_PAT` from the BSP to every AP so Write-Combining (`WC`)
 /// framebuffer mappings work identically across all cores.
 pub fn enable_memory_protection() -> MemoryProtectionStatus {
+    let leaf1 = core::arch::x86_64::__cpuid(1);
     let features = core::arch::x86_64::__cpuid_count(7, 0).ebx;
     let smep = features & (1 << 7) != 0;
     let smap = features & (1 << 20) != 0;
+    let hw_pcid = (leaf1.ecx & (1 << 17)) != 0;
+    let hw_invpcid = hw_pcid && (features & (1 << 10)) != 0;
     let is_first_cpu = !BSP_IA32_PAT_LATCHED.swap(true, Ordering::AcqRel);
+    let enable_pcid = if is_first_cpu {
+        PCID_ENABLED.store(hw_pcid, Ordering::Release);
+        INVPCID_ENABLED.store(hw_invpcid, Ordering::Release);
+        hw_pcid
+    } else {
+        let bsp_pcid = PCID_ENABLED.load(Ordering::Acquire);
+        if bsp_pcid && !hw_pcid {
+            PCID_ENABLED.store(false, Ordering::Release);
+            INVPCID_ENABLED.store(false, Ordering::Release);
+            false
+        } else {
+            if !hw_invpcid {
+                INVPCID_ENABLED.store(false, Ordering::Release);
+            }
+            bsp_pcid && hw_pcid
+        }
+    };
     // SAFETY: this runs in ring0 once per CPU. EFER.NXE is OR-ed in via the
     // typed x86_64 crate, which preserves SCE/LMA/LME. CR0.WP and CPUID-
     // supported CR4 features are OR-ed via inline asm; existing control-
@@ -189,6 +212,13 @@ pub fn enable_memory_protection() -> MemoryProtectionStatus {
             }
         }
 
+        if enable_pcid {
+            let (frame, raw_flags) = Cr3::read_raw();
+            if raw_flags != 0 {
+                Cr3::write_raw(frame, 0);
+            }
+        }
+
         core::arch::asm!(
             "mov rax, cr0",
             "or rax, 0x10000",
@@ -196,13 +226,16 @@ pub fn enable_memory_protection() -> MemoryProtectionStatus {
             out("rax") _,
             options(nostack, preserves_flags),
         );
-        if smep || smap {
+        if smep || smap || enable_pcid {
             let mut add = 0u64;
             if smep {
                 add |= 1 << 20;
             }
             if smap {
                 add |= 1 << 21;
+            }
+            if enable_pcid {
+                add |= (1 << 7) | (1 << 17); // CR4.PGE | CR4.PCIDE
             }
             core::arch::asm!(
                 "mov rax, cr4",
@@ -217,6 +250,18 @@ pub fn enable_memory_protection() -> MemoryProtectionStatus {
     SMEP_ENABLED.store(smep, Ordering::Release);
     SMAP_ENABLED.store(smap, Ordering::Release);
     MemoryProtectionStatus { smep, smap }
+}
+
+/// True when `CR4.PCIDE` has been enabled across all online CPUs.
+#[inline]
+pub fn pcid_enabled() -> bool {
+    PCID_ENABLED.load(Ordering::Acquire)
+}
+
+/// True when `INVPCID` is supported and `CR4.PCIDE` is active across all online CPUs.
+#[inline]
+pub fn invpcid_enabled() -> bool {
+    INVPCID_ENABLED.load(Ordering::Acquire)
 }
 
 /// Read the status published by [`enable_memory_protection`] on this CPU.
@@ -284,10 +329,101 @@ impl Drop for UserAccessGuard {
     }
 }
 
-/// Invalidate TLB entry for `addr`.
-pub fn invlpg(addr: u64) {
+#[repr(C, align(16))]
+struct InvpcidDescriptor {
+    pcid: u64,
+    addr: u64,
+}
+
+#[inline]
+fn is_canonical_addr(addr: u64) -> bool {
+    let sign = ((addr as i64) >> 47) as u64;
+    sign == 0 || sign == u64::MAX
+}
+
+#[inline]
+fn tlb_hw_op(op: u32, pcid: u16, addr: u64) {
+    let desc = InvpcidDescriptor {
+        pcid: u64::from(pcid & 0xfff),
+        addr,
+    };
+    let kind = u64::from(op.wrapping_sub(1));
+    // SAFETY: `op == 0` executes `invlpg`; `op == 1..=3` executes `invpcid`
+    // only after `INVPCID_ENABLED` verified `CPUID.(EAX=07H,ECX=0H):EBX[10]`
+    // and `CR4.PCIDE`, with a 12-bit PCID and canonical linear address;
+    // `op == 4` toggles `CR4.PGE` twice in Ring 0 to invalidate all PCIDs.
     unsafe {
-        core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        match op {
+            0 => {
+                core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+            }
+            1..=3 => {
+                core::arch::asm!(
+                    "invpcid {kind:r}, [{desc}]",
+                    kind = in(reg) kind,
+                    desc = in(reg) &desc,
+                    options(nostack, preserves_flags),
+                );
+            }
+            4 => {
+                core::arch::asm!(
+                    "mov {tmp}, cr4",
+                    "xor {tmp}, 0x80",
+                    "mov cr4, {tmp}",
+                    "xor {tmp}, 0x80",
+                    "mov cr4, {tmp}",
+                    tmp = out(reg) _,
+                    options(nostack, preserves_flags),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Invalidate TLB entry for `addr` in the currently active address space.
+#[inline]
+pub fn invlpg(addr: u64) {
+    tlb_hw_op(0, 0, addr);
+}
+
+/// Invalidate one 4 KiB linear `addr` for `pcid` using `INVPCID` Type 0 when
+/// supported, falling back to `invlpg` on the currently active `CR3`.
+#[inline]
+pub fn invalidate_pcid_page(pcid: u16, addr: u64) {
+    if !is_canonical_addr(addr) {
+        return;
+    }
+    if invpcid_enabled() && pcid != 0 {
+        tlb_hw_op(1, pcid & 0xfff, addr);
+    } else {
+        tlb_hw_op(0, 0, addr);
+    }
+}
+
+/// Invalidate all non-global TLB translations cached for `pcid` on the local CPU
+/// using `INVPCID` Type 1 when supported.
+#[inline]
+pub fn invalidate_pcid_context(pcid: u16) {
+    if invpcid_enabled() && pcid != 0 {
+        tlb_hw_op(2, pcid & 0xfff, 0);
+    }
+}
+
+/// Invalidate TLB translations across all 4096 PCIDs on the local CPU (`INVPCID`
+/// Type 2 when available, or architectural `CR4.PGE` toggle when `CR4.PCIDE = 1`).
+#[inline]
+pub fn invalidate_all_pcids_local(start: u64, end: u64) {
+    if invpcid_enabled() {
+        tlb_hw_op(3, 0, 0);
+    } else if pcid_enabled() {
+        tlb_hw_op(4, 0, 0);
+    } else {
+        let mut page = start;
+        while page < end {
+            tlb_hw_op(0, 0, page);
+            page = page.saturating_add(4096);
+        }
     }
 }
 

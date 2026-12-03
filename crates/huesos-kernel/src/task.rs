@@ -340,6 +340,10 @@ impl Task {
 }
 
 fn current_cr3() -> u64 {
+    let boot_cr3 = huesos_arch::paging::kernel_cr3_phys();
+    if boot_cr3 != 0 {
+        return boot_cr3;
+    }
     use x86_64::registers::control::Cr3;
     Cr3::read_raw().0.start_address().as_u64()
 }

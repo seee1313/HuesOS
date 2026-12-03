@@ -46,6 +46,7 @@ members = [
     "crates/huesos-bt",
     "crates/huesos-audio",
     "crates/huesos-web",
+    "crates/huesos-eth",
 ]
 resolver = "2"
 exclude = ["tools", "hsh"]

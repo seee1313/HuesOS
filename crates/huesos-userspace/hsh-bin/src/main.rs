@@ -1368,35 +1368,71 @@ impl InteractiveShell {
             Err(e) => println!("[hsh] PE64 win-crt-smoke.exe ERROR: {e}"),
         }
 
-        // 10c3. Networking (`net-service` + `virtio-net` + DHCP/ICMP) and
-        //       IEEE 802.11 Wi-Fi (`wlan-service` + `rtw88` + WPA2-CCMP) + `@caps`.
-        match smoke_env.eval_script("netctl status", &mut self.host) {
-            Ok(res) if res.status == 0 && res.render_text().contains("virtio0") => {
-                if res.render_text().contains("10.0.2.") {
-                    match smoke_env.eval_script("ping -c 1 10.0.2.2", &mut self.host) {
-                        Ok(pr)
-                            if pr.status == 0
-                                && pr.render_text().contains("1 packets received") =>
-                        {
-                            println!("[hsh] netctl + ping 10.0.2.2 OK");
-                        }
-                        Ok(pr) => println!(
-                            "[hsh] ping 10.0.2.2 FAILED status={} out={}",
-                            pr.status,
-                            pr.render_text()
-                        ),
-                        Err(e) => println!("[hsh] ping 10.0.2.2 ERROR: {e}"),
-                    }
-                } else {
-                    println!("[hsh] netctl loopback-only OK");
+        // 10c3. Networking (`net-service` + `virtio-net`/`driver-host-eth` + DHCP/ICMP/TcpListener)
+        //       and IEEE 802.11 Wi-Fi (`wlan-service` + `rtw88` + WPA2-CCMP) + `@caps`.
+        {
+            let mut last_status = None;
+            for _ in 0..8 {
+                let res = smoke_env.eval_script("netctl status", &mut self.host);
+                let bound = res
+                    .as_ref()
+                    .is_ok_and(|r| r.status == 0 && r.render_text().contains("10.0.2."));
+                let eth0_starting = res
+                    .as_ref()
+                    .is_ok_and(|r| r.status == 0 && r.render_text().contains("eth0") && !bound);
+                last_status = Some(res);
+                if bound || !eth0_starting {
+                    break;
                 }
+                libcanvas::system::sleep_ms(120);
+            }
+            match last_status {
+                Some(Ok(res))
+                    if res.status == 0
+                        && (res.render_text().contains("virtio0")
+                            || res.render_text().contains("eth0")) =>
+                {
+                    if res.render_text().contains("10.0.2.") {
+                        match smoke_env.eval_script("ping -c 1 10.0.2.2", &mut self.host) {
+                            Ok(pr)
+                                if pr.status == 0
+                                    && pr.render_text().contains("1 packets received") =>
+                            {
+                                println!("[hsh] netctl + ping 10.0.2.2 OK");
+                            }
+                            Ok(pr) => println!(
+                                "[hsh] ping 10.0.2.2 FAILED status={} out={}",
+                                pr.status,
+                                pr.render_text()
+                            ),
+                            Err(e) => println!("[hsh] ping 10.0.2.2 ERROR: {e}"),
+                        }
+                    } else {
+                        println!("[hsh] netctl loopback-only OK");
+                    }
+                }
+                Some(Ok(res)) => println!(
+                    "[hsh] netctl status FAILED status={} out={}",
+                    res.status,
+                    res.render_text()
+                ),
+                Some(Err(e)) => println!("[hsh] netctl status ERROR: {e}"),
+                None => {}
+            }
+        }
+
+        match smoke_env.eval_script("netctl tcp-selftest", &mut self.host) {
+            Ok(res)
+                if res.status == 0 && res.render_text().contains("clients=2 accept+echo OK") =>
+            {
+                println!("[hsh] TcpListener multi-client accept + echo OK");
             }
             Ok(res) => println!(
-                "[hsh] netctl status FAILED status={} out={}",
+                "[hsh] TcpListener selftest FAILED status={} out={}",
                 res.status,
                 res.render_text()
             ),
-            Err(e) => println!("[hsh] netctl status ERROR: {e}"),
+            Err(e) => println!("[hsh] TcpListener selftest ERROR: {e}"),
         }
 
         match smoke_env.eval_script(

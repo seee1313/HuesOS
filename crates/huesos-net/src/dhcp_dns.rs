@@ -26,10 +26,14 @@ pub struct DhcpLease {
     pub dns_server: Ipv4Addr,
     pub server_id: Ipv4Addr,
     pub lease_secs: u32,
+    /// RFC 2131 Option 58 renewal timer (`0.5 * lease_secs` when omitted).
+    pub t1_secs: u32,
+    /// RFC 2131 Option 59 rebinding timer (`0.875 * lease_secs` when omitted).
+    pub t2_secs: u32,
     pub msg_type: u8,
 }
 
-/// DHCPv4 client state machine.
+/// DHCPv4 client state machine (`INIT -> SELECTING -> REQUESTING -> BOUND -> RENEWING -> REBINDING`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DhcpState {
     Idle,
@@ -44,7 +48,24 @@ pub enum DhcpState {
         started_ms: u64,
         retries: u8,
     },
-    Bound(DhcpLease),
+    Bound {
+        lease: DhcpLease,
+        bound_at_ms: u64,
+    },
+    Renewing {
+        lease: DhcpLease,
+        bound_at_ms: u64,
+        xid: u32,
+        last_tx_ms: u64,
+        retries: u8,
+    },
+    Rebinding {
+        lease: DhcpLease,
+        bound_at_ms: u64,
+        xid: u32,
+        last_tx_ms: u64,
+        retries: u8,
+    },
 }
 
 /// Build a DHCP DISCOVER or REQUEST UDP payload.
@@ -108,6 +129,58 @@ pub fn build_dhcp_packet(
     Ok(pos.max(300))
 }
 
+/// Build an RFC 2131 §4.3.6 `DHCPREQUEST` payload for `RENEWING` (`broadcast = false`,
+/// unicast to `server_id`) or `REBINDING` (`broadcast = true`, broadcast to `255.255.255.255`).
+///
+/// Per RFC 2131 Table 5, `ciaddr` carries `client_ip` while Options 50 (`Requested IP`)
+/// and 54 (`Server Identifier`) MUST NOT be included.
+pub fn build_dhcp_renew_packet(
+    xid: u32,
+    client_mac: MacAddr,
+    client_ip: Ipv4Addr,
+    broadcast: bool,
+    out: &mut [u8],
+) -> Result<usize, NetError> {
+    if out.len() < 300 {
+        return Err(NetError::BufferTooSmall);
+    }
+    out[..300].fill(0);
+    out[0] = DHCP_BOOTREQUEST;
+    out[1] = 1;
+    out[2] = 6;
+    out[3] = 0;
+    out[4..8].copy_from_slice(&xid.to_be_bytes());
+    let flags = if broadcast { 0x8000u16 } else { 0x0000u16 };
+    out[10..12].copy_from_slice(&flags.to_be_bytes());
+    out[12..16].copy_from_slice(&client_ip.0); // ciaddr
+    out[28..34].copy_from_slice(&client_mac.0);
+    out[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+
+    let mut pos = 240usize;
+    // Option 53: DHCP Message Type = REQUEST
+    out[pos] = 53;
+    out[pos + 1] = 1;
+    out[pos + 2] = DHCP_REQUEST;
+    pos += 3;
+
+    // Option 61: Client Identifier
+    out[pos] = 61;
+    out[pos + 1] = 7;
+    out[pos + 2] = 1;
+    out[pos + 3..pos + 9].copy_from_slice(&client_mac.0);
+    pos += 9;
+
+    // Option 55: Parameter Request List (Subnet Mask, Router, DNS, Domain Name, T1, T2)
+    out[pos] = 55;
+    out[pos + 1] = 6;
+    out[pos + 2..pos + 8].copy_from_slice(&[1, 3, 6, 15, 58, 59]);
+    pos += 8;
+
+    out[pos] = 255;
+    pos += 1;
+    Ok(pos.max(300))
+}
+
 /// Parse a DHCP OFFER / ACK / NAK reply matching `expected_xid` and `client_mac`.
 pub fn parse_dhcp_reply(
     raw: &[u8],
@@ -137,6 +210,8 @@ pub fn parse_dhcp_reply(
     let mut dns_server = siaddr;
     let mut server_id = siaddr;
     let mut lease_secs = 3600u32;
+    let mut opt_t1: Option<u32> = None;
+    let mut opt_t2: Option<u32> = None;
 
     let opts = &raw[240..];
     let mut idx = 0usize;
@@ -162,10 +237,16 @@ pub fn parse_dhcp_reply(
             3 if len >= 4 => gateway = Ipv4Addr([val[0], val[1], val[2], val[3]]),
             6 if len >= 4 => dns_server = Ipv4Addr([val[0], val[1], val[2], val[3]]),
             51 if len == 4 => {
-                lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]).max(4);
             }
             53 if len == 1 => msg_type = val[0],
             54 if len == 4 => server_id = Ipv4Addr([val[0], val[1], val[2], val[3]]),
+            58 if len == 4 => {
+                opt_t1 = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+            }
+            59 if len == 4 => {
+                opt_t2 = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+            }
             _ => {}
         }
         idx += 2 + len;
@@ -174,6 +255,18 @@ pub fn parse_dhcp_reply(
     if msg_type == 0 {
         return Err(NetError::Malformed);
     }
+    let default_t1 = (lease_secs / 2).max(1);
+    let t1_secs = match opt_t1 {
+        Some(v) if v > 0 && v < lease_secs => v,
+        _ => default_t1,
+    };
+    let default_t2 = (((u64::from(lease_secs) * 7) / 8) as u32)
+        .max(t1_secs.saturating_add(1))
+        .min(lease_secs.saturating_sub(1).max(t1_secs));
+    let t2_secs = match opt_t2 {
+        Some(v) if v > t1_secs && v < lease_secs => v,
+        _ => default_t2,
+    };
     Ok(DhcpLease {
         ip: yiaddr,
         subnet_mask,
@@ -181,6 +274,8 @@ pub fn parse_dhcp_reply(
         dns_server,
         server_id,
         lease_secs,
+        t1_secs,
+        t2_secs,
         msg_type,
     })
 }

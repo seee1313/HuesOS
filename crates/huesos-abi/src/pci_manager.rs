@@ -64,6 +64,13 @@ pub const DEVICE_LEASE_SND_RO_LABEL: &[u8] = b"pci-lease-ro:snd";
 /// TRANSFER`) for `driver-host-snd` so `DriverManager` attaches its `DmaPool`
 /// into the hardware IOMMU domain and revokes on exit.
 pub const DEVICE_LEASE_SND_RW_LABEL: &[u8] = b"pci-lease-rw:snd";
+/// Label carrying the read-only `DeviceLease` handle (`READ | TRANSFER`) for
+/// `driver-host-eth` (`Intel e1000e` / `Realtek r8169` PCIe GbE).
+pub const DEVICE_LEASE_ETH_RO_LABEL: &[u8] = b"pci-lease-ro:eth";
+/// Label carrying the supervisor-only `DeviceLease` handle (`READ | WRITE |
+/// TRANSFER`) for `driver-host-eth` so `DriverManager` attaches its `DmaPool`
+/// into the hardware IOMMU domain and revokes on exit.
+pub const DEVICE_LEASE_ETH_RW_LABEL: &[u8] = b"pci-lease-rw:eth";
 /// Label carrying a narrow lease-bound `Resource` handle (`Mmio`, `IoPort`,
 /// `Irq`, or `DmaPool`) minted via `DeviceLeaseMintResource` (AP-21).
 pub const LEASE_RESOURCE_LABEL: &[u8] = b"pci-lease-res";

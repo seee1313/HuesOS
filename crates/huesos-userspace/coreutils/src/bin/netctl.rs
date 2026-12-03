@@ -17,20 +17,24 @@ use alloc::string::String;
 
 use huesos_abi::net::iface_id;
 use huesos_coreutils as cu;
+use huesos_std::io::{Read, Write};
 use huesos_std::net;
 use huesos_std::tui;
 
 cu::coreutil_entry!(run);
 
 fn usage() {
-    cu::outln("usage: netctl [status|dhcp|static|dns|resolve]");
+    cu::outln("usage: netctl [status|arp|dhcp|static|dns|resolve|tcp-selftest]");
     cu::outln(
         "  status                                       show interfaces, routes, and counters",
     );
     cu::outln(
-        "  dhcp [virtio0|wlan0] [on|off]                renew or toggle DHCPv4 on an interface",
+        "  arp                                          show learned IPv4 ARP neighbor entries",
     );
-    cu::outln("  static [virtio0|wlan0] <ip/prefix> <gateway> configure static IPv4 CIDR");
+    cu::outln(
+        "  dhcp [virtio0|eth0|wlan0] [on|off]           renew or toggle DHCPv4 on an interface",
+    );
+    cu::outln("  static [virtio0|eth0|wlan0] <ip/prefix> <gw> configure static IPv4 CIDR");
     cu::outln("  dns <ipv4>                                   override upstream DNS resolver");
     cu::outln(
         "  resolve <hostname>                           resolve an IPv4 A record via net-service",
@@ -128,7 +132,8 @@ fn run() -> i32 {
         "dhcp" => {
             let (if_id, if_name, mode_arg) = match args.get(1).map(String::as_str) {
                 Some("wlan0") => (iface_id::WLAN0, "wlan0", args.get(2)),
-                Some("virtio0" | "eth0") => (iface_id::VIRTIO0, "virtio0", args.get(2)),
+                Some("eth0") => (iface_id::ETH0, "eth0", args.get(2)),
+                Some("virtio0") => (iface_id::VIRTIO0, "virtio0", args.get(2)),
                 _ => (iface_id::VIRTIO0, "virtio0", args.get(1)),
             };
             let enable = mode_arg.map(String::as_str).unwrap_or("on") != "off";
@@ -141,7 +146,7 @@ fn run() -> i32 {
                         } else {
                             "disabled"
                         },
-                        if_name
+                        if_name,
                     ));
                     0
                 }
@@ -154,9 +159,8 @@ fn run() -> i32 {
         "static" => {
             let (if_id, if_name, cidr_opt, gw_opt) = match args.get(1).map(String::as_str) {
                 Some("wlan0") => (iface_id::WLAN0, "wlan0", args.get(2), args.get(3)),
-                Some("virtio0" | "eth0") => {
-                    (iface_id::VIRTIO0, "virtio0", args.get(2), args.get(3))
-                }
+                Some("eth0") => (iface_id::ETH0, "eth0", args.get(2), args.get(3)),
+                Some("virtio0") => (iface_id::VIRTIO0, "virtio0", args.get(2), args.get(3)),
                 _ => (iface_id::VIRTIO0, "virtio0", args.get(1), args.get(2)),
             };
             let (Some(cidr), Some(gw_str)) = (cidr_opt, gw_opt) else {
@@ -179,7 +183,7 @@ fn run() -> i32 {
                         if_name,
                         fmt_ip(ip),
                         pfx.min(32),
-                        fmt_ip(gw)
+                        fmt_ip(gw),
                     ));
                     0
                 }
@@ -224,6 +228,91 @@ fn run() -> i32 {
                     1
                 }
             }
+        }
+        "arp" => match net::query_arp() {
+            Ok(entries) => {
+                if entries.is_empty() {
+                    cu::outln("arp: 0 entries");
+                } else {
+                    for (ip, mac) in entries {
+                        cu::outln(&format!("{}  {}", fmt_ip(ip), fmt_mac(mac)));
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                cu::errln(&format!("netctl: arp failed: {e}"));
+                1
+            }
+        },
+        "tcp-selftest" => {
+            let listener = match net::TcpListener::bind(0) {
+                Ok(l) => l,
+                Err(e) => {
+                    cu::errln(&format!("netctl: TcpListener::bind failed: {e}"));
+                    return 1;
+                }
+            };
+            let port = listener.local_port();
+            let mut cli1 = match net::TcpStream::connect_timeout([127, 0, 0, 1], port, 2_000) {
+                Ok(s) => s,
+                Err(e) => {
+                    cu::errln(&format!("netctl: cli1 connect failed: {e}"));
+                    return 1;
+                }
+            };
+            let mut cli2 = match net::TcpStream::connect_timeout([127, 0, 0, 1], port, 2_000) {
+                Ok(s) => s,
+                Err(e) => {
+                    cu::errln(&format!("netctl: cli2 connect failed: {e}"));
+                    return 1;
+                }
+            };
+            let (mut srv1, peer1, _) = match listener.accept_timeout(2_000) {
+                Ok(t) => t,
+                Err(e) => {
+                    cu::errln(&format!("netctl: accept #1 failed: {e}"));
+                    return 1;
+                }
+            };
+            let (mut srv2, peer2, _) = match listener.accept_timeout(2_000) {
+                Ok(t) => t,
+                Err(e) => {
+                    cu::errln(&format!("netctl: accept #2 failed: {e}"));
+                    return 1;
+                }
+            };
+            if peer1 != [127, 0, 0, 1] || peer2 != [127, 0, 0, 1] {
+                cu::errln("netctl: unexpected loopback peer_ip");
+                return 1;
+            }
+            if cli1.write(b"hello-c1").is_err() || cli2.write(b"hello-c2").is_err() {
+                cu::errln("netctl: client write failed");
+                return 1;
+            }
+            let mut b1 = [0u8; 16];
+            let mut b2 = [0u8; 16];
+            let n1 = srv1.read(&mut b1).unwrap_or(0);
+            let n2 = srv2.read(&mut b2).unwrap_or(0);
+            if &b1[..n1] != b"hello-c1" || &b2[..n2] != b"hello-c2" {
+                cu::errln("netctl: accepted payload mismatch");
+                return 1;
+            }
+            if srv1.write(b"ack-s1").is_err() || srv2.write(b"ack-s2").is_err() {
+                cu::errln("netctl: server reply failed");
+                return 1;
+            }
+            let r1 = cli1.read(&mut b1).unwrap_or(0);
+            let r2 = cli2.read(&mut b2).unwrap_or(0);
+            if &b1[..r1] != b"ack-s1" || &b2[..r2] != b"ack-s2" {
+                cu::errln("netctl: client reply mismatch");
+                return 1;
+            }
+            cu::outln(&format!(
+                "tcp-selftest: port={} clients=2 accept+echo OK",
+                port
+            ));
+            0
         }
         "-h" | "--help" | "help" => {
             usage();

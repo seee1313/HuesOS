@@ -114,6 +114,244 @@ pub fn unmap_self(resource: &Handle, addr: u64, len: u64) -> Result<u64> {
     raw::decode(ret).map(|unmapped| unmapped as u64)
 }
 
+/// Bounds- and alignment-checked RAII window over a mapped `Mmio` or `DmaPool`
+/// [`Resource`] capability.
+///
+/// Never exposes Rust `&[u8]`/`&mut [u8]` references to hardware-shared memory,
+/// preventing aliasing undefined behaviour under concurrent DMA writes, and
+/// automatically unmaps `[base, base + len)` on [`Drop`].
+pub struct MappedWindow {
+    resource: Handle,
+    base: usize,
+    len: usize,
+    writable: bool,
+}
+
+impl MappedWindow {
+    /// Map `[resource_offset, resource_offset + len)` of `resource` into the
+    /// caller's root VMAR at page-aligned `addr` with `flags` (`vmar_flags`).
+    pub fn map(
+        resource: Handle,
+        resource_offset: u64,
+        addr: u64,
+        len: u64,
+        flags: u32,
+    ) -> Result<Self> {
+        if len == 0
+            || (len & 0xFFF) != 0
+            || (addr & 0xFFF) != 0
+            || (flags & huesos_abi::vmar_flags::READ) == 0
+        {
+            return Err(huesos_abi::ErrorCode::InvalidArgs);
+        }
+        let mapped = map_self(&resource, resource_offset, addr, len, flags)? as usize;
+        if (mapped & 0xFFF) != 0 {
+            let _ = unmap_self(&resource, mapped as u64, len);
+            return Err(huesos_abi::ErrorCode::InvalidArgs);
+        }
+        Ok(Self {
+            resource,
+            base: mapped,
+            len: len as usize,
+            writable: (flags & huesos_abi::vmar_flags::WRITE) != 0,
+        })
+    }
+
+    /// Mapped virtual base address in this process.
+    pub const fn base(&self) -> usize {
+        self.base
+    }
+
+    /// Mapped byte length.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True if this window has already been unmapped.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Explicitly unmap the window (for example prior to `DeviceLease::ack_unbind`).
+    pub fn unmap(&mut self) -> Result<()> {
+        if self.len != 0 {
+            let len = self.len as u64;
+            self.len = 0;
+            unmap_self(&self.resource, self.base as u64, len)?;
+        }
+        Ok(())
+    }
+
+    fn volatile_load(&self, offset: usize, width: usize) -> Option<u64> {
+        let end = offset.checked_add(width)?;
+        if end > self.len || (offset & (width - 1)) != 0 {
+            return None;
+        }
+        let addr = self.base + offset;
+        // SAFETY: `[self.base, self.base + self.len)` is mapped readable by the
+        // kernel until `Drop`/`unmap_into_handle`, `offset + width <= self.len`,
+        // and `self.base` is 4 KiB-aligned so `(offset & (width - 1)) == 0`
+        // guarantees natural alignment for volatile load without creating references.
+        let val = unsafe {
+            match width {
+                1 => u64::from(core::ptr::read_volatile(addr as *const u8)),
+                2 => u64::from(core::ptr::read_volatile(addr as *const u16)),
+                4 => u64::from(core::ptr::read_volatile(addr as *const u32)),
+                8 => core::ptr::read_volatile(addr as *const u64),
+                _ => return None,
+            }
+        };
+        Some(val)
+    }
+
+    fn volatile_store(&self, offset: usize, width: usize, value: u64) -> bool {
+        if !self.writable {
+            return false;
+        }
+        let Some(end) = offset.checked_add(width) else {
+            return false;
+        };
+        if end > self.len || (offset & (width - 1)) != 0 {
+            return false;
+        }
+        let addr = self.base + offset;
+        // SAFETY: `[self.base, self.base + self.len)` is mapped writable by the
+        // kernel until `Drop`/`unmap_into_handle`, `offset + width <= self.len`,
+        // and `self.base` is 4 KiB-aligned so `(offset & (width - 1)) == 0`
+        // guarantees natural alignment for volatile store without creating references.
+        unsafe {
+            match width {
+                1 => core::ptr::write_volatile(addr as *mut u8, value as u8),
+                2 => core::ptr::write_volatile(addr as *mut u16, value as u16),
+                4 => core::ptr::write_volatile(addr as *mut u32, value as u32),
+                8 => core::ptr::write_volatile(addr as *mut u64, value),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Perform an 8-bit volatile load at `offset` (`0` if out of bounds).
+    pub fn read_u8(&self, offset: usize) -> u8 {
+        self.volatile_load(offset, 1).unwrap_or(0) as u8
+    }
+
+    /// Perform a 2-byte aligned 16-bit volatile load at `offset` (`0` if out of bounds).
+    pub fn read_u16(&self, offset: usize) -> u16 {
+        self.volatile_load(offset, 2).unwrap_or(0) as u16
+    }
+
+    /// Perform a 4-byte aligned 32-bit volatile load at `offset` (`0` if out of bounds).
+    pub fn read_u32(&self, offset: usize) -> u32 {
+        self.volatile_load(offset, 4).unwrap_or(0) as u32
+    }
+
+    /// Perform an 8-bit volatile store at `offset`.
+    pub fn write_u8(&self, offset: usize, value: u8) -> bool {
+        self.volatile_store(offset, 1, u64::from(value))
+    }
+
+    /// Perform a 2-byte aligned 16-bit volatile store at `offset`.
+    pub fn write_u16(&self, offset: usize, value: u16) -> bool {
+        self.volatile_store(offset, 2, u64::from(value))
+    }
+
+    /// Perform a 4-byte aligned 32-bit volatile store at `offset`.
+    pub fn write_u32(&self, offset: usize, value: u32) -> bool {
+        self.volatile_store(offset, 4, u64::from(value))
+    }
+
+    /// Copy `dst.len()` bytes out of `[offset, offset + dst.len())` using volatile reads.
+    pub fn copy_to_slice(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < dst.len() && ((offset + i) & 7) != 0 {
+            dst[i] = self.read_u8(offset + i);
+            i += 1;
+        }
+        while i + 8 <= dst.len() {
+            let q = self.volatile_load(offset + i, 8).unwrap_or(0).to_le_bytes();
+            dst[i..i + 8].copy_from_slice(&q);
+            i += 8;
+        }
+        while i < dst.len() {
+            dst[i] = self.read_u8(offset + i);
+            i += 1;
+        }
+        true
+    }
+
+    /// Copy `src.len()` bytes into `[offset, offset + src.len())` using volatile writes.
+    pub fn copy_from_slice(&self, offset: usize, src: &[u8]) -> bool {
+        if !self.writable {
+            return false;
+        }
+        let Some(end) = offset.checked_add(src.len()) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < src.len() && ((offset + i) & 7) != 0 {
+            let _ = self.write_u8(offset + i, src[i]);
+            i += 1;
+        }
+        while i + 8 <= src.len() {
+            let mut q = [0u8; 8];
+            q.copy_from_slice(&src[i..i + 8]);
+            let _ = self.volatile_store(offset + i, 8, u64::from_le_bytes(q));
+            i += 8;
+        }
+        while i < src.len() {
+            let _ = self.write_u8(offset + i, src[i]);
+            i += 1;
+        }
+        true
+    }
+
+    /// Zero `[offset, offset + count)` using volatile writes.
+    pub fn zero_range(&self, offset: usize, count: usize) -> bool {
+        if !self.writable {
+            return false;
+        }
+        let Some(end) = offset.checked_add(count) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < count && ((offset + i) & 7) != 0 {
+            let _ = self.write_u8(offset + i, 0);
+            i += 1;
+        }
+        while i + 8 <= count {
+            let _ = self.volatile_store(offset + i, 8, 0);
+            i += 8;
+        }
+        while i < count {
+            let _ = self.write_u8(offset + i, 0);
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Drop for MappedWindow {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            let _ = unmap_self(&self.resource, self.base as u64, self.len as u64);
+            self.len = 0;
+        }
+    }
+}
+
 /// Mark the target process as critical (see the kernel
 /// `Process::mark_critical` docs). Fails with `AccessDenied` unless
 /// the caller is the root userspace supervisor.

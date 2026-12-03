@@ -102,6 +102,14 @@ fn main() {
         &[],
         &[],
     );
+    let eth_driver_host = build_userspace_program(
+        &userspace_root,
+        "driver-host-eth",
+        "huesos-driver-host-eth",
+        profile,
+        &[],
+        &[],
+    );
     let pci_hotplug_test = if boot_selftest {
         Some(build_userspace_program(
             &userspace_root,
@@ -355,6 +363,7 @@ fn main() {
             nvme_driver_host: &nvme_driver_host,
             xhci_driver_host: &xhci_driver_host,
             snd_driver_host: &snd_driver_host,
+            eth_driver_host: &eth_driver_host,
             hxfs_service: &hxfs_service,
             net_service: &net_service,
             wlan_service: &wlan_service,
@@ -512,6 +521,7 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "driver-host-nvme",
         "driver-host-xhci",
         "driver-host-snd",
+        "driver-host-eth",
         "hxfs-service",
         "net-service",
         "wlan-service",
@@ -577,6 +587,7 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "crates/huesos-elf",
         "crates/huesos-pe",
         "crates/huesos-net",
+        "crates/huesos-eth",
         "crates/huesos-ieee80211",
         "crates/huesos-wpa",
         "crates/huesos-rtw88",
@@ -1147,6 +1158,7 @@ struct BootfsInputs<'a> {
     nvme_driver_host: &'a Path,
     xhci_driver_host: &'a Path,
     snd_driver_host: &'a Path,
+    eth_driver_host: &'a Path,
     hxfs_service: &'a Path,
     net_service: &'a Path,
     wlan_service: &'a Path,
@@ -1295,6 +1307,10 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         BootFsFile {
             path: "/drivers/driver-host-snd.elf",
             data: read_build_input(inputs.snd_driver_host, "VirtIO-Sound DriverHost ELF"),
+        },
+        BootFsFile {
+            path: "/drivers/driver-host-eth.elf",
+            data: read_build_input(inputs.eth_driver_host, "PCIe GbE DriverHost ELF"),
         },
         BootFsFile {
             path: "/services/hxfs.elf",

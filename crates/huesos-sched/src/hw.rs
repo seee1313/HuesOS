@@ -175,6 +175,87 @@ impl<const MAX_PCIDS: usize> PcidTable<MAX_PCIDS> {
         }
         self.active[pcid]
     }
+
+    /// Retire a PCID+generation owned by a destroyed address space so future
+    /// [`Self::allocate`] calls can reuse `pcid` under `generation + 1`.
+    pub fn release(&mut self, pcid: usize, generation: u64) -> Result<(), PcidError> {
+        if pcid == 0 || pcid >= MAX_PCIDS || self.generations[pcid] != generation {
+            return Err(PcidError::InUse);
+        }
+        self.active[pcid] = CpuMask::empty();
+        Ok(())
+    }
+}
+
+/// Low 12-bit hardware PCID field inside `CR3`.
+pub const CR3_PCID_MASK: u64 = 0xfff;
+/// Bit 63 (`CR3_NOFLUSH`) instructing `MOV CR3` to preserve cached entries for `PCID`.
+pub const CR3_NOFLUSH_BIT: u64 = 1u64 << 63;
+
+/// Pure architectural decision for a per-CPU `CR3` context switch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cr3SwitchDecision {
+    /// Raw 64-bit operand to write to `CR3` (`None` when `CR3` is already up to date).
+    pub cr3_write: Option<u64>,
+    /// True when `CR3_NOFLUSH_BIT` (`1 << 63`) preserved TLB translations for `PCID`.
+    pub noflush: bool,
+    /// Updated per-CPU TLB epoch to record for `PCID` (`0` when `PCID == 0` or disabled).
+    pub new_cpu_epoch: u64,
+}
+
+/// Compute the exact `CR3` write (with or without `CR3_NOFLUSH_BIT`) for switching
+/// from `current_hw_cr3` to `target_cr3` given `required_epoch` and `cpu_loaded_epoch`.
+pub const fn decide_cr3_switch(
+    pcid_enabled: bool,
+    current_hw_cr3: u64,
+    target_cr3: u64,
+    required_epoch: u64,
+    cpu_loaded_epoch: u64,
+) -> Cr3SwitchDecision {
+    let pml4_phys = target_cr3 & !CR3_PCID_MASK & !CR3_NOFLUSH_BIT;
+    let pcid = if pcid_enabled {
+        target_cr3 & CR3_PCID_MASK
+    } else {
+        0
+    };
+    let canonical_target = pml4_phys | pcid;
+    let current_clean = current_hw_cr3 & !CR3_NOFLUSH_BIT;
+
+    if !pcid_enabled || pcid == 0 {
+        if current_clean == pml4_phys {
+            Cr3SwitchDecision {
+                cr3_write: None,
+                noflush: false,
+                new_cpu_epoch: 0,
+            }
+        } else {
+            Cr3SwitchDecision {
+                cr3_write: Some(pml4_phys),
+                noflush: false,
+                new_cpu_epoch: 0,
+            }
+        }
+    } else if required_epoch != 0 && cpu_loaded_epoch == required_epoch {
+        if current_clean == canonical_target {
+            Cr3SwitchDecision {
+                cr3_write: None,
+                noflush: true,
+                new_cpu_epoch: required_epoch,
+            }
+        } else {
+            Cr3SwitchDecision {
+                cr3_write: Some(canonical_target | CR3_NOFLUSH_BIT),
+                noflush: true,
+                new_cpu_epoch: required_epoch,
+            }
+        }
+    } else {
+        Cr3SwitchDecision {
+            cr3_write: Some(canonical_target),
+            noflush: false,
+            new_cpu_epoch: required_epoch,
+        }
+    }
 }
 
 impl<const MAX_PCIDS: usize> Default for PcidTable<MAX_PCIDS> {
@@ -469,6 +550,58 @@ mod tests {
         let mut table = PcidTable::<4>::new();
         let (pcid, gen) = expect_ok!(table.allocate(), "allocate");
         assert_eq!(table.activate(pcid, gen + 1, 0), Err(PcidError::InUse));
+        assert_eq!(table.release(0, gen), Err(PcidError::InUse));
+        assert_eq!(table.release(pcid, gen + 1), Err(PcidError::InUse));
+    }
+
+    #[test]
+    fn pcid_release_clears_active_cpus_and_advances_generation() {
+        let mut table = PcidTable::<2>::new();
+        let (pcid, gen1) = expect_ok!(table.allocate(), "allocate gen1");
+        expect_ok!(table.activate(pcid, gen1, 0), "activate cpu 0");
+        expect_ok!(table.activate(pcid, gen1, 3), "activate cpu 3");
+        assert_eq!(table.allocate(), Err(PcidError::Exhausted));
+
+        expect_ok!(table.release(pcid, gen1), "release gen1");
+        let (reused, gen2) = expect_ok!(table.allocate(), "allocate gen2");
+        assert_eq!(reused, pcid);
+        assert_eq!(gen2, gen1 + 1);
+    }
+
+    #[test]
+    fn decide_cr3_switch_preserves_tlb_on_matching_epoch_and_flushes_on_lag() {
+        let pml4_a = 0x0010_2000u64;
+        let pml4_b = 0x0020_4000u64;
+        let target_a = pml4_a | 7;
+
+        // First load on CPU (loaded_epoch == 0 != required_epoch == 11) -> flush PCID 7.
+        let d1 = decide_cr3_switch(true, pml4_b | 8, target_a, 11, 0);
+        assert_eq!(d1.cr3_write, Some(target_a));
+        assert!(!d1.noflush);
+        assert_eq!(d1.new_cpu_epoch, 11);
+
+        // Subsequent switch back with unchanged epoch -> CR3_NOFLUSH_BIT set!
+        let d2 = decide_cr3_switch(true, pml4_b | 8, target_a, 11, 11);
+        assert_eq!(d2.cr3_write, Some(target_a | CR3_NOFLUSH_BIT));
+        assert!(d2.noflush);
+        assert_eq!(d2.new_cpu_epoch, 11);
+
+        // Already active with matching epoch -> no CR3 write needed.
+        let d3 = decide_cr3_switch(true, target_a, target_a, 11, 11);
+        assert_eq!(d3.cr3_write, None);
+        assert!(d3.noflush);
+
+        // Remote unmap bumped required_epoch to 12 -> flush PCID 7 (no NOFLUSH bit).
+        let d4 = decide_cr3_switch(true, pml4_b | 8, target_a, 12, 11);
+        assert_eq!(d4.cr3_write, Some(target_a));
+        assert!(!d4.noflush);
+        assert_eq!(d4.new_cpu_epoch, 12);
+
+        // CPU without PCID strips low 12 bits and never sets NOFLUSH.
+        let d5 = decide_cr3_switch(false, pml4_b, target_a, 12, 12);
+        assert_eq!(d5.cr3_write, Some(pml4_a));
+        assert!(!d5.noflush);
+        assert_eq!(d5.new_cpu_epoch, 0);
     }
 
     #[test]

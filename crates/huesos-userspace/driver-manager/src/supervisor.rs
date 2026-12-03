@@ -144,6 +144,10 @@ pub struct DriverManager {
     snd_generation: u64,
     snd_failed: bool,
     snd_ready: bool,
+    eth_host: Option<ManagedHost>,
+    eth_generation: u64,
+    eth_failed: bool,
+    eth_ready: bool,
     btl_service: Option<ManagedHost>,
     btl_generation: u64,
     btl_failed: bool,
@@ -159,6 +163,7 @@ pub struct DriverManager {
     active_mouse_tx: Option<Channel>,
     usb_mouse_rx: Option<Channel>,
     net_wlan_bridged: bool,
+    net_eth_bridged: bool,
     wlan_hxfs_attached: bool,
     xhci_btl_bridged: bool,
     btl_wlan_coex_bridged: bool,
@@ -333,12 +338,14 @@ pub struct DriverManager {
     xhci_lease_rw: Option<Handle>,
     snd_lease_ro: Option<Handle>,
     snd_lease_rw: Option<Handle>,
+    eth_lease_ro: Option<Handle>,
+    eth_lease_rw: Option<Handle>,
     nvme_boot_driver: Option<BootDriverSpec>,
     /// Resource handles received from init but not yet forwarded to
     /// their target drivers. Indexed implicitly by driver name via a
     /// linear scan; the number of drivers is small in the MVP so no
     /// hash-map is warranted.
-    pending_resources: [PendingResources; 16],
+    pending_resources: [PendingResources; 24],
     pending_resource_count: usize,
     /// Driver names for which init has signalled that every
     /// declared resource grant has been transferred. Populated by
@@ -353,7 +360,7 @@ pub struct DriverManager {
     grants_ready_count: usize,
 }
 
-const MAX_TRACKED_HOSTS: usize = 16;
+const MAX_TRACKED_HOSTS: usize = 24;
 
 /// Messages one channel may be served per main-loop tick.
 ///
@@ -561,6 +568,10 @@ impl DriverManager {
             snd_generation: 0,
             snd_failed: false,
             snd_ready: false,
+            eth_host: None,
+            eth_generation: 0,
+            eth_failed: false,
+            eth_ready: false,
             btl_service: None,
             btl_generation: 0,
             btl_failed: false,
@@ -576,6 +587,7 @@ impl DriverManager {
             active_mouse_tx: None,
             usb_mouse_rx: None,
             net_wlan_bridged: false,
+            net_eth_bridged: false,
             wlan_hxfs_attached: false,
             xhci_btl_bridged: false,
             btl_wlan_coex_bridged: false,
@@ -665,8 +677,10 @@ impl DriverManager {
             xhci_lease_rw: None,
             snd_lease_ro: None,
             snd_lease_rw: None,
+            eth_lease_ro: None,
+            eth_lease_rw: None,
             nvme_boot_driver: None,
-            pending_resources: [const { PendingResources::empty() }; 16],
+            pending_resources: [const { PendingResources::empty() }; 24],
             pending_resource_count: 0,
             grants_ready: [[0; 32]; MAX_TRACKED_HOSTS],
             grants_ready_len: [0; MAX_TRACKED_HOSTS],
@@ -731,6 +745,7 @@ impl DriverManager {
         self.try_start_wlan_service();
         self.try_start_xhci_host();
         self.try_start_snd_host();
+        self.try_start_eth_host();
         self.try_start_btl_service();
         self.try_start_audio_service();
     }
@@ -1062,6 +1077,7 @@ impl DriverManager {
             self.try_start_wlan_service();
             self.try_start_xhci_host();
             self.try_start_snd_host();
+            self.try_start_eth_host();
             self.try_start_btl_service();
             self.try_start_audio_service();
             self.blobfs.poll(
@@ -1080,6 +1096,7 @@ impl DriverManager {
             self.poll_input_host();
             self.poll_xhci_host();
             self.poll_snd_host();
+            self.poll_eth_host();
             self.poll_keyboard_mux();
             self.poll_mouse_mux();
             self.poll_nvme_host();
@@ -1130,6 +1147,7 @@ impl DriverManager {
         push_ch(self.input_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.xhci_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.snd_host.as_ref().map(|h| &h.bootstrap));
+        push_ch(self.eth_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.ps2_kbd_rx.as_ref());
         push_ch(self.usb_kbd_rx.as_ref());
         push_ch(self.usb_mouse_rx.as_ref());
@@ -1361,6 +1379,7 @@ impl DriverManager {
         );
         self.net_service = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_net_and_wlan();
+        self.maybe_bridge_net_and_eth();
     }
 
     fn try_start_wlan_service(&mut self) {
@@ -1506,6 +1525,51 @@ impl DriverManager {
         );
         self.snd_host = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_snd_and_audio();
+    }
+
+    fn try_start_eth_host(&mut self) {
+        if self.eth_host.is_some()
+            || self.eth_failed
+            || !self.bootfs_loaded
+            || !self.pci_bindings_settled
+            || self.eth_lease_ro.is_none()
+            || !self.driver_grants_ready(b"driver-host-eth")
+        {
+            return;
+        }
+        let Some(bootfs) = self.fs.bootfs() else {
+            return;
+        };
+        let Ok(Some(entry)) = bootfs.get_entry("/drivers/driver-host-eth.elf") else {
+            println!("[driver-manager] driver-host-eth ELF missing from BOOTFS");
+            self.eth_failed = true;
+            return;
+        };
+        let Some(bootfs_vmo) = self.fs.vmo() else {
+            return;
+        };
+        let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
+            "driver-host-eth",
+            bootfs_vmo,
+            entry.offset,
+            entry.len,
+            huesos_abi::USER_STACK_HXFS_SIZE,
+        ) else {
+            println!("[driver-manager] failed to launch driver-host-eth");
+            self.eth_failed = true;
+            return;
+        };
+        self.eth_generation = self.eth_generation.saturating_add(1);
+        if let Some(ro_lease) = self.eth_lease_ro.take() {
+            let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_ETH_RO_LABEL, ro_lease);
+        }
+        self.forward_pending_resources("driver-host-eth", &bootstrap, &process);
+        println!(
+            "[driver-manager] launched driver-host-eth gen={}",
+            self.eth_generation
+        );
+        self.eth_host = Some(ManagedHost { process, bootstrap });
+        self.maybe_bridge_net_and_eth();
     }
 
     fn try_start_btl_service(&mut self) {
@@ -1796,6 +1860,30 @@ impl DriverManager {
         {
             self.net_wlan_bridged = true;
             println!("[driver-manager] bridged net-service <-> wlan-service L2 uplink");
+        }
+    }
+
+    fn maybe_bridge_net_and_eth(&mut self) {
+        if self.net_eth_bridged || !self.eth_ready {
+            return;
+        }
+        let (Some(net), Some(eth)) = (self.net_service.as_ref(), self.eth_host.as_ref()) else {
+            return;
+        };
+        let Ok((net_end, eth_end)) = Channel::pair() else {
+            return;
+        };
+        if net
+            .bootstrap
+            .write_handle(b"uplink:eth0", net_end.into_handle())
+            .is_ok()
+            && eth
+                .bootstrap
+                .write_handle(b"uplink:net", eth_end.into_handle())
+                .is_ok()
+        {
+            self.net_eth_bridged = true;
+            println!("[driver-manager] bridged net-service <-> driver-host-eth L2 uplink");
         }
     }
 
@@ -2095,6 +2183,7 @@ impl DriverManager {
             self.try_start_net_service();
             self.try_start_wlan_service();
             self.try_start_snd_host();
+            self.try_start_eth_host();
             self.try_start_btl_service();
             self.try_start_audio_service();
             return;
@@ -2516,6 +2605,7 @@ impl DriverManager {
             "wlan-service" => self.wlan_lease_rw.as_ref(),
             "driver-host-xhci" => self.xhci_lease_rw.as_ref(),
             "driver-host-snd" => self.snd_lease_rw.as_ref(),
+            "driver-host-eth" => self.eth_lease_rw.as_ref(),
             _ => None,
         };
         let Some(lease_rw) = lease_slot else {
@@ -2547,6 +2637,7 @@ impl DriverManager {
             "wlan-service" => self.wlan_lease_rw.take(),
             "driver-host-xhci" => self.xhci_lease_rw.take(),
             "driver-host-snd" => self.snd_lease_rw.take(),
+            "driver-host-eth" => self.eth_lease_rw.take(),
             _ => None,
         };
         let Some(lease_rw) = lease_opt else {
@@ -4298,6 +4389,21 @@ impl DriverManager {
                 self.snd_generation
             );
         }
+        if let Some(h) = self.eth_host.as_ref() {
+            let _ = writeln!(
+                out,
+                "{:#x}\tdriver-host-eth\t{}\t{}\t0",
+                h.process.koid().unwrap_or(0),
+                if self.eth_ready {
+                    "online"
+                } else if self.eth_failed {
+                    "failed"
+                } else {
+                    "starting"
+                },
+                self.eth_generation
+            );
+        }
         if let Some(h) = self.btl_service.as_ref() {
             let _ = writeln!(
                 out,
@@ -4864,6 +4970,56 @@ impl DriverManager {
                     self.revoke_driver_lease("driver-host-snd");
                     self.snd_failed = true;
                     self.snd_ready = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn poll_eth_host(&mut self) {
+        let Some(host) = self.eth_host.take() else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            let Some(rem) = budget.checked_sub(1) else {
+                self.eth_host = Some(host);
+                return;
+            };
+            budget = rem;
+            match host.bootstrap.read_into(&mut buf) {
+                Ok(n) if &buf[..n] == protocol::ETH_HOST_READY.as_bytes() => {
+                    println!("[driver-manager] driver-host-eth reported ready");
+                    self.eth_ready = true;
+                    self.eth_failed = false;
+                    self.registry.mark_online("net:eth0");
+                    self.eth_host = Some(host);
+                    self.maybe_bridge_net_and_eth();
+                    return;
+                }
+                Ok(n) if &buf[..n] == protocol::ETH_HOST_DEGRADED.as_bytes() => {
+                    println!("[driver-manager] driver-host-eth reported degraded");
+                    self.eth_ready = false;
+                    self.eth_failed = true;
+                    self.eth_host = Some(host);
+                    return;
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                    self.eth_host = Some(host);
+                    return;
+                }
+                Err(err) => {
+                    println!(
+                        "[driver-manager] driver-host-eth channel closed: {}",
+                        err.as_str()
+                    );
+                    self.registry.mark_failed("net:eth0");
+                    self.revoke_driver_lease("driver-host-eth");
+                    self.eth_failed = true;
+                    self.eth_ready = false;
+                    self.net_eth_bridged = false;
                     return;
                 }
             }
@@ -5684,6 +5840,18 @@ impl DriverManager {
                     } else if label == pci_manager::DEVICE_LEASE_SND_RW_LABEL {
                         if libcanvas::device_lease::query(&handle).is_ok() {
                             self.snd_lease_rw = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if label == pci_manager::DEVICE_LEASE_ETH_RO_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.eth_lease_ro = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if label == pci_manager::DEVICE_LEASE_ETH_RW_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.eth_lease_rw = Some(handle);
                         } else {
                             drop(handle);
                         }

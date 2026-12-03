@@ -84,6 +84,8 @@ pub struct TcpSocket {
     pub last_tx_ms: u64,
     pub retries: u8,
     pub timewait_until_ms: u64,
+    pub parent_listener: Option<u32>,
+    pub accept_backlog: u8,
 }
 
 impl TcpSocket {
@@ -113,6 +115,8 @@ impl TcpSocket {
             last_tx_ms: now_ms,
             retries: 0,
             timewait_until_ms: 0,
+            parent_listener: None,
+            accept_backlog: 0,
         };
         let syn = OutboundTcp::control(
             local_port,
@@ -127,6 +131,10 @@ impl TcpSocket {
     }
 
     pub fn new_listen(id: u32, local_port: u16) -> Self {
+        Self::new_listen_backlog(id, local_port, 0)
+    }
+
+    pub fn new_listen_backlog(id: u32, local_port: u16, backlog: u8) -> Self {
         Self {
             id,
             state: TcpState::Listen,
@@ -149,7 +157,59 @@ impl TcpSocket {
             last_tx_ms: 0,
             retries: 0,
             timewait_until_ms: 0,
+            parent_listener: None,
+            accept_backlog: backlog,
         }
+    }
+
+    /// Spawn a child `SynReceived` socket for an incoming `SYN` on a multi-client listener.
+    pub fn new_passive_syn(
+        id: u32,
+        parent_id: u32,
+        local_port: u16,
+        src_ip: Ipv4Addr,
+        seg: &TcpSegment<'_>,
+        iss: u32,
+        now_ms: u64,
+    ) -> (Self, OutboundTcp) {
+        let remote = SocketAddrV4 {
+            ip: src_ip,
+            port: seg.src_port,
+        };
+        let rcv_nxt = seg.seq.wrapping_add(1);
+        let peer_mss = seg.mss.map_or(TCP_DEFAULT_MSS, |m| m.clamp(536, 1460));
+        let sock = Self {
+            id,
+            state: TcpState::SynReceived,
+            local_port,
+            remote,
+            snd_una: iss,
+            snd_nxt: iss.wrapping_add(1),
+            rcv_nxt,
+            remote_wnd: seg.window,
+            peer_mss,
+            rx_buf: VecDeque::with_capacity(4096),
+            tx_buf: VecDeque::with_capacity(4096),
+            fin_queued: false,
+            fin_sent: false,
+            reset_error: false,
+            rto_ms: INITIAL_RTO_MS,
+            last_tx_ms: now_ms,
+            retries: 0,
+            timewait_until_ms: 0,
+            parent_listener: Some(parent_id),
+            accept_backlog: 0,
+        };
+        let syn_ack = OutboundTcp::control(
+            local_port,
+            remote,
+            iss,
+            rcv_nxt,
+            TCP_SYN | TCP_ACK,
+            TCP_RING_CAP as u16,
+            Some(TCP_DEFAULT_MSS),
+        );
+        (sock, syn_ack)
     }
 
     pub fn rx_window(&self) -> u16 {
@@ -367,6 +427,35 @@ impl TcpSocket {
                     self.state = TcpState::Established;
                     self.retries = 0;
                     self.rto_ms = INITIAL_RTO_MS;
+                    let mut send_ack = false;
+                    if !seg.payload.is_empty() && seg.seq == self.rcv_nxt {
+                        let free = TCP_RING_CAP.saturating_sub(self.rx_buf.len());
+                        let take = seg.payload.len().min(free);
+                        for &b in &seg.payload[..take] {
+                            self.rx_buf.push_back(b);
+                        }
+                        self.rcv_nxt = self.rcv_nxt.wrapping_add(take as u32);
+                        send_ack = true;
+                    }
+                    if (seg.flags & TCP_FIN) != 0
+                        && seg.seq.wrapping_add(seg.payload.len() as u32) == self.rcv_nxt
+                    {
+                        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                        self.state = TcpState::CloseWait;
+                        send_ack = true;
+                    }
+                    if send_ack {
+                        out.push_back(OutboundTcp::control(
+                            self.local_port,
+                            self.remote,
+                            self.snd_nxt,
+                            self.rcv_nxt,
+                            TCP_ACK,
+                            self.rx_window(),
+                            None,
+                        ));
+                    }
+                    self.flush_unsent(now_ms, out);
                 }
             }
             TcpState::Established

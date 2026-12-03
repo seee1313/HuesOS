@@ -962,6 +962,38 @@ fn send_boot_dma_pool_grant(
         }
     }
 
+    if info.dma_pool.len >= storage_boot::ETH_DMA_OFFSET + storage_boot::ETH_DMA_LEN {
+        let eth_grant = ResourceGrant {
+            kind: kind::DMA_POOL,
+            base: info.dma_pool.base + storage_boot::ETH_DMA_OFFSET,
+            len: storage_boot::ETH_DMA_LEN,
+            exclusive: true,
+        };
+        if let Ok(res) = Resource::create(
+            eth_grant.kind,
+            eth_grant.base,
+            eth_grant.len,
+            eth_grant.exclusive,
+        ) {
+            let mut label = [0u8; 96];
+            let n = format_grant_label(&mut label, "driver-host-eth", &eth_grant);
+            if dm_bootstrap
+                .write_handle(&label[..n.min(label.len())], res.into_handle())
+                .is_ok()
+            {
+                let mut done = [0u8; 64];
+                let dn = format_grants_complete_label(&mut done, "driver-host-eth");
+                let _ = dm_bootstrap.write(&done[..dn.min(done.len())]);
+                init_logln!(
+                    logger,
+                    "[init] driver-host-eth DMA pool transferred: dma={:#x}+{:#x}",
+                    eth_grant.base,
+                    eth_grant.len
+                );
+            }
+        }
+    }
+
     if info.storage_off() {
         return false;
     }

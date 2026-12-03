@@ -28,6 +28,7 @@ POLICY_CRATES = {
     "huesos-bt": "AUDIO_AND_BTL.md",
     "huesos-audio": "AUDIO_AND_BTL.md",
     "huesos-web": "SURF_BROWSER.md",
+    "huesos-eth": "NETWORKING.md",
 }
 
 

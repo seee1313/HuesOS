@@ -408,6 +408,92 @@ impl Write for TcpStream {
     }
 }
 
+/// Passive IPv4 TCP listener backed by a dedicated per-listener IPC accept channel.
+pub struct TcpListener {
+    accept_ch: Channel,
+    local_port: u16,
+}
+
+impl TcpListener {
+    /// Bind a passive TCP listener on `local_port` (`0` allocates an ephemeral port)
+    /// across all active network interfaces with a default backlog of `8`.
+    pub fn bind(local_port: u16) -> Result<Self> {
+        Self::bind_with_backlog(local_port, 8)
+    }
+
+    /// Bind a passive TCP listener on `local_port` with explicit `backlog`.
+    pub fn bind_with_backlog(local_port: u16, backlog: u8) -> Result<Self> {
+        with_net_channel(true, |net_ch| {
+            let req = net::encode_listen_tcp_request(local_port, backlog.clamp(1, 32), 0xFF);
+            net_ch.write(&req).map_err(Error::from_code)?;
+
+            let mut rep = [0u8; 16];
+            let (n, handle_opt) = net_ch
+                .read_optional_handle_timeout(&mut rep, 200)
+                .map_err(Error::from_code)?;
+            let bound = net::decode_listen_tcp_reply(&rep[..n]).map_err(map_net_status)?;
+            let handle = handle_opt.ok_or_else(|| Error::new(ErrorKind::Io))?;
+            Ok(Self {
+                accept_ch: Channel::from_handle(handle),
+                local_port: bound,
+            })
+        })
+    }
+
+    /// Return the local TCP port bound by this listener.
+    pub const fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// Accept the next incoming TCP connection, waiting up to 30 seconds by default.
+    pub fn accept(&self) -> Result<(TcpStream, [u8; 4], u16)> {
+        self.accept_timeout(30_000)
+    }
+
+    /// Accept the next incoming TCP connection, waiting up to `timeout_ms`.
+    pub fn accept_timeout(&self, timeout_ms: u32) -> Result<(TcpStream, [u8; 4], u16)> {
+        let mut msg = [0u8; 16];
+        let wait_ticks = u64::from(timeout_ms).div_ceil(10).max(10);
+        let (n, handle_opt) = self
+            .accept_ch
+            .read_optional_handle_timeout(&mut msg, wait_ticks)
+            .map_err(Error::from_code)?;
+        if n < 6 {
+            return Err(Error::new(ErrorKind::Io));
+        }
+        let handle = handle_opt.ok_or_else(|| Error::new(ErrorKind::Io))?;
+        let peer_ip = [msg[0], msg[1], msg[2], msg[3]];
+        let peer_port = u16::from_le_bytes([msg[4], msg[5]]);
+        let stream = TcpStream {
+            data_ch: Channel::from_handle(handle),
+            rx_stash: VecDeque::with_capacity(2048),
+            read_timeout_ticks: 500,
+        };
+        Ok((stream, peer_ip, peer_port))
+    }
+
+    /// Non-blocking accept poll (`ErrorKind::ShouldWait` when no handshake has completed).
+    pub fn try_accept(&self) -> Result<(TcpStream, [u8; 4], u16)> {
+        let mut msg = [0u8; 16];
+        let (n, handle_opt) = self
+            .accept_ch
+            .read_optional_handle(&mut msg)
+            .map_err(Error::from_code)?;
+        if n < 6 {
+            return Err(Error::new(ErrorKind::Io));
+        }
+        let handle = handle_opt.ok_or_else(|| Error::new(ErrorKind::Io))?;
+        let peer_ip = [msg[0], msg[1], msg[2], msg[3]];
+        let peer_port = u16::from_le_bytes([msg[4], msg[5]]);
+        let stream = TcpStream {
+            data_ch: Channel::from_handle(handle),
+            rx_stash: VecDeque::with_capacity(2048),
+            read_timeout_ticks: 500,
+        };
+        Ok((stream, peer_ip, peer_port))
+    }
+}
+
 /// Bound IPv4 UDP socket backed by a dedicated IPC channel.
 pub struct UdpSocket {
     ch: Channel,

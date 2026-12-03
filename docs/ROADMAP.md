@@ -113,15 +113,17 @@ tables are active (`Stages A–M.1, N.1–N.2`).
   driver, and record physical AMD/Intel PCIe + IOMMU (`pci --iommu`) bring-up
   without unhandled IOMMU faults.
 
-### 6. Production Networking Resilience & CPU Context-Switch Efficiency
+### 6. Production Networking Resilience & CPU Context-Switch Efficiency (Implemented; Bare-Metal Qualification Open)
 
-- **Link supervision & socket completeness (`NETWORKING.md`):** automatic
-  `WPA2-PSK` group-key rotation (`GTK` rekey) and AP disconnect/reconnect
-  recovery in `wlan-service`, `DHCP` `T1`/`T2` lease renewal in `net-service`,
-  and passive listening TCP/UDP socket polish for long-running services.
-- **Hardware `CR3` `PCID` / `INVPCID` activation (`SCHEDULER_V2.md`):** wire the
-  host-tested `huesos_sched::hw::PcidTable` engine into `huesos-arch` address-
-  space switches to eliminate full user-TLB flushes across multi-process IPC.
+- **Link supervision & socket completeness (`NETWORKING.md`) — Implemented:** automatic
+  `WPA2-PSK` 2-way group-key rotation (`GTK` rekey + RSC) and hardware beacon-loss
+  AP disconnect/exponential-backoff reconnect recovery in `wlan-service`, `DHCPv4`
+  `T1`/`T2`/expiry lease renewal in `net-service`, real `QueryArp`, and multi-client
+  passive `TcpListener` (`NetOp::ListenTcp`) sockets (`huesos_std::net::TcpListener`).
+- **Hardware `CR3` `PCID` / `INVPCID` activation (`SCHEDULER_V2.md`) — Implemented:**
+  `huesos_sched::hw::PcidTable` (`1..=4095`) + `CR4.PCIDE` + `INVPCID` + Dekker-ordered
+  per-`CR3` `tlb_gen` lazy shootdown wired into `huesos-arch` context switches and
+  verified on SMP QEMU (`scripts/ci-qemu-e1000e-pcid-smoke.sh`).
 
 ---
 
@@ -135,10 +137,11 @@ without altering core kernel invariants:
   AFG codec widget discovery (`DAC → Pin Complex` + `EAPD` amplifier enable),
   and BDL DMA streaming for integrated Intel/AMD laptop speakers and headset
   jacks.
-- **Bare-Metal Wireless & Wired Ethernet Coverage:** complete physical RF soak
-  on `Realtek RTL8821CE` (`huesos-rtw88` Wi-Fi + `huesos-bt::btrtl` USB
-  Bluetooth) and add at least one physical PCIe Gigabit Ethernet `DriverHost`
-  (`Realtek r8169` or `Intel e1000e`/`igc`).
+- **Bare-Metal Wireless & Wired Ethernet Qualification:** `#![forbid(unsafe_code)]`
+  `huesos-eth` + zero-heap Ring-3 `driver-host-eth` (`Intel e1000e`/`I219` &
+  `Realtek r8169`/`RTL8168` under IOMMU `DeviceLease`) is implemented and QEMU-verified
+  (`ci-qemu-e1000e-pcid-smoke.sh`); complete physical RF soak on `Realtek RTL8821CE`
+  and physical bare-metal NIC soak on `e1000e`/`r8169` hardware.
 - **Laptop Input & ACPI Power Telemetry:** I2C-HID / PS/2 touchpad reporting
   into `driver-manager`'s unified pointer mux alongside USB HID mice, plus
   Ring-3 ACPI `PNP0C0A` battery (`_BIF`/`_BIX`, `_BST`) and thermal-zone

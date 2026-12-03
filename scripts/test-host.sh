@@ -81,6 +81,7 @@ run_host_tests() {
         -p huesos-bt \
         -p huesos-audio \
         -p huesos-web \
+        -p huesos-eth \
         --target x86_64-unknown-linux-gnu
 
     (

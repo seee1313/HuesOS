@@ -10,7 +10,7 @@
 #![no_std]
 #![warn(missing_docs)]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 // -----------------------------------------------------------------------------
@@ -152,6 +152,32 @@ static ALLOCATOR: Mutex<Option<BitmapAllocator>> = Mutex::new(None);
 static FREE_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
+/// Base of the kernel's fixed low-memory boot zone (see
+/// [`set_reserved_boot_zone`]).
+static RESERVED_ZONE_BASE: AtomicU64 = AtomicU64::new(0);
+/// Length of the kernel's fixed low-memory boot zone.
+static RESERVED_ZONE_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Register a fixed physical region that the kernel writes to *after*
+/// [`init`] — on x86_64 this is the AP bring-up zone: the `ApBootInfo`
+/// structure at 0x7000 and the real-mode trampoline (with its temporary
+/// stack) at 0x8000.
+///
+/// [`init`] then (a) never places the frame bitmap on top of the zone and
+/// (b) marks the zone's frames as used, so neither the bitmap nor ordinary
+/// allocations can collide with those pages. Without this, the kernel's
+/// post-init writes flip bitmap bits and turn arbitrary non-RAM frames into
+/// "free" ones; the allocator later hands them out and the kernel faults
+/// touching them through the HHDM (PR #304: `memset` of a phantom
+/// page-table frame at HHDM+0x4010_0000, because the bitmap stretched over
+/// a firmware RESERVED "PCI hole" entry and overlapped 0x7000/0x8000).
+///
+/// Must be called before [`init`]. A zero length clears the zone.
+pub fn set_reserved_boot_zone(base: u64, len: u64) {
+    RESERVED_ZONE_BASE.store(base, Ordering::Relaxed);
+    RESERVED_ZONE_LEN.store(len, Ordering::Relaxed);
+}
+
 impl BitmapAllocator {
     fn bitmap(&self) -> &'static mut [u8] {
         let len = self.frame_count.div_ceil(8);
@@ -266,24 +292,44 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
     // fundamentally broken; saturating to u64::MAX produces a bitmap
     // allocation that fails the assert below, giving a clear boot-time
     // diagnostic rather than a silent wraparound.
+    //
+    // Only USABLE regions contribute to the tracked span. Firmware memory
+    // maps routinely contain large non-RAM entries (e.g. a RESERVED "PCI
+    // hole" at 0xe000_0000); stretching the bitmap over them wastes the
+    // bitmap and — worse — makes stray out-of-RAM addresses freeable, which
+    // mints phantom frames the allocator must never hand out.
     let highest = regions
         .iter()
+        .filter(|r| r.usable)
         .map(|r| r.base.saturating_add(r.length))
         .max()
         .unwrap_or(0);
+
     let frame_count = (highest.div_ceil(FRAME_SIZE)) as usize;
     let bitmap_bytes = frame_count.div_ceil(8);
     let bitmap_frames = (bitmap_bytes as u64).div_ceil(FRAME_SIZE);
 
-    // 2. Find a usable region large enough to hold the bitmap.
+    // 2. Find a usable region large enough to hold the bitmap.  The bitmap
+    //    must also not overlap the kernel's fixed boot zone (registered via
+    //    [`set_reserved_boot_zone`]): the kernel writes those pages after
+    //    init, which would flip bitmap bits and mint phantom frames.
+    let zone_base = RESERVED_ZONE_BASE.load(Ordering::Relaxed);
+    let zone_len = RESERVED_ZONE_LEN.load(Ordering::Relaxed);
     let mut bitmap_phys = 0u64;
     let mut found = false;
     for r in regions {
-        if r.usable && r.length >= bitmap_frames * FRAME_SIZE {
-            bitmap_phys = r.base;
-            found = true;
-            break;
+        if !r.usable || r.length < bitmap_frames * FRAME_SIZE {
+            continue;
         }
+        if zone_len > 0
+            && r.base < zone_base.saturating_add(zone_len)
+            && zone_base < r.base.saturating_add(bitmap_bytes as u64)
+        {
+            continue;
+        }
+        bitmap_phys = r.base;
+        found = true;
+        break;
     }
     if !found {
         return Err(PmmInitError::NoUsableRegion);
@@ -342,6 +388,26 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
             free_count = free_count.saturating_sub(1);
         }
         alloc.set_used(idx);
+    }
+
+    // 5. Reserve the kernel's fixed low-memory boot zone (AP bring-up pages
+    //    written after init) so the allocator never hands them out.
+    if zone_len > 0 {
+        let zone_start = zone_base / FRAME_SIZE;
+        let zone_end = zone_base
+            .saturating_add(zone_len)
+            .div_ceil(FRAME_SIZE)
+            .min(frame_count as u64);
+        for f in zone_start..zone_end {
+            let idx = f as usize;
+            if idx >= frame_count {
+                break;
+            }
+            if !alloc.is_used(idx) {
+                free_count = free_count.saturating_sub(1);
+            }
+            alloc.set_used(idx);
+        }
     }
 
     TOTAL_FRAMES.store(frame_count, Ordering::Relaxed);
@@ -464,20 +530,52 @@ mod tests {
     // were `buffer.as_ptr()` (hhdm_offset = buffer's address).
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn with_fresh_pmm<R>(total_bytes: u64, f: impl FnOnce() -> R) -> R {
+    /// Restores the reserved-boot-zone statics even if a test panics, so
+    /// other PMM tests (which run under the same TEST_LOCK but may observe
+    /// the globals) never see a stale zone.
+    struct ZoneGuard;
+    impl Drop for ZoneGuard {
+        fn drop(&mut self) {
+            set_reserved_boot_zone(0, 0);
+        }
+    }
+
+    /// Serializes on TEST_LOCK, backs `regions` with a real heap buffer
+    /// (hhdm_offset = the buffer's address), optionally registers a reserved
+    /// boot zone before init, and runs `f` against the backing buffer. The
+    /// single `unsafe` init call lives here so individual tests add no unsafe
+    /// surface of their own.
+    fn with_pmm_layout<R>(
+        regions: &[MemoryRegion],
+        boot_zone: Option<(u64, u64)>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
         let _guard = TEST_LOCK.lock();
-        let mut backing = vec![0u8; total_bytes as usize];
+        let _zone = ZoneGuard;
+        let mut tracked_end = 0u64;
+        for region in regions {
+            tracked_end = tracked_end.max(region.base.saturating_add(region.length));
+        }
+        let mut backing = vec![0u8; tracked_end as usize];
         let hhdm_offset = backing.as_mut_ptr() as u64;
+        if let Some((base, len)) = boot_zone {
+            set_reserved_boot_zone(base, len);
+        }
+        // SAFETY: the enclosing TEST_LOCK serializes concurrent host tests,
+        // and `backing` outlives every PMM use inside `f`.
+        let result = unsafe { init(regions, hhdm_offset) };
+        assert!(result.is_ok(), "test PMM init failed: {result:?}");
+        f(&backing)
+    }
+
+    fn with_fresh_pmm<R>(total_bytes: u64, f: impl FnOnce() -> R) -> R {
         let regions = [MemoryRegion {
             base: 0,
             length: total_bytes,
             usable: true,
             kind: 0,
         }];
-        // SAFETY: the enclosing TEST_LOCK serializes concurrent host tests.
-        let result = unsafe { init(&regions, hhdm_offset) };
-        assert!(result.is_ok(), "test PMM init failed: {result:?}");
-        f()
+        with_pmm_layout(&regions, None, |_| f())
     }
 
     #[test]
@@ -657,6 +755,67 @@ mod tests {
             // Range is entirely past tracked memory; nothing must change.
             assert_eq!(free_frames(), free_before);
             assert!(total > 0);
+        });
+    }
+
+    #[test]
+    fn reserved_boot_zone_frames_are_never_allocated() {
+        // Regression for the PR #304 phantom-frame panic: the AP bring-up
+        // zone (ApBootInfo @0x7000, trampoline @0x8000) is written by the
+        // kernel *after* PMM init. Those frames must never be handed out.
+        let regions = [MemoryRegion {
+            base: 0,
+            length: 4 * 1024 * 1024,
+            usable: true,
+            kind: 0,
+        }];
+        with_pmm_layout(&regions, Some((0x7000, 0x2000)), |_| {
+            for _ in 0..512 {
+                let Ok(frame) = alloc_frame() else {
+                    assert!(false, "4 MiB region must serve 512 frames");
+                    return;
+                };
+                assert!(
+                    !(0x7000..0x9000).contains(&frame),
+                    "allocator handed out reserved boot-zone frame {frame:#x}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn bitmap_placement_avoids_the_boot_zone() {
+        // The bitmap itself must not be placed on top of the boot zone:
+        // post-init kernel writes to the zone would flip bitmap bits.
+        // Two usable regions: [0, 1 MiB) would host the bitmap first, but it
+        // overlaps the zone (0x0..0x1000), so the bitmap must land in the
+        // second region instead.
+        let regions = [
+            MemoryRegion {
+                base: 0,
+                length: 1024 * 1024,
+                usable: true,
+                kind: 0,
+            },
+            MemoryRegion {
+                base: 1024 * 1024,
+                length: 1024 * 1024,
+                usable: true,
+                kind: 0,
+            },
+        ];
+        with_pmm_layout(&regions, Some((0x0, 0x1000)), |backing| {
+            // 512 tracked frames -> 64 bitmap bytes -> 1 bitmap frame, placed
+            // at the second region's base (0x100000), not at 0x0.
+            let bitmap_frame_phys = 1024 * 1024u64;
+            assert_ne!(
+                backing[bitmap_frame_phys as usize], 0,
+                "bitmap was not relocated away from the boot zone"
+            );
+            assert_eq!(
+                backing[0], 0,
+                "first region's first page was overwritten by the bitmap"
+            );
         });
     }
 }

@@ -3490,6 +3490,26 @@ fn run_driver_binding_and_handoff(
             allow_polling_fallback: true,
         },
         DriverManifestSpec {
+            driver_name: "driver-host-eth",
+            match_rule: DeviceMatchRule {
+                vendor_id: None,
+                device_id: None,
+                subsystem_vendor_id: None,
+                subsystem_id: None,
+                revision_id: None,
+                class: Some(ClassMatch {
+                    base: 0x02,
+                    sub: 0x00,
+                    prog_if: None,
+                }),
+                required_capability_id: None,
+            },
+            relocation: RelocationClass::Fixed,
+            irq_preference: IrqPreference::MsiThenIntx,
+            max_vectors: 1,
+            allow_polling_fallback: true,
+        },
+        DriverManifestSpec {
             driver_name: "wlan-service",
             match_rule: DeviceMatchRule {
                 vendor_id: Some(0x10EC),
@@ -3588,6 +3608,7 @@ fn run_driver_binding_and_handoff(
     };
     let mut bound_count = 0u32;
     let mut xhci_handed_off = false;
+    let mut eth_handed_off = false;
     let mut meta_updates: Vec<(
         PciAddress,
         pci_inventory::InventoryIrqMode,
@@ -4513,6 +4534,116 @@ fn run_driver_binding_and_handoff(
                             );
                             println!(
                                 "[pci-manager] obs wlan bdf={:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} mmio=0x{:x}+0x{:x} cmd_ok={} status=handed-off",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                node.function.vendor_id,
+                                node.function.device_id,
+                                mmio_base,
+                                mmio_len,
+                                cmd_ok
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                if manifest.driver_name == "driver-host-eth" {
+                    if eth_handed_off {
+                        continue;
+                    }
+                    let max_config_bytes = if cfg!(feature = "force-legacy") {
+                        CONVENTIONAL_CONFIG_BYTES
+                    } else {
+                        ENHANCED_CONFIG_BYTES
+                    };
+                    enable_ancestor_bridges(
+                        &inv.snapshot,
+                        lease.address,
+                        &mut transport,
+                        max_config_bytes,
+                    );
+                    // BAR0 on Intel `e1000e`/`I219` (CSR 128 KiB), BAR2 on Realtek `r8169` (BAR0 is I/O).
+                    let mmio_bar = (0..6u8).find_map(|bidx| {
+                        plan.find(lease.address, ResourceRegister::Bar(bidx))
+                            .filter(|r| r.class != ResourceClass::Io && r.len >= 0x1000)
+                    });
+                    if let Some(mmio) = mmio_bar {
+                        let cmd_req = WriteRequest {
+                            address: lease.address,
+                            header_kind: HeaderKind::Type0Endpoint,
+                            class: WriteClass::CommandControl,
+                            offset: OFFSET_COMMAND,
+                            width: ConfigWidth::Word,
+                            max_config_bytes,
+                            value: u32::from(current_command) | 0x0406,
+                            write_mask: 0x0406,
+                            expected_readback_mask: 0x0406,
+                            allowlist_entry: None,
+                        };
+                        let cmd_ok =
+                            write_policy::execute_checked_write(&mut transport, &cmd_req).is_ok();
+                        let mmio_base = mmio.cpu_base;
+                        let mmio_len = mmio.len;
+                        if let Ok(mmio_handle) = libcanvas::device_lease::mint_resource(
+                            &lease.handle,
+                            ResourceKindAbi::Mmio,
+                            lease.generation,
+                            mmio_base,
+                            mmio_len,
+                            true,
+                        ) {
+                            let mut mmio_label = StackLabel::new();
+                            let _ = write!(
+                                mmio_label,
+                                "resource:driver-host-eth:mmio:{:#x}:{:#x}:excl",
+                                mmio_base, mmio_len
+                            );
+                            let _ = bootstrap.write_handle(mmio_label.as_bytes(), mmio_handle);
+                            let vd = (u64::from(node.function.vendor_id) << 16)
+                                | u64::from(node.function.device_id);
+                            let bdf_packed = pack_pci_address(
+                                lease.address.segment(),
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                            )
+                            .unwrap_or(0);
+                            let mut id_bytes = [0u8; 16];
+                            id_bytes[0..8].copy_from_slice(&vd.to_le_bytes());
+                            id_bytes[8..16].copy_from_slice(&bdf_packed.to_le_bytes());
+                            if let Some(id_vmo) = mint_ro_metadata_vmo(&id_bytes) {
+                                let mut id_label = StackLabel::new();
+                                let _ = write!(
+                                    id_label,
+                                    "resource:driver-host-eth:pciid:{:#x}:{:#x}:ro",
+                                    vd, bdf_packed
+                                );
+                                let _ = bootstrap.write_handle(id_label.as_bytes(), id_vmo);
+                            }
+                            if let Ok(ro_lease) =
+                                lease.handle.duplicate(rights::READ | rights::TRANSFER)
+                            {
+                                let _ = bootstrap
+                                    .write_handle(pci_manager::DEVICE_LEASE_ETH_RO_LABEL, ro_lease);
+                            }
+                            if let Ok(rw_lease) = lease
+                                .handle
+                                .duplicate(rights::READ | rights::WRITE | rights::TRANSFER)
+                            {
+                                let _ = bootstrap
+                                    .write_handle(pci_manager::DEVICE_LEASE_ETH_RW_LABEL, rw_lease);
+                            }
+                            eth_handed_off = true;
+                            println!(
+                                "[pci-manager] obs i2-dma bdf={:02x}:{:02x}.{} isolation={}",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                isolation_str
+                            );
+                            println!(
+                                "[pci-manager] obs eth bdf={:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} mmio=0x{:x}+0x{:x} cmd_ok={} status=handed-off",
                                 lease.address.bus(),
                                 lease.address.device(),
                                 lease.address.function(),
