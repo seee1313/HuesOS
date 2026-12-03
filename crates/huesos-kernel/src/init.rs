@@ -10,7 +10,6 @@ const HEAP_VIRT_START: u64 = 0xffff_ff00_0000_0000;
 /// but that firmware tables (RSDP/XSDT/MADT/…) live in. Matches the Limine
 /// protocol constants; we hardcode the values so huesos-kernel does not
 /// depend on the limine crate.
-const MEMMAP_RESERVED: u64 = 1;
 const MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
 const MEMMAP_ACPI_NVS: u64 = 3;
 /// Some Limine builds also expose this as type 8 (ACPI tables / mapped reserved).
@@ -46,6 +45,14 @@ pub unsafe fn pmm_init(
     regions: &[MemoryRegion],
     hhdm_offset: u64,
 ) -> Result<(), huesos_pmm::PmmInitError> {
+    // Keep the PMM away from the fixed AP bring-up pages (ApBootInfo @0x7000,
+    // trampoline @0x8000): `ap_boot` writes them *after* PMM init, and an
+    // overlapping frame bitmap would have those writes flip allocator bits
+    // and mint phantom frames (PR #304 PAGE FAULT at HHDM+0x4010_0000).
+    huesos_pmm::set_reserved_boot_zone(
+        huesos_arch::ap_boot::AP_BOOT_INFO_PHYS,
+        huesos_arch::ap_boot::AP_BOOT_ZONE_LEN,
+    );
     unsafe { huesos_pmm::init(regions, hhdm_offset) }
 }
 
@@ -53,18 +60,6 @@ pub unsafe fn pmm_init(
 /// loop below can safely touch them.  Handles Limine huge pages gracefully.
 fn map_dma_pool_pages(base: u64) -> Result<(), huesos_arch::paging::KernelPageError> {
     huesos_arch::paging::map_hhdm_range(base, BOOT_DMA_POOL_LEN)
-}
-
-/// Map the observed fault range (0x3800_0000 .. 0x4000_0000) as UC.
-/// Split into 64 MiB chunks — a single 256 MiB mapping upsets QEMU TCG.
-fn map_fault_range() -> Result<(), huesos_arch::paging::KernelPageError> {
-    use x86_64::structures::paging::PageTableFlags;
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::NO_CACHE
-        | PageTableFlags::NO_EXECUTE;
-    huesos_arch::paging::map_hhdm_range_flags(0x3800_0000, 0x400_0000, flags)?;
-    huesos_arch::paging::map_hhdm_range_flags(0x3c00_0000, 0x410_0000, flags)
 }
 
 /// Reserve and zero the Stage-A boot DMA pool before the kernel heap consumes
@@ -127,50 +122,20 @@ pub fn map_firmware_tables(
     rsdp_addr: Option<u64>,
 ) -> Result<(), huesos_arch::paging::KernelPageError> {
     for r in regions {
-        // Do NOT map general RESERVED as WB: that includes MMIO
+        // Do NOT map general RESERVED: that includes MMIO
         // (LAPIC/IOAPIC/PCI) and a WB map of the LAPIC page would make later
         // NO_CACHE remap a no-op (PageAlreadyMapped) and hang on ICR writes
-        // under TCG. Map RESERVED as NO_CACHE (UC) instead — safe for MMIO.
-        let is_acpi = matches!(
+        // under TCG.
+        let needs_map = matches!(
             r.kind,
             MEMMAP_ACPI_RECLAIMABLE | MEMMAP_ACPI_NVS | MEMMAP_ACPI_TABLES_OR_MAPPED_RESERVED
         );
-        let is_reserved = r.kind == MEMMAP_RESERVED;
-        if r.usable && r.length > 0 {
-            // Explicitly map usable regions in the HHDM.  Limine normally
-            // covers them, but the firmware memory map can place usable
-            // regions at addresses the HHDM does not map (observed: PAGE
-            // FAULT at HHDM+0x3800_0000 from VMO/DMA zeroing).  Huge pages
-            // are handled by map_phys_range (ParentEntryHugePage = ok).
-            huesos_arch::paging::map_hhdm_range(r.base, r.length)?;
-        }
-        if (is_acpi || is_reserved) && r.length > 0 {
+        if needs_map && r.length > 0 {
             // ACPI tables are tiny; cap so a mis-typed region cannot explode.
-            // RESERVED (PCI hole) can be large — cap at 1 GiB.
-            let cap: u64 = if is_acpi {
-                4 * 1024 * 1024
-            } else {
-                1024 * 1024 * 1024
-            };
-            let len = core::cmp::min(r.length, cap);
-            if is_reserved {
-                use x86_64::structures::paging::PageTableFlags;
-                let flags = PageTableFlags::PRESENT
-                    | PageTableFlags::WRITABLE
-                    | PageTableFlags::NO_CACHE
-                    | PageTableFlags::NO_EXECUTE;
-                huesos_arch::paging::map_hhdm_range_flags(r.base, len, flags)?;
-            } else {
-                huesos_arch::paging::map_hhdm_range(r.base, len)?;
-            }
+            let len = core::cmp::min(r.length, 4 * 1024 * 1024);
+            huesos_arch::paging::map_hhdm_range(r.base, len)?;
         }
     }
-
-    // Map the observed fault range as UC to prevent page faults when
-    // kernel code (page-table walks, PMM bitmap) accesses physical
-    // addresses in the PCI hole.  64 MiB covers the sequential write
-    // observed at 0x3800_0000.
-    let _ = map_fault_range();
 
     if let Some(rsdp) = rsdp_addr {
         // Always cover the RSDP page (and a couple of neighbours) even if

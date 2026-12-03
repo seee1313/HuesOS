@@ -63,10 +63,23 @@ fi
 
 python3 tools/mkhxfs.py --output "$nvme_img" --blocks 16384 >/dev/null
 
-echo "[e1000e-pcid-smoke] booting Q35 + +pcid,+invpcid + intel-iommu + e1000e (8086:10d3)"
+# QEMU's TCG accelerator does not emulate PCID/INVPCID, so on hosts without
+# KVM the guest correctly reports `CR4.PCIDE=false INVPCID=false` and the
+# kernel falls back to PCID 0. Use KVM when the host exposes it (full PCID
+# verification); otherwise still gate the VT-d / e1000e ring-3 DMA /
+# TcpListener paths and assert the documented TCG fallback instead.
+kvm_args=()
+tlb_marker='[tlb] CR4.PCIDE=false INVPCID=false'
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    kvm_args=(-enable-kvm)
+    tlb_marker='[tlb] CR4.PCIDE=true INVPCID=true'
+fi
+
+echo "[e1000e-pcid-smoke] booting Q35 + +pcid,+invpcid + intel-iommu + e1000e (8086:10d3)${kvm_args[0]+ (kvm)}"
 set +e
 timeout "${timeout_seconds}s" qemu-system-x86_64 \
     -machine q35 -cpu Broadwell -smp "$cpus" -m 512M \
+    ${kvm_args[@]+"${kvm_args[@]}"} \
     -device intel-iommu,intremap=off,caching-mode=on \
     -bios third_party/ovmf/OVMF.fd -cdrom build/huesos.iso \
     -drive "id=nvme0,if=none,format=raw,file=${nvme_img}" \
@@ -93,7 +106,7 @@ if grep -Fq 'KERNEL PANIC' "$log_path" || grep -Fq 'PANIC' "$log_path"; then
 fi
 
 markers=(
-    '[tlb] CR4.PCIDE=true INVPCID=true'
+    "$tlb_marker"
     '[iommu] Intel VT-d active:'
     '[pci-manager] obs eth'
     'vendor=0x8086 device=0x10d3'
