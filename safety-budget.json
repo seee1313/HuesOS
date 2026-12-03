@@ -42,6 +42,7 @@
     "crates/huesos-kernel/src/init.rs": 5,
     "crates/huesos-kernel/src/lib.rs": 2,
     "crates/huesos-kernel/src/mem/alloc.rs": 11,
+    "crates/huesos-kernel/src/panic.rs": 1,
     "crates/huesos-kernel/src/process.rs": 3,
     "crates/huesos-kernel/src/scheduler.rs": 7,
     "crates/huesos-kernel/src/shutdown.rs": 1,

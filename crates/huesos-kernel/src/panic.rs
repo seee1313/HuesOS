@@ -67,6 +67,17 @@ pub fn from_cpu_fault(info: FaultInfo) -> ! {
     let mut serial = EmergencySerial;
     let _ = serial.write_str("\n\n================ HuesOS KERNEL PANIC ================\n");
     let _ = serial.write_fmt(report);
+    // Dump the stack words at the faulting stack pointer: the return
+    // addresses in this window identify the caller chain of the faulting
+    // leaf. Only kernel-half pointers are dereferenced, so user-fault
+    // panics never touch SMAP-protected user pages.
+    if info.stack_pointer >= 0xffff_8000_0000_0000 {
+        let _ = serial.write_str("Stack words at fault SP:\n");
+        let words = unsafe { core::slice::from_raw_parts(info.stack_pointer as *const u64, 16) };
+        for (offset, word) in words.iter().enumerate() {
+            let _ = writeln!(serial, "  sp+{:#04x}: {:#018x}", offset * 8, *word);
+        }
+    }
     let _ = serial.write_str("======================================================\n");
 
     // Recreate Arguments because the first value was consumed by serial.
