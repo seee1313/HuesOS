@@ -530,20 +530,52 @@ mod tests {
     // were `buffer.as_ptr()` (hhdm_offset = buffer's address).
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn with_fresh_pmm<R>(total_bytes: u64, f: impl FnOnce() -> R) -> R {
+    /// Restores the reserved-boot-zone statics even if a test panics, so
+    /// other PMM tests (which run under the same TEST_LOCK but may observe
+    /// the globals) never see a stale zone.
+    struct ZoneGuard;
+    impl Drop for ZoneGuard {
+        fn drop(&mut self) {
+            set_reserved_boot_zone(0, 0);
+        }
+    }
+
+    /// Serializes on TEST_LOCK, backs `regions` with a real heap buffer
+    /// (hhdm_offset = the buffer's address), optionally registers a reserved
+    /// boot zone before init, and runs `f` against the backing buffer. The
+    /// single `unsafe` init call lives here so individual tests add no unsafe
+    /// surface of their own.
+    fn with_pmm_layout<R>(
+        regions: &[MemoryRegion],
+        boot_zone: Option<(u64, u64)>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
         let _guard = TEST_LOCK.lock();
-        let mut backing = vec![0u8; total_bytes as usize];
+        let _zone = ZoneGuard;
+        let mut tracked_end = 0u64;
+        for region in regions {
+            tracked_end = tracked_end.max(region.base.saturating_add(region.length));
+        }
+        let mut backing = vec![0u8; tracked_end as usize];
         let hhdm_offset = backing.as_mut_ptr() as u64;
+        if let Some((base, len)) = boot_zone {
+            set_reserved_boot_zone(base, len);
+        }
+        // SAFETY: the enclosing TEST_LOCK serializes concurrent host tests,
+        // and `backing` outlives every PMM use inside `f`.
+        let result = unsafe { init(regions, hhdm_offset) };
+        assert!(result.is_ok(), "test PMM init failed: {result:?}");
+        f(&backing)
+    }
+
+    fn with_fresh_pmm<R>(total_bytes: u64, f: impl FnOnce() -> R) -> R {
         let regions = [MemoryRegion {
             base: 0,
             length: total_bytes,
             usable: true,
             kind: 0,
         }];
-        // SAFETY: the enclosing TEST_LOCK serializes concurrent host tests.
-        let result = unsafe { init(&regions, hhdm_offset) };
-        assert!(result.is_ok(), "test PMM init failed: {result:?}");
-        f()
+        with_pmm_layout(&regions, None, |_| f())
     }
 
     #[test]
@@ -726,53 +758,35 @@ mod tests {
         });
     }
 
-    /// Restores the reserved-boot-zone statics even if the test panics, so
-    /// other PMM tests (which run under the same TEST_LOCK but may observe
-    /// the globals) never see a stale zone.
-    struct ZoneGuard;
-    impl Drop for ZoneGuard {
-        fn drop(&mut self) {
-            set_reserved_boot_zone(0, 0);
-        }
-    }
-
     #[test]
     fn reserved_boot_zone_frames_are_never_allocated() {
         // Regression for the PR #304 phantom-frame panic: the AP bring-up
         // zone (ApBootInfo @0x7000, trampoline @0x8000) is written by the
         // kernel *after* PMM init. Those frames must never be handed out.
-        let _guard = TEST_LOCK.lock();
-        let _zone = ZoneGuard;
-        let mut backing = vec![0u8; 4 * 1024 * 1024];
-        let hhdm_offset = backing.as_mut_ptr() as u64;
         let regions = [MemoryRegion {
             base: 0,
             length: 4 * 1024 * 1024,
             usable: true,
             kind: 0,
         }];
-        set_reserved_boot_zone(0x7000, 0x2000);
-        // SAFETY: TEST_LOCK serializes; `backing` outlives the PMM use here.
-        let result = unsafe { init(&regions, hhdm_offset) };
-        assert!(result.is_ok(), "test PMM init failed: {result:?}");
-        for _ in 0..512 {
-            let frame = alloc_frame().expect("4 MiB region must serve 512 frames");
-            assert!(
-                !(0x7000..0x9000).contains(&frame),
-                "allocator handed out reserved boot-zone frame {frame:#x}"
-            );
-        }
+        with_pmm_layout(&regions, Some((0x7000, 0x2000)), |_| {
+            for _ in 0..512 {
+                let Ok(frame) = alloc_frame() else {
+                    assert!(false, "4 MiB region must serve 512 frames");
+                    return;
+                };
+                assert!(
+                    !(0x7000..0x9000).contains(&frame),
+                    "allocator handed out reserved boot-zone frame {frame:#x}"
+                );
+            }
+        });
     }
 
     #[test]
     fn bitmap_placement_avoids_the_boot_zone() {
         // The bitmap itself must not be placed on top of the boot zone:
         // post-init kernel writes to the zone would flip bitmap bits.
-        let _guard = TEST_LOCK.lock();
-        let _zone = ZoneGuard;
-        set_reserved_boot_zone(0x0, 0x1000);
-        let mut backing = vec![0u8; 2 * 1024 * 1024];
-        let hhdm_offset = backing.as_mut_ptr() as u64;
         // Two usable regions: [0, 1 MiB) would host the bitmap first, but it
         // overlaps the zone (0x0..0x1000), so the bitmap must land in the
         // second region instead.
@@ -790,19 +804,18 @@ mod tests {
                 kind: 0,
             },
         ];
-        // SAFETY: TEST_LOCK serializes; `backing` outlives the PMM use here.
-        let result = unsafe { init(&regions, hhdm_offset) };
-        assert!(result.is_ok(), "test PMM init failed: {result:?}");
-        // 512 tracked frames -> 64 bitmap bytes -> 1 bitmap frame, placed at
-        // the second region's base (0x100000), not at 0x0.
-        let bitmap_frame_phys = 1024 * 1024u64;
-        assert_ne!(
-            backing[bitmap_frame_phys as usize], 0,
-            "bitmap was not relocated away from the boot zone"
-        );
-        assert_eq!(
-            backing[0], 0,
-            "first region's first page was overwritten by the bitmap"
-        );
+        with_pmm_layout(&regions, Some((0x0, 0x1000)), |backing| {
+            // 512 tracked frames -> 64 bitmap bytes -> 1 bitmap frame, placed
+            // at the second region's base (0x100000), not at 0x0.
+            let bitmap_frame_phys = 1024 * 1024u64;
+            assert_ne!(
+                backing[bitmap_frame_phys as usize], 0,
+                "bitmap was not relocated away from the boot zone"
+            );
+            assert_eq!(
+                backing[0], 0,
+                "first region's first page was overwritten by the bitmap"
+            );
+        });
     }
 }
