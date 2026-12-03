@@ -5,6 +5,15 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Debug-only hardening: poison every frame the allocator hands out (write a
+# magic byte pattern on free, verify it on the next allocation). Catches
+# use-after-free writes between free and realloc at the cost of a full-RAM
+# pass at init plus one 4 KiB write per free and read per allocation. Never
+# enable in production images.
+alloc-poison = []
+
 [dependencies]
 spin = { workspace = true }
 log = { workspace = true }

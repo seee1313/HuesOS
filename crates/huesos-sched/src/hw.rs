@@ -605,6 +605,143 @@ mod tests {
     }
 
     #[test]
+    fn decide_cr3_switch_pcid_zero_never_uses_noflush() {
+        let pml4_a = 0x0010_2000u64;
+        let pml4_b = 0x0020_4000u64;
+
+        // PCID 0 is architecturally the "no PCID" slot: even with PCIDs
+        // enabled and matching epochs, translations must never be preserved.
+        let d = decide_cr3_switch(true, pml4_b, pml4_a, 11, 11);
+        assert_eq!(d.cr3_write, Some(pml4_a));
+        assert!(!d.noflush);
+        assert_eq!(d.new_cpu_epoch, 0);
+
+        // Already-current PCID-0 target: no CR3 write at all.
+        let d = decide_cr3_switch(true, pml4_a, pml4_a, 11, 11);
+        assert_eq!(d.cr3_write, None);
+        assert!(!d.noflush);
+
+        // A stray NOFLUSH bit / PCID bits in the *target* operand are
+        // stripped when the effective PCID is 0 or PCIDs are disabled.
+        let d = decide_cr3_switch(true, pml4_b, pml4_a | CR3_NOFLUSH_BIT, 3, 3);
+        assert_eq!(d.cr3_write, Some(pml4_a));
+        assert!(!d.noflush);
+        let d = decide_cr3_switch(false, pml4_b, pml4_a | 0xabc | CR3_NOFLUSH_BIT, 3, 3);
+        assert_eq!(d.cr3_write, Some(pml4_a));
+        assert!(!d.noflush);
+        assert_eq!(d.new_cpu_epoch, 0);
+
+        // The *current* operand's NOFLUSH/PCID bits are masked before the
+        // already-current comparison.
+        let d = decide_cr3_switch(true, pml4_a | 7 | CR3_NOFLUSH_BIT, pml4_a | 7, 11, 11);
+        assert_eq!(d.cr3_write, None);
+        assert!(d.noflush);
+    }
+
+    #[test]
+    fn decide_cr3_switch_epoch_zero_and_extremes_stay_conservative() {
+        let pml4_a = 0x0010_2000u64;
+        let pml4_b = 0x0020_4000u64;
+        let target = pml4_a | 7;
+
+        // required_epoch == 0 means "no valid epoch recorded": always a
+        // flushing write, even when the CPU cache happens to read 0 too.
+        let d = decide_cr3_switch(true, pml4_b | 8, target, 0, 0);
+        assert_eq!(d.cr3_write, Some(target));
+        assert!(!d.noflush);
+        assert_eq!(d.new_cpu_epoch, 0);
+
+        // Epoch counters are plain u64s; the decision must not assume small
+        // values or a bounded range.
+        let d = decide_cr3_switch(true, pml4_b | 8, target, u64::MAX, u64::MAX);
+        assert_eq!(d.cr3_write, Some(target | CR3_NOFLUSH_BIT));
+        assert!(d.noflush);
+        assert_eq!(d.new_cpu_epoch, u64::MAX);
+
+        // Wraparound boundary: `required` wrapped to u64::MAX while the CPU
+        // still holds the previous epoch -> mismatch -> flush, no NOFLUSH.
+        let d = decide_cr3_switch(true, pml4_b | 8, target, u64::MAX, u64::MAX - 1);
+        assert_eq!(d.cr3_write, Some(target));
+        assert!(!d.noflush);
+        assert_eq!(d.new_cpu_epoch, u64::MAX);
+    }
+
+    #[test]
+    fn decide_cr3_switch_flush_invariants_hold_exhaustively() {
+        // Property sweep over the small decision space. Invariants:
+        //  - NOFLUSH is requested only when PCIDs are enabled, the target
+        //    PCID is non-zero, and the per-CPU epoch cache is provably
+        //    current (required != 0 && loaded == required);
+        //  - a CR3 write never changes the PML4 physical base;
+        //  - `cr3_write == None` only when CR3 is already exactly canonical;
+        //  - rewriting the same canonical value without NOFLUSH is allowed
+        //    (that *is* the flush) but never combined with a no-op.
+        let pml4s = [0x0010_2000u64, 0x0020_4000u64, 0x0030_6000u64];
+        let pcids = [0u64, 1, 7, 16, 0xfff];
+        let epochs = [0u64, 1, 2, u64::MAX - 1, u64::MAX];
+        for &pcid_enabled in &[false, true] {
+            for &pcid in &pcids {
+                for &required in &epochs {
+                    for &loaded in &epochs {
+                        for &target_pml4 in &pml4s {
+                            for &current_pml4 in &pml4s {
+                                // Current operand carries stale NOFLUSH/PCID
+                                // bits that must be masked before comparing.
+                                let current = current_pml4 | 9 | CR3_NOFLUSH_BIT;
+                                let target = target_pml4 | pcid;
+                                let d = decide_cr3_switch(
+                                    pcid_enabled,
+                                    current,
+                                    target,
+                                    required,
+                                    loaded,
+                                );
+
+                                let effective_pcid = if pcid_enabled { pcid } else { 0 };
+                                let epochs_match = required != 0 && loaded == required;
+                                let may_noflush =
+                                    pcid_enabled && effective_pcid != 0 && epochs_match;
+                                assert_eq!(d.noflush, may_noflush);
+                                assert_eq!(
+                                    d.new_cpu_epoch,
+                                    if pcid_enabled && effective_pcid != 0 {
+                                        required
+                                    } else {
+                                        0
+                                    }
+                                );
+
+                                let canonical = target_pml4 | effective_pcid;
+                                match d.cr3_write {
+                                    None => {
+                                        assert_eq!(
+                                            current_pml4, canonical,
+                                            "no-write only when CR3 is already canonical"
+                                        );
+                                    }
+                                    Some(v) => {
+                                        assert_eq!(
+                                            v & !CR3_PCID_MASK & !CR3_NOFLUSH_BIT,
+                                            target_pml4,
+                                            "CR3 write must preserve the PML4 base"
+                                        );
+                                        if may_noflush {
+                                            assert_eq!(v, canonical | CR3_NOFLUSH_BIT);
+                                            assert_ne!(current_pml4, canonical);
+                                        } else {
+                                            assert_eq!(v, canonical);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn topology_parses_smt_and_core_counts() {
         // Leaf 0x1F: subleaf 0 => SMT, logical=2; subleaf 1 => core, logical=8.
         let leaves = [

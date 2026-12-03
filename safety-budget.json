@@ -1,15 +1,15 @@
 {
-  "rust_files": 446,
-  "rust_lines": 236726,
+  "rust_files": 488,
+  "rust_lines": 280174,
   "totals": {
     "expect_calls": 62,
-    "panic_macros": 13,
+    "panic_macros": 19,
     "static_mut": 1,
     "todo_markers": 1,
-    "unsafe_blocks": 1037,
+    "unsafe_blocks": 1034,
     "unsafe_functions": 96,
     "unsafe_impls": 39,
-    "unwrap_calls": 21
+    "unwrap_calls": 19
   },
   "unsafe_by_file": {
     "crates/hues-async/src/lib.rs": 19,
@@ -28,7 +28,7 @@
     "crates/huesos-arch/src/x86_64/ioapic.rs": 3,
     "crates/huesos-arch/src/x86_64/lapic.rs": 15,
     "crates/huesos-arch/src/x86_64/mod.rs": 6,
-    "crates/huesos-arch/src/x86_64/paging.rs": 31,
+    "crates/huesos-arch/src/x86_64/paging.rs": 27,
     "crates/huesos-arch/src/x86_64/pit.rs": 1,
     "crates/huesos-arch/src/x86_64/serial.rs": 2,
     "crates/huesos-arch/src/x86_64/syscall.rs": 2,
@@ -53,7 +53,7 @@
     "crates/huesos-object/src/irq_guard.rs": 2,
     "crates/huesos-object/src/lib.rs": 1,
     "crates/huesos-object/src/vmo.rs": 4,
-    "crates/huesos-pmm/src/lib.rs": 7,
+    "crates/huesos-pmm/src/lib.rs": 6,
     "crates/huesos-scudo-fuzz/src/lib.rs": 9,
     "crates/huesos-scudo/src/backend.rs": 8,
     "crates/huesos-scudo/src/chunk.rs": 32,
