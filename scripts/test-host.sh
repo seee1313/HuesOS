@@ -84,6 +84,14 @@ run_host_tests() {
         -p huesos-eth \
         --target x86_64-unknown-linux-gnu
 
+    # PMM debug hardening: re-run the allocator's host tests with frame
+    # poisoning enabled so the use-after-free detector and the strict
+    # double-free/reserved-free panics are covered in CI. Host-only by
+    # design: poisoning every free frame at init would slow TCG boot far
+    # beyond the QEMU smoke budgets, so the kernel image never enables it.
+    cargo test -p huesos-pmm --features alloc-poison \
+        --target x86_64-unknown-linux-gnu
+
     (
         cd "$ROOT/hsh"
         cargo test --workspace --no-fail-fast --target x86_64-unknown-linux-gnu

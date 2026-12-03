@@ -137,8 +137,16 @@ struct BitmapAllocator {
     /// Higher-half direct map offset, used to turn physical bitmap addresses
     /// into addresses the CPU can actually dereference.
     hhdm_offset: u64,
-    /// Physical address of the bitmap itself.
+    /// Physical address of the frame-usage bitmap itself (`used` = allocated
+    /// OR reserved).
     bitmap_phys: u64,
+    /// Physical address of the shadow *allocated-only* bitmap, placed
+    /// byte-adjacent after [`Self::bitmap_phys`]. The usage bitmap conflates
+    /// "handed to a caller" with "permanently reserved" (boot zone, HBI,
+    /// bitmap frames); the shadow distinguishes them so `deallocate` can
+    /// tell a double-free from a free-of-reserved and fail loudly instead of
+    /// silently ignoring the bug.
+    shadow_phys: u64,
     /// Number of bits (== number of frames == highest_addr / FRAME_SIZE).
     frame_count: usize,
     /// Next-fit search cursor, purely a performance heuristic.
@@ -151,6 +159,12 @@ unsafe impl Send for BitmapAllocator {}
 static ALLOCATOR: Mutex<Option<BitmapAllocator>> = Mutex::new(None);
 static FREE_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// Magic byte written into every frame on free (and into every still-free
+/// frame at init) when the `alloc-poison` feature is enabled. Allocation
+/// verifies the pattern is intact, catching use-after-free writes.
+#[cfg(feature = "alloc-poison")]
+const POISON_BYTE: u8 = 0xA5;
 
 /// Base of the kernel's fixed low-memory boot zone (see
 /// [`set_reserved_boot_zone`]).
@@ -179,10 +193,28 @@ pub fn set_reserved_boot_zone(base: u64, len: u64) {
 }
 
 impl BitmapAllocator {
+    /// Raw HHDM view of `len` bytes at physical address `phys`.
+    ///
+    /// The single `unsafe` accessor for all bitmap/frame memory: callers
+    /// (this crate and its tests) only ever pass physical addresses that
+    /// [`init`] derived from the firmware memory map or from frames the
+    /// allocator itself handed out, and the HHDM covers all of tracked RAM.
+    fn phys_slice(&self, phys: u64, len: usize) -> &'static mut [u8] {
+        let virt = self.hhdm_offset + phys;
+        // SAFETY: `virt` is inside the HHDM direct map (contract of `init`),
+        // `len` bytes were accounted for when the bitmap was placed, and all
+        // mutation is serialized by the PMM mutex.
+        unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, len) }
+    }
+
     fn bitmap(&self) -> &'static mut [u8] {
         let len = self.frame_count.div_ceil(8);
-        let virt = self.hhdm_offset + self.bitmap_phys;
-        unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, len) }
+        self.phys_slice(self.bitmap_phys, len)
+    }
+
+    fn shadow(&self) -> &'static mut [u8] {
+        let len = self.frame_count.div_ceil(8);
+        self.phys_slice(self.shadow_phys, len)
     }
 
     #[inline]
@@ -199,10 +231,40 @@ impl BitmapAllocator {
 
     #[inline]
     fn is_used(&self, frame_idx: usize) -> bool {
-        let bitmap_len = self.frame_count.div_ceil(8);
-        let virt = self.hhdm_offset + self.bitmap_phys;
-        let bitmap = unsafe { core::slice::from_raw_parts(virt as *const u8, bitmap_len) };
+        let bitmap = self.bitmap();
         bitmap[frame_idx / 8] & (1 << (frame_idx % 8)) != 0
+    }
+
+    #[inline]
+    fn set_alloc(&mut self, frame_idx: usize) {
+        let shadow = self.shadow();
+        shadow[frame_idx / 8] |= 1 << (frame_idx % 8);
+    }
+
+    #[inline]
+    fn clear_alloc(&mut self, frame_idx: usize) {
+        let shadow = self.shadow();
+        shadow[frame_idx / 8] &= !(1 << (frame_idx % 8));
+    }
+
+    #[inline]
+    fn is_alloc(&self, frame_idx: usize) -> bool {
+        let shadow = self.shadow();
+        shadow[frame_idx / 8] & (1 << (frame_idx % 8)) != 0
+    }
+
+    /// Fill `frame_idx` with [`POISON_BYTE`] (feature-gated caller).
+    #[cfg(feature = "alloc-poison")]
+    fn poison_frame(&self, frame_idx: usize) {
+        let frame = self.phys_slice(frame_idx as u64 * FRAME_SIZE, FRAME_SIZE as usize);
+        frame.fill(POISON_BYTE);
+    }
+
+    /// True when `frame_idx` still holds an intact [`POISON_BYTE`] pattern.
+    #[cfg(feature = "alloc-poison")]
+    fn poison_intact(&self, frame_idx: usize) -> bool {
+        let frame = self.phys_slice(frame_idx as u64 * FRAME_SIZE, FRAME_SIZE as usize);
+        frame.iter().all(|&b| b == POISON_BYTE)
     }
 
     fn allocate(&mut self) -> Option<u64> {
@@ -210,7 +272,15 @@ impl BitmapAllocator {
         for offset in 0..self.frame_count {
             let idx = (start + offset) % self.frame_count;
             if !self.is_used(idx) {
+                #[cfg(feature = "alloc-poison")]
+                if !self.poison_intact(idx) {
+                    panic!(
+                        "PMM: use-after-free — frame {:#x} was written while free",
+                        idx as u64 * FRAME_SIZE
+                    );
+                }
                 self.set_used(idx);
+                self.set_alloc(idx);
                 self.cursor = (idx + 1) % self.frame_count;
                 FREE_FRAMES.fetch_sub(1, Ordering::Relaxed);
                 return Some(idx as u64 * FRAME_SIZE);
@@ -249,8 +319,18 @@ impl BitmapAllocator {
                 run += 1;
             }
             if run == frame_count {
+                #[cfg(feature = "alloc-poison")]
+                for frame in idx..idx + frame_count {
+                    if !self.poison_intact(frame) {
+                        panic!(
+                            "PMM: use-after-free — contiguous frame {:#x} was written while free",
+                            frame as u64 * FRAME_SIZE
+                        );
+                    }
+                }
                 for frame in idx..idx + frame_count {
                     self.set_used(frame);
+                    self.set_alloc(frame);
                 }
                 self.cursor = (idx + frame_count) % self.frame_count;
                 FREE_FRAMES.fetch_sub(frame_count, Ordering::Relaxed);
@@ -262,10 +342,34 @@ impl BitmapAllocator {
     }
 
     fn deallocate(&mut self, phys_addr: u64) {
+        // Strict ownership validation: the PMM is the sole authority on frame
+        // state, so any free that does not match an allocation is a kernel
+        // bug (stale pointer, double teardown, or a free of reserved/boot
+        // memory). Fail loudly — silently ignoring it (the old behaviour)
+        // let double-frees corrupt the free list and FREE_FRAMES accounting.
+        if !phys_addr.is_multiple_of(FRAME_SIZE) {
+            panic!("PMM: misaligned free of {phys_addr:#x}");
+        }
         let idx = (phys_addr / FRAME_SIZE) as usize;
-        if idx < self.frame_count && self.is_used(idx) {
+        if idx >= self.frame_count {
+            panic!(
+                "PMM: out-of-range free of {phys_addr:#x} (tracked {}/{} frames)",
+                phys_addr / FRAME_SIZE,
+                self.frame_count
+            );
+        }
+        if self.is_alloc(idx) {
+            #[cfg(feature = "alloc-poison")]
+            self.poison_frame(idx);
+            self.clear_alloc(idx);
             self.set_free(idx);
             FREE_FRAMES.fetch_add(1, Ordering::Relaxed);
+        } else if self.is_used(idx) {
+            panic!(
+                "PMM: free of reserved frame {phys_addr:#x} (boot zone / HBI / bitmap — never allocated)"
+            );
+        } else {
+            panic!("PMM: double-free (or free of never-allocated frame) {phys_addr:#x}");
         }
     }
 }
@@ -307,9 +411,12 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
 
     let frame_count = (highest.div_ceil(FRAME_SIZE)) as usize;
     let bitmap_bytes = frame_count.div_ceil(8);
-    let bitmap_frames = (bitmap_bytes as u64).div_ceil(FRAME_SIZE);
+    // The usage bitmap and the allocated-only shadow bitmap are placed
+    // byte-adjacent inside the same region; the placement scan must fit both.
+    let tracked_bytes = bitmap_bytes * 2;
+    let tracked_frames = (tracked_bytes as u64).div_ceil(FRAME_SIZE);
 
-    // 2. Find a usable region large enough to hold the bitmap.  The bitmap
+    // 2. Find a usable region large enough to hold both bitmaps.  The bitmaps
     //    must also not overlap the kernel's fixed boot zone (registered via
     //    [`set_reserved_boot_zone`]): the kernel writes those pages after
     //    init, which would flip bitmap bits and mint phantom frames.
@@ -318,12 +425,12 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
     let mut bitmap_phys = 0u64;
     let mut found = false;
     for r in regions {
-        if !r.usable || r.length < bitmap_frames * FRAME_SIZE {
+        if !r.usable || r.length < tracked_frames * FRAME_SIZE {
             continue;
         }
         if zone_len > 0
             && r.base < zone_base.saturating_add(zone_len)
-            && zone_base < r.base.saturating_add(bitmap_bytes as u64)
+            && zone_base < r.base.saturating_add(tracked_bytes as u64)
         {
             continue;
         }
@@ -334,15 +441,19 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
     if !found {
         return Err(PmmInitError::NoUsableRegion);
     }
+    let shadow_phys = bitmap_phys + bitmap_bytes as u64;
 
-    // 3. Zero the bitmap via the HHDM, then mark it fully "used"; we'll clear
-    //    bits for usable regions next.
+    // 3. Zero the bitmaps via the HHDM, then mark the usage bitmap fully
+    //    "used"; we'll clear bits for usable regions next. The shadow starts
+    //    fully clear: nothing has been allocated yet.
     let bitmap_virt = (hhdm_offset + bitmap_phys) as *mut u8;
     core::ptr::write_bytes(bitmap_virt, 0xFF, bitmap_bytes);
+    core::ptr::write_bytes((hhdm_offset + shadow_phys) as *mut u8, 0x00, bitmap_bytes);
 
     let mut alloc = BitmapAllocator {
         hhdm_offset,
         bitmap_phys,
+        shadow_phys,
         frame_count,
         cursor: 0,
     };
@@ -369,7 +480,8 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
         }
     }
 
-    // 4. Re-reserve the frames the bitmap itself lives in.
+    // 4. Re-reserve the frames the bitmaps themselves live in (usage + shadow
+    //    are byte-adjacent, so one frame range covers both).
     //
     // Saturating arithmetic + clamp to `frame_count` so a pathological
     // memory map (bitmap placed near the top of tracked memory, or a
@@ -377,7 +489,7 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
     // past the bitmap slice and take down the boot with an OOB panic.
     let bmp_start = bitmap_phys / FRAME_SIZE;
     let bmp_end = bmp_start
-        .saturating_add(bitmap_frames)
+        .saturating_add(tracked_frames)
         .min(frame_count as u64);
     for f in bmp_start..bmp_end {
         let idx = f as usize;
@@ -407,6 +519,17 @@ pub unsafe fn init(regions: &[MemoryRegion], hhdm_offset: u64) -> Result<(), Pmm
                 free_count = free_count.saturating_sub(1);
             }
             alloc.set_used(idx);
+        }
+    }
+
+    // 6. (alloc-poison only) Prime every still-free frame with the poison
+    //    pattern so the allocation-time integrity check has a known baseline
+    //    even for frames that were never allocated before. Reserved frames
+    //    (bitmaps, boot zone) are already marked used and are skipped.
+    #[cfg(feature = "alloc-poison")]
+    for idx in 0..frame_count {
+        if !alloc.is_used(idx) {
+            alloc.poison_frame(idx);
         }
     }
 
@@ -548,7 +671,7 @@ mod tests {
     fn with_pmm_layout<R>(
         regions: &[MemoryRegion],
         boot_zone: Option<(u64, u64)>,
-        f: impl FnOnce(&[u8]) -> R,
+        f: impl FnOnce(&mut [u8]) -> R,
     ) -> R {
         let _guard = TEST_LOCK.lock();
         let _zone = ZoneGuard;
@@ -565,7 +688,7 @@ mod tests {
         // and `backing` outlives every PMM use inside `f`.
         let result = unsafe { init(regions, hhdm_offset) };
         assert!(result.is_ok(), "test PMM init failed: {result:?}");
-        f(&backing)
+        f(&mut backing)
     }
 
     fn with_fresh_pmm<R>(total_bytes: u64, f: impl FnOnce() -> R) -> R {
@@ -815,6 +938,106 @@ mod tests {
             assert_eq!(
                 backing[0], 0,
                 "first region's first page was overwritten by the bitmap"
+            );
+        });
+    }
+
+    #[test]
+    fn double_free_panics() {
+        // The shadow allocated-bitmap exists precisely so a stale free is a
+        // loud kernel bug instead of silent free-list corruption.
+        with_fresh_pmm(FRAME_SIZE * 16, || {
+            let Ok(f) = alloc_frame() else {
+                assert!(false, "alloc should succeed");
+                return;
+            };
+            free_frame(f);
+            let free_after_first = free_frames();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                free_frame(f);
+            }));
+            assert!(result.is_err(), "double free must panic");
+            assert_eq!(
+                free_frames(),
+                free_after_first,
+                "the rejected free must not touch FREE_FRAMES accounting"
+            );
+        });
+    }
+
+    #[test]
+    fn invalid_frees_panic() {
+        with_fresh_pmm(FRAME_SIZE * 16, || {
+            // Frame 0 hosts the usage bitmap itself: reserved, never allocable.
+            let reserved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| free_frame(0)));
+            assert!(reserved.is_err(), "free of a reserved frame must panic");
+
+            let misaligned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                free_frame(FRAME_SIZE + 1);
+            }));
+            assert!(misaligned.is_err(), "misaligned free must panic");
+
+            let out_of_range = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                free_frame(1u64 << 40);
+            }));
+            assert!(out_of_range.is_err(), "out-of-range free must panic");
+
+            // A currently-free frame that was never allocated (no double-free
+            // involved) must also be rejected: free without alloc is a bug.
+            let never_allocated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                free_frame(FRAME_SIZE * 10);
+            }));
+            assert!(
+                never_allocated.is_err(),
+                "free of a never-allocated frame must panic"
+            );
+        });
+    }
+
+    #[cfg(feature = "alloc-poison")]
+    #[test]
+    fn use_after_free_detected_via_poison() {
+        // With the debug poison feature, a stale writer that trashes a freed
+        // frame must be caught the moment the allocator hands that frame out
+        // again. Region base is 0, so a physical address is also its index
+        // into the backing buffer.
+        let regions = [MemoryRegion {
+            base: 0,
+            length: FRAME_SIZE * 16,
+            usable: true,
+            kind: 0,
+        }];
+        with_pmm_layout(&regions, None, |backing| {
+            let Ok(f) = alloc_frame() else {
+                assert!(false, "alloc should succeed");
+                return;
+            };
+            free_frame(f);
+            // Simulate a stale pointer writing into the freed frame.
+            backing[f as usize] ^= 0xFF;
+
+            // Drain the pool; the allocator must panic (not hand out) when
+            // its next-fit scan wraps around to the corrupted frame.
+            let mut detected = false;
+            for _ in 0..64 {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match alloc_frame() {
+                        Ok(addr) => addr,
+                        Err(_) => u64::MAX,
+                    }
+                }));
+                match result {
+                    Ok(u64::MAX) => break, // exhausted without hitting it
+                    Ok(_) => {}
+                    Err(_) => {
+                        detected = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                detected,
+                "corrupted free frame was handed out without a poison panic"
             );
         });
     }

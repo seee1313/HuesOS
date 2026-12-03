@@ -561,8 +561,11 @@ pub fn map_page(
 /// (usable / bootloader-reclaimable / executable+modules / framebuffer).
 /// ACPI tables, ACPI NVS and other reserved regions are *not* mapped, so
 /// reading the RSDP/XSDT/MADT through `hhdm + phys` page-faults. This helper
-/// installs 4 KiB HHDM identity mappings (`virt = hhdm + phys -> phys`) for
-/// the requested range; already-present pages are left untouched.
+/// installs HHDM mappings (`virt = hhdm + phys -> phys`) for the requested
+/// range with the given 4 KiB policy. Pages that are already present (as
+/// 4 KiB leaves or inside Limine's 2 MiB HHDM huge pages) have their flags
+/// forced to the requested set — huge-page leaves are split into 4 KiB pages
+/// first so e.g. `NO_CACHE` MMIO windows are never left write-back.
 ///
 /// # Safety / requirements
 /// - [`init`] must have been called (kernel mapper live).
@@ -725,6 +728,102 @@ pub fn apply_kernel_wx() -> Result<(), KernelPageError> {
     Ok(())
 }
 
+/// Split the 2 MiB huge-page leaf covering `page` into 512 present 4 KiB
+/// leaves, preserving the original leaf's permissions (minus the huge-page
+/// bit) on every leaf.
+///
+/// Limine maps usable RAM into the HHDM as 2 MiB pages, so an MMIO/ACPI
+/// window falling inside one of those leaves would otherwise stay
+/// write-back/cacheable no matter which flags a caller requests — the old
+/// code silently skipped `ParentEntryHugePage` and the requested
+/// `NO_CACHE`/`NO_EXECUTE` policy never landed. Splitting trades 2 MiB of
+/// TLB coverage for per-4 KiB caching/execute control.
+///
+/// Callers derive the virtual address from the physical one 1:1
+/// (`phys_to_virt` / identity), and the HHDM leaves map the same physical
+/// range 1:1, so after the split the requested frame is already backed by
+/// the matching leaf — no remap is needed, only the flag enforcement that
+/// the caller performs afterwards.
+///
+/// Only 2 MiB leaves are split. A 1 GiB leaf would need 513 additional
+/// table frames and never occurs in HuesOS's boot mappings (Limine uses
+/// 2 MiB HHDM leaves), so it is reported as [`KernelPageError::ParentHugePage`]
+/// instead of being silently ignored.
+///
+/// Note: splitting affects only this page-table hierarchy. If the same
+/// physical memory is reachable through another mapping (e.g. a second
+/// alias), that alias keeps its old attributes until it is split too.
+///
+/// # Safety
+/// The caller must hold the kernel page-table lock, and `page` must be
+/// covered by a present mapping in the *kernel* page table behind this
+/// mapper (as reported by `map_to`/`update_flags` on the same mapper).
+fn split_huge_page_2mib(
+    mapper: &mut OffsetPageTable<'static>,
+    page: Page<Size4KiB>,
+) -> Result<(), KernelPageError> {
+    let virt = page.start_address();
+    // SAFETY: every table pointer below is read from a *present* entry of
+    // the kernel page table itself (or from a frame the PMM just handed
+    // out), and all of it is reachable through the HHDM established by
+    // `init`. The caller holds the kernel page-table lock; the new leaf
+    // table is a private PMM frame fully populated before it is published
+    // through the directory entry.
+    unsafe {
+        let root = mapper.level_4_table_mut();
+        let p4e = &mut root[virt.p4_index()];
+        if !p4e.flags().contains(PageTableFlags::PRESENT) {
+            return Err(KernelPageError::ParentHugePage);
+        }
+        let pdpt: &mut PageTable =
+            &mut *(phys_to_virt(p4e.addr().as_u64()).as_mut_ptr::<PageTable>());
+        let p3e = &mut pdpt[virt.p3_index()];
+        if !p3e.flags().contains(PageTableFlags::PRESENT) {
+            return Err(KernelPageError::ParentHugePage);
+        }
+        if p3e.flags().contains(PageTableFlags::HUGE_PAGE) {
+            // 1 GiB leaf: out of scope for splitting (see doc comment).
+            return Err(KernelPageError::ParentHugePage);
+        }
+        let pd: &mut PageTable =
+            &mut *(phys_to_virt(p3e.addr().as_u64()).as_mut_ptr::<PageTable>());
+        let pde = &mut pd[virt.p2_index()];
+        if !pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+            // Not a huge leaf after all — nothing to split; the caller's
+            // follow-up `update_flags` decides how to proceed.
+            return Ok(());
+        }
+
+        let huge_base = pde.addr().as_u64();
+        let leaf_flags = PageTableFlags::from_bits_retain(
+            pde.flags().bits() & !PageTableFlags::HUGE_PAGE.bits(),
+        );
+
+        let table_frame = PmmFrameAllocator
+            .allocate_frame()
+            .ok_or(KernelPageError::OutOfMemory)?;
+        let table_phys = table_frame.start_address().as_u64();
+        let leaves: &mut PageTable = &mut *(phys_to_virt(table_phys).as_mut_ptr::<PageTable>());
+        for i in 0..512usize {
+            // 2 MiB leaves are 2 MiB-aligned, so every derived leaf
+            // address is 4 KiB-aligned (`set_addr` asserts this).
+            leaves[i].set_addr(
+                PhysAddr::new(huge_base + (i as u64) * 4096),
+                leaf_flags | PageTableFlags::PRESENT,
+            );
+        }
+        // Publish the new leaf table only after it is fully populated, so a
+        // concurrent walker (pre-flush) never sees a half-built table. The
+        // physical backing is unchanged, so stale huge-leaf TLB entries
+        // still point at the same memory until the caller's flush lands.
+        pde.set_addr(
+            PhysAddr::new(table_phys),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        );
+        Ok(())
+    }
+}
+
 fn map_phys_range(
     phys_base: u64,
     length: u64,
@@ -756,22 +855,37 @@ fn map_phys_range(
                 Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
                     // Page present (e.g. Limine left it WB). Force the flags
                     // we want — critical for LAPIC/IOAPIC NO_CACHE + NX.
-                    // If a huge page covers the address, the memory is
-                    // accessible; skip the flag update (can't set 4K flags
-                    // on a huge page without splitting it).
                     use x86_64::structures::paging::mapper::FlagUpdateError;
                     match mapper.update_flags(page, flags) {
                         Ok(flush) => flush.flush(),
-                        Err(FlagUpdateError::ParentEntryHugePage) => {}
+                        Err(FlagUpdateError::ParentEntryHugePage) => {
+                            // Covered by a huge leaf (Limine maps HHDM RAM
+                            // as 2 MiB pages): split it into 4 KiB leaves so
+                            // the requested policy can be enforced, then
+                            // apply the flags to this page.
+                            split_huge_page_2mib(mapper, page)?;
+                            match mapper.update_flags(page, flags) {
+                                Ok(flush) => flush.flush(),
+                                Err(_) => return Err(KernelPageError::AlreadyMapped),
+                            }
+                        }
                         Err(FlagUpdateError::PageNotMapped) => {
                             return Err(KernelPageError::AlreadyMapped);
                         }
                     }
                 }
                 Err(x86_64::structures::paging::mapper::MapToError::ParentEntryHugePage) => {
-                    // The address is already covered by a huge page (e.g.
-                    // Limine's HHDM maps RAM as 2 MiB pages).  The memory is
-                    // accessible; treat as already-mapped and continue.
+                    // The address is covered by a huge-page leaf. The
+                    // caller's virtual address is derived from the physical
+                    // one 1:1, and the leaf backs the same physical range,
+                    // so split the leaf into 4 KiB pages and enforce the
+                    // requested flags on this page (previously this was a
+                    // silent no-op that could leave MMIO write-back).
+                    split_huge_page_2mib(mapper, page)?;
+                    match mapper.update_flags(page, flags) {
+                        Ok(flush) => flush.flush(),
+                        Err(_) => return Err(KernelPageError::AlreadyMapped),
+                    }
                 }
                 Err(x86_64::structures::paging::mapper::MapToError::FrameAllocationFailed) => {
                     return Err(KernelPageError::OutOfMemory);

@@ -1,0 +1,60 @@
+name: PCID KVM smoke
+
+# GitHub-hosted runners are TCG-only, so the regular qemu-e1000e-pcid job can
+# never exercise the real PCID/INVPCID path (the guest reports CR4.PCIDE=false
+# and the kernel falls back to PCID 0). This workflow runs the same smoke with
+# hardware virtualization wherever /dev/kvm is usable (self-hosted KVM-capable
+# runners, or hosted runners if that ever changes), and skips gracefully
+# everywhere else. Decision logic itself is covered by host unit tests in
+# huesos-sched (decide_cr3_switch) on every push.
+on:
+  schedule:
+    - cron: "17 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pcid-kvm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qemu-e1000e-pcid-kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc xorriso qemu-system-x86
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Detect KVM capability
+        id: kvm
+        run: |
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "KVM is usable on this runner; the PCID path will be exercised for real."
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning file=.github/workflows/pcid-kvm.yml::/dev/kvm is not usable on this runner — skipping the KVM PCID smoke. On TCG-only runners the guest falls back to PCID 0; decide_cr3_switch is covered by host unit tests instead."
+          fi
+      - name: Q35 PCID/INVPCID + VT-d + Intel e1000e GbE + TcpListener QEMU smoke (KVM)
+        if: steps.kvm.outputs.available == 'true'
+        env:
+          CARGO_BUILD_JOBS: "1"
+          ARTIFACT_DIR: ci-artifacts
+        run: bash scripts/ci-qemu-e1000e-pcid-smoke.sh release 2 150
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qemu-e1000e-pcid-kvm-release-smp2
+          path: ci-artifacts/
+          if-no-files-found: warn
