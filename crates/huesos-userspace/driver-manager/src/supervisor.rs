@@ -2,17 +2,20 @@
 
 use crate::blobfs_service::BlobFsService;
 use crate::devfs_service::DevFsService;
+use crate::esp_state;
 use crate::fs_service::FileSystemService;
 use crate::manifest::INPUT_HOST;
 use crate::protocol;
 use crate::protocol::MANIFEST_GRANTS_COMPLETE_PREFIX;
 use crate::registry::{ServiceRegistry, ServiceState};
 use crate::volume_service::VolumeManagerService;
+use alloc::string::String;
 use core::fmt::Write as _;
 use huesos_abi::{
     acpi_archive, acpi_manager, hmcf, key_broker, pci as abi_pci, pci_config, pci_hotplug,
     pci_inventory, pci_iommu, pci_lease, pci_manager, pci_mediation, usb,
 };
+use libcanvas::block::BlockDevice;
 use libcanvas::{hbi_boot, println, storage_boot, Channel, ErrorCode, Handle, Process, Vmo};
 
 /// Fallback embedded DriverHost image (same binary packaged into BOOTFS).
@@ -380,6 +383,24 @@ pub struct DriverManager {
     /// on an unprovisioned disk — reinstalling over a provisioned volume is
     /// destructive and stays an explicit `install:run` operation.
     storage_unprovisioned: bool,
+    /// ROADMAP Part I.1 A/B boot markers: one-shot latch for the ESP
+    /// boot-marker pass (see `esp_state`). Set on the first pass once the
+    /// NVMe namespace is online, successful or not — a failed pass stays
+    /// failed for this boot rather than retrying every tick.
+    esp_markers_done: bool,
+    /// Direct NVMe-host block device kept alive for the deferred
+    /// `/boot-confirm` write once the boot proves healthy.
+    esp_block: Option<esp_state::EspDevice>,
+    /// The `/boot-attempt` record (`"<slot> <counter>"`) written for this
+    /// boot; copied to `/boot-confirm` at the health point.
+    esp_attempt_record: Option<String>,
+    /// Run-loop iterations the HxFS root has stayed up; at
+    /// `esp_state::STORAGE_HEALTH_TICKS` the boot is confirmed healthy.
+    storage_health_ticks: u32,
+    /// One-shot latch for the `/boot-confirm` write; re-armed whenever an
+    /// hxfs-service generation reports ready (including the live post-install
+    /// restart, which must re-prove health).
+    esp_confirm_done: bool,
     installer: Option<ManagedHost>,
     installer_started: bool,
     installer_done: bool,
@@ -715,6 +736,11 @@ impl DriverManager {
             installer_hbi: None,
             installer_auto: false,
             storage_unprovisioned: false,
+            esp_markers_done: false,
+            esp_block: None,
+            esp_attempt_record: None,
+            storage_health_ticks: 0,
+            esp_confirm_done: false,
             installer: None,
             installer_started: false,
             installer_done: false,
@@ -1107,6 +1133,15 @@ impl DriverManager {
                 nvme_online,
             );
             self.try_start_hxfs_service(nvme_online);
+            // ROADMAP Part I.1 A/B boot markers: one-shot ESP pass on the
+            // first tick with the NVMe namespace online. The pass does
+            // blocking FAT I/O over a *direct* host channel (never the
+            // volume-service proxy, which DriverManager's own loop serves),
+            // so blocking here cannot deadlock the loop.
+            if nvme_online && !self.esp_markers_done {
+                self.esp_markers_done = true;
+                self.init_esp_state();
+            }
             self.try_start_net_service();
             self.try_start_wlan_service();
             self.try_start_xhci_host();
@@ -1135,6 +1170,17 @@ impl DriverManager {
             self.poll_mouse_mux();
             self.poll_nvme_host();
             self.poll_hxfs_service();
+            // Health window: count the iterations the HxFS root stays up;
+            // past the threshold write `/boot-confirm` so the next boot can
+            // tell "healthy" from "previous boot died before the health
+            // point" (see esp_state).
+            if self.hxfs_ready && !self.esp_confirm_done {
+                self.storage_health_ticks = self.storage_health_ticks.saturating_add(1);
+                if self.storage_health_ticks >= esp_state::STORAGE_HEALTH_TICKS {
+                    self.esp_confirm_done = true;
+                    self.confirm_boot_health();
+                }
+            }
             self.poll_installer();
             self.poll_net_service();
             self.poll_wlan_service();
@@ -1683,6 +1729,79 @@ impl DriverManager {
                     return;
                 }
             }
+        }
+    }
+
+    /// ROADMAP Part I.1: one-shot ESP boot-marker pass.
+    ///
+    /// Attaches a *direct* NVMe-host block client (the same handshake the
+    /// registry's `block:nvme` service uses — never the volume-service range
+    /// proxy, whose completions DriverManager's own loop must drive), then
+    /// runs [`esp_state::boot_marker_pass`]: roll the limine.conf back to
+    /// the fallback slot when the previous boot of the active slot never
+    /// confirmed, and record this boot's attempt marker for the slot this
+    /// boot is actually running. Any failure (bare disk, foreign ESP,
+    /// corrupt markers) leaves the markers inactive for this boot.
+    fn init_esp_state(&mut self) {
+        let Some(nvme_host) = self.nvme_host.as_ref() else {
+            return;
+        };
+        let Ok((client_end, driver_end)) = Channel::pair() else {
+            println!("[driver-manager] ESP state: channel pair failed");
+            return;
+        };
+        if let Err((error, _handle)) = nvme_host.bootstrap.write_handle(
+            protocol::ATTACH_BLOCK_NVME_CLIENT.as_bytes(),
+            driver_end.into_handle(),
+        ) {
+            println!(
+                "[driver-manager] ESP state: NVMe attach failed: {}",
+                error.as_str()
+            );
+            return;
+        }
+        let Ok(device) = BlockDevice::from_channel(client_end) else {
+            println!("[driver-manager] ESP state: block device adopt failed");
+            return;
+        };
+        let Some(dev) = esp_state::EspDevice::new(device) else {
+            println!("[driver-manager] ESP state: unsupported block geometry");
+            return;
+        };
+        match esp_state::boot_marker_pass(&dev) {
+            Ok(state) => {
+                if let Some(other) = state.rolled_back_to {
+                    println!(
+                        "[driver-manager] boot markers: slot {} never confirmed; rolled back to {other}",
+                        state.active_slot
+                    );
+                }
+                println!(
+                    "[driver-manager] ESP boot state active (slot {} attempt {})",
+                    state.active_slot, state.attempt_record
+                );
+                self.esp_attempt_record = Some(state.attempt_record);
+                self.esp_block = Some(dev);
+            }
+            Err(error) => {
+                println!("[driver-manager] ESP boot markers inactive: {error:?}");
+            }
+        }
+    }
+
+    /// Write this boot's `/boot-confirm` marker once the HxFS root has
+    /// stayed up past the health window. The attempt record is consumed:
+    /// confirmation happens at most once per hxfs-service generation.
+    fn confirm_boot_health(&mut self) {
+        let Some(record) = self.esp_attempt_record.clone() else {
+            return;
+        };
+        let Some(dev) = self.esp_block.as_ref() else {
+            return;
+        };
+        match esp_state::write_confirm(dev, &record) {
+            Ok(()) => println!("[driver-manager] boot health confirmed (marker {record})"),
+            Err(error) => println!("[driver-manager] boot-confirm write failed: {error:?}"),
         }
     }
 
@@ -5197,6 +5316,11 @@ impl DriverManager {
                 Ok(n) if &buf[..n] == protocol::HXFS_READY.as_bytes() => {
                     self.hxfs_ready = true;
                     self.hxfs_failed = false;
+                    // Re-arm the boot-health window for this service
+                    // generation (a live post-install restart must prove
+                    // health again before its boot gets confirmed).
+                    self.storage_health_ticks = 0;
+                    self.esp_confirm_done = false;
                     self.hxfs_service = Some(host);
                     println!("[driver-manager] Hxfs service ready");
                     self.storage_milestone(100);

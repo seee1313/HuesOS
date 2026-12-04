@@ -23,6 +23,10 @@ path = "src/main.rs"
 libcanvas = { path = "../libcanvas" }
 huesos-abi = { path = "../../huesos-abi" }
 huesos-blobfs = { path = "../../huesos-blobfs" }
+# ESP boot-state markers (ROADMAP Part I.1): DriverManager reads and writes
+# the A/B attempt/confirm markers and flips limine.conf through this same
+# pure-Rust FAT32 implementation the installer uses. `#![forbid(unsafe_code)]`.
+huesos-fat = { path = "../../huesos-fat" }
 
 [profile.release]
 opt-level = 1
