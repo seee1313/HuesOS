@@ -27,7 +27,13 @@
 //!    same bus range, same base, same span) — a subset is fine, every
 //!    record is mandatory; anything else is rejected, including widened
 //!    or otherwise reshaped requests;
-//! 5. no minted window overlaps general-purpose usable RAM;
+//! 5. no minted window byte overlaps general-purpose usable RAM: a
+//!    declared span that crosses into RAM is clamped to its RAM-free
+//!    bus prefix (see [`ram_safe_prefix`]); only a window whose first
+//!    bus page already aliases RAM is rejected outright. Firmware on AMD
+//!    platforms publishes oversized `MCFG` allocations (e.g. base
+//!    `0xF800_0000`, buses `0..=255`) whose upper half lies in above-4 GiB
+//!    system memory and is not physically decodable;
 //! 6. the range is not already held (an exact duplicate request fails as
 //!    [`crate::ErrorCode::Busy`]).
 //!
@@ -176,7 +182,9 @@ pub enum CrossCheckError {
         /// Index of the offending record in canonical wire order.
         record_index: usize,
     },
-    /// A minted window overlaps general-purpose usable RAM.
+    /// A minted window overlaps general-purpose usable RAM at its first
+    /// bus page, so no RAM-free prefix exists. Crossings further into the
+    /// span are clamped by [`ram_safe_prefix`] instead of rejected.
     RamAlias {
         /// Index of the offending record in canonical wire order.
         record_index: usize,
@@ -184,50 +192,69 @@ pub enum CrossCheckError {
 }
 
 /// Verify that every record of `view` is exactly backed by one window in
-/// `windows` and that no record overlaps general-purpose usable RAM.
+/// `windows`.
 ///
 /// `windows` must come from the boot kernel's own decode of the bound
-/// archive's `MCFG` (at most [`crate::hmcf::MAX_RECORDS`] entries);
-/// `usable_ram` is the boot memory map filtered to usable RAM as
-/// `(base, length)` pairs. Returns the number of records validated
-/// (equal to `view.record_count()`).
+/// archive's `MCFG` (at most [`crate::hmcf::MAX_RECORDS`] entries).
+/// Returns the number of records validated (equal to
+/// `view.record_count()`).
 ///
 /// Subset semantics: the image may claim fewer windows than the `MCFG`
 /// publishes (a producer may legitimately withhold a window it has no
 /// use for); it may never claim one the `MCFG` does not publish, nor
 /// reshape one it does.
+///
+/// RAM safety is a separate, per-record step: the mint clamps every
+/// matched record to its [`ram_safe_prefix`] before creating a resource.
 pub fn verify_hmcf_against_mcfg(
     view: &HmcfView<'_>,
     windows: &[EcamAllocation],
-    usable_ram: &[(u64, u64)],
 ) -> Result<usize, CrossCheckError> {
     for (record_index, record) in view.records().enumerate() {
         let matched = windows.iter().any(|window| window.matches_record(&record));
         if !matched {
             return Err(CrossCheckError::UnknownWindow { record_index });
         }
-        let base = record.ecam_base;
-        let length = record.span_bytes;
-        if ram_alias(base, length, usable_ram) {
-            return Err(CrossCheckError::RamAlias { record_index });
-        }
     }
     Ok(view.record_count())
 }
 
-/// Whether `[base, base+length)` intersects any usable RAM region.
-fn ram_alias(base: u64, length: u64, usable_ram: &[(u64, u64)]) -> bool {
-    let Some(end) = base.checked_add(length) else {
-        // An overflowing range is not representable; treat it as an
-        // alias rather than minting something unverifiable.
-        return true;
-    };
-    usable_ram
-        .iter()
-        .any(|&(ram_base, ram_len)| match ram_base.checked_add(ram_len) {
-            Some(ram_end) => base < ram_end && ram_base < end,
-            None => true,
-        })
+/// Largest bus-page-multiple prefix of `[base, base+span)` that does not
+/// intersect any usable RAM region, or `None` when even the first bus
+/// page aliases RAM (or the arithmetic is unrepresentable).
+///
+/// Real firmware — notably AMD platforms — publishes `MCFG` allocations
+/// whose declared bus range extends past the low 4 GiB MMIO hole into
+/// above-4 GiB system memory (e.g. base `0xF800_0000`, buses `0..=255`
+/// with DRAM starting at `0x1_0000_0000`). The upper buses are not
+/// physically reachable there; only the RAM-free prefix of the aperture
+/// is. Minting that prefix keeps every mapped byte inside real MMIO
+/// while the declared bus range stays intact in `HMCF`/`HPCI`
+/// consistency checks.
+pub fn ram_safe_prefix(base: u64, span: u64, usable_ram: &[(u64, u64)]) -> Option<u64> {
+    let end = base.checked_add(span)?;
+    let mut limit = end;
+    for &(ram_base, ram_len) in usable_ram {
+        if ram_len == 0 {
+            continue;
+        }
+        // An overflowing RAM region is not representable; treat it as
+        // covering everything rather than minting something unverifiable.
+        let Some(ram_end) = ram_base.checked_add(ram_len) else {
+            return None;
+        };
+        if ram_base < end && base < ram_end {
+            let hit = if ram_base > base { ram_base } else { base };
+            if hit < limit {
+                limit = hit;
+            }
+        }
+    }
+    let prefix = limit.checked_sub(base)?;
+    // Floor to a whole bus page so the minted extent stays aligned with
+    // the ECAM layout even if the RAM boundary is only page-aligned.
+    let prefix = prefix - (prefix % crate::hmcf::BUS_BYTES);
+    (prefix >= crate::hmcf::BUS_BYTES).then_some(prefix)
 }
 
 #[cfg(test)]
@@ -317,7 +344,7 @@ mod tests {
         let image = image(&records);
         let view = decode_or_return!(&image);
         let windows = windows_from(&records);
-        assert_eq!(verify_hmcf_against_mcfg(&view, &windows[..2], &[]), Ok(2));
+        assert_eq!(verify_hmcf_against_mcfg(&view, &windows[..2]), Ok(2));
     }
 
     #[test]
@@ -327,7 +354,7 @@ mod tests {
         let view = decode_or_return!(&image);
         let bound = [record(0, 0, 255, 0xE000_0000), record(7, 0, 0, 0x4000_0000)];
         let windows = windows_from(&bound);
-        assert_eq!(verify_hmcf_against_mcfg(&view, &windows[..2], &[]), Ok(1));
+        assert_eq!(verify_hmcf_against_mcfg(&view, &windows[..2]), Ok(1));
     }
 
     #[test]
@@ -342,7 +369,7 @@ mod tests {
             span_bytes: 128 * (1 << 20),
         }];
         assert_eq!(
-            verify_hmcf_against_mcfg(&view, &narrow, &[]),
+            verify_hmcf_against_mcfg(&view, &narrow),
             Err(CrossCheckError::UnknownWindow { record_index: 0 })
         );
     }
@@ -359,7 +386,7 @@ mod tests {
             span_bytes: 128 * (1 << 20),
         }];
         assert_eq!(
-            verify_hmcf_against_mcfg(&view, &reshaped, &[]),
+            verify_hmcf_against_mcfg(&view, &reshaped),
             Err(CrossCheckError::UnknownWindow { record_index: 0 })
         );
     }
@@ -369,7 +396,7 @@ mod tests {
         let image = image(&[record(9, 128, 255, 0x0200_0000)]);
         let view = decode_or_return!(&image);
         assert_eq!(
-            verify_hmcf_against_mcfg(&view, &[], &[]),
+            verify_hmcf_against_mcfg(&view, &[]),
             Err(CrossCheckError::UnknownWindow { record_index: 0 })
         );
         let windows = [EcamAllocation {
@@ -379,30 +406,62 @@ mod tests {
             ecam_base: 0x0200_0000,
             span_bytes: 128 * (1 << 20),
         }];
-        assert_eq!(verify_hmcf_against_mcfg(&view, &windows, &[]), Ok(1));
+        assert_eq!(verify_hmcf_against_mcfg(&view, &windows), Ok(1));
     }
 
     #[test]
-    fn usable_ram_alias_is_rejected() {
-        let record = record(0, 0, 31, 0x1000_0000);
-        let image = image(&[record]);
-        let view = decode_or_return!(&image);
-        let windows = [allocation_for(&record)];
-        let ram = [(0x0800_0000u64, 0x2000_0000u64)];
+    fn ram_prefix_clamps_span_crossing_into_ram() {
+        // 32 MiB window with DRAM starting 16 MiB in: only the first
+        // 16 bus pages are physically reachable.
+        let ram = [(0x1100_0000u64, 0x0400_0000u64)];
+        assert_eq!(ram_safe_prefix(0x1000_0000, 32 << 20, &ram), Some(16 << 20));
+    }
+
+    #[test]
+    fn amd_oversized_mcfg_span_clamps_to_low_mmio() {
+        // Ryzen-style firmware: base 0xF800_0000, buses 0..=255, DRAM
+        // above 4 GiB. The declared 256 MiB span crosses 0x1_0000_0000;
+        // the RAM-free prefix is the 128 MiB low-MMIO half.
+        let ram = [
+            (0x0000_0000u64, 0xC000_0000u64),
+            (0x1_0000_0000u64, 0x3_0000_0000u64),
+        ];
         assert_eq!(
-            verify_hmcf_against_mcfg(&view, &windows, &ram),
-            Err(CrossCheckError::RamAlias { record_index: 0 })
+            ram_safe_prefix(0xF800_0000, 256 << 20, &ram),
+            Some(128 << 20)
         );
     }
 
     #[test]
-    fn adjacent_ram_is_not_an_alias() {
+    fn ram_prefix_rejects_base_inside_ram() {
+        // The first bus page itself aliases RAM: no prefix can be minted.
+        let ram = [(0x0C00_0000u64, 0x0800_0000u64)];
+        assert_eq!(ram_safe_prefix(0x1000_0000, 32 << 20, &ram), None);
+    }
+
+    #[test]
+    fn ram_prefix_floors_to_bus_boundary() {
+        // A RAM boundary that is only page-aligned trims the partial
+        // bus page conservatively: 21 MiB, not 21.33 MiB.
+        let ram = [(0x1155_0000u64, 0x0400_0000u64)];
+        assert_eq!(
+            ram_safe_prefix(0x1000_0000, 32 << 20, &ram),
+            Some(0x150_0000)
+        );
+    }
+
+    #[test]
+    fn adjacent_ram_yields_full_span() {
         let record = record(0, 0, 31, 0x1000_0000);
         let image = image(&[record]);
         let view = decode_or_return!(&image);
         let windows = [allocation_for(&record)];
-        let ram = [(0x0C00_0000u64, 0x0400_0000u64)];
-        assert_eq!(verify_hmcf_against_mcfg(&view, &windows, &ram), Ok(1));
+        assert_eq!(verify_hmcf_against_mcfg(&view, &windows), Ok(1));
+        let ram = [(0x1200_0000u64, 0x0400_0000u64)];
+        assert_eq!(
+            ram_safe_prefix(0x1000_0000, 32 << 20, &ram),
+            Some(32 << 20)
+        );
     }
 
     #[test]
@@ -411,7 +470,11 @@ mod tests {
         let image = image(&[record]);
         let view = decode_or_return!(&image);
         let windows = [allocation_for(&record)];
-        assert_eq!(verify_hmcf_against_mcfg(&view, &windows, &[]), Ok(1));
+        assert_eq!(verify_hmcf_against_mcfg(&view, &windows), Ok(1));
+        assert_eq!(
+            ram_safe_prefix(0xE000_0000, 256 << 20, &[]),
+            Some(256 << 20)
+        );
     }
 
     #[test]

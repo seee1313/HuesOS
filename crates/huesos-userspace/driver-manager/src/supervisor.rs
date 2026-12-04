@@ -290,6 +290,12 @@ pub struct DriverManager {
     /// Whether the current PCI Manager generation received its config
     /// authority burst (or the explicit authority-settled sentinel).
     config_authority_handed_off: bool,
+    /// Number of read-only config capabilities the kernel minted for the
+    /// current generation (`None` until a mint succeeds). Reported in the
+    /// `query:pci:vmo` failure reply so bare-metal bring-up can tell
+    /// "no HMCF" from "mint rejected" from "mapped but no HPCI" without
+    /// a serial log.
+    config_minted: Option<usize>,
     /// Whether the current PCI Manager generation received `DeviceLeaseAuthority`.
     pci_device_lease_handed_off: bool,
     /// Whether boot DMA geometry was sent to the current PCI Manager generation.
@@ -689,6 +695,7 @@ impl DriverManager {
             config_mint: None,
             device_lease_authority: None,
             config_authority_handed_off: false,
+            config_minted: None,
             pci_device_lease_handed_off: false,
             pci_storage_boot_handed_off: false,
             pci_config_authority_ready: false,
@@ -4328,6 +4335,47 @@ impl DriverManager {
                 return;
             }
         }
+        // No published inventory: append the boot-chain state so a
+        // bare-metal operator (and `/bin/pci.elf`) can see which gate
+        // closed — missing HMCF, rejected mint, or ACPI not ready —
+        // without a serial console.
+        {
+            use core::fmt::Write as _;
+            let hmcf = if self.hmcf.is_some() {
+                "retained"
+            } else {
+                "absent"
+            };
+            let mint = if self.config_minted.is_some() {
+                "ok"
+            } else {
+                "none"
+            };
+            let acpi = if self.acpi_namespace_initialized {
+                "aml"
+            } else if self.acpi_manager_ready {
+                "ready"
+            } else {
+                "none"
+            };
+            let mut msg = [0u8; 128];
+            let total = msg.len();
+            let mut cursor = &mut msg[..];
+            if write!(
+                cursor,
+                "{} hmcf={} mint={} acpi={}",
+                protocol::PCI_INVENTORY_UNAVAILABLE,
+                hmcf,
+                mint,
+                acpi
+            )
+            .is_ok()
+            {
+                let len = total - cursor.len();
+                let _ = registry.write(&msg[..len]);
+                return;
+            }
+        }
         let _ = registry.write(protocol::PCI_INVENTORY_UNAVAILABLE.as_bytes());
     }
 
@@ -6784,6 +6832,7 @@ impl DriverManager {
                             return;
                         }
                         self.config_authority_handed_off = true;
+                        self.config_minted = Some(expected_capabilities);
                         self.pci_manager = Some(host);
                         self.maybe_handoff_storage_boot_info();
                         self.maybe_handoff_device_lease_authority();
