@@ -2,11 +2,11 @@
   "rust_files": 488,
   "rust_lines": 280174,
   "totals": {
-    "expect_calls": 84,
+    "expect_calls": 88,
     "panic_macros": 19,
     "static_mut": 1,
     "todo_markers": 1,
-    "unsafe_blocks": 1034,
+    "unsafe_blocks": 1036,
     "unsafe_functions": 96,
     "unsafe_impls": 39,
     "unwrap_calls": 19
@@ -70,10 +70,12 @@
     "crates/huesos-userspace/driver-host-nvme/src/main.rs": 3,
     "crates/huesos-userspace/driver-host-xhci/src/main.rs": 3,
     "crates/huesos-userspace/driver-host-xhci/src/mmio.rs": 5,
+    "crates/huesos-userspace/driver-manager/src/main.rs": 1,
     "crates/huesos-userspace/dyn-rust-smoke/src/futex_smoke.rs": 1,
     "crates/huesos-userspace/dyn-rust-smoke/src/main.rs": 6,
     "crates/huesos-userspace/fault-probe/src/main.rs": 4,
     "crates/huesos-userspace/hxfs-service/src/main.rs": 1,
+    "crates/huesos-userspace/install/src/main.rs": 1,
     "crates/huesos-userspace/ld-huesos/src/main.rs": 83,
     "crates/huesos-userspace/ld-pe/src/main.rs": 62,
     "crates/huesos-userspace/libcanvas/src/c_abi.rs": 144,
@@ -115,5 +117,6 @@
     "crates/huesos-userspace/win64-runtime/ws2_32/src/lib.rs": 21,
     "crates/huesos-userspace/wlan-service/src/main.rs": 12
   },
-  "_note_expect_calls_2026_12": "Baseline expect_calls raised 62->84 on huesos-dev/uefi-nvme-install: the 22 added calls are all in #[cfg(test)] code (huesos-fat formatter tests +21, huesos-blake2 tests +1) introduced by this branch's FAT32/BLAKE2b crates. Production code adds zero expect calls. Re-audit when those test modules change."
+  "_note_expect_calls_2026_12": "Baseline expect_calls raised 62->84 on huesos-dev/uefi-nvme-install: the 22 added calls are all in #[cfg(test)] code (huesos-fat formatter tests +21, huesos-blake2 tests +1) introduced by this branch's FAT32/BLAKE2b crates. Production code adds zero expect calls. Re-audit when those test modules change.",
+  "_note_rebaseline_2026_12_03": "unsafe_blocks 1034->1036 and expect_calls 84->88 for the installer write-path rework. The two added unsafe blocks are the one-line static-heap seeds (driver-manager main.rs HEAP.init, install main.rs ALLOCATOR.init) — the same audited pattern hxfs-service already carries; both are first-statement-of-entry with a SAFETY comment. The 4 added expect calls are all inside the new #[cfg(test)] installer_write_path_request_accounting harness in huesos-fat (format/mount/create assertions); production code adds zero expects and zero unwrap calls."
 }
