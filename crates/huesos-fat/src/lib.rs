@@ -14,6 +14,44 @@ pub trait BlockDevice {
     fn read_sector(&self, sector: u32, buf: &mut [u8]) -> Result<(), DriverError>;
     fn write_sector(&self, sector: u32, buf: &[u8]) -> Result<(), DriverError>;
     fn sector_size(&self) -> u32;
+
+    /// Read a contiguous run of sectors into `buf` (`buf.len()` must be a
+    /// multiple of `sector_size()`). The default loops single-sector reads;
+    /// devices that can batch I/O override this so a large sequential
+    /// transfer costs one round trip per batch instead of one per sector.
+    fn read_sector_range(&self, sector: u32, buf: &mut [u8]) -> Result<(), DriverError> {
+        let ss = self.sector_size();
+        if ss == 0 || !buf.len().is_multiple_of(ss as usize) {
+            return Err(DriverError::InvalidSector);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = sector
+                .checked_add((done / ss as usize) as u32)
+                .ok_or(DriverError::InvalidSector)?;
+            self.read_sector(at, &mut buf[done..done + ss as usize])?;
+            done += ss as usize;
+        }
+        Ok(())
+    }
+
+    /// Write a contiguous run of sectors from `buf`. See
+    /// [`BlockDevice::read_sector_range`] for the batching contract.
+    fn write_sector_range(&self, sector: u32, buf: &[u8]) -> Result<(), DriverError> {
+        let ss = self.sector_size();
+        if ss == 0 || !buf.len().is_multiple_of(ss as usize) || buf.is_empty() {
+            return Err(DriverError::InvalidSector);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = sector
+                .checked_add((done / ss as usize) as u32)
+                .ok_or(DriverError::InvalidSector)?;
+            self.write_sector(at, &buf[done..done + ss as usize])?;
+            done += ss as usize;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +304,31 @@ enum DirTarget {
     ClusterChain(u32),
 }
 
+/// Number of cached FAT sectors. A FAT32 entry sector covers 128 clusters,
+/// so a 46 MiB file's chain spans ~92 FAT sectors; 128 slots keep whole
+/// chain walks, allocation scans and directory chains resident after the
+/// first touch. Direct-mapped: a sector always lands in the same slot.
+const FAT_CACHE_SLOTS: usize = 128;
+
+#[derive(Clone)]
+struct FatSectorSlot {
+    /// Volume-relative sector held in `bytes`; `u32::MAX` marks the slot empty.
+    sector: u32,
+    /// Set when `bytes` differs from what the device last saw.
+    dirty: bool,
+    bytes: [u8; 512],
+}
+
+impl FatSectorSlot {
+    const fn empty() -> Self {
+        Self {
+            sector: u32::MAX,
+            dirty: false,
+            bytes: [0u8; 512],
+        }
+    }
+}
+
 pub struct FatFileSystem<'a, D: BlockDevice> {
     device: &'a D,
     base_sector: u32,
@@ -277,6 +340,13 @@ pub struct FatFileSystem<'a, D: BlockDevice> {
     /// volume and writing tens of megabytes through it would otherwise
     /// walk tens of millions of FAT entries.
     alloc_hint: core::cell::Cell<u32>,
+    /// Write-back cache of FAT sectors. Chain walks, allocation scans and
+    /// directory traversal re-read the same 512-byte sectors up to 128
+    /// times per pass; without this every cluster touched a device sector
+    /// and a multi-MiB install degenerates into millions of round trips.
+    /// Mutating operations flush dirty slots before returning, so the
+    /// on-device FAT never lags a completed operation.
+    fat_cache: core::cell::RefCell<Vec<FatSectorSlot>>,
 }
 
 impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
@@ -296,7 +366,79 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             bpb,
             is_fat32: bpb.fat_size_16 == 0,
             alloc_hint: core::cell::Cell::new(2),
+            fat_cache: core::cell::RefCell::new(
+                (0..FAT_CACHE_SLOTS)
+                    .map(|_| FatSectorSlot::empty())
+                    .collect(),
+            ),
         })
+    }
+
+    /// Cache slot index for a volume-relative FAT sector.
+    fn cache_index(sector: u32) -> usize {
+        (sector as usize) % FAT_CACHE_SLOTS
+    }
+
+    /// Read a FAT sector through the write-back cache.
+    fn fat_sector(&self, sector: u32) -> Result<[u8; 512], DriverError> {
+        {
+            let cache = self.fat_cache.borrow();
+            let slot = &cache[Self::cache_index(sector)];
+            if slot.sector == sector {
+                return Ok(slot.bytes);
+            }
+        }
+        let mut bytes = [0u8; 512];
+        self.read_vol_sector(sector, &mut bytes)?;
+        let mut cache = self.fat_cache.borrow_mut();
+        let slot = &mut cache[Self::cache_index(sector)];
+        if slot.dirty {
+            // Evicting a dirty slot: it must reach the device first.
+            let old_sector = slot.sector;
+            let old_bytes = slot.bytes;
+            drop(cache);
+            self.write_vol_sector(old_sector, &old_bytes)?;
+            cache = self.fat_cache.borrow_mut();
+        }
+        let slot = &mut cache[Self::cache_index(sector)];
+        slot.sector = sector;
+        slot.dirty = false;
+        slot.bytes = bytes;
+        Ok(bytes)
+    }
+
+    /// Stage a modified FAT sector in the cache; the device write is
+    /// deferred to [`Self::flush_fat`].
+    fn stage_fat_sector(&self, sector: u32, bytes: [u8; 512]) {
+        let mut cache = self.fat_cache.borrow_mut();
+        let slot = &mut cache[Self::cache_index(sector)];
+        slot.sector = sector;
+        slot.dirty = true;
+        slot.bytes = bytes;
+    }
+
+    /// Write every dirty FAT sector back to the device. Mutating public
+    /// operations call this before returning so a completed operation is
+    /// fully visible on the media.
+    fn flush_fat(&self) -> Result<(), DriverError> {
+        loop {
+            let pending = {
+                let cache = self.fat_cache.borrow();
+                cache
+                    .iter()
+                    .find(|slot| slot.dirty)
+                    .map(|slot| (slot.sector, slot.bytes))
+            };
+            let Some((sector, bytes)) = pending else {
+                return Ok(());
+            };
+            self.write_vol_sector(sector, &bytes)?;
+            let mut cache = self.fat_cache.borrow_mut();
+            let slot = &mut cache[Self::cache_index(sector)];
+            if slot.sector == sector {
+                slot.dirty = false;
+            }
+        }
     }
 
     /// Automatically detect GPT, MBR, or raw superfloppy layout on `device` and
@@ -385,6 +527,14 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
         self.base_sector
     }
 
+    /// Write any cached FAT sectors back to the device. Every mutating
+    /// operation already flushes before returning; call this explicitly
+    /// when a durable barrier is needed (for example before reporting an
+    /// install successful).
+    pub fn flush_metadata(&self) -> Result<(), DriverError> {
+        self.flush_fat()
+    }
+
     /// Return `(total_bytes, free_bytes, fat_label)` across the FAT data region.
     pub fn volume_stats(&self) -> Result<(u64, u64, &'static str), DriverError> {
         let cluster_bytes = u64::from(self.bpb.sectors_per_cluster) * 512;
@@ -451,6 +601,24 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
         self.bpb.reserved_sectors as u32
     }
 
+    /// Volume-relative range read; batches through the device when possible.
+    fn read_vol_range(&self, rel_sector: u32, buf: &mut [u8]) -> Result<(), DriverError> {
+        let abs = self
+            .base_sector
+            .checked_add(rel_sector)
+            .ok_or(DriverError::InvalidSector)?;
+        self.device.read_sector_range(abs, buf)
+    }
+
+    /// Volume-relative range write; batches through the device when possible.
+    fn write_vol_range(&self, rel_sector: u32, buf: &[u8]) -> Result<(), DriverError> {
+        let abs = self
+            .base_sector
+            .checked_add(rel_sector)
+            .ok_or(DriverError::InvalidSector)?;
+        self.device.write_sector_range(abs, buf)
+    }
+
     fn sectors_per_fat(&self) -> u32 {
         if self.is_fat32 {
             self.bpb.fat_size_32
@@ -469,7 +637,15 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
 
     fn max_data_clusters(&self) -> u32 {
         let sectors = self.total_sectors().saturating_sub(self.data_offset());
-        sectors / self.bpb.sectors_per_cluster as u32 + 2
+        let clusters = sectors / self.bpb.sectors_per_cluster as u32;
+        if self.is_fat32 {
+            // A FAT32 volume holds exactly `data_sectors / spc` clusters;
+            // the +2 convention of FAT12/16 would push the scan past the
+            // last FAT entry into the second FAT copy's first sector.
+            clusters
+        } else {
+            clusters + 2
+        }
     }
 
     fn root_dir_offset(&self) -> u32 {
@@ -528,8 +704,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
         let fat_sec = self.fat_offset() + (cluster / entries_per_sec);
         let off = ((cluster % entries_per_sec) * entry_size) as usize;
 
-        let mut buf = [0u8; 512];
-        self.read_vol_sector(fat_sec, &mut buf)?;
+        let buf = self.fat_sector(fat_sec)?;
         let next = if self.is_fat32 {
             u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) & 0x0FFF_FFFF
         } else {
@@ -546,8 +721,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
 
         for fat_idx in 0..self.bpb.num_fats as u32 {
             let sec = self.fat_offset() + fat_idx * self.sectors_per_fat() + sec_in_fat;
-            let mut buf = [0u8; 512];
-            self.read_vol_sector(sec, &mut buf)?;
+            let mut buf = self.fat_sector(sec)?;
             if self.is_fat32 {
                 let prev_hi =
                     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
@@ -557,18 +731,15 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             } else {
                 buf[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes());
             }
-            self.write_vol_sector(sec, &buf)?;
+            self.stage_fat_sector(sec, buf);
         }
         Ok(())
     }
 
     fn zero_cluster(&self, cluster: u32) -> Result<(), DriverError> {
-        let zero = [0u8; 512];
-        let base = self.cluster_to_sector(cluster);
-        for s in 0..self.bpb.sectors_per_cluster as u32 {
-            self.write_vol_sector(base + s, &zero)?;
-        }
-        Ok(())
+        let sectors = self.bpb.sectors_per_cluster as usize;
+        let zero = alloc::vec![0u8; sectors * 512];
+        self.write_vol_range(self.cluster_to_sector(cluster), &zero)
     }
 
     fn allocate_cluster(&self, zero_init: bool) -> Result<u32, DriverError> {
@@ -577,11 +748,16 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             return Err(DriverError::DiskFull);
         }
         // Resume near the last allocation first; wrap around for the rest.
-        // Two passes cover the whole cluster range exactly once.
+        // Two passes cover the whole cluster range exactly once. NOTE:
+        // `Option::or` evaluates its argument eagerly, so the wrap-around
+        // pass must stay behind an `is_none()` check — otherwise every
+        // allocation re-walks the entire allocated prefix (an O(n^3)
+        // install path: ~73M sector reads for a 46 MiB ESP payload).
         let hint = self.alloc_hint.get().clamp(2, max_cluster - 1);
-        let found = self
-            .scan_free_cluster(hint, max_cluster)?
-            .or(self.scan_free_cluster(2, hint)?);
+        let mut found = self.scan_free_cluster(hint, max_cluster)?;
+        if found.is_none() {
+            found = self.scan_free_cluster(2, hint)?;
+        }
         let Some(cluster) = found else {
             return Err(DriverError::DiskFull);
         };
@@ -910,6 +1086,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             skipped += 1;
         }
 
+        let cluster_bytes_us = (self.bpb.sectors_per_cluster as usize) * 512;
         let mut copied = 0usize;
         while copied < avail {
             if self.is_end_of_chain(cluster) || visited >= max_clusters {
@@ -918,18 +1095,51 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             visited += 1;
             let base_sec = self.cluster_to_sector(cluster);
             let start_s = (byte_in_cluster / 512) as u32;
-            let mut off_in_sec = byte_in_cluster % 512;
-            for s in start_s..self.bpb.sectors_per_cluster as u32 {
-                if copied >= avail {
-                    break;
+            let off_in_sec = byte_in_cluster % 512;
+            let left = avail - copied;
+
+            if byte_in_cluster == 0 && left >= cluster_bytes_us {
+                // Whole cluster(s): extend the contiguous on-disk run and
+                // range-read it in one batched request.
+                let mut run = 1usize;
+                let mut nxt = cluster;
+                while copied + (run + 1) * cluster_bytes_us <= left {
+                    if self.is_end_of_chain(nxt) {
+                        break;
+                    }
+                    let cand = self.get_next_cluster(nxt)?;
+                    if cand != nxt + 1 {
+                        break;
+                    }
+                    nxt = cand;
+                    run += 1;
                 }
+                visited += run as u32 - 1;
+                let bytes = run * cluster_bytes_us;
+                self.read_vol_range(base_sec, &mut buf[copied..copied + bytes])?;
+                copied += bytes;
+                if copied < avail {
+                    cluster = self.get_next_cluster(nxt)?;
+                }
+                continue;
+            }
+
+            // Partial cluster: sector-wise reads within this cluster.
+            let take_cl = (cluster_bytes_us - byte_in_cluster).min(left);
+            let mut pos = copied;
+            let end = copied + take_cl;
+            let mut s = start_s;
+            let mut cur_off = off_in_sec;
+            while pos < end {
+                let take = (512 - cur_off).min(end - pos);
                 let mut sec_buf = [0u8; 512];
                 self.read_vol_sector(base_sec + s, &mut sec_buf)?;
-                let take = (512 - off_in_sec).min(avail - copied);
-                buf[copied..copied + take].copy_from_slice(&sec_buf[off_in_sec..off_in_sec + take]);
-                copied += take;
-                off_in_sec = 0;
+                buf[pos..pos + take].copy_from_slice(&sec_buf[cur_off..cur_off + take]);
+                pos += take;
+                s += 1;
+                cur_off = 0;
             }
+            copied = pos;
             byte_in_cluster = 0;
             if copied < avail {
                 cluster = self.get_next_cluster(cluster)?;
@@ -1062,7 +1272,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
     pub fn create_file(&self, path: &str) -> Result<(), DriverError> {
         let (parent, leaf) = self.resolve_parent_and_leaf(path)?;
         let _ = self.insert_dir_entry(parent, leaf, DirectoryEntry::ATTR_ARCHIVE, 0, 0)?;
-        Ok(())
+        self.flush_fat()
     }
 
     /// Create a directory at `path` with `.` and `..` entries.
@@ -1113,7 +1323,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             let _ = self.free_cluster_chain(cluster);
             return Err(err);
         }
-        Ok(())
+        self.flush_fat()
     }
 
     /// Truncate or zero-extend regular file `path` to `new_size` bytes.
@@ -1134,7 +1344,8 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             }
             rec.entry.set_first_cluster(0, self.is_fat32);
             rec.entry.file_size = 0;
-            return self.write_entry_slot(rec.loc, &rec.entry.encode());
+            self.write_entry_slot(rec.loc, &rec.entry.encode())?;
+            return self.flush_fat();
         }
         if target_u32 < cur_size {
             let cluster_bytes = (self.bpb.sectors_per_cluster as u32) * 512;
@@ -1152,7 +1363,8 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
                 self.free_cluster_chain(tail)?;
             }
             rec.entry.file_size = target_u32;
-            return self.write_entry_slot(rec.loc, &rec.entry.encode());
+            self.write_entry_slot(rec.loc, &rec.entry.encode())?;
+            return self.flush_fat();
         }
 
         // Zero-extend `cur_size .. target_u32`.
@@ -1200,8 +1412,13 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             cur = self.get_next_cluster(cur)?;
         }
 
+        let prev_chain_len = chain.len();
         while (chain.len() as u32) < needed_clusters {
-            let fresh = self.allocate_cluster(true)?;
+            // The payload immediately overwrites these clusters; only the
+            // final partial cluster's tail is zeroed after the data lands,
+            // so stale volume contents never survive past EOF while a
+            // sequential writer skips 8 zero-writes per cluster.
+            let fresh = self.allocate_cluster(false)?;
             if let Some(&prev) = chain.last() {
                 self.set_fat_entry(prev, fresh)?;
             } else {
@@ -1210,6 +1427,10 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             chain.push(fresh);
         }
 
+        // Write the payload. Whole-cluster spans that are contiguous on
+        // disk become single range writes, so a 1 MiB append costs a few
+        // device round trips instead of 2048 sector writes.
+        let cluster_bytes_us = cluster_bytes as usize;
         let mut written = 0usize;
         while written < data.len() {
             let file_off = offset + written as u64;
@@ -1217,17 +1438,75 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             let in_c = (file_off % cluster_bytes) as usize;
             let sec_in_c = (in_c / 512) as u32;
             let off_in_sec = in_c % 512;
-            let take = (512 - off_in_sec).min(data.len() - written);
+            let cl_left = cluster_bytes_us - in_c;
+            let take_cl = cl_left.min(data.len() - written);
 
-            let target_sec = self.cluster_to_sector(chain[c_idx]) + sec_in_c;
-            let mut sec_buf = [0u8; 512];
-            if off_in_sec != 0 || take < 512 {
-                self.read_vol_sector(target_sec, &mut sec_buf)?;
+            if off_in_sec == 0 && take_cl == cluster_bytes_us {
+                // Whole cluster: extend the contiguous on-disk run. The
+                // condition validates the *next* cluster before extending,
+                // so `run` clusters always fit inside `data`.
+                let base = chain[c_idx];
+                let mut run = 1usize;
+                while written + (run + 1) * cluster_bytes_us <= data.len()
+                    && c_idx + run < chain.len()
+                    && chain[c_idx + run] == base + run as u32
+                {
+                    run += 1;
+                }
+                let bytes = run * cluster_bytes_us;
+                self.write_vol_range(
+                    self.cluster_to_sector(base),
+                    &data[written..written + bytes],
+                )?;
+                written += bytes;
+                continue;
             }
-            let src = &data[written..written + take];
-            sec_buf[off_in_sec..off_in_sec + take].copy_from_slice(src);
-            self.write_vol_sector(target_sec, &sec_buf)?;
-            written += take;
+
+            // Partial cluster: sector-wise read-modify-write.
+            let mut pos = written;
+            let end = written + take_cl;
+            let mut s = sec_in_c;
+            let mut cur_off = off_in_sec;
+            while pos < end {
+                let take = (512 - cur_off).min(end - pos);
+                let target_sec = self.cluster_to_sector(chain[c_idx]) + s;
+                let mut sec_buf = [0u8; 512];
+                if cur_off != 0 || take < 512 {
+                    self.read_vol_sector(target_sec, &mut sec_buf)?;
+                }
+                sec_buf[cur_off..cur_off + take].copy_from_slice(&data[pos..pos + take]);
+                self.write_vol_sector(target_sec, &sec_buf)?;
+                pos += take;
+                s += 1;
+                cur_off = 0;
+            }
+            written = pos;
+        }
+
+        // Zero the tail of the final partial cluster — but only when that
+        // cluster was allocated by this call. A pre-existing cluster's tail
+        // holds legitimate file content past `end` (readers stop at
+        // file_size); clobbering it would corrupt in-place overwrites.
+        if end_u64 % cluster_bytes != 0 {
+            let last_idx = ((end_u64 - 1) / cluster_bytes) as usize;
+            if last_idx >= prev_chain_len {
+                let base_sec = self.cluster_to_sector(chain[last_idx]);
+                let within = (end_u64 % cluster_bytes) as u32;
+                let mut sec_idx = within / 512;
+                let byte_in_sec = within % 512;
+                let spc = self.bpb.sectors_per_cluster as u32;
+                if byte_in_sec != 0 {
+                    let mut sec = [0u8; 512];
+                    self.read_vol_sector(base_sec + sec_idx, &mut sec)?;
+                    sec[byte_in_sec as usize..].fill(0);
+                    self.write_vol_sector(base_sec + sec_idx, &sec)?;
+                    sec_idx += 1;
+                }
+                if sec_idx < spc {
+                    let zeros = alloc::vec![0u8; (spc - sec_idx) as usize * 512];
+                    self.write_vol_range(base_sec + sec_idx, &zeros)?;
+                }
+            }
         }
 
         if end_u32 > rec.entry.file_size {
@@ -1235,6 +1514,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
         }
         rec.entry.attr |= DirectoryEntry::ATTR_ARCHIVE;
         self.write_entry_slot(rec.loc, &rec.entry.encode())?;
+        self.flush_fat()?;
         Ok(written)
     }
 
@@ -1252,7 +1532,8 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
         if start >= 2 {
             self.free_cluster_chain(start)?;
         }
-        self.mark_record_deleted(&rec)
+        self.mark_record_deleted(&rec)?;
+        self.flush_fat()
     }
 
     /// Rename or move `from` to `to` (overwriting an existing regular file at `to` if present).
@@ -1301,7 +1582,8 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
                 self.write_vol_sector(dir_sec0, &sec_buf)?;
             }
         }
-        self.mark_record_deleted(&rec)
+        self.mark_record_deleted(&rec)?;
+        self.flush_fat()
     }
 
     fn mark_record_deleted(&self, rec: &ResolvedRecord) -> Result<(), DriverError> {
@@ -1734,6 +2016,8 @@ fn build_fat32_boot_sector(geometry: &Fat32Geometry, volume_id: u32) -> [u8; 512
 
 #[cfg(test)]
 mod tests {
+    // Unit tests link the harness with std; borrow it for accounting output.
+    extern crate std;
     use core::cell::RefCell;
 
     use super::*;
@@ -2043,5 +2327,216 @@ mod tests {
         fs.unlink("/usb_logs")?;
         assert!(fs.list_dir("/")?.is_empty());
         Ok(())
+    }
+
+    /// Counts every sector operation the FAT layer issues to the device.
+    struct CountingDisk<'a> {
+        inner: &'a RamDisk,
+        reads: core::cell::Cell<u64>,
+        writes: core::cell::Cell<u64>,
+        /// Batched range requests — in production these map to device
+        /// round trips; the per-sector counts above map to what a
+        /// looping default implementation would issue.
+        range_reads: core::cell::Cell<u64>,
+        range_writes: core::cell::Cell<u64>,
+        /// Read histogram by region: reserved(<32), FAT0(32..543),
+        /// FAT2(543..1054), data(>=1054).
+        hist: core::cell::Cell<[u64; 4]>,
+    }
+
+    impl CountingDisk<'_> {
+        fn note_read(&self, sec: u32) {
+            let region = if sec < 32 {
+                0
+            } else if sec < 543 {
+                1
+            } else if sec < 1054 {
+                2
+            } else {
+                3
+            };
+            let mut h = self.hist.get();
+            h[region] += 1;
+            self.hist.set(h);
+        }
+        fn take_hist(&self) -> [u64; 4] {
+            let h = self.hist.get();
+            self.hist.set([0; 4]);
+            h
+        }
+    }
+
+    impl BlockDevice for CountingDisk<'_> {
+        fn read_sector(&self, sec: u32, buf: &mut [u8]) -> Result<(), DriverError> {
+            self.reads.set(self.reads.get() + 1);
+            self.note_read(sec);
+            self.inner.read_sector(sec, buf)
+        }
+        fn write_sector(&self, sec: u32, buf: &[u8]) -> Result<(), DriverError> {
+            self.writes.set(self.writes.get() + 1);
+            self.inner.write_sector(sec, buf)
+        }
+        fn read_sector_range(&self, sector: u32, buf: &mut [u8]) -> Result<(), DriverError> {
+            self.range_reads.set(self.range_reads.get() + 1);
+            let mut done = 0usize;
+            while done < buf.len() {
+                self.read_sector(sector + (done / 512) as u32, &mut buf[done..done + 512])?;
+                done += 512;
+            }
+            Ok(())
+        }
+        fn write_sector_range(&self, sector: u32, buf: &[u8]) -> Result<(), DriverError> {
+            self.range_writes.set(self.range_writes.get() + 1);
+            let mut done = 0usize;
+            while done < buf.len() {
+                self.write_sector(sector + (done / 512) as u32, &buf[done..done + 512])?;
+                done += 512;
+            }
+            Ok(())
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+    }
+
+    /// Accounting harness that mirrors the installer's exact write sequence
+    /// (format -> mkdirs -> BOOTX64 -> kernel -> HBI, each payload written in
+    /// 1 MiB `write_at` appends and verified with 1 MiB `read_at` passes) on a
+    /// 256 MiB volume, printing per-phase sector-operation counts. Used to
+    /// keep the install path inside the QEMU smoke-test I/O budget.
+    #[test]
+    fn installer_write_path_request_accounting() {
+        const TOTAL: u32 = 524_288; // 256 MiB ESP, same as the installer.
+        const CHUNK: usize = 1 << 20; // STREAM_CHUNK.
+        let ram = RamDisk::new(TOTAL as usize);
+        let dev = CountingDisk {
+            inner: &ram,
+            reads: core::cell::Cell::new(0),
+            writes: core::cell::Cell::new(0),
+            range_reads: core::cell::Cell::new(0),
+            range_writes: core::cell::Cell::new(0),
+            hist: core::cell::Cell::new([0; 4]),
+        };
+        let snapshot = |name: &str, r0: u64, w0: u64| {
+            let h = dev.take_hist();
+            std::println!(
+                "[acct] {name}: reads={} writes={} ranges={}/{} hist(res/fat0/fat2/data)={}/{}/{}/{}",
+                dev.reads.get() - r0,
+                dev.writes.get() - w0,
+                dev.range_reads.get(),
+                dev.range_writes.get(),
+                h[0],
+                h[1],
+                h[2],
+                h[3]
+            );
+            (dev.reads.get(), dev.writes.get())
+        };
+
+        format_fat32(&dev, 0, TOTAL, 0x0001_0002).expect("format");
+        let (mut r, mut w) = snapshot("format", 0, 0);
+
+        let fat = FatFileSystem::mount_at(&dev, 0).expect("mount");
+        for dir in [
+            "/EFI",
+            "/EFI/BOOT",
+            "/slots",
+            "/slots/a",
+            "/slots/a/boot",
+            "/slots/b",
+            "/slots/b/boot",
+            "/boot",
+            "/boot/limine",
+        ] {
+            let _ = fat.mkdir(dir);
+        }
+        (r, w) = snapshot("mkdirs+mount", r, w);
+
+        // write_verified_bytes: one whole-buffer write_at + full read-back.
+        let boot = alloc::vec![0xA5u8; 253_952];
+        fat.create_file("/EFI/BOOT/BOOTX64.EFI")
+            .expect("create boot");
+        assert_eq!(
+            fat.write_at("/EFI/BOOT/BOOTX64.EFI", 0, &boot),
+            Ok(boot.len())
+        );
+        let mut back = alloc::vec![0u8; boot.len()];
+        assert_eq!(
+            fat.read_at("/EFI/BOOT/BOOTX64.EFI", 0, &mut back),
+            Ok(boot.len())
+        );
+        assert_eq!(back, boot);
+        (r, w) = snapshot("bootx64 write+verify", r, w);
+
+        // write_verified_payload: 1 MiB append chunks + 1 MiB verify chunks.
+        let verify_payload = |path: &'static str, size: usize, fill: u8| {
+            fat.create_file(path).expect("create");
+            let chunk = alloc::vec![fill; CHUNK];
+            let mut offset = 0usize;
+            let mut w0 = dev.writes.get();
+            let mut r0 = dev.reads.get();
+            while offset < size {
+                let want = (size - offset).min(CHUNK);
+                assert_eq!(
+                    fat.write_at(path, offset as u64, &chunk[..want]),
+                    Ok(want),
+                    "write {path} @{offset}"
+                );
+                offset += want;
+                if offset <= 4 * CHUNK || offset.is_multiple_of(8 * CHUNK) {
+                    std::println!(
+                        "[acct] {path} @{offset}: +reads={} +writes={}",
+                        dev.reads.get() - r0,
+                        dev.writes.get() - w0
+                    );
+                    r0 = dev.reads.get();
+                    w0 = dev.writes.get();
+                }
+            }
+            let mut vbuf = alloc::vec![0u8; CHUNK];
+            let mut offset = 0usize;
+            while offset < size {
+                let want = (size - offset).min(CHUNK);
+                assert_eq!(
+                    fat.read_at(path, offset as u64, &mut vbuf[..want]),
+                    Ok(want),
+                    "read {path} @{offset}"
+                );
+                assert!(vbuf[..want].iter().all(|&b| b == fill));
+                offset += want;
+            }
+        };
+        verify_payload("/slots/a/boot/huesos-boot", 3_010_488, 0x5C);
+        (r, w) = snapshot("kernel write+verify", r, w);
+        verify_payload("/slots/a/boot/huesos.hbi", 46_021_152, 0xC3);
+        snapshot("hbi(46MiB) write+verify", r, w);
+
+        let total = dev.reads.get() + dev.writes.get();
+        let fat_reads = dev.take_hist().iter().take(3).sum::<u64>(); // reserved + FAT0 + FAT2 sector reads
+        std::println!("[acct] TOTAL sector operations: {total}");
+        std::println!(
+            "[acct] batched range calls: {}/{}",
+            dev.range_reads.get(),
+            dev.range_writes.get()
+        );
+        std::println!("[acct] FAT/reserved metadata reads: {fat_reads}");
+        // Budget guard: the pre-fix per-sector path issued ~73M sector
+        // operations for this exact sequence (eager wrap-around scan plus
+        // one device round trip per 512 B). The batched, cached path must
+        // stay orders of magnitude below that; the QEMU smoke budget
+        // (~1300 round trips/s under TCG) only fits a few thousand.
+        assert!(
+            total < 250_000,
+            "install path issued {total} sector operations (budget 250k)"
+        );
+        assert!(
+            fat_reads < 20_000,
+            "install path issued {fat_reads} FAT metadata reads (budget 20k)"
+        );
+        let ranges = dev.range_reads.get() + dev.range_writes.get();
+        assert!(
+            ranges < 5_000,
+            "install path issued {ranges} batched range calls (budget 5k)"
+        );
     }
 }

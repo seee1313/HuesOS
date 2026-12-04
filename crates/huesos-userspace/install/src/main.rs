@@ -177,6 +177,10 @@ struct InstallDisk {
     block_size: u32,
     /// Total capacity in 512B LBAs.
     total_512: u64,
+    /// Largest single request the block service accepts, in bytes (MDTS).
+    /// Range I/O chunks at this bound so one batched write never trips the
+    /// host's `total_bytes > mdts` rejection.
+    max_req_bytes: u64,
     /// Root HxFS partition start, in 4 KiB blocks. Set before the HxFS phase;
     /// ignored by the GPT/FAT (absolute) views.
     hxfs_base_4k: u64,
@@ -200,6 +204,7 @@ impl InstallDisk {
             dev: RefCell::new(dev),
             block_size,
             total_512,
+            max_req_bytes: u64::from(info.max_request_bytes).max(u64::from(block_size)),
             hxfs_base_4k: 0,
         })
     }
@@ -341,6 +346,112 @@ impl huesos_fat::BlockDevice for InstallDisk {
     fn sector_size(&self) -> u32 {
         SECTOR as u32
     }
+
+    /// Batched range read: one channel round trip per MDTS-sized chunk
+    /// instead of one per sector. The FAT layer's run coalescing turns a
+    /// 1 MiB verify chunk into two requests rather than 2048.
+    fn read_sector_range(
+        &self,
+        sector: u32,
+        buf: &mut [u8],
+    ) -> Result<(), huesos_fat::DriverError> {
+        if buf.is_empty() || !buf.len().is_multiple_of(SECTOR as usize) {
+            return Err(huesos_fat::DriverError::InvalidSector);
+        }
+        let ratio = u64::from((self.block_size / SECTOR as u32).max(1));
+        if ratio != 1 {
+            // 4 KiB hardware sectors: sub-block ranges would need RMW;
+            // keep the correct (slower) per-sector path.
+            return self.read_sector_range_slow(sector, buf);
+        }
+        let base = u64::from(sector);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let want = ((buf.len() - done) as u64).min(self.max_req_bytes) as usize;
+            let want = (want / SECTOR as usize) * SECTOR as usize;
+            if want == 0 {
+                return Err(huesos_fat::DriverError::InvalidSector);
+            }
+            self.dev
+                .borrow_mut()
+                .read_blocks(
+                    base + (done / SECTOR as usize) as u64,
+                    (want / SECTOR as usize) as u32,
+                    &mut buf[done..done + want],
+                )
+                .map_err(|_| huesos_fat::DriverError::ReadError)?;
+            done += want;
+        }
+        Ok(())
+    }
+
+    /// Batched range write; see [`BlockDevice::read_sector_range`].
+    fn write_sector_range(&self, sector: u32, buf: &[u8]) -> Result<(), huesos_fat::DriverError> {
+        if buf.is_empty() || !buf.len().is_multiple_of(SECTOR as usize) {
+            return Err(huesos_fat::DriverError::InvalidSector);
+        }
+        let ratio = u64::from((self.block_size / SECTOR as u32).max(1));
+        if ratio != 1 {
+            return self.write_sector_range_slow(sector, buf);
+        }
+        let base = u64::from(sector);
+        let mut done = 0usize;
+        while done < buf.len() {
+            let want = ((buf.len() - done) as u64).min(self.max_req_bytes) as usize;
+            let want = (want / SECTOR as usize) * SECTOR as usize;
+            if want == 0 {
+                return Err(huesos_fat::DriverError::InvalidSector);
+            }
+            self.dev
+                .borrow_mut()
+                .write_blocks(
+                    base + (done / SECTOR as usize) as u64,
+                    (want / SECTOR as usize) as u32,
+                    &buf[done..done + want],
+                )
+                .map_err(|_| huesos_fat::DriverError::WriteError)?;
+            done += want;
+        }
+        Ok(())
+    }
+}
+
+impl InstallDisk {
+    /// Per-sector fallbacks for hardware block sizes above 512 B.
+    fn read_sector_range_slow(
+        &self,
+        sector: u32,
+        buf: &mut [u8],
+    ) -> Result<(), huesos_fat::DriverError> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let mut sec = [0u8; SECTOR as usize];
+            self.read_sec(
+                u64::from(sector) + (done / SECTOR as usize) as u64,
+                &mut sec,
+            )
+            .map_err(|_| huesos_fat::DriverError::ReadError)?;
+            buf[done..done + SECTOR as usize].copy_from_slice(&sec);
+            done += SECTOR as usize;
+        }
+        Ok(())
+    }
+
+    fn write_sector_range_slow(
+        &self,
+        sector: u32,
+        buf: &[u8],
+    ) -> Result<(), huesos_fat::DriverError> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let mut sec = [0u8; SECTOR as usize];
+            sec.copy_from_slice(&buf[done..done + SECTOR as usize]);
+            self.write_sec(u64::from(sector) + (done / SECTOR as usize) as u64, &sec)
+                .map_err(|_| huesos_fat::DriverError::WriteError)?;
+            done += SECTOR as usize;
+        }
+        Ok(())
+    }
 }
 
 // HxFS view: volume-relative 4 KiB blocks, offset by the root partition.
@@ -376,63 +487,28 @@ const MODULE_KERNEL: u32 = 1;
 /// The kernel already Ed25519-verified this image before handing it to us, so
 /// we only walk the directory (no crypto here). Bounds are checked against the
 /// buffer length; every failure is an `InstallError`, never a panic.
-fn extract_kernel_from_hbi(hbi: &[u8]) -> R<Vec<u8>> {
-    if hbi.len() < HBI_HEADER_SIZE {
-        return Err(InstallError::new("HBI truncated: header"));
-    }
-    if &hbi[0..8] != HBI_MAGIC {
-        return Err(InstallError::new("HBI bad magic"));
-    }
-    let rd32 = |o: usize| u32::from_le_bytes([hbi[o], hbi[o + 1], hbi[o + 2], hbi[o + 3]]);
-    let version = rd32(8);
-    if version != HBI_VERSION {
-        return Err(InstallError::new(format!(
-            "HBI unsupported version {version:#x}"
-        )));
-    }
-    let num_entries = rd32(16) as usize;
-    let header_size = rd32(20) as usize;
-    if header_size < HBI_HEADER_SIZE || header_size > hbi.len() {
-        return Err(InstallError::new("HBI bad header_size"));
-    }
-    let dir_end = header_size;
-    match dir_end.checked_add(num_entries * HBI_DIR_ENTRY_SIZE) {
-        Some(e) if e > hbi.len() => {
-            return Err(InstallError::new("HBI directory out of bounds"));
-        }
-        None => return Err(InstallError::new("HBI directory out of bounds")),
-        _ => {}
-    }
-    for i in 0..num_entries {
-        let e = header_size + i * HBI_DIR_ENTRY_SIZE;
-        let type_id = rd32(e);
-        if type_id != MODULE_KERNEL {
-            continue;
-        }
-        let entry_offset = rd32(e + 4) as usize;
-        let length = rd32(e + 8) as usize;
-        let payload_start = entry_offset
-            .checked_add(HBI_ENTRY_HEADER_SIZE)
-            .ok_or_else(|| InstallError::new("HBI kernel offset overflow"))?;
-        let payload_end = payload_start
-            .checked_add(length)
-            .ok_or_else(|| InstallError::new("HBI kernel length overflow"))?;
-        if payload_end > hbi.len() {
-            return Err(InstallError::new("HBI kernel module out of bounds"));
-        }
-        return Ok(hbi[payload_start..payload_end].to_vec());
-    }
-    Err(InstallError::new("HBI has no kernel module"))
-}
-
-/// Read the whole HBI from its VMO (header first for the size, then the body).
-fn read_hbi_vmo(vmo: &Vmo) -> R<Vec<u8>> {
+/// Read the HBI header and directory from its VMO and locate the kernel
+/// module payload inside the image. Only the (small) header + directory are
+/// buffered; the payloads stream later straight from the VMO, so the 18 MiB
+/// userspace heap never sees the multi-MiB image.
+fn read_hbi_image(vmo: Vmo) -> R<HbiImage> {
     let mut header = [0u8; HBI_HEADER_SIZE];
     let n = vmo
         .read(0, &mut header)
         .map_err(|e| io_err("HBI VMO header read", e))?;
     if n < HBI_HEADER_SIZE {
         return Err(InstallError::new("HBI VMO too small for header"));
+    }
+    if &header[0..8] != HBI_MAGIC {
+        return Err(InstallError::new("HBI bad magic"));
+    }
+    let rd32 =
+        |o: usize| u32::from_le_bytes([header[o], header[o + 1], header[o + 2], header[o + 3]]);
+    let version = rd32(8);
+    if version != HBI_VERSION {
+        return Err(InstallError::new(format!(
+            "HBI unsupported version {version:#x}"
+        )));
     }
     let image_size = u64::from_le_bytes([
         header[24], header[25], header[26], header[27], header[28], header[29], header[30],
@@ -443,20 +519,56 @@ fn read_hbi_vmo(vmo: &Vmo) -> R<Vec<u8>> {
             "HBI implausible size {image_size}"
         )));
     }
-    let mut buf = vec![0u8; image_size];
-    let read = vmo
-        .read(0, &mut buf)
-        .map_err(|e| io_err("HBI VMO read", e))?;
-    if read != image_size {
-        return Err(InstallError::new(format!(
-            "HBI VMO short read {read}/{image_size}"
-        )));
+    let num_entries = rd32(16) as usize;
+    let header_size = rd32(20) as usize;
+    if header_size < HBI_HEADER_SIZE || header_size > image_size {
+        return Err(InstallError::new("HBI bad header_size"));
     }
-    Ok(buf)
+    // The directory starts at the *fixed* GlobalHeader size, not at
+    // `header_size` (which is the directory's *end*): the kernel's parser
+    // (huesos-kernel/src/boot/hbi.rs) reads entries from `HEADER_SIZE` and
+    // requires them to fit inside `header_size`. Mirror that exactly.
+    let dir_end = HBI_HEADER_SIZE
+        .checked_add(num_entries.saturating_mul(HBI_DIR_ENTRY_SIZE))
+        .ok_or_else(|| InstallError::new("HBI directory out of bounds"))?;
+    if dir_end > header_size || dir_end > image_size {
+        return Err(InstallError::new("HBI directory out of bounds"));
+    }
+    let mut dir = vec![0u8; dir_end];
+    let n = vmo
+        .read(0, &mut dir)
+        .map_err(|e| io_err("HBI VMO directory read", e))?;
+    if n < dir_end {
+        return Err(InstallError::new("HBI VMO short read (directory)"));
+    }
+    for i in 0..num_entries {
+        let e = HBI_HEADER_SIZE + i * HBI_DIR_ENTRY_SIZE;
+        let type_id = u32::from_le_bytes([dir[e], dir[e + 1], dir[e + 2], dir[e + 3]]);
+        if type_id != MODULE_KERNEL {
+            continue;
+        }
+        let entry_offset =
+            u32::from_le_bytes([dir[e + 4], dir[e + 5], dir[e + 6], dir[e + 7]]) as u64;
+        let length = u32::from_le_bytes([dir[e + 8], dir[e + 9], dir[e + 10], dir[e + 11]]) as u64;
+        let payload_start = entry_offset
+            .checked_add(HBI_ENTRY_HEADER_SIZE as u64)
+            .ok_or_else(|| InstallError::new("HBI kernel offset overflow"))?;
+        let payload_end = payload_start
+            .checked_add(length)
+            .ok_or_else(|| InstallError::new("HBI kernel length overflow"))?;
+        if payload_end > image_size as u64 {
+            return Err(InstallError::new("HBI kernel module out of bounds"));
+        }
+        return Ok(HbiImage {
+            vmo,
+            size: image_size as u64,
+            kernel_off: payload_start,
+            kernel_len: length,
+        });
+    }
+    Err(InstallError::new("HBI has no kernel module"))
 }
 
-// --------------------------------------------------------------------------
-// Volume key resolution (mirrors hxfs-service: broker key, else plain).
 // --------------------------------------------------------------------------
 
 /// Read a `GrantReply` from the reply channel DM handed us and resolve the
@@ -560,19 +672,30 @@ fn extract_conf_hash(conf: &[u8], needle: &str) -> Option<Vec<u8>> {
 // --------------------------------------------------------------------------
 
 struct InstallInputs {
-    hbi: Vec<u8>,
-    kernel: Vec<u8>,
+    hbi: HbiImage,
     block: BlockDevice,
     key: Option<[u8; 32]>,
 }
 
+/// The HBI as a *streamed* source: the VMO handle plus the image size and
+/// the kernel module's payload range inside it. The userspace heap is capped
+/// (`USER_HEAP_SIZE` = 18 MiB) while an HBI is tens of MiB, so payloads are
+/// never materialised whole — they stream from the VMO to the ESP in
+/// [`STREAM_CHUNK`] pieces with incremental BLAKE2b hashing.
+struct HbiImage {
+    vmo: Vmo,
+    size: u64,
+    kernel_off: u64,
+    kernel_len: u64,
+}
+
 fn install(inputs: InstallInputs) -> R<()> {
-    let InstallInputs {
-        hbi,
-        kernel,
-        block,
-        key,
-    } = inputs;
+    let InstallInputs { hbi, block, key } = inputs;
+    // Progress markers on the kernel debug console (serial): the installer
+    // runs headless between "launched installer" and "installer finished",
+    // and a hang/panic there is otherwise impossible to localise from the
+    // boot log alone.
+    println!("[install] inputs collected");
 
     let mut disk = InstallDisk::probe(block)?;
     let total_512 = disk.total_512;
@@ -591,7 +714,7 @@ fn install(inputs: InstallInputs) -> R<()> {
 
     // Derive stable, disk-unique GUIDs / volume id from the device identity.
     let seed = disk_identity_seed(&disk);
-    let (instance_uuid, volume_uuid) = hbi_uuids(&hbi, seed);
+    let (instance_uuid, volume_uuid) = hbi_uuids(&hbi, seed)?;
     let fat_volume_id = (seed as u32) ^ FALLBACK_VOLUME_ID;
 
     // Probe a previous A/B installation *before* re-partitioning. The GPT
@@ -613,6 +736,7 @@ fn install(inputs: InstallInputs) -> R<()> {
     )
     .map_err(InstallError::new)?;
     gpt.write_to(&mut disk, false).map_err(InstallError::new)?;
+    println!("[install] GPT written (ESP + root)");
 
     // 2. ESP: reuse a valid A/B volume or format a fresh one, then write
     //    the target slot, verify it by reading it back, and flip the conf.
@@ -622,13 +746,14 @@ fn install(inputs: InstallInputs) -> R<()> {
         ESP_SIZE_LBAS,
         fat_volume_id,
         &hbi,
-        &kernel,
         existing_slot,
     )?;
+    println!("[install] ESP populated");
 
     // 3. Root: HxFS v7 volume via the production FixedHxfsWriter path.
     disk.hxfs_base_4k = hxfs_base_4k;
     format_root_hxfs(disk, key, instance_uuid, volume_uuid)?;
+    println!("[install] root HxFS formatted");
 
     Ok(())
 }
@@ -700,55 +825,111 @@ fn write_verified_bytes(
     Ok(())
 }
 
-/// Write a payload file (kernel ELF or HBI) in stream chunks while hashing,
-/// then read it back chunk-by-chunk and verify the BLAKE2b-512 hash of the
-/// bytes actually on the ESP matches. Returns the verified hex hash.
+/// A positioned byte source readable in chunks. Lets
+/// [`write_verified_payload`] stream payloads that never fit the userspace
+/// heap in one piece; [`VmoSource`] is the production implementation.
+trait ChunkSource {
+    fn len(&self) -> u64;
+    /// Read up to `buf.len()` bytes at `offset`; `Ok(0)` marks EOF.
+    fn read_chunk(&mut self, offset: u64, buf: &mut [u8]) -> R<usize>;
+}
+
+/// A byte range of a VMO (the HBI image, or the kernel module inside it).
+struct VmoSource<'a> {
+    vmo: &'a Vmo,
+    base: u64,
+    len: u64,
+}
+
+impl<'a> VmoSource<'a> {
+    fn new(vmo: &'a Vmo, base: u64, len: u64) -> Self {
+        Self { vmo, base, len }
+    }
+}
+
+impl ChunkSource for VmoSource<'_> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_chunk(&mut self, offset: u64, buf: &mut [u8]) -> R<usize> {
+        if offset >= self.len {
+            return Ok(0);
+        }
+        let want = ((self.len - offset) as usize).min(buf.len());
+        self.vmo
+            .read(self.base + offset, &mut buf[..want])
+            .map_err(|e| io_err("HBI VMO chunk read", e))
+    }
+}
+
+/// Write a payload file (kernel ELF or HBI) from a [`ChunkSource`] in stream
+/// chunks while hashing, then read it back chunk-by-chunk and verify the
+/// BLAKE2b-512 hash of the bytes actually on the ESP matches. Returns the
+/// verified hex hash. Only one [`STREAM_CHUNK`] buffer is ever live, so the
+/// heap stays flat regardless of payload size.
 fn write_verified_payload(
     fat: &huesos_fat::FatFileSystem<'_, InstallDisk>,
     path: &str,
-    data: &[u8],
+    source: &mut dyn ChunkSource,
 ) -> R<Vec<u8>> {
     remove_if_present(fat, path)?;
     fat.create_file(path)
         .map_err(|e| InstallError::new(format!("create {path}: {e:?}")))?;
+    let total = source.len();
+    println!("[install] writing {path}: {total} bytes");
     let mut hasher = HexHasher::new();
+    let mut buf = vec![0u8; STREAM_CHUNK];
     let mut offset = 0u64;
-    while offset < data.len() as u64 {
-        let end = (offset + STREAM_CHUNK as u64).min(data.len() as u64) as usize;
-        let start = offset as usize;
-        let chunk = &data[start..end];
-        hasher.update(chunk);
-        fat.write_at(path, offset, chunk)
+    while offset < total {
+        let want = ((total - offset) as usize).min(STREAM_CHUNK);
+        let n = source.read_chunk(offset, &mut buf[..want]).map_err(|e| {
+            InstallError::new(format!("read source {path} @{offset}: {}", e.reason))
+        })?;
+        if n == 0 {
+            return Err(InstallError::new(format!(
+                "{path} source truncated @{offset} of {total}"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        fat.write_at(path, offset, &buf[..n])
             .map_err(|e| InstallError::new(format!("write {path} @{offset}: {e:?}")))?;
-        offset = end as u64;
+        offset += n as u64;
+        // Milestone every 8 MiB: a multi-MiB install is minutes-long under
+        // TCG, and the serial log is the only window into its progress.
+        if offset.is_multiple_of(8 * (STREAM_CHUNK as u64)) || offset == total {
+            println!("[install] {path}: {offset}/{total} written");
+        }
     }
     let expect = hasher.finish_hex();
+    println!("[install] {path}: write phase done, verifying");
 
     // Read-back verification: hash what is really on the volume.
     let mut verify = HexHasher::new();
-    let mut buf = vec![0u8; STREAM_CHUNK];
+    let mut rbuf = vec![0u8; STREAM_CHUNK];
     let mut offset = 0u64;
     let mut seen = 0u64;
-    while offset < data.len() as u64 {
+    while offset < total {
+        let want = ((total - offset) as usize).min(STREAM_CHUNK);
         let n = fat
-            .read_at(path, offset, &mut buf)
+            .read_at(path, offset, &mut rbuf[..want])
             .map_err(|e| InstallError::new(format!("read back {path} @{offset}: {e:?}")))?;
         if n == 0 {
             break;
         }
-        verify.update(&buf[..n]);
+        verify.update(&rbuf[..n]);
         offset += n as u64;
         seen += n as u64;
     }
-    if seen != data.len() as u64 {
+    if seen != total {
         return Err(InstallError::new(format!(
-            "{path} read-back truncated: {seen} of {}",
-            data.len()
+            "{path} read-back truncated: {seen} of {total}"
         )));
     }
     if verify.finish_hex() != expect {
         return Err(InstallError::new(format!("{path} read-back hash mismatch")));
     }
+    println!("[install] {path}: verified");
     Ok(expect)
 }
 
@@ -757,14 +938,14 @@ fn format_esp(
     base: u64,
     size_lbas: u64,
     volume_id: u32,
-    hbi: &[u8],
-    kernel: &[u8],
+    hbi: &HbiImage,
     existing_slot: Option<char>,
 ) -> R<()> {
     // Reuse a valid previous A/B volume; format only a bare/foreign ESP.
     if existing_slot.is_none() {
         huesos_fat::format_fat32(disk, base as u32, size_lbas as u32, volume_id)
             .map_err(|e| InstallError::new(format!("FAT32 format: {e:?}")))?;
+        println!("[install] ESP volume formatted");
     }
 
     let fat = huesos_fat::FatFileSystem::mount_at(disk, base as u32)
@@ -802,12 +983,21 @@ fn format_esp(
 
     // Shared firmware executable.
     write_verified_bytes(&fat, PATH_BOOT_EFI, BOOTX64_EFI)?;
+    println!("[install] BOOTX64.EFI written");
 
     // A/B target: the slot on the other side of the previous install, or `a`
     // on a fresh volume.
     let target = existing_slot.map(other_slot).unwrap_or('a');
-    let kernel_hash = write_verified_payload(&fat, &slot_kernel_path(target), kernel)?;
-    let hbi_hash = write_verified_payload(&fat, &slot_hbi_path(target), hbi)?;
+    let kernel_hash = write_verified_payload(
+        &fat,
+        &slot_kernel_path(target),
+        &mut VmoSource::new(&hbi.vmo, hbi.kernel_off, hbi.kernel_len),
+    )?;
+    let hbi_hash = write_verified_payload(
+        &fat,
+        &slot_hbi_path(target),
+        &mut VmoSource::new(&hbi.vmo, 0, hbi.size),
+    )?;
 
     // Fallback entry: the previous slot, if its conf hashes are readable and
     // its payloads are still present.
@@ -849,6 +1039,13 @@ fn format_esp(
     write_verified_bytes(&fat, PATH_DEFAULT_ENTRY_NEW, entry_record.as_bytes())?;
     fat.rename(PATH_DEFAULT_ENTRY_NEW, PATH_DEFAULT_ENTRY)
         .map_err(|e| InstallError::new(format!("rename default_entry: {e:?}")))?;
+
+    // Durability barrier: every mutating FAT operation already flushed its
+    // cached sectors, but push the device write cache so the flip survives
+    // power loss before the success is reported.
+    fat.flush_metadata()
+        .map_err(|e| InstallError::new(format!("ESP metadata flush: {e:?}")))?;
+    disk.flush_dev()?;
 
     println!(
         "[install] ESP flipped to slot {target}{} (entries={})",
@@ -932,13 +1129,20 @@ fn disk_identity_seed(disk: &InstallDisk) -> u64 {
 
 /// Derive instance/volume UUIDs from the HBI bytes + disk seed. Deterministic
 /// per (disk, image) so a re-install is stable, unique across disks.
-fn hbi_uuids(hbi: &[u8], seed: u64) -> ([u8; 16], [u8; 16]) {
+fn hbi_uuids(hbi: &HbiImage, seed: u64) -> R<([u8; 16], [u8; 16])> {
     let mut h = HexHasher::new();
     h.update(&seed.to_le_bytes());
-    // Hash a bounded prefix of the HBI (full image is large; the seed already
-    // varies per disk, so a prefix keeps this cheap and still image-dependent).
-    let take = hbi.len().min(65536);
-    h.update(&hbi[..take]);
+    // Hash a bounded prefix of the HBI (the full image streams later; the
+    // seed already varies per disk, so a prefix keeps this cheap and still
+    // image-dependent). The prefix read is capped at 64 KiB — far below the
+    // heap cap.
+    let take = (hbi.size as usize).min(65536);
+    let mut prefix = vec![0u8; take];
+    let n = hbi
+        .vmo
+        .read(0, &mut prefix)
+        .map_err(|e| io_err("HBI prefix read", e))?;
+    h.update(&prefix[..n]);
     let hex = h.finish_hex();
     let mut instance = [0u8; 16];
     let mut volume = [0u8; 16];
@@ -948,7 +1152,7 @@ fn hbi_uuids(hbi: &[u8], seed: u64) -> ([u8; 16], [u8; 16]) {
             .wrapping_mul(17)
             .wrapping_add(i as u8);
     }
-    (instance, volume)
+    Ok((instance, volume))
 }
 
 fn hex_char_to_u8(b: u8) -> u8 {
@@ -977,7 +1181,7 @@ pub extern "C" fn _start() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
+fn panic(info: &PanicInfo<'_>) -> ! {
     // A statically-linked `ET_EXEC` program has no `ld-huesos.so` to call
     // `__huesos_set_process_ctx`, so the `stdio` capability slots stay at
     // `INVALID_HANDLE`. Writes then fall through to the kernel serial debug
@@ -986,11 +1190,29 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
     // service (hxfs-service, fdisk's static siblings) uses. We never call
     // `stdio::exit` here: in a static build it routes through `canvas_exit_code`
     // back into `stdio::exit`, which would recurse.
-    let _ = stdio::stderr_str("install: fatal panic\n");
+    //
+    // Print the panic *location and message* allocation-free: the panic that
+    // lands here is very often an allocation failure (18 MiB heap cap), so a
+    // `format!` inside the handler would recurse into the same failure — that
+    // exact recursion blew the 2 MiB stack in the 2026-12-04 first-boot
+    // smoke. `println!` formats into a fixed stack buffer and writes through
+    // the DebugWrite syscall; no heap involved.
+    println!("install: fatal panic at {info}");
     libcanvas::process::exit(99)
 }
 
 fn install_entry() -> ! {
+    // The static allocator starts uninitialised (`ScudoHeap::new()`); the
+    // kernel-entropy cookie must seed it before the first allocation or
+    // every alloc returns null — the 2026-12-04 first-boot failure mode
+    // (a 200-byte allocation "failed" on a virgin 18 MiB heap). Same
+    // contract as hxfs-service: treat a failed init as fatal.
+    // SAFETY: first statement of the process entry; no other thread or
+    // allocator user exists yet.
+    if !unsafe { ALLOCATOR.init() } {
+        println!("install: heap init failed (no kernel entropy)");
+        libcanvas::process::exit(99)
+    }
     let bootstrap = libcanvas::channel::bootstrap();
     match collect_inputs(&bootstrap) {
         Ok(inputs) => match install(inputs) {
@@ -1002,14 +1224,17 @@ fn install_entry() -> ! {
             Err(e) => {
                 let msg = format!("installer:result:err:{}", e.reason);
                 let _ = bootstrap.write(msg.as_bytes());
-                let _ = stdio::stderr_str("install: failed\n");
+                // Print the reason too: DM truncates the wire message at
+                // 128 bytes, and the serial log is the only place a headless
+                // install failure can be diagnosed.
+                println!("install: failed: {}", e.reason);
                 libcanvas::process::exit(1)
             }
         },
         Err(e) => {
             let msg = format!("installer:result:err:{}", e.reason);
             let _ = bootstrap.write(msg.as_bytes());
-            let _ = stdio::stderr_str("install: handshake failed\n");
+            println!("install: handshake failed: {}", e.reason);
             libcanvas::process::exit(2)
         }
     }
@@ -1092,12 +1317,6 @@ fn collect_inputs(bootstrap: &Channel) -> R<InstallInputs> {
 
     let hbi_vmo = hbi_vmo.ok_or_else(|| InstallError::new("no HBI VMO"))?;
     let block = block.ok_or_else(|| InstallError::new("no block device"))?;
-    let hbi = read_hbi_vmo(&hbi_vmo)?;
-    let kernel = extract_kernel_from_hbi(&hbi)?;
-    Ok(InstallInputs {
-        hbi,
-        kernel,
-        block,
-        key,
-    })
+    let hbi = read_hbi_image(hbi_vmo)?;
+    Ok(InstallInputs { hbi, block, key })
 }
