@@ -296,6 +296,13 @@ struct WindowMapping {
     /// Total mapped span in bytes.
     #[cfg_attr(feature = "force-legacy", allow(dead_code))]
     span_bytes: u64,
+    /// Granularity of the recorded kernel mappings backing this window:
+    /// the full span for a normally mapped window, or one bus page when
+    /// only the RAM-safe prefix of the declared span was minted (oversized
+    /// MCFG allocations whose upper buses lie in above-4 GiB RAM). The
+    /// RO→RW upgrade unmaps exactly this granularity.
+    #[cfg_attr(feature = "force-legacy", allow(dead_code))]
+    mapping_granularity: u64,
     /// Retained Mmio capability handle so RO->RW upgrade can unmap and
     /// release the read-only resource cleanly (AP-17).
     #[cfg(not(feature = "force-legacy"))]
@@ -1811,19 +1818,26 @@ fn accept_root_table(
         return;
     }
     for root in &table.roots[..table.root_count] {
+        // The root's *declared* bus range was already cross-checked
+        // against the declared HMCF records by `validate_roots_and_hmcf`
+        // above. The mapped windows may cover only the RAM-safe prefix
+        // of a declared range (oversized MCFG allocations whose upper
+        // buses lie in above-4 GiB RAM), so require the root's first
+        // bus — where the host bridge and every reachable device live —
+        // to be backed by a mapped window.
         let covered_by_window = authority.windows[..authority.windows_len]
             .iter()
             .flatten()
             .any(|w| {
                 w.segment == root.segment
                     && root.start_bus >= w.bus_start
-                    && root.end_bus <= w.bus_end
+                    && root.start_bus <= w.bus_end
             });
         if !covered_by_window {
             reject_root_table(
                 bootstrap,
                 manager_generation,
-                "HPCI root outside mapped config windows",
+                "HPCI root start bus outside mapped config windows",
             );
             return;
         }
@@ -2477,6 +2491,7 @@ fn finish_authority(
                 bus_end: record.end_bus,
                 va_base: 0,
                 span_bytes: record.span_bytes,
+                mapping_granularity: record.span_bytes,
             });
             windows_len += 1;
         }
@@ -2527,35 +2542,80 @@ fn finish_authority(
                 return reject_authority(bootstrap, authority, manager_generation);
             };
             let window_va = next_va;
-            let result = libcanvas::resource::map_self(
-                &handle,
-                0,
-                window_va,
-                record.span_bytes,
-                vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC,
-            );
-            if let Err(error) = result {
-                drop(handle);
-                println!(
-                    "[pci-manager] read-only config authority map rejected: {}",
-                    error.as_str()
-                );
-                return reject_authority(bootstrap, authority, manager_generation);
+            let ro_flags = vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC;
+            let mut span_bytes = record.span_bytes;
+            let mut bus_end = record.end_bus;
+            let mut granularity = record.span_bytes;
+            match libcanvas::resource::map_self(&handle, 0, window_va, record.span_bytes, ro_flags)
+            {
+                Ok(_mapped_addr) => {}
+                Err(ErrorCode::AccessDenied) => {
+                    // The kernel minted only the RAM-safe prefix of the
+                    // declared span: firmware that publishes an oversized
+                    // MCFG bus range (e.g. AMD base 0xF800_0000, buses
+                    // 0..=255) places the upper half of the aperture in
+                    // above-4 GiB system memory, where it is not
+                    // decodable. Map one bus page at a time until the
+                    // minted extent ends; the tail buses are unreachable
+                    // on this platform either way.
+                    let mut reachable_buses = 0u64;
+                    while reachable_buses.saturating_mul(hmcf::BUS_BYTES) < record.span_bytes {
+                        let offset = reachable_buses * hmcf::BUS_BYTES;
+                        match libcanvas::resource::map_self(
+                            &handle,
+                            offset,
+                            window_va + offset,
+                            hmcf::BUS_BYTES,
+                            ro_flags,
+                        ) {
+                            Ok(_mapped_addr) => reachable_buses += 1,
+                            Err(_) => break,
+                        }
+                    }
+                    if reachable_buses == 0 {
+                        drop(handle);
+                        println!(
+                            "[pci-manager] read-only config authority map rejected: zero reachable bus pages"
+                        );
+                        return reject_authority(bootstrap, authority, manager_generation);
+                    }
+                    span_bytes = reachable_buses * hmcf::BUS_BYTES;
+                    bus_end = record
+                        .start_bus
+                        .saturating_add(u8::try_from(reachable_buses - 1).unwrap_or(u8::MAX));
+                    granularity = hmcf::BUS_BYTES;
+                    println!(
+                        "[pci-manager] obs window-clamped seg={} base={:#x} declared={}MiB reachable={}MiB",
+                        record.segment,
+                        record.ecam_base,
+                        record.span_bytes >> 20,
+                        span_bytes >> 20
+                    );
+                }
+                Err(error) => {
+                    drop(handle);
+                    println!(
+                        "[pci-manager] read-only config authority map rejected: {}",
+                        error.as_str()
+                    );
+                    return reject_authority(bootstrap, authority, manager_generation);
+                }
             }
             if mapped < authority.windows.len() {
                 authority.windows[mapped] = Some(WindowMapping {
                     segment: record.segment,
                     bus_start: record.start_bus,
-                    bus_end: record.end_bus,
+                    bus_end,
                     va_base: window_va,
-                    span_bytes: record.span_bytes,
+                    span_bytes,
+                    mapping_granularity: granularity,
                     resource: Some(handle),
                 });
             } else {
                 drop(handle);
             }
             mapped += 1;
-            next_va = next_va.saturating_add(record.span_bytes);
+            next_va = next_va.saturating_add(span_bytes);
         }
         authority.windows_len = mapped;
         authority.firmware_snapshot_id = view.firmware_snapshot_id();
@@ -2604,9 +2664,25 @@ fn prepare_write_upgrade(
                 println!("[pci-manager] write upgrade rejected: missing RO capability");
                 return;
             };
-            if let Err(error) =
-                libcanvas::resource::unmap_self(&handle, window.va_base, window.span_bytes)
-            {
+            // A window mapped bus-page-by-bus (RAM-safe prefix of an
+            // oversized declared span) holds one recorded kernel mapping
+            // per bus page; unmap exactly what was recorded, in the
+            // recorded granularity, so the RO→RW upgrade stays possible
+            // on clamped platforms too.
+            let granularity = window.mapping_granularity.max(1);
+            let mut offset = 0u64;
+            let mut unmap_error: Option<ErrorCode> = None;
+            while offset < window.span_bytes {
+                let step = granularity.min(window.span_bytes - offset);
+                if let Err(error) =
+                    libcanvas::resource::unmap_self(&handle, window.va_base + offset, step)
+                {
+                    unmap_error = Some(error);
+                    break;
+                }
+                offset += step;
+            }
+            if let Some(error) = unmap_error {
                 println!(
                     "[pci-manager] write upgrade unmap failed: {}",
                     error.as_str()
@@ -2711,6 +2787,8 @@ fn finish_write_authority(
                 return;
             }
             window.va_base = window_va;
+            // The RW remap is a single full-extent mapping again.
+            window.mapping_granularity = window.span_bytes;
             window.resource = Some(handle);
             next_va = next_va.saturating_add(window.span_bytes);
             mapped += 1;

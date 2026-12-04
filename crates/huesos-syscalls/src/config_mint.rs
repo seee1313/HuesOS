@@ -14,7 +14,10 @@
 //!   boot (`install_config_authority`), never against anything the caller
 //!   claims about the firmware;
 //! * every claimed window must match exactly one stashed window (subset
-//!   semantics) and must not overlap usable RAM;
+//!   semantics) and is clamped to its RAM-free bus prefix before a
+//!   resource is created — a declared span crossing into usable RAM
+//!   (oversized AMD MCFG allocations) mints only the reachable prefix,
+//!   and only a window whose first bus page aliases RAM is rejected;
 //! * nothing is minted unless every check passes; on any failure the call
 //!   is all-or-nothing (already-minted capabilities of this call are
 //!   rolled back).
@@ -113,6 +116,81 @@ pub fn install_config_authority(authority: ConfigAuthority) -> bool {
     true
 }
 
+/// Structured reason a mint was refused. Logged to the kernel serial
+/// console before the syscall returns, so bare-metal bring-up can tell a
+/// snapshot mismatch from a RAM-aliased window without guessing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MintReject {
+    /// No boot-time config authority was ever installed.
+    NoAuthority,
+    /// The `HMCF` image is bound to a different firmware snapshot.
+    SnapshotMismatch,
+    /// An `HMCF` record has no exact match in the stashed windows.
+    UnknownWindow(usize),
+    /// The RAM-free prefix of a declared window is empty: its first bus
+    /// page already aliases usable RAM.
+    RamAliasedBase {
+        /// Index of the offending record in canonical wire order.
+        record_index: usize,
+        /// Segment of the offending record.
+        segment: u16,
+        /// Physical base of the offending record.
+        ecam_base: u64,
+    },
+    /// Legacy CF8/CFC requested without a segment-0 window.
+    LegacySegmentMissing,
+    /// Request `kind` is not one of the published mint kinds.
+    InvalidKind,
+    /// Caller handle capacity is smaller than the window count.
+    Capacity,
+}
+
+fn log_mint_reject(reject: &MintReject) {
+    use core::fmt::Write as _;
+    let mut writer = huesos_arch::serial::SerialWriter;
+    match reject {
+        MintReject::NoAuthority => {
+            let _ = writeln!(writer, "[pci-mint] rejected: no boot config authority installed");
+        }
+        MintReject::SnapshotMismatch => {
+            let _ = writeln!(writer, "[pci-mint] rejected: HMCF snapshot differs from boot snapshot");
+        }
+        MintReject::UnknownWindow(index) => {
+            let _ = writeln!(
+                writer,
+                "[pci-mint] rejected: HMCF record {} has no exact MCFG match",
+                index
+            );
+        }
+        MintReject::RamAliasedBase {
+            record_index,
+            segment,
+            ecam_base,
+        } => {
+            let _ = writeln!(
+                writer,
+                "[pci-mint] rejected: HMCF record {} seg={} base={:#x} aliases RAM at its first bus page",
+                record_index, segment, ecam_base
+            );
+        }
+        MintReject::LegacySegmentMissing => {
+            let _ = writeln!(
+                writer,
+                "[pci-mint] rejected: legacy CF8/CFC requested without a segment-0 window"
+            );
+        }
+        MintReject::InvalidKind => {
+            let _ = writeln!(writer, "[pci-mint] rejected: unknown mint kind");
+        }
+        MintReject::Capacity => {
+            let _ = writeln!(
+                writer,
+                "[pci-mint] rejected: caller capacity smaller than window count"
+            );
+        }
+    }
+}
+
 /// `Syscall::PciConfigMint` handler.
 ///
 /// `a1` is the `PciConfigMint` resource handle, `a2` a pointer to
@@ -171,28 +249,43 @@ pub(crate) fn sys_pci_config_mint(
     // The kernel's independent view of the firmware: stash installed at
     // boot from the archive-v2 build. The critical section is bounded to
     // the checks; minting happens after it is dropped.
-    let minted = {
+    let minted = (|| -> Result<([(u64, u64); MAX_WINDOWS], usize), MintReject> {
         let guard = CONFIG_AUTHORITY.lock();
-        let authority = guard.as_ref().ok_or(ErrorCode::NotSupported)?;
+        let authority = guard.as_ref().ok_or(MintReject::NoAuthority)?;
         if view.firmware_snapshot_id() != authority.firmware_snapshot_id {
-            return Err(ErrorCode::AccessDenied);
+            return Err(MintReject::SnapshotMismatch);
         }
-        verify_hmcf_against_mcfg(&view, authority.windows(), authority.usable_ram())
-            .map_err(|_| ErrorCode::AccessDenied)?;
+        verify_hmcf_against_mcfg(&view, authority.windows()).map_err(|error| match error {
+            pci_config::CrossCheckError::UnknownWindow { record_index }
+            | pci_config::CrossCheckError::RamAlias { record_index } => {
+                MintReject::UnknownWindow(record_index)
+            }
+        })?;
 
         let mut minted = [(0u64, 0u64); MAX_WINDOWS];
         let mut count = 0usize;
         match request.kind {
             MINT_KIND_ECAM_WINDOWS | MINT_KIND_ECAM_WINDOWS_RW => {
-                for record in view.records() {
-                    minted[count] = (record.ecam_base, record.span_bytes);
+                for (record_index, record) in view.records().enumerate() {
+                    let Some(span) = pci_config::ram_safe_prefix(
+                        record.ecam_base,
+                        record.span_bytes,
+                        authority.usable_ram(),
+                    ) else {
+                        return Err(MintReject::RamAliasedBase {
+                            record_index,
+                            segment: record.segment,
+                            ecam_base: record.ecam_base,
+                        });
+                    };
+                    minted[count] = (record.ecam_base, span);
                     count += 1;
                 }
             }
             MINT_KIND_LEGACY_CF8_CFC => {
                 let has_segment0 = view.records().any(|record| record.segment == 0);
                 if !has_segment0 {
-                    return Err(ErrorCode::NotFound);
+                    return Err(MintReject::LegacySegmentMissing);
                 }
                 minted[0] = (
                     pci_config::LEGACY_CF8_CFC_BASE,
@@ -200,14 +293,42 @@ pub(crate) fn sys_pci_config_mint(
                 );
                 count = 1;
             }
-            _ => return Err(ErrorCode::InvalidArgs),
+            _ => return Err(MintReject::InvalidKind),
         }
         if capacity < count as u64 {
-            return Err(ErrorCode::InvalidArgs);
+            return Err(MintReject::Capacity);
         }
-        (minted, count)
+        Ok((minted, count))
+    })();
+    let (minted, count) = match minted {
+        Ok(planned) => planned,
+        Err(reject) => {
+            log_mint_reject(&reject);
+            return Err(match reject {
+                MintReject::NoAuthority => ErrorCode::NotSupported,
+                MintReject::SnapshotMismatch
+                | MintReject::UnknownWindow(_)
+                | MintReject::RamAliasedBase { .. } => ErrorCode::AccessDenied,
+                MintReject::LegacySegmentMissing => ErrorCode::NotFound,
+                MintReject::InvalidKind | MintReject::Capacity => ErrorCode::InvalidArgs,
+            });
+        }
     };
-    let (minted, count) = minted;
+
+    // Observation: a declared span that was clamped to its RAM-free bus
+    // prefix. This is expected on firmware whose MCFG bus range crosses
+    // the low 4 GiB MMIO hole; it must never be silent.
+    for (record, (base, span)) in view.records().zip(minted.iter().take(count)) {
+        if *span < record.span_bytes {
+            use core::fmt::Write as _;
+            let mut writer = huesos_arch::serial::SerialWriter;
+            let _ = writeln!(
+                writer,
+                "[pci-mint] obs window-clamped seg={} base={:#x} declared={:#x} minted={:#x}",
+                record.segment, base, record.span_bytes, span
+            );
+        }
+    }
 
     // Phase A: create all resources before any handle is installed, so a
     // mid-way conflict rolls back a clean set.
@@ -223,6 +344,15 @@ pub(crate) fn sys_pci_config_mint(
         let resource = match result {
             Ok(resource) => resource,
             Err(error) => {
+                {
+                    use core::fmt::Write as _;
+                    let mut writer = huesos_arch::serial::SerialWriter;
+                    let _ = writeln!(
+                        writer,
+                        "[pci-mint] resource create failed base={:#x} len={:#x}: {:?}",
+                        *base, *len, error
+                    );
+                }
                 for slot in created.iter_mut().take(index) {
                     if let Some(resource) = slot.take() {
                         unregister_object(resource.koid());

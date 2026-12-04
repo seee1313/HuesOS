@@ -223,7 +223,14 @@ Legacy root:
 
 The mint syscall independently decodes HMCF and cross-checks it against MCFG in
 the bound sealed ACPI archive. Unknown, widened, stale, overflowing, overlapping,
-or RAM-aliasing records fail closed. HPCI alone never mints config authority.
+or base-RAM-aliasing records fail closed. A declared span that crosses into
+usable RAM further in is not rejected: the kernel mints only its RAM-free bus
+prefix (`ram_safe_prefix`), because real firmware — notably AMD — publishes
+oversized MCFG allocations (e.g. base `0xF800_0000`, buses `0..=255`) whose
+upper half lies in above-4 GiB system memory and is not physically decodable.
+`pci-manager` maps the minted extent bus-page-by-bus-page in that case and
+treats the declared-but-unreachable tail buses as absent. HPCI alone never
+mints config authority.
 
 A future kernel `PciConfig` execution object may replace direct ECAM/port grants
 only through a separately approved architecture change if audit evidence shows
@@ -890,7 +897,8 @@ The following are release-blocking invariants:
 - archive-v2 RSDP/SDT/physical-translation completeness and overflow rejection;
 - MCFG/HMCF/root descriptor validation and overlap rejection;
 - snapshot-bound config mint rejection for stale, widened, unknown, and
-  RAM-aliasing records;
+  base-RAM-aliasing records, plus RAM-free bus-prefix clamping for
+  declared spans that cross into above-4 GiB memory;
 - ACPI mediated config reads and unconditional first-phase write denial;
 - ECAM/legacy access planning and overflow/alignment boundaries;
 - conventional and extended capability cycles/truncation;

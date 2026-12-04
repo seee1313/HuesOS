@@ -227,8 +227,12 @@ Mint flow:
    request.
 3. The kernel independently decodes HMCF and cross-checks every ECAM record
    against MCFG bytes in the bound immutable archive.
-4. Unknown, missing, overlapping, overflowing, RAM-aliasing, stale-generation,
-   or widened records are rejected.
+4. Unknown, missing, overlapping, overflowing, stale-generation, or widened
+   records are rejected, as is a record whose first bus page aliases usable
+   RAM. A declared span that crosses into usable RAM further on (oversized
+   MCFG allocations on AMD platforms, whose upper buses lie in above-4 GiB
+   memory) is clamped to its RAM-free bus prefix instead of rejected; the
+   clamp is logged as a kernel observation.
 5. The kernel creates exact transport capabilities. DriverManager receives only
    rights needed to transfer them to the current `pci-manager` generation.
 6. `pci-manager` validates capability metadata against HMCF before mapping or
