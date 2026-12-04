@@ -19,17 +19,6 @@ LIMINE_BIN="${LIMINE_BIN:-$REPO_ROOT/third_party/limine}"
 ISO_DIR="build/iso"
 ISO_FILE="build/huesos.iso"
 
-# ROADMAP Part I.1: where the installed A/B ESP layout keeps its kernel and
-# HBI copies (mirrors crates/huesos-userspace/install/src/main.rs
-# `slot_kernel_path`/`slot_hbi_path`; keep both in sync). The installer
-# hashes these per slot and writes /limine.conf with both entries; the
-# ISO-time config generated here mirrors the same shape with `boot()` so a
-# single Limine image boots either layout.
-SLOT_A_KERNEL="slots/a/boot/huesos-boot"
-SLOT_A_HBI="slots/a/boot/huesos.hbi"
-SLOT_B_KERNEL="slots/b/boot/huesos-boot"
-SLOT_B_HBI="slots/b/boot/huesos.hbi"
-
 if [ ! -f "$KERNEL" ]; then
     echo "error: kernel not found at $KERNEL (run 'make build' first)" >&2
     exit 1
