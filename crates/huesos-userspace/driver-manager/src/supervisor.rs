@@ -4524,9 +4524,7 @@ impl DriverManager {
         let _ = writeln!(
             out,
             "authority\t0\t*\tconfig-mint\tmint={}\tready={},roots_handed_off={}",
-            mint,
-            self.pci_config_authority_ready,
-            self.pci_roots_handed_off
+            mint, self.pci_config_authority_ready, self.pci_roots_handed_off
         );
         let hpci = if self.acpi_hpci_eligible && self.hpci.is_some() {
             "eligible"

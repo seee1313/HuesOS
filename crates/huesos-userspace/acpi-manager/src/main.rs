@@ -487,8 +487,7 @@ fn run_namespace_initialize(
                     bootstrap,
                     format_args!(
                         "phase=init-degraded detail=0x{:x} pic_status={}",
-                        detail_flags,
-                        init.pic_status
+                        detail_flags, init.pic_status
                     ),
                 );
             }
