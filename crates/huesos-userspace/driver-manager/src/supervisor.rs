@@ -1704,7 +1704,14 @@ impl DriverManager {
                         println!("[driver-manager] installer finished successfully");
                     } else {
                         self.installer_failed = true;
-                        println!("[driver-manager] installer reported failure");
+                        // Log the installer's reason (truncated at the 128-byte
+                        // wire buffer); the serial log is the only place a
+                        // headless install failure can be diagnosed.
+                        let reason = match status.strip_prefix(b"err:") {
+                            Some(r) => core::str::from_utf8(r).unwrap_or("<invalid utf8>"),
+                            None => "<malformed result>",
+                        };
+                        println!("[driver-manager] installer reported failure: {reason}");
                     }
                     // host dropped here: the installer exits after writing its
                     // result, so the channel closes; do not re-poll it.
