@@ -40,6 +40,16 @@ if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
     exit 0
 fi
 
+# Memory-lean release build: userspace sub-builds default to one job
+# (overridable). Note: do NOT export CARGO_TARGET_DIR here — the kernel's
+# build.rs spawns a nested `cargo build` per userspace crate while the
+# parent cargo still holds the shared `.package-cache-mutate` lock, and a
+# shared target dir deadlocks the nested cargo on the exclusive lock
+# (observed 2026-12-04). Each crate keeps its own private target dir;
+# warm them with the direct builds above so the kernel build relinks
+# instead of recompiling every dependency.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+
 # A bare 512 MiB namespace: big enough for the 256 MiB A/B ESP plus a
 # meaningful root partition (the installer refuses smaller disks), sparse
 # so it costs nothing on the host until written.
