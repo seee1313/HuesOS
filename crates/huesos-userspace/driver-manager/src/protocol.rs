@@ -110,6 +110,12 @@ pub const ATTACH_HXFS_CLIENT: &str = "hxfs-client";
 pub const HXFS_READY: &str = "service:hxfs:ready";
 /// Hxfs service failed to mount.
 pub const HXFS_SERVICE_UNAVAILABLE: &str = "service:hxfs:unavailable";
+/// Hxfs service found the disk deterministically unprovisioned: a valid GPT
+/// without a `GUID_HXFS_V7` root partition, or a bare volume without an HxFS
+/// superblock. DriverManager converts this into `storage:degraded` for init
+/// (no 30-second splash timeout) and retries the mount after a successful
+/// installer run (live post-mkfs mount, no reboot).
+pub const HXFS_NO_ROOT: &str = "service:hxfs:no-root";
 /// Client asks DriverManager to open the NVMe-backed async BlockDevice service.
 pub const OPEN_BLOCK_NVME: &str = "open:block:nvme";
 /// Client asks DriverManager to open the system volume.
@@ -291,3 +297,41 @@ pub const ATTACH_AUDIO_CLIENT_RW: &str = "audio-client:rw";
 pub const ATTACH_AUDIO_CLIENT_RO: &str = "audio-client:ro";
 /// `audio-service` reported ready.
 pub const AUDIO_READY: &str = "service:audio:ready";
+
+// ---------------------------------------------------------------------------
+// UEFI/NVMe installer bootstrap protocol (ROADMAP Part I.1).
+//
+// Wire tags are plain ASCII, matched by init (sender) and DriverManager
+// (matcher), following the same convention as BOOTFS_VMO and friends.
+// ---------------------------------------------------------------------------
+
+/// Init passes the complete verified HBI image as a VMO handle with this
+/// message, so DriverManager can duplicate it into `/bin/install.elf`.
+pub const HBI_VMO: &str = "hbi-vmo";
+/// Init tells DriverManager that `install.auto=1` was requested on the
+/// kernel command line; start the installer once its inputs are present.
+pub const INSTALL_AUTO: &str = "install:auto";
+/// A registry client asks DriverManager to start the installer (human path).
+pub const INSTALL_RUN: &str = "install:run";
+/// DriverManager reports the installer was launched to the requester.
+pub const INSTALLER_STARTED: &str = "installer:started";
+/// DriverManager reports the installer could not be launched.
+pub const INSTALLER_START_FAILED: &str = "installer:err";
+/// DriverManager passes the verified HBI VMO handle to the installer.
+pub const INSTALLER_HBI_VMO: &str = "installer:hbi-vmo";
+/// DriverManager passes a writable raw-disk block channel to the installer.
+pub const INSTALLER_BLOCK_DEVICE: &str = "installer:block-device";
+/// DriverManager tells the installer that no key grant is coming (no
+/// KeyBroker authority, or the grant attempt failed): the installer formats
+/// a plain volume, which hxfs-service mounts with `key = None` too. The
+/// granted path needs no dedicated label — the installer recognises a
+/// `GrantRequest` by decoding it (embedded generation + attached reply
+/// channel).
+pub const INSTALLER_NO_KEY: &str = "installer:no-key";
+/// Installer reports its final outcome; full label is
+/// `installer:result:<status>` (e.g. `installer:result:ok`).
+pub const INSTALLER_RESULT_PREFIX: &str = "installer:result:";
+/// DriverManager tells init the installation finished successfully.
+pub const INSTALLER_DONE: &str = "installer:done";
+/// DriverManager tells init the installation failed.
+pub const INSTALLER_FAILED: &str = "installer:failed";

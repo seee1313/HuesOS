@@ -9,9 +9,18 @@
 #![no_std]
 #![no_main]
 
+// ROADMAP Part I.1: the ESP boot-marker pass (esp_state) uses `Vec`/`String`
+// for FAT I/O buffers and marker records. Static userspace binaries carry
+// their own global allocator (same pattern as hxfs-service / install).
+extern crate alloc;
+
+#[global_allocator]
+static HEAP: libcanvas::heap::ScudoHeap = libcanvas::heap::ScudoHeap::new();
+
 mod blobfs_service;
 mod bootfs;
 mod devfs_service;
+mod esp_state;
 mod fs_service;
 mod manifest;
 mod package_resolver;
@@ -26,6 +35,16 @@ use supervisor::DriverManager;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    // The static allocator starts uninitialised (`ScudoHeap::new()`); the
+    // kernel-entropy cookie must seed it before the first allocation or
+    // every alloc returns null. The ESP boot-marker pass allocates, so a
+    // failed init is fatal here — same contract as hxfs-service.
+    // SAFETY: first statement of the process entry; no other thread or
+    // allocator user exists yet.
+    if !unsafe { HEAP.init() } {
+        println!("[driver-manager] heap init failed (no kernel entropy)");
+        libcanvas::process::exit(-1);
+    }
     println!("[driver-manager] started in userspace");
 
     let bootstrap = libcanvas::channel::bootstrap();
@@ -42,7 +61,10 @@ pub extern "C" fn _start() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    libcanvas::debug::write_str("[driver-manager] PANIC\n");
+fn panic(info: &PanicInfo) -> ! {
+    // Allocation-free report (see install's panic handler for why): a panic
+    // is very often an allocation failure, and `format!` here would recurse
+    // into the same failure. `println!` formats into a fixed stack buffer.
+    println!("[driver-manager] PANIC at {info}");
     libcanvas::process::exit(-1);
 }

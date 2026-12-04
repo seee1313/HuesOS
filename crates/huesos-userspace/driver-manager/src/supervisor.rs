@@ -2,17 +2,20 @@
 
 use crate::blobfs_service::BlobFsService;
 use crate::devfs_service::DevFsService;
+use crate::esp_state;
 use crate::fs_service::FileSystemService;
 use crate::manifest::INPUT_HOST;
 use crate::protocol;
 use crate::protocol::MANIFEST_GRANTS_COMPLETE_PREFIX;
 use crate::registry::{ServiceRegistry, ServiceState};
 use crate::volume_service::VolumeManagerService;
+use alloc::string::String;
 use core::fmt::Write as _;
 use huesos_abi::{
     acpi_archive, acpi_manager, hmcf, key_broker, pci as abi_pci, pci_config, pci_hotplug,
     pci_inventory, pci_iommu, pci_lease, pci_manager, pci_mediation, usb,
 };
+use libcanvas::block::BlockDevice;
 use libcanvas::{hbi_boot, println, storage_boot, Channel, ErrorCode, Handle, Process, Vmo};
 
 /// Fallback embedded DriverHost image (same binary packaged into BOOTFS).
@@ -176,6 +179,12 @@ pub struct DriverManager {
     hxfs_generation: u64,
     hxfs_failed: bool,
     hxfs_ready: bool,
+    /// ROADMAP Part I.1: set when hxfs-service reports the disk is
+    /// deterministically unprovisioned (`service:hxfs:no-root`) or when its
+    /// bring-up fails permanently. Flushed to init as `storage:degraded`
+    /// exactly once so the splash settles immediately instead of waiting out
+    /// its 30-second timeout on a drive that will never mount this boot.
+    storage_degraded_pending: bool,
     /// Highest storage-stage percentage already flushed to init.
     storage_progress_sent: u8,
     /// Highest storage-stage percentage already reported to init.
@@ -358,6 +367,44 @@ pub struct DriverManager {
     grants_ready: [[u8; 32]; MAX_TRACKED_HOSTS],
     grants_ready_len: [usize; MAX_TRACKED_HOSTS],
     grants_ready_count: usize,
+    /// ROADMAP Part I.1: the standalone UEFI/NVMe installer (`/bin/install.elf`).
+    ///
+    /// `installer_hbi` is the complete verified HBI image init forwarded over
+    /// the bootstrap channel; DriverManager duplicates it into the installer so
+    /// the installer can extract the embedded kernel and write the byte-exact
+    /// image to the ESP. `installer` is the live supervised process.
+    /// `installer_started`/`installer_done`/`installer_failed` track the
+    /// one-shot lifecycle so the installer is never spawned twice and the
+    /// outcome is reported to init exactly once.
+    installer_hbi: Option<Vmo>,
+    installer_auto: bool,
+    /// Set when hxfs-service reported the disk deterministically
+    /// unprovisioned (`service:hxfs:no-root`). `install.auto=1` only fires
+    /// on an unprovisioned disk — reinstalling over a provisioned volume is
+    /// destructive and stays an explicit `install:run` operation.
+    storage_unprovisioned: bool,
+    /// ROADMAP Part I.1 A/B boot markers: one-shot latch for the ESP
+    /// boot-marker pass (see `esp_state`). Set on the first pass once the
+    /// NVMe namespace is online, successful or not — a failed pass stays
+    /// failed for this boot rather than retrying every tick.
+    esp_markers_done: bool,
+    /// Direct NVMe-host block device kept alive for the deferred
+    /// `/boot-confirm` write once the boot proves healthy.
+    esp_block: Option<esp_state::EspDevice>,
+    /// The `/boot-attempt` record (`"<slot> <counter>"`) written for this
+    /// boot; copied to `/boot-confirm` at the health point.
+    esp_attempt_record: Option<String>,
+    /// Run-loop iterations the HxFS root has stayed up; at
+    /// `esp_state::STORAGE_HEALTH_TICKS` the boot is confirmed healthy.
+    storage_health_ticks: u32,
+    /// One-shot latch for the `/boot-confirm` write; re-armed whenever an
+    /// hxfs-service generation reports ready (including the live post-install
+    /// restart, which must re-prove health).
+    esp_confirm_done: bool,
+    installer: Option<ManagedHost>,
+    installer_started: bool,
+    installer_done: bool,
+    installer_failed: bool,
 }
 
 const MAX_TRACKED_HOSTS: usize = 24;
@@ -598,6 +645,7 @@ impl DriverManager {
             key_broker: None,
             hxfs_generation: 0,
             hxfs_failed: false,
+            storage_degraded_pending: false,
             hxfs_ready: false,
             storage_progress: 0,
             storage_progress_sent: 0,
@@ -685,6 +733,18 @@ impl DriverManager {
             grants_ready: [[0; 32]; MAX_TRACKED_HOSTS],
             grants_ready_len: [0; MAX_TRACKED_HOSTS],
             grants_ready_count: 0,
+            installer_hbi: None,
+            installer_auto: false,
+            storage_unprovisioned: false,
+            esp_markers_done: false,
+            esp_block: None,
+            esp_attempt_record: None,
+            storage_health_ticks: 0,
+            esp_confirm_done: false,
+            installer: None,
+            installer_started: false,
+            installer_done: false,
+            installer_failed: false,
         }
     }
 
@@ -1073,6 +1133,15 @@ impl DriverManager {
                 nvme_online,
             );
             self.try_start_hxfs_service(nvme_online);
+            // ROADMAP Part I.1 A/B boot markers: one-shot ESP pass on the
+            // first tick with the NVMe namespace online. The pass does
+            // blocking FAT I/O over a *direct* host channel (never the
+            // volume-service proxy, which DriverManager's own loop serves),
+            // so blocking here cannot deadlock the loop.
+            if nvme_online && !self.esp_markers_done {
+                self.esp_markers_done = true;
+                self.init_esp_state();
+            }
             self.try_start_net_service();
             self.try_start_wlan_service();
             self.try_start_xhci_host();
@@ -1101,6 +1170,18 @@ impl DriverManager {
             self.poll_mouse_mux();
             self.poll_nvme_host();
             self.poll_hxfs_service();
+            // Health window: count the iterations the HxFS root stays up;
+            // past the threshold write `/boot-confirm` so the next boot can
+            // tell "healthy" from "previous boot died before the health
+            // point" (see esp_state).
+            if self.hxfs_ready && !self.esp_confirm_done {
+                self.storage_health_ticks = self.storage_health_ticks.saturating_add(1);
+                if self.storage_health_ticks >= esp_state::STORAGE_HEALTH_TICKS {
+                    self.esp_confirm_done = true;
+                    self.confirm_boot_health();
+                }
+            }
+            self.poll_installer();
             self.poll_net_service();
             self.poll_wlan_service();
             self.poll_btl_service();
@@ -1115,6 +1196,7 @@ impl DriverManager {
             self.poll_pci_hotplug_test();
             self.poll_quiesce(&init_bootstrap);
             self.flush_storage_progress(&init_bootstrap);
+            self.flush_installer_result(&init_bootstrap);
             self.wait_until_active(&init_bootstrap);
         }
     }
@@ -1152,6 +1234,7 @@ impl DriverManager {
         push_ch(self.usb_kbd_rx.as_ref());
         push_ch(self.usb_mouse_rx.as_ref());
         push_ch(self.hxfs_service.as_ref().map(|h| &h.bootstrap));
+        push_ch(self.installer.as_ref().map(|h| &h.bootstrap));
         push_ch(self.net_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.wlan_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.btl_service.as_ref().map(|h| &h.bootstrap));
@@ -1170,6 +1253,20 @@ impl DriverManager {
                 libcanvas::system::sleep_ms(10);
             }
         }
+    }
+
+    /// Mark the HxFS bring-up as permanently failed for this boot and queue
+    /// the deterministic `storage:degraded` report for init.
+    ///
+    /// Every terminal HxFS failure (launch errors, no-root, unavailable,
+    /// closed channel) lands here: `hxfs_failed` blocks further launch
+    /// attempts, and init would otherwise sit through the full splash timeout
+    /// to reach the same conclusion. Reporting degraded immediately lets the
+    /// boot proceed; a successful installer run clears `hxfs_failed` and the
+    /// main loop live-mounts the new volume without a reboot.
+    fn mark_hxfs_failed(&mut self) {
+        self.hxfs_failed = true;
+        self.storage_degraded_pending = true;
     }
 
     /// Record a storage-stage milestone for the boot splash.
@@ -1196,6 +1293,16 @@ impl DriverManager {
         if self.storage_skipped_pending && !self.storage_skipped_sent {
             let _ = init_bootstrap.write(b"storage:skipped");
             self.storage_skipped_sent = true;
+        }
+        // ROADMAP Part I.1: the deterministic unprovisioned/failed-storage
+        // report. Sent exactly once; it settles init's storage stage as
+        // Degraded so boot proceeds immediately. A later live mount (after a
+        // successful installer run) still reports `storage:progress:100` +
+        // `storage:ready`, which init treats as informational once the stage
+        // has settled.
+        if self.storage_degraded_pending {
+            self.storage_degraded_pending = false;
+            let _ = init_bootstrap.write(b"storage:degraded");
         }
         if self.storage_progress <= self.storage_progress_sent {
             return;
@@ -1248,7 +1355,7 @@ impl DriverManager {
         };
         let Ok(Some(entry)) = bootfs.get_entry("/services/hxfs.elf") else {
             println!("[driver-manager] Hxfs service ELF missing from BOOTFS");
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         };
         let Some(bootfs_vmo) = self.fs.vmo() else {
@@ -1263,36 +1370,36 @@ impl DriverManager {
         );
         let Ok((process, bootstrap)) = launched else {
             println!("[driver-manager] failed to launch Hxfs service");
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         };
         let Some(next_generation) = self.hxfs_generation.checked_add(1) else {
             println!("[driver-manager] Hxfs generation exhausted; fail-closed");
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         };
         let Some(broker) = self.key_broker.as_ref() else {
             println!("[driver-manager] no KeyBroker authority; Hxfs launch denied");
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         };
         let Ok((service_grant, broker_grant)) = Channel::pair() else {
             println!("[driver-manager] key grant channel creation failed");
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         };
         let Ok(service_grant) =
             service_grant.restrict(huesos_abi::rights::READ | huesos_abi::rights::TRANSFER)
         else {
             println!("[driver-manager] Hxfs grant right reduction failed");
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         };
         let Ok(broker_grant) =
             broker_grant.restrict(huesos_abi::rights::WRITE | huesos_abi::rights::TRANSFER)
         else {
             println!("[driver-manager] broker grant right reduction failed");
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         };
         let request = key_broker::GrantRequest::new(next_generation);
@@ -1304,7 +1411,7 @@ impl DriverManager {
                 "[driver-manager] KeyBroker grant request failed: {}",
                 error.as_str()
             );
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         }
         if let Err((error, _handle)) =
@@ -1314,7 +1421,7 @@ impl DriverManager {
                 "[driver-manager] Hxfs key grant transfer failed: {}",
                 error.as_str()
             );
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         }
         self.hxfs_generation = next_generation;
@@ -1330,7 +1437,7 @@ impl DriverManager {
                 "[driver-manager] failed to transfer Hxfs block device: {}",
                 error.as_str()
             );
-            self.hxfs_failed = true;
+            self.mark_hxfs_failed();
             return;
         }
         println!(
@@ -1338,6 +1445,386 @@ impl DriverManager {
             huesos_abi::USER_STACK_HXFS_SIZE
         );
         self.hxfs_service = Some(ManagedHost { process, bootstrap });
+    }
+
+    // ----------------------------------------------------------------------
+    // ROADMAP Part I.1: standalone UEFI/NVMe installer (`/bin/install.elf`).
+    //
+    // The installer is a one-shot, statically-linked `ET_EXEC` program — the
+    // same launch model as `hxfs-service` (bootstrap-channel handoff, no
+    // `ld-huesos.so`, no `stdio` capability slots). It is launched only once
+    // the verified HBI VMO, the writable block channel and the key-broker
+    // authority are all present, and never twice per boot.
+    // ----------------------------------------------------------------------
+
+    /// A registry client asked DriverManager to start the installer.
+    ///
+    /// Reports `installer:started` or `installer:err` back on the requesting
+    /// registry channel, then delegates to [`try_start_installer_gated`] so the
+    /// actual launch is gated on the same preconditions as the automatic path.
+    fn request_installer(&mut self) {
+        let launched = if self.installer_started || self.installer.is_some() {
+            true
+        } else {
+            self.try_start_installer_gated(true)
+        };
+        // Read the registry channel fresh here: `try_start_installer_gated`
+        // took `&mut self`, so any borrow held across that call is dead.
+        if let Some(registry) = self.registry_channel.as_ref() {
+            if launched {
+                let _ = registry.write(protocol::INSTALLER_STARTED.as_bytes());
+            } else {
+                let _ = registry.write(protocol::INSTALLER_START_FAILED.as_bytes());
+            }
+        }
+    }
+
+    /// Start the installer when every precondition holds.
+    ///
+    /// `report_missing` is set on the human (`install:run`) path so a caller
+    /// that asked for the installer learns promptly when the verified HBI has
+    /// not arrived yet; the automatic path stays silent and simply retries on
+    /// the next tick once the HBI VMO lands.
+    fn try_start_installer(&mut self) {
+        let _ = self.try_start_installer_gated(false);
+    }
+
+    fn try_start_installer_gated(&mut self, _report_missing: bool) -> bool {
+        if self.installer_started || self.installer.is_some() {
+            return true;
+        }
+        if !self.bootfs_loaded {
+            return false;
+        }
+        let Some(bootfs) = self.fs.bootfs() else {
+            return false;
+        };
+        let Ok(Some(entry)) = bootfs.get_entry("/bin/install.elf") else {
+            println!("[driver-manager] installer ELF missing from BOOTFS");
+            self.installer_failed = true;
+            return false;
+        };
+        // Copy the entry out so the `self.fs` borrow ends before the `&mut self`
+        // calls below (volume/broker/spawn). `Entry` is `Copy`.
+        let install_offset = entry.offset;
+        let install_len = entry.len;
+        // The verified HBI has not arrived yet; retry once init forwards it.
+        let hbi_ready = self.installer_hbi.is_some();
+        if !hbi_ready {
+            return false;
+        }
+        let nvme_online = self.registry.state("block:nvme") == Some(ServiceState::Online);
+        if !nvme_online {
+            return false;
+        }
+        // Open the writable whole-namespace block channel before spawning, so a
+        // failure here does not leave a half-handed-off process alive.
+        let block_channel = match (&self.nvme_host, &mut self.volume) {
+            (Some(nvme_host), volume) => {
+                volume.open_fs_candidate_channel(&nvme_host.bootstrap, nvme_online)
+            }
+            (None, _) => return false,
+        };
+        let Ok(block_channel) = block_channel else {
+            return false;
+        };
+
+        let Some(bootfs_vmo) = self.fs.vmo() else {
+            return false;
+        };
+        let launched = libcanvas::process::spawn_elf_from_vmo_with_stack(
+            "install",
+            bootfs_vmo,
+            install_offset,
+            install_len,
+            huesos_abi::USER_STACK_HXFS_SIZE,
+        );
+        let Ok((process, bootstrap)) = launched else {
+            println!("[driver-manager] failed to launch installer");
+            self.installer_failed = true;
+            return false;
+        };
+
+        // Hand the verified HBI to the installer (it extracts the embedded
+        // kernel and writes the byte-exact image to the ESP). The `is_some`
+        // check above already returned early when absent, so this binding is
+        // infallible.
+        let Some(hbi) = self.installer_hbi.as_ref() else {
+            return false;
+        };
+        let hbi_rights = huesos_abi::rights::READ | huesos_abi::rights::TRANSFER;
+        let Ok(hbi_dup) = hbi.duplicate(hbi_rights) else {
+            println!("[driver-manager] failed to duplicate HBI for installer");
+            self.installer_failed = true;
+            return false;
+        };
+        if let Err((error, _handle)) = bootstrap.write_handle(
+            protocol::INSTALLER_HBI_VMO.as_bytes(),
+            hbi_dup.into_handle(),
+        ) {
+            println!(
+                "[driver-manager] failed to transfer HBI to installer: {}",
+                error.as_str()
+            );
+            self.installer_failed = true;
+            return false;
+        }
+        // Hand the writable whole-namespace block channel.
+        if let Err((error, _handle)) = bootstrap.write_handle(
+            protocol::INSTALLER_BLOCK_DEVICE.as_bytes(),
+            block_channel.into_handle(),
+        ) {
+            println!(
+                "[driver-manager] failed to transfer block device to installer: {}",
+                error.as_str()
+            );
+            self.installer_failed = true;
+            return false;
+        }
+
+        // Optional key grant: request a one-shot generation from the broker and
+        // forward the reply channel. No broker (or any grant failure) simply
+        // means the installer formats a plain volume, which hxfs-service mounts
+        // with `key = None` too, so format and mount still agree.
+        let has_broker = self.key_broker.is_some();
+        let granted = has_broker && self.try_installer_key_grant(&bootstrap);
+        if granted {
+            self.hxfs_generation = self.hxfs_generation.saturating_add(1);
+        }
+        if !granted {
+            // No KeyBroker authority (or the grant attempt failed): tell the
+            // installer explicitly to format a plain volume instead of making
+            // it wait out its handoff budget for a grant that never comes.
+            let _ = bootstrap.write(protocol::INSTALLER_NO_KEY.as_bytes());
+        }
+
+        self.installer_started = true;
+        self.installer = Some(ManagedHost { process, bootstrap });
+        println!(
+            "[driver-manager] launched installer (stack_bytes={})",
+            huesos_abi::USER_STACK_HXFS_SIZE
+        );
+        true
+    }
+
+    /// Request a one-shot key-broker grant and forward the reply channel to the
+    /// installer. Returns whether a grant reply channel was successfully handed
+    /// over; on any failure the installer is left to format a plain volume.
+    fn try_installer_key_grant(&mut self, bootstrap: &Channel) -> bool {
+        // Read the broker channel fresh here so no borrow is held across the
+        // `self.hxfs_generation` write below.
+        let Some(broker) = self.key_broker.as_ref() else {
+            return false;
+        };
+        let Some(next_generation) = self.hxfs_generation.checked_add(1) else {
+            println!("[driver-manager] installer grant generation exhausted; plain volume");
+            return false;
+        };
+        let Ok((service_grant, broker_grant)) = Channel::pair() else {
+            println!("[driver-manager] installer grant channel creation failed; plain volume");
+            return false;
+        };
+        let Ok(service_grant) =
+            service_grant.restrict(huesos_abi::rights::READ | huesos_abi::rights::TRANSFER)
+        else {
+            println!("[driver-manager] installer grant right reduction failed; plain volume");
+            return false;
+        };
+        let Ok(broker_grant) =
+            broker_grant.restrict(huesos_abi::rights::WRITE | huesos_abi::rights::TRANSFER)
+        else {
+            println!(
+                "[driver-manager] installer broker grant right reduction failed; plain volume"
+            );
+            return false;
+        };
+        let request = key_broker::GrantRequest::new(next_generation);
+        let request_bytes = request.encode();
+        if let Err((error, _handle)) =
+            broker.write_handle(&request_bytes, broker_grant.into_handle())
+        {
+            println!(
+                "[driver-manager] installer KeyBroker grant request failed: {}; plain volume",
+                error.as_str()
+            );
+            return false;
+        }
+        if let Err((error, _handle)) =
+            bootstrap.write_handle(&request_bytes, service_grant.into_handle())
+        {
+            println!(
+                "[driver-manager] installer key grant transfer failed: {}; plain volume",
+                error.as_str()
+            );
+            return false;
+        }
+        println!(
+            "[driver-manager] issued one-shot installer key grant generation {next_generation}"
+        );
+        true
+    }
+
+    /// Poll the installer's bootstrap channel for its one-shot result.
+    ///
+    /// Mirrors [`poll_hxfs_service`]: take the host by value, drain a bounded
+    /// number of messages per tick, restore on a benign `ShouldWait` yield and
+    /// drop permanently on `PeerClosed`/error. The installer reports
+    /// `installer:result:ok` or `installer:result:err:<reason>`; DriverManager
+    /// forwards a terminal marker to init exactly once.
+    fn poll_installer(&mut self) {
+        let mut buf = [0u8; 128];
+        let Some(host) = self.installer.take() else {
+            return;
+        };
+        let _keep_process_alive = &host.process;
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            budget = match budget.checked_sub(1) {
+                Some(remaining) => remaining,
+                None => {
+                    self.installer = Some(host);
+                    return;
+                }
+            };
+            match host.bootstrap.read_into(&mut buf) {
+                Ok(n) if buf[..n].starts_with(protocol::INSTALLER_RESULT_PREFIX.as_bytes()) => {
+                    let status = &buf[protocol::INSTALLER_RESULT_PREFIX.len()..n];
+                    if status == b"ok" {
+                        self.installer_done = true;
+                        self.installer_failed = false;
+                        // Live post-mkfs mount: the disk now carries a GPT
+                        // and a root volume. Clear the terminal-failure latch
+                        // so the main loop restarts hxfs-service on the next
+                        // tick — no reboot required.
+                        self.hxfs_failed = false;
+                        // The disk was unprovisioned when the installer was
+                        // launched; it is provisioned now, so a retry must
+                        // not fire again.
+                        self.storage_unprovisioned = false;
+                        println!("[driver-manager] installer finished successfully");
+                    } else {
+                        self.installer_failed = true;
+                        // Log the installer's reason (truncated at the 128-byte
+                        // wire buffer); the serial log is the only place a
+                        // headless install failure can be diagnosed.
+                        let reason = match status.strip_prefix(b"err:") {
+                            Some(r) => core::str::from_utf8(r).unwrap_or("<invalid utf8>"),
+                            None => "<malformed result>",
+                        };
+                        println!("[driver-manager] installer reported failure: {reason}");
+                    }
+                    // host dropped here: the installer exits after writing its
+                    // result, so the channel closes; do not re-poll it.
+                    return;
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) => {
+                    self.installer = Some(host);
+                    return;
+                }
+                Err(error) => {
+                    println!(
+                        "[driver-manager] installer channel closed: {} (host dropped)",
+                        error.as_str()
+                    );
+                    // The installer exited without a parsable result marker
+                    // (crash, or the channel closed mid-write). Treat as
+                    // failure unless it already reported success.
+                    if !self.installer_done {
+                        self.installer_failed = true;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// ROADMAP Part I.1: one-shot ESP boot-marker pass.
+    ///
+    /// Attaches a *direct* NVMe-host block client (the same handshake the
+    /// registry's `block:nvme` service uses — never the volume-service range
+    /// proxy, whose completions DriverManager's own loop must drive), then
+    /// runs [`esp_state::boot_marker_pass`]: roll the limine.conf back to
+    /// the fallback slot when the previous boot of the active slot never
+    /// confirmed, and record this boot's attempt marker for the slot this
+    /// boot is actually running. Any failure (bare disk, foreign ESP,
+    /// corrupt markers) leaves the markers inactive for this boot.
+    fn init_esp_state(&mut self) {
+        let Some(nvme_host) = self.nvme_host.as_ref() else {
+            return;
+        };
+        let Ok((client_end, driver_end)) = Channel::pair() else {
+            println!("[driver-manager] ESP state: channel pair failed");
+            return;
+        };
+        if let Err((error, _handle)) = nvme_host.bootstrap.write_handle(
+            protocol::ATTACH_BLOCK_NVME_CLIENT.as_bytes(),
+            driver_end.into_handle(),
+        ) {
+            println!(
+                "[driver-manager] ESP state: NVMe attach failed: {}",
+                error.as_str()
+            );
+            return;
+        }
+        let Ok(device) = BlockDevice::from_channel(client_end) else {
+            println!("[driver-manager] ESP state: block device adopt failed");
+            return;
+        };
+        let Some(dev) = esp_state::EspDevice::new(device) else {
+            println!("[driver-manager] ESP state: unsupported block geometry");
+            return;
+        };
+        match esp_state::boot_marker_pass(&dev) {
+            Ok(state) => {
+                if let Some(other) = state.rolled_back_to {
+                    println!(
+                        "[driver-manager] boot markers: slot {} never confirmed; rolled back to {other}",
+                        state.active_slot
+                    );
+                }
+                println!(
+                    "[driver-manager] ESP boot state active (slot {} attempt {})",
+                    state.active_slot, state.attempt_record
+                );
+                self.esp_attempt_record = Some(state.attempt_record);
+                self.esp_block = Some(dev);
+            }
+            Err(error) => {
+                println!("[driver-manager] ESP boot markers inactive: {error:?}");
+            }
+        }
+    }
+
+    /// Write this boot's `/boot-confirm` marker once the HxFS root has
+    /// stayed up past the health window. The attempt record is consumed:
+    /// confirmation happens at most once per hxfs-service generation.
+    fn confirm_boot_health(&mut self) {
+        let Some(record) = self.esp_attempt_record.clone() else {
+            return;
+        };
+        let Some(dev) = self.esp_block.as_ref() else {
+            return;
+        };
+        match esp_state::write_confirm(dev, &record) {
+            Ok(()) => println!("[driver-manager] boot health confirmed (marker {record})"),
+            Err(error) => println!("[driver-manager] boot-confirm write failed: {error:?}"),
+        }
+    }
+
+    /// Report the installer's terminal outcome to init exactly once.
+    ///
+    /// Called from the main loop after [`poll_installer`]; a no-op until the
+    /// installer has reached a terminal state.
+    fn flush_installer_result(&mut self, init_bootstrap: &Channel) {
+        if self.installer_done {
+            // Only fire once: clear the flag after reporting.
+            self.installer_done = false;
+            let _ = init_bootstrap.write(protocol::INSTALLER_DONE.as_bytes());
+        } else if self.installer_failed {
+            self.installer_failed = false;
+            let _ = init_bootstrap.write(protocol::INSTALLER_FAILED.as_bytes());
+        }
     }
 
     fn try_start_net_service(&mut self) {
@@ -2710,6 +3197,28 @@ impl DriverManager {
                     println!("[driver-manager] received storage boot-info VMO");
                     self.install_storage_boot_info(Vmo::from_handle(handle));
                 }
+                Ok((n, Some(handle))) if &buf[..n] == protocol::HBI_VMO.as_bytes() => {
+                    println!("[driver-manager] received verified HBI VMO from init");
+                    self.installer_hbi = Some(Vmo::from_handle(handle));
+                    // The automatic path only fires on a disk hxfs-service
+                    // has already reported unprovisioned. Formatting is
+                    // destructive; a provisioned volume is never reinstalled
+                    // automatically. The explicit `install:run` registry path
+                    // is not gated this way.
+                    if self.installer_auto && self.storage_unprovisioned {
+                        self.try_start_installer();
+                    }
+                }
+                Ok((n, None)) if &buf[..n] == protocol::INSTALL_AUTO.as_bytes() => {
+                    println!("[driver-manager] init requested automatic install");
+                    self.installer_auto = true;
+                    // `install:auto` can arrive before the storage probe
+                    // resolves; the HXFS_NO_ROOT report is the other half of
+                    // the trigger. Start only once both are known.
+                    if self.storage_unprovisioned {
+                        self.try_start_installer();
+                    }
+                }
                 Ok((n, None)) if &buf[..n] == b"storage:off" => {
                     self.storage_off = true;
                 }
@@ -2911,6 +3420,9 @@ impl DriverManager {
                 }
                 Ok(n) if &buf[..n] == protocol::OPEN_QUERY.as_bytes() => {
                     self.open_query_channel();
+                }
+                Ok(n) if &buf[..n] == protocol::INSTALL_RUN.as_bytes() => {
+                    self.request_installer();
                 }
                 Ok(_) => println!("[driver-manager] unknown registry request"),
                 Err(ErrorCode::ShouldWait) => return,
@@ -4811,6 +5323,11 @@ impl DriverManager {
                 Ok(n) if &buf[..n] == protocol::HXFS_READY.as_bytes() => {
                     self.hxfs_ready = true;
                     self.hxfs_failed = false;
+                    // Re-arm the boot-health window for this service
+                    // generation (a live post-install restart must prove
+                    // health again before its boot gets confirmed).
+                    self.storage_health_ticks = 0;
+                    self.esp_confirm_done = false;
                     self.hxfs_service = Some(host);
                     println!("[driver-manager] Hxfs service ready");
                     self.storage_milestone(100);
@@ -4821,8 +5338,31 @@ impl DriverManager {
                     self.probe_key_broker_fail_closed();
                     return;
                 }
+                Ok(n) if &buf[..n] == protocol::HXFS_NO_ROOT.as_bytes() => {
+                    // Deterministic unprovisioned-disk report: the host is
+                    // dropped (the service exits after writing the marker).
+                    // Init learns immediately via `storage:degraded` instead
+                    // of waiting out the splash timeout; a successful
+                    // installer run clears `hxfs_failed` so the main loop
+                    // live-mounts the freshly written volume.
+                    self.mark_hxfs_failed();
+                    self.hxfs_ready = false;
+                    // Auto-install only fires on an unprovisioned disk; an
+                    // already-provisioned volume is left untouched.
+                    self.storage_unprovisioned = true;
+                    println!(
+                        "[driver-manager] storage unprovisioned (no root volume); reporting degraded"
+                    );
+                    // Kick the automatic install immediately instead of
+                    // waiting for the next HBI arrival or `install:auto`
+                    // message; the HBI may already be in hand.
+                    if self.installer_auto {
+                        self.try_start_installer();
+                    }
+                    return;
+                }
                 Ok(n) if &buf[..n] == protocol::HXFS_SERVICE_UNAVAILABLE.as_bytes() => {
-                    self.hxfs_failed = true;
+                    self.mark_hxfs_failed();
                     self.hxfs_ready = false;
                     // host is dropped here; the explicit unavailable
                     // marker is permanent for this bring-up.
@@ -4841,7 +5381,7 @@ impl DriverManager {
                         "[driver-manager] Hxfs service channel failed: {} (host dropped, no more polls)",
                         error.as_str()
                     );
-                    self.hxfs_failed = true;
+                    self.mark_hxfs_failed();
                     self.hxfs_ready = false;
                     // host is dropped here; do not put it back so the
                     // busy-poll on the closed channel cannot resume.

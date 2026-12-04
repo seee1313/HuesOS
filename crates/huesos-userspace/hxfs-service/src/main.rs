@@ -118,6 +118,21 @@ struct BlockWindow {
     blocks: u64,
 }
 
+/// The terminal classification of the bootstrap mount handoff.
+enum MountOutcome {
+    /// The volume mounted; the service can go ready.
+    Mounted(Box<MountedHxfs>),
+    /// The disk is readable but carries no mountable root: a valid GPT
+    /// without `GUID_HXFS_V7`, or a bare volume without an HxFS
+    /// superblock. DriverManager turns this into `storage:degraded` so boot
+    /// proceeds immediately instead of waiting out the splash timeout, and a
+    /// later installer run can live-mount without a reboot.
+    Unprovisioned,
+    /// Any real failure: I/O error, corrupt volume, key denial, handoff
+    /// timeout, or a channel that closed mid-handoff.
+    Failed,
+}
+
 /// Where the volume was found on the device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DiskLayout {
@@ -125,6 +140,183 @@ enum DiskLayout {
     GptPartition(BlockWindow),
     /// A bare filesystem with no partition table ("superfloppy").
     SuperFloppy,
+    /// A protective MBR is present, but the disk carries no mountable
+    /// `GUID_HXFS_V7` root: either a valid GPT without that partition or a
+    /// GPT whose header/entries cannot be parsed. Deterministically
+    /// unprovisioned (or corrupted) — not an I/O failure.
+    GptWithoutRoot,
+    /// No partition table and no HxFS superblock signature at LBA 0: a bare,
+    /// unprovisioned volume (a blank or freshly partitioned disk).
+    Unprovisioned,
+    /// A read during the probe failed — a real device error, not an
+    /// unprovisioned disk.
+    IoError,
+}
+
+/// Decide whether the device carries a GPT with an HxFS partition.
+///
+/// The probe is deliberately read-only and cheap: one 4 KiB block for the
+/// protective MBR plus the primary header, and one 4 KiB block per entry array
+/// block it has to walk. A bare volume fails the MBR signature test on its
+/// superblock bytes and is sniffed for an HxFS superblock in that same block,
+/// so a disk without a partition table keeps working while a blank one is
+/// reported as deterministically unprovisioned instead of surfacing as a
+/// mount-error guess.
+fn probe_disk_layout(device: &mut libcanvas::block::BlockDevice) -> DiskLayout {
+    let mut block = [0u8; 4096];
+    if device.read_blocks(0, HXFS_LBA_FACTOR, &mut block).is_err() {
+        return DiskLayout::IoError;
+    }
+    // Protective MBR: boot signature plus a single type-0xEE entry at the
+    // first partition slot.
+    if block[510] != 0x55 || block[511] != 0xAA || block[446 + 4] != 0xEE {
+        // Bare-volume candidate: LBA 0 carries the HxFS superblock when this
+        // disk is a superfloppy volume.
+        return if block_has_hxfs_superblock(&block) {
+            DiskLayout::SuperFloppy
+        } else {
+            DiskLayout::Unprovisioned
+        };
+    }
+    match gpt_root_window(&block, device) {
+        GptRoot::Found(window) => DiskLayout::GptPartition(window),
+        GptRoot::None => DiskLayout::GptWithoutRoot,
+        GptRoot::Io => DiskLayout::IoError,
+    }
+}
+
+/// Deterministic "does this block carry an HxFS superblock signature?" check.
+///
+/// This is deliberately NOT a mount validation — the real mount re-checks the
+/// CRC, format GUID and version. It only separates "bare volume with a
+/// filesystem" from "bare volume without one", so the unprovisioned case is a
+/// positive detection instead of a byproduct of journal/mount error taxonomy.
+fn block_has_hxfs_superblock(block: &[u8; 4096]) -> bool {
+    let block_type = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+    if block_type != huesos_hxfs::format::BLOCK_TYPE_SUPERBLOCK {
+        return false;
+    }
+    let type_version = u16::from_le_bytes([block[4], block[5]]);
+    if type_version != 1 && type_version != 6 {
+        return false;
+    }
+    let header_bytes = u16::from_le_bytes([block[6], block[7]]);
+    if header_bytes != 40 {
+        return false;
+    }
+    let self_lba = match block[24..32].try_into() {
+        Ok(bytes) => u64::from_le_bytes(bytes),
+        Err(_) => return false,
+    };
+    if self_lba != 0 {
+        return false;
+    }
+    block[40..56] == huesos_hxfs::format::FORMAT_GUID
+}
+
+/// The outcome of walking a GPT for the HxFS root partition.
+enum GptRoot {
+    Found(BlockWindow),
+    /// Parsed cleanly but no mountable `GUID_HXFS_V7` entry exists (or the
+    /// GPT header/entries are corrupt, or the HxFS entry is misaligned/empty).
+    None,
+    /// A read during the walk failed.
+    Io,
+}
+
+/// Find the HxFS v7 partition of a protective-MBR + GPT disk.
+///
+/// The caller has already verified the protective-MBR signature; this walks
+/// the GPT header and entry array. Returns [`GptRoot::None`] for a disk that
+/// parses cleanly but carries no mountable HxFS root, and [`GptRoot::Io`] when
+/// a device read fails — the two must stay distinct so an I/O error is never
+/// reported as an unprovisioned disk.
+fn gpt_root_window(
+    first_block: &[u8; 4096],
+    device: &mut libcanvas::block::BlockDevice,
+) -> GptRoot {
+    let header = match huesos_hxfs::gpt::parse_gpt_header(&first_block[512..1024]) {
+        Ok(header) => header,
+        Err(_) => return GptRoot::None,
+    };
+    let entry_size = match usize::try_from(header.partition_entry_size) {
+        Ok(size) => size,
+        Err(_) => return GptRoot::None,
+    };
+    if !(huesos_gpt::GPT_ENTRY_SIZE..=4096).contains(&entry_size) {
+        return GptRoot::None;
+    }
+    let entry_size_u64 = match u64::try_from(entry_size) {
+        Ok(value) => value,
+        Err(_) => return GptRoot::None,
+    };
+    let array_byte = match header.partition_entries_lba.checked_mul(512) {
+        Some(byte) => byte,
+        None => return GptRoot::None,
+    };
+    let mut block = *first_block;
+    let mut cached_block = u64::MAX;
+    for index in 0..header.partition_entry_count {
+        let byte = match u64::from(index)
+            .checked_mul(entry_size_u64)
+            .and_then(|off| array_byte.checked_add(off))
+        {
+            Some(byte) => byte,
+            None => return GptRoot::None,
+        };
+        let block_index = byte / 4096;
+        let offset = match usize::try_from(byte % 4096) {
+            Ok(offset) => offset,
+            Err(_) => return GptRoot::None,
+        };
+        // An entry that straddles a 4 KiB block boundary would need a
+        // two-block read; the UEFI baseline (128-byte entries) never does, and
+        // refusing is safer than stitching.
+        let end = match offset.checked_add(entry_size) {
+            Some(end) => end,
+            None => return GptRoot::None,
+        };
+        if end > block.len() {
+            return GptRoot::None;
+        }
+        if block_index != cached_block {
+            let lba = match block_index.checked_mul(u64::from(HXFS_LBA_FACTOR)) {
+                Some(lba) => lba,
+                None => return GptRoot::None,
+            };
+            if device
+                .read_blocks(lba, HXFS_LBA_FACTOR, &mut block)
+                .is_err()
+            {
+                return GptRoot::Io;
+            }
+            cached_block = block_index;
+        }
+        let entry = match huesos_hxfs::gpt::parse_partition_entry(&block[offset..end]) {
+            Ok(entry) => entry,
+            Err(_) => return GptRoot::None,
+        };
+        if entry.is_empty() || entry.type_guid != huesos_gpt::GUID_HXFS_V7_BYTES {
+            continue;
+        }
+        // An HxFS volume is addressed in 4 KiB blocks, so a partition that
+        // does not start on a 4 KiB boundary cannot be mounted as one.
+        if !entry.first_lba.is_multiple_of(u64::from(HXFS_LBA_FACTOR)) {
+            return GptRoot::None;
+        }
+        let blocks = match entry.block_count() {
+            Ok(count) => count / u64::from(HXFS_LBA_FACTOR),
+            Err(_) => return GptRoot::None,
+        };
+        if blocks == 0 {
+            return GptRoot::None;
+        }
+        return GptRoot::Found(BlockWindow {
+            first_lba: entry.first_lba,
+            blocks,
+        });
+    }
+    GptRoot::None
 }
 
 struct BlockDeviceReader {
@@ -208,81 +400,6 @@ impl BlockStore for BlockDeviceReader {
     fn flush(&mut self) -> Result<(), HxfsError> {
         self.device.flush().map_err(|_| HxfsError::Io)
     }
-}
-
-/// Decide whether the device carries a GPT with an HxFS partition.
-///
-/// The probe is deliberately read-only and cheap: one 4 KiB block for the
-/// protective MBR plus the primary header, and one 4 KiB block per entry array
-/// block it has to walk. A bare volume fails the MBR signature test on its
-/// superblock bytes and is mounted as a superfloppy exactly as before, so a
-/// disk without a partition table keeps working.
-fn probe_disk_layout(device: &mut libcanvas::block::BlockDevice) -> DiskLayout {
-    match gpt_hxfs_partition(device) {
-        Some(window) => DiskLayout::GptPartition(window),
-        None => DiskLayout::SuperFloppy,
-    }
-}
-
-/// Find the HxFS v7 partition of a protective-MBR + GPT disk.
-///
-/// Returns the partition's window in 4 KiB HxFS blocks, or `None` if this is
-/// not a GPT disk, has no HxFS partition, or the partition is not 4 KiB
-/// aligned in 512-byte LBAs (an HxFS volume cannot be mounted from a
-/// misaligned start).
-fn gpt_hxfs_partition(device: &mut libcanvas::block::BlockDevice) -> Option<BlockWindow> {
-    let mut block = [0u8; 4096];
-    device.read_blocks(0, HXFS_LBA_FACTOR, &mut block).ok()?;
-    // Protective MBR: boot signature plus a single type-0xEE entry at the
-    // first partition slot.
-    if block[510] != 0x55 || block[511] != 0xAA || block[446 + 4] != 0xEE {
-        return None;
-    }
-    let header = huesos_hxfs::gpt::parse_gpt_header(&block[512..1024]).ok()?;
-    let entry_size = usize::try_from(header.partition_entry_size).ok()?;
-    if !(huesos_gpt::GPT_ENTRY_SIZE..=4096).contains(&entry_size) {
-        return None;
-    }
-    let entry_size_u64 = u64::try_from(entry_size).ok()?;
-    let array_byte = header.partition_entries_lba.checked_mul(512)?;
-    let mut cached_block = u64::MAX;
-    for index in 0..header.partition_entry_count {
-        let byte = u64::from(index)
-            .checked_mul(entry_size_u64)
-            .and_then(|off| array_byte.checked_add(off))?;
-        let block_index = byte / 4096;
-        let offset = usize::try_from(byte % 4096).ok()?;
-        // An entry that straddles a 4 KiB block boundary would need a
-        // two-block read; the UEFI baseline (128-byte entries) never does, and
-        // refusing is safer than stitching.
-        let end = offset.checked_add(entry_size)?;
-        if end > block.len() {
-            return None;
-        }
-        if block_index != cached_block {
-            let lba = block_index.checked_mul(u64::from(HXFS_LBA_FACTOR))?;
-            device.read_blocks(lba, HXFS_LBA_FACTOR, &mut block).ok()?;
-            cached_block = block_index;
-        }
-        let entry = huesos_hxfs::gpt::parse_partition_entry(&block[offset..end]).ok()?;
-        if entry.is_empty() || entry.type_guid != huesos_gpt::GUID_HXFS_V7_BYTES {
-            continue;
-        }
-        // An HxFS volume is addressed in 4 KiB blocks, so a partition that
-        // does not start on a 4 KiB boundary cannot be mounted as one.
-        if !entry.first_lba.is_multiple_of(u64::from(HXFS_LBA_FACTOR)) {
-            return None;
-        }
-        let blocks = entry.block_count().ok()? / u64::from(HXFS_LBA_FACTOR);
-        if blocks == 0 {
-            return None;
-        }
-        return Some(BlockWindow {
-            first_lba: entry.first_lba,
-            blocks,
-        });
-    }
-    None
 }
 
 type MountedHxfs = FixedHxfsWriter<
@@ -2495,7 +2612,7 @@ fn clear_secret(secret: &mut [u8]) {
     }
 }
 
-fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
+fn mount_from_bootstrap(bootstrap: &Channel) -> MountOutcome {
     let mut buf = [0u8; 64];
     let mut volume_key: Option<libcanvas::system::VolumeKey> = None;
     // Bound the handoff in WALL TIME. This loop is the one place the
@@ -2521,7 +2638,7 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
             {
                 let Some(request) = huesos_abi::key_broker::GrantRequest::decode(&buf[..n]) else {
                     drop(handle);
-                    return None;
+                    return MountOutcome::Failed;
                 };
                 match receive_key_grant(request, Channel::from_handle(handle)) {
                     Ok(key) => {
@@ -2538,14 +2655,14 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
                     }
                     Err(error) => {
                         println!("[hxfs] key grant rejected: {}", error.as_str());
-                        return None;
+                        return MountOutcome::Failed;
                     }
                 }
             }
             Ok((n, Some(handle))) if &buf[..n] == b"hxfs:block-device" => {
                 let channel = Channel::from_handle(handle);
                 let Ok(mut device) = libcanvas::block::BlockDevice::from_channel(channel) else {
-                    return None;
+                    return MountOutcome::Failed;
                 };
                 // Partitioned disks carry a protective MBR + GPT; a bare
                 // volume is a superfloppy. Probe before the first filesystem
@@ -2564,6 +2681,18 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
                         println!("[hxfs] layout=superfloppy");
                         None
                     }
+                    DiskLayout::GptWithoutRoot => {
+                        println!("[hxfs] GPT disk without a mountable GUID_HXFS_V7 root partition");
+                        return MountOutcome::Unprovisioned;
+                    }
+                    DiskLayout::Unprovisioned => {
+                        println!("[hxfs] bare volume without an HxFS superblock");
+                        return MountOutcome::Unprovisioned;
+                    }
+                    DiskLayout::IoError => {
+                        println!("[hxfs] disk layout probe read failed");
+                        return MountOutcome::Failed;
+                    }
                 };
                 let mut reader = BlockDeviceReader::new(device, window);
                 match replay_journal(&mut reader) {
@@ -2580,7 +2709,7 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
                     }
                     Err(error) => {
                         println!("[hxfs] journal replay failed: {:?}", error);
-                        return None;
+                        return MountOutcome::Failed;
                     }
                 }
                 // HxFS v6 makes the checkpoint's versioned policy roots the
@@ -2594,7 +2723,7 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
                 }
                 let mounted = FixedHxfsWriter::mount_from_disk(reader, key);
                 match mounted {
-                    Ok(fs) => return Some(Box::new(fs)),
+                    Ok(fs) => return MountOutcome::Mounted(Box::new(fs)),
                     Err(huesos_hxfs::HxfsError::EncryptedVolumeKeyUnavailable) => {
                         // Distinguish "this machine has no TPM" from
                         // "the filesystem is broken". Only the former
@@ -2604,11 +2733,11 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
                             "[hxfs] mount refused: volume is encrypted but no key is available"
                         );
                         println!("[hxfs] hint: this build needs a TPM-sealed or bootloader key");
-                        return None;
+                        return MountOutcome::Failed;
                     }
                     Err(error) => {
                         println!("[hxfs] mount failed: {:?}", error);
-                        return None;
+                        return MountOutcome::Failed;
                     }
                 }
             }
@@ -2630,7 +2759,7 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
                                 MOUNT_HANDOFF_BUDGET_TICKS / 100
                             );
                             println!("[hxfs] hint: DriverManager never sent hxfs:block-device");
-                            return None;
+                            return MountOutcome::Failed;
                         }
                         Some(_) => {}
                         None => {
@@ -2640,7 +2769,7 @@ fn mount_from_bootstrap(bootstrap: &Channel) -> Option<Box<MountedHxfs>> {
                 }
                 libcanvas::process::yield_now();
             }
-            Err(_) => return None,
+            Err(_) => return MountOutcome::Failed,
         }
     }
 }
@@ -2704,18 +2833,31 @@ pub extern "C" fn _start() -> ! {
         libcanvas::process::exit(-1);
     }
     let bootstrap = libcanvas::channel::bootstrap();
-    let Some(fs) = mount_from_bootstrap(&bootstrap) else {
-        // Send the explicit unavailable marker, then exit so
-        // DriverManager observes PeerClosed on the bootstrap
-        // channel and stops polling for a service that will
-        // never become ready. Without the exit the hxfs
-        // process would spin in a yield-only loop holding the
-        // bootstrap channel open, and any retry from a client
-        // (e.g. terminal's open_service) would also spin on the
-        // registry channel and spam the serial log.
-        let _ = bootstrap.write(b"service:hxfs:unavailable");
-        println!("[hxfs] service exiting: mount failed");
-        libcanvas::process::exit(-1);
+    let fs = match mount_from_bootstrap(&bootstrap) {
+        MountOutcome::Mounted(fs) => fs,
+        MountOutcome::Unprovisioned => {
+            // Deterministic "no root volume" report: DriverManager turns
+            // this into `storage:degraded` for init (the splash proceeds
+            // immediately instead of waiting out its timeout), and an
+            // installer run — or a manual format — can live-mount the
+            // finished volume later without a reboot.
+            let _ = bootstrap.write(b"service:hxfs:no-root");
+            println!("[hxfs] service exiting: disk unprovisioned");
+            libcanvas::process::exit(-1);
+        }
+        MountOutcome::Failed => {
+            // Send the explicit unavailable marker, then exit so
+            // DriverManager observes PeerClosed on the bootstrap
+            // channel and stops polling for a service that will
+            // never become ready. Without the exit the hxfs
+            // process would spin in a yield-only loop holding the
+            // bootstrap channel open, and any retry from a client
+            // (e.g. terminal's open_service) would also spin on the
+            // registry channel and spam the serial log.
+            let _ = bootstrap.write(b"service:hxfs:unavailable");
+            println!("[hxfs] service exiting: mount failed");
+            libcanvas::process::exit(-1);
+        }
     };
     // Stage B.5: boot self-check (synthetic-key build only). It
     // drives the O_DIRECT deny probe and reads the seeded file;

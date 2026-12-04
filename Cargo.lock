@@ -269,6 +269,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "huesos-audio"
+version = "0.1.0"
+
+[[package]]
+name = "huesos-blake2"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-blobfs"
 version = "0.1.0"
 
@@ -288,6 +296,10 @@ name = "huesos-bootux"
 version = "0.1.0"
 
 [[package]]
+name = "huesos-bt"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-decoder-fuzz"
 version = "0.1.0"
 dependencies = [
@@ -300,6 +312,10 @@ version = "0.1.0"
 dependencies = [
  "log",
 ]
+
+[[package]]
+name = "huesos-eth"
+version = "0.1.0"
 
 [[package]]
 name = "huesos-extable"
@@ -550,6 +566,10 @@ dependencies = [
 
 [[package]]
 name = "huesos-waitset"
+version = "0.1.0"
+
+[[package]]
+name = "huesos-web"
 version = "0.1.0"
 
 [[package]]

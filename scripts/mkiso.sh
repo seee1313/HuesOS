@@ -60,13 +60,28 @@ cp "build/huesos.hbi" "$ISO_DIR/boot/huesos.hbi"
 KERNEL_B2="$(b2sum "$ISO_DIR/boot/huesos-boot" | awk '{print $1}')"
 HBI_B2="$(b2sum "$ISO_DIR/boot/huesos.hbi" | awk '{print $1}')"
 cat > "$ISO_DIR/boot/limine/limine.conf" <<EOF
-timeout: 0
+# HuesOS ISO configuration (ROADMAP Part I.1).
+#
+# The installed A/B ESP layout (/limine.conf written by the installer) uses
+# a 3-second timeout and two entries naming /slots/a and /slots/b; this ISO
+# config mirrors the same shape with a single /HuesOS entry. The timeout +
+# serial console are the documented manual escape hatch when an automatic
+# boot is suspect: Limine then waits 3 s for a serial keypress before
+# autobooting. hash_mismatch_panic stays yes so a tampered config or module
+# refuses to boot instead of degrading to a warning.
+timeout: 3
+serial: yes
 hash_mismatch_panic: yes
+default_entry: 1
 
 /HuesOS
     protocol: limine
     path: boot():/boot/huesos-boot#${KERNEL_B2}
     module_path: boot():/boot/huesos.hbi#${HBI_B2}
+
+# Slots are populated by the installer at /slots/a and /slots/b — see
+# crates/huesos-userspace/install/src/main.rs and
+# crates/huesos-userspace/driver-manager/src/esp_state.rs.
 EOF
 cp "$LIMINE_BIN/limine-bios.sys" "$ISO_DIR/boot/limine/"
 cp "$LIMINE_BIN/limine-bios-cd.bin" "$ISO_DIR/boot/limine/"

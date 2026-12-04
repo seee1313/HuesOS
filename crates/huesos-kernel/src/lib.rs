@@ -439,6 +439,7 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
         allowed_irqs,
         storage_boot_info.as_slice(),
         cmdline_image,
+        boot_info.hbi_image,
     );
 
     // BSP idle: timer IRQ drives the scheduler; opportunistically reap & pull.
@@ -480,6 +481,7 @@ fn spawn_init_process(
     allowed_irqs: alloc::vec::Vec<u32>,
     storage_boot_info: &[u8],
     cmdline_image: Option<&[u8]>,
+    hbi_image: Option<&[u8]>,
 ) {
     use huesos_object::KernelObject;
 
@@ -542,6 +544,18 @@ fn spawn_init_process(
             dbg("[init] installed kernel command line VMO\n");
         } else {
             dbg("[init] failed to install kernel command line VMO\n");
+        }
+    }
+    // ROADMAP Part I.1: the complete verified HBI (kernel module + BOOTFS +
+    // cmdline + sealed key) is exposed to ring 3 as a read-only VMO so the
+    // UEFI installer can write the byte-exact verified boot chain to the
+    // ESP. Same immutable-VMO mechanism as BOOTFS; the cost is one
+    // frame-backed copy per boot, charged to the init job's quota.
+    if let Some(bytes) = hbi_image.filter(|bytes| !bytes.is_empty()) {
+        if install_readonly_vmo(&spawned.process, huesos_abi::INIT_HBI_HANDLE, bytes) {
+            dbg("[init] installed verified HBI VMO\n");
+        } else {
+            dbg("[init] failed to install verified HBI VMO\n");
         }
     }
     if storage_boot_info.is_empty() {

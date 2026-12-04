@@ -80,6 +80,12 @@ fn load_config(logger: &mut InitLogger, bootfs: &Vmo) -> (InitConfig, bool) {
             // presentation settings.
             apply_cmdline_knobs(logger, &buf[..read]);
             storage_off = libcanvas::storage_boot::storage_off_requested(&buf[..read]);
+            if buf[..read]
+                .split(|byte| byte.is_ascii_whitespace())
+                .any(|token| token == b"install.auto=1".as_slice())
+            {
+                INSTALL_AUTO.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
         }
         _ => {}
     }
@@ -108,6 +114,11 @@ static DYN_C_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_C_SMOKE_PATH"));
 static DYN_RUST_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_RUST_SMOKE_PATH"));
 static SHUTDOWN_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_SHUTDOWN_BROKER_PATH"));
 static KEY_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_KEY_BROKER_PATH"));
+
+/// ROADMAP Part I.1: set when the kernel cmdline carries `install.auto=1`.
+/// Parsed once from the cmdline VMO during `load_config`; read by
+/// `send_hbi_vmo` to ask DriverManager to start the installer unprompted.
+static INSTALL_AUTO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const BOOTFS_HEADER_SIZE: u64 = 16;
 const BOOTFS_ENTRY_SIZE: u64 = 216;
@@ -228,6 +239,9 @@ pub extern "C" fn _start() -> ! {
         }
         ui.step(b"storage", 5);
         send_bootfs_vmo(&mut logger, channel, &bootfs);
+        // ROADMAP Part I.1: expose the verified HBI (and the install.auto
+        // request) so DriverManager can launch /bin/install.elf.
+        send_hbi_vmo(&mut logger, channel);
         ui.step(b"storage", 10);
         send_acpi_tables_vmo(&mut logger, channel, &acpi_tables);
         ui.step(b"storage", 15);
@@ -571,6 +585,29 @@ fn send_acpi_tables_vmo(logger: &mut InitLogger, dm_bootstrap: &Channel, tables:
         Err((e, _handle)) => {
             init_logln!(logger, "[init] failed to pass ACPI archive: {}", e.as_str())
         }
+    }
+}
+
+/// ROADMAP Part I.1: hand the complete verified HBI image to DriverManager
+/// so it can pass a duplicate to `/bin/install.elf` (UEFI/NVMe installer).
+fn send_hbi_vmo(logger: &mut InitLogger, dm_bootstrap: &Channel) {
+    let hbi = libcanvas::vmo::Vmo::take_init_hbi();
+    let duplicate = hbi.duplicate(
+        libcanvas::rights::READ | libcanvas::rights::DUPLICATE | libcanvas::rights::TRANSFER,
+    );
+    let Ok(vmo) = duplicate else {
+        init_logln!(logger, "[init] verified HBI VMO not installed");
+        return;
+    };
+    match dm_bootstrap.write_handle(b"hbi-vmo", vmo.into_handle()) {
+        Ok(()) => init_logln!(logger, "[init] passed verified HBI VMO to DriverManager"),
+        Err((e, _handle)) => {
+            init_logln!(logger, "[init] failed to pass HBI VMO: {}", e.as_str())
+        }
+    }
+    if INSTALL_AUTO.load(core::sync::atomic::Ordering::Relaxed) {
+        let _ = dm_bootstrap.write(b"install:auto");
+        init_logln!(logger, "[init] install.auto requested");
     }
 }
 

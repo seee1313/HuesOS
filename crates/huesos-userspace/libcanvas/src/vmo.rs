@@ -50,6 +50,17 @@ impl Vmo {
         Self::from_abi_owned(huesos_abi::INIT_STORAGE_BOOT_INFO_HANDLE)
     }
 
+    /// Take ownership of the complete verified HBI image installed only in
+    /// the initial process by the kernel (ROADMAP Part I.1).
+    ///
+    /// The bytes are the byte-exact bootloader-supplied HBI after Ed25519
+    /// verification. If the kernel did not install it on this boot, ordinary
+    /// VMO syscalls on the returned wrapper fail with `BadHandle`; callers
+    /// should treat that as "no installer payload".
+    pub fn take_init_hbi() -> Self {
+        Self::from_abi_owned(huesos_abi::INIT_HBI_HANDLE)
+    }
+
     fn from_abi_owned(raw: HandleValue) -> Self {
         Self(unsafe { Handle::from_raw(raw) })
     }

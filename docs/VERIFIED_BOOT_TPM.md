@@ -6,7 +6,7 @@ The release path is one chain; none of these checks replaces another:
 
 1. UEFI Secure Boot authenticates the Limine `BOOT*.EFI` image against the owner-managed `db` certificate.
 2. `limine enroll-config` embeds the BLAKE2B digest of the generated `limine.conf` into that EFI image. For optical boot, the signed image is also replaced inside `limine-uefi-cd.bin`; signing only the duplicate ISO file is insufficient.
-3. `limine.conf` uses `hash_mismatch_panic: yes` and BLAKE2B-locked paths for the HuesOS kernel and HBI.
+3. `limine.conf` uses `hash_mismatch_panic: yes` and BLAKE2B-locked paths for the HuesOS kernel and HBI. The installed A/B layout carries one entry per boot slot (`/slots/a`, `/slots/b`) with both its kernel and HBI hash-locked; `scripts/mkiso.sh` and the installer write the config, and `scripts/sign-secure-boot.sh` must enroll a digest over *every* config it ships — a config whose digest is not enrolled makes Limine treat Secure Boot as inactive (see `enroll-config`), so slot confs produced by an automatic rollback (`driver-manager/src/esp_state.rs`) invalidate the measurement and need a re-enroll before the next signed deploy.
 4. HBI v2.2 carries an Ed25519 signature over its header, directory, and all modules. The kernel verifies it before parsing any module.
 5. BOOTFS contains `/manifests/bootfs.sha256`. DriverManager verifies every userspace ELF, `.hdriver`, and boot-driver manifest before using it.
 6. After HBI verification, HuesOS extends PCR 12 with the domain-separated digest of executable kernel `PT_LOAD` segments, BOOTFS, command line, and platform module. The sealed-key module is excluded to avoid a circular measurement.

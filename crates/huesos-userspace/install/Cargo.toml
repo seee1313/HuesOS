@@ -1,0 +1,30 @@
+[package]
+name = "huesos-install"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "huesos-install"
+path = "src/main.rs"
+
+[dependencies]
+libcanvas = { path = "../libcanvas" }
+huesos-abi = { path = "../../huesos-abi" }
+huesos-gpt = { path = "../../huesos-gpt" }
+huesos-fat = { path = "../../huesos-fat" }
+huesos-hxfs = { path = "../../huesos-hxfs", features = [
+    "crypto-aes-gcm",
+    "compression-engines",
+    "hxblob",
+] }
+huesos-blake2 = { path = "../../huesos-blake2" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

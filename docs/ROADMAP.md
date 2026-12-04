@@ -29,9 +29,27 @@ Work is split into two concrete layers:
 
 ### 1. Self-Hosted UEFI + NVMe Installation & Rollback-Safe Boot
 
-HuesOS currently boots as a Live/RAM image (`BOOTFS`) or mounts an existing
-`HxFS v7` partition, but cannot yet deploy its own boot chain onto an internal
-drive from userspace.
+HuesOS historically booted only as a Live/RAM image (`BOOTFS`) or by mounting
+an existing `HxFS v7` partition; deploying its own boot chain onto an internal
+drive from userspace was the gap this section closed.
+
+> **Status (2026-12-04):** the full chain is now verified end-to-end by
+> `scripts/ci-qemu-installer-smoke.sh` (release, smp 2): bare-disk GPT layout,
+> FAT32 ESP population (A/B slots, hash-locked `limine.conf`), kernel + signed
+> HBI write-verify, atomic slot flip, live HxFS mount without reboot, and a
+> cold boot from the installed ESP that activates the ESP boot state and
+> confirms boot health — with no installer re-run despite the baked
+> `install.auto=1`. Two firmware-compat fixes were needed along the way: the
+> ESP geometry must clear EDK2's 65 525-cluster FAT32 floor, and FAT32 chain
+> terminators must use the spec EOC band (0x0FFF_FFF8+), which EDK2 enforces.
+> The rollback half now has its own fault-injection gate,
+> `scripts/ci-qemu-ab-rollback-smoke.sh`: it installs twice (the second
+> install over a host-hidden HXFS GPT entry produces the dual-entry conf
+> rollback requires), hard-kills the VM between the ESP marker pass and the
+> health point to simulate a boot that died before confirmation, then proves
+> the next boot swaps the conf back to the fallback slot (`/default_entry`,
+> backup copy and marker pair asserted on disk), and the boot after that
+> adopts the rolled-back slot without a second rollback.
 
 - **Standalone bare-metal installer (`/bin/install.elf`):** partition/select a
   target GPT range (`GUID_HXFS_V7`) without disturbing coexisting EFI or user
@@ -44,9 +62,15 @@ drive from userspace.
   `hxfs-service`, report `storage:degraded` immediately from `driver-manager` to
   `init` (eliminating the 30-second splash timeout on unprovisioned drives), and
   support live post-`mkfs` mounting without requiring a reboot.
-- **Atomic A/B `/boot` update slot:** keep a fallback kernel + HBI entry in
-  `limine.conf` during system updates so an interrupted update or bad image
-  never leaves a headless or USB-less machine unbootable.
+- **Atomic A/B `/boot` update slot (done):** the installer lays down an A/B
+  ESP (`/slots/a`, `/slots/b`) with a dual-entry, hash-locked `limine.conf`
+  and flips the active slot atomically (write-verify `limine.conf.new` +
+  rename); DriverManager keeps `/boot-attempt`/`/boot-confirm` markers on the
+  ESP and rolls the conf back to the fallback slot automatically when a boot
+  never reaches the HxFS health point. Limine has no automatic
+  kernel-panic fallback, so a panic before DriverManager runs is covered by
+  the manual serial boot menu (`timeout: 3` + `serial: yes`) — UEFI Boot
+  Loader Interface variables remain future work.
 
 ### 2. `HxFS v7` Real-Hardware Stability & On-Disk Format Freeze (`STORAGE_PRODUCTION_GATE.md`)
 
