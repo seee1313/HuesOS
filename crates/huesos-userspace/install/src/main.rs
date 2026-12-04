@@ -49,6 +49,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -117,14 +118,6 @@ const PATH_DEFAULT_ENTRY_NEW: &str = "/default_entry.new";
 
 /// The two A/B slot letters.
 const SLOTS: [char; 2] = ['a', 'b'];
-
-fn slot_dir(slot: char) -> String {
-    format!("/slots/{slot}")
-}
-
-fn slot_boot_dir(slot: char) -> String {
-    format!("/slots/{slot}/boot")
-}
 
 fn slot_kernel_path(slot: char) -> String {
     format!("/slots/{slot}/boot/huesos-boot")
@@ -497,8 +490,8 @@ fn resolve_volume_key(request: GrantRequest, reply_ch: Channel) -> Option<[u8; 3
 /// BLAKE2b-512 hashes of that slot's kernel and HBI payloads.
 struct SlotEntry {
     slot: char,
-    kernel_hash: String,
-    hbi_hash: String,
+    kernel_hash: Vec<u8>,
+    hbi_hash: Vec<u8>,
 }
 
 /// Build the A/B `limine.conf`. Entry 1 is the slot to boot; a second entry
@@ -525,12 +518,12 @@ fn build_limine_conf(entries: &[SlotEntry]) -> Vec<u8> {
         s.push_str("    path: boot():");
         s.push_str(&slot_kernel_path(entry.slot));
         s.push('#');
-        s.push_str(&entry.kernel_hash);
+        s.push_str(core::str::from_utf8(&entry.kernel_hash).unwrap_or(""));
         s.push('\n');
         s.push_str("    module_path: boot():");
         s.push_str(&slot_hbi_path(entry.slot));
         s.push('#');
-        s.push_str(&entry.hbi_hash);
+        s.push_str(core::str::from_utf8(&entry.hbi_hash).unwrap_or(""));
         s.push('\n');
     }
     s.into_bytes()
@@ -540,21 +533,21 @@ fn build_limine_conf(entries: &[SlotEntry]) -> Vec<u8> {
 /// `limine.conf` (the substring after the `#` on the matching line). Used to
 /// carry the fallback slot's verified hashes across a reinstall without
 /// re-reading its payloads off the disk.
-fn extract_conf_hash(conf: &[u8], needle: &str) -> Option<String> {
+fn extract_conf_hash(conf: &[u8], needle: &str) -> Option<Vec<u8>> {
     let text = core::str::from_utf8(conf).ok()?;
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("path: ") {
             if let Some((path, hash)) = rest.split_once('#') {
                 if path.trim() == needle {
-                    return Some(hash.trim().to_string());
+                    return Some(hash.trim().as_bytes().to_vec());
                 }
             }
         }
         if let Some(rest) = line.strip_prefix("module_path: ") {
             if let Some((path, hash)) = rest.split_once('#') {
                 if path.trim() == needle {
-                    return Some(hash.trim().to_string());
+                    return Some(hash.trim().as_bytes().to_vec());
                 }
             }
         }
@@ -714,7 +707,7 @@ fn write_verified_payload(
     fat: &huesos_fat::FatFileSystem<'_, InstallDisk>,
     path: &str,
     data: &[u8],
-) -> R<String> {
+) -> R<Vec<u8>> {
     remove_if_present(fat, path)?;
     fat.create_file(path)
         .map_err(|e| InstallError::new(format!("create {path}: {e:?}")))?;
@@ -797,7 +790,10 @@ fn format_esp(
         Ok(size) => {
             let mut buf = vec![0u8; size as usize];
             match fat.read_at(PATH_LIMINE, 0, &mut buf) {
-                Ok(n) => buf.truncate(n),
+                Ok(n) => {
+                    buf.truncate(n);
+                    buf
+                }
                 Err(_) => Vec::new(),
             }
         }
