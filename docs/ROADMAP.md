@@ -44,9 +44,15 @@ drive from userspace.
   `hxfs-service`, report `storage:degraded` immediately from `driver-manager` to
   `init` (eliminating the 30-second splash timeout on unprovisioned drives), and
   support live post-`mkfs` mounting without requiring a reboot.
-- **Atomic A/B `/boot` update slot:** keep a fallback kernel + HBI entry in
-  `limine.conf` during system updates so an interrupted update or bad image
-  never leaves a headless or USB-less machine unbootable.
+- **Atomic A/B `/boot` update slot (done):** the installer lays down an A/B
+  ESP (`/slots/a`, `/slots/b`) with a dual-entry, hash-locked `limine.conf`
+  and flips the active slot atomically (write-verify `limine.conf.new` +
+  rename); DriverManager keeps `/boot-attempt`/`/boot-confirm` markers on the
+  ESP and rolls the conf back to the fallback slot automatically when a boot
+  never reaches the HxFS health point. Limine has no automatic
+  kernel-panic fallback, so a panic before DriverManager runs is covered by
+  the manual serial boot menu (`timeout: 3` + `serial: yes`) — UEFI Boot
+  Loader Interface variables remain future work.
 
 ### 2. `HxFS v7` Real-Hardware Stability & On-Disk Format Freeze (`STORAGE_PRODUCTION_GATE.md`)
 
