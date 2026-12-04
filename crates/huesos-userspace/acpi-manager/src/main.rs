@@ -219,6 +219,7 @@ pub extern "C" fn _start() -> ! {
         ),
         Err(err) => {
             println!("[acpi-manager] AML namespace load failed: {:?}", err);
+            publish_aml_diag(&bootstrap, format_args!("phase=load error={:?}", err));
             send_failure(
                 &bootstrap,
                 generation,
@@ -479,6 +480,17 @@ fn run_namespace_initialize(
                 init.degraded || acpi_manager::detail_blocks_hpci(detail_flags),
                 detail_flags,
             );
+            if msg.status == acpi_manager::Status::NamespaceInitDegraded {
+                // Surface why (denied OpRegion, logged AML error, ...) on
+                // screen even though the namespace itself stays alive.
+                publish_aml_diag(
+                    bootstrap,
+                    format_args!(
+                        "phase=init-degraded detail=0x{:x} pic_status={}",
+                        detail_flags, init.pic_status
+                    ),
+                );
+            }
             if !send_control(bootstrap, msg) {
                 libcanvas::process::exit(-10);
             }
@@ -487,6 +499,7 @@ fn run_namespace_initialize(
         }
         Err(err) => {
             println!("[acpi-manager] AML namespace initialize failed: {:?}", err);
+            publish_aml_diag(bootstrap, format_args!("phase=init error={:?}", err));
             let msg = acpi_manager::Message {
                 opcode: acpi_manager::Opcode::NamespaceInitialized,
                 manager_generation: generation,
@@ -691,6 +704,76 @@ fn send_failure(bootstrap: &Channel, generation: u64, status: acpi_manager::Stat
             detail,
         },
     );
+}
+
+/// Upper bound of the AML failure diagnostics text (header line plus the
+/// retained uACPI ERROR/WARN lines). Kept well below one channel message.
+const AML_DIAG_BYTES: usize = 1536;
+
+/// Fixed-size text cursor. `core::fmt::Write` is not implemented for byte
+/// slices, so the slice is wrapped (the same pattern as `driver-manager`'s
+/// `QueryBuf`): writes past the end are silently truncated.
+struct AmlDiagCursor {
+    buf: [u8; AML_DIAG_BYTES],
+    len: usize,
+}
+
+impl AmlDiagCursor {
+    const fn new() -> Self {
+        Self {
+            buf: [0; AML_DIAG_BYTES],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl core::fmt::Write for AmlDiagCursor {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let avail = AML_DIAG_BYTES - self.len;
+        let bytes = s.as_bytes();
+        let copy = bytes.len().min(avail);
+        self.buf[self.len..self.len + copy].copy_from_slice(&bytes[..copy]);
+        self.len += copy;
+        Ok(())
+    }
+}
+
+/// Publish the bounded AML failure diagnostics VMO (`DIAG_VMO_LABEL`) so a
+/// bare-metal operator can read *why* the namespace load/initialize failed
+/// from `acpi --tables` / `pci` on screen. Diagnostics only: nothing in the
+/// boot chain consumes it for policy. Sent before the failure control message
+/// of the same phase so `driver-manager` retains it in the same drain pass.
+fn publish_aml_diag(bootstrap: &Channel, header: core::fmt::Arguments<'_>) {
+    use core::fmt::Write as _;
+    let mut cursor = AmlDiagCursor::new();
+    let _ = write!(cursor, "acpi-aml {}\n", header);
+    let filled =
+        huesos_uacpi_runtime::namespace::copy_recent_log_lines(&mut cursor.buf[cursor.len..]);
+    cursor.len += filled;
+    let Ok(vmo) = Vmo::create(cursor.len as u64) else {
+        return;
+    };
+    if vmo.write(0, cursor.as_bytes()) != Ok(cursor.len) {
+        return;
+    }
+    let rights =
+        huesos_abi::rights::READ | huesos_abi::rights::DUPLICATE | huesos_abi::rights::TRANSFER;
+    let Ok(duplicate) = vmo.duplicate(rights) else {
+        return;
+    };
+    drop(vmo);
+    if let Err((error, _handle)) =
+        bootstrap.write_handle(acpi_manager::DIAG_VMO_LABEL, duplicate.into_handle())
+    {
+        println!(
+            "[acpi-manager] AML diagnostics transfer failed: {}",
+            error.as_str()
+        );
+    }
 }
 
 fn send_control(bootstrap: &Channel, message: acpi_manager::Message) -> bool {

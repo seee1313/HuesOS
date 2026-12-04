@@ -458,10 +458,7 @@ mod tests {
         let windows = [allocation_for(&record)];
         assert_eq!(verify_hmcf_against_mcfg(&view, &windows), Ok(1));
         let ram = [(0x1200_0000u64, 0x0400_0000u64)];
-        assert_eq!(
-            ram_safe_prefix(0x1000_0000, 32 << 20, &ram),
-            Some(32 << 20)
-        );
+        assert_eq!(ram_safe_prefix(0x1000_0000, 32 << 20, &ram), Some(32 << 20));
     }
 
     #[test]

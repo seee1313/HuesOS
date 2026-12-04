@@ -175,3 +175,11 @@ pub fn initialize_namespace(snapshot_id: u64) -> Result<NamespaceInitStatus, Nam
         init_status,
     })
 }
+
+/// Copy the most recent uACPI ERROR/WARN log lines (oldest first, one
+/// `"[uacpi:E] …"` line each) into `out`; returns the byte count written.
+/// Bounded and allocation-free: `acpi-manager` uses it to publish the reason
+/// a namespace load/initialize failed for on-screen (`acpi --tables`) display.
+pub fn copy_recent_log_lines(out: &mut [u8]) -> usize {
+    crate::broker::copy_log_ring(out)
+}

@@ -437,7 +437,11 @@ Implementation status: **complete in AP-23**. `pci-manager` encodes and
 publishes an immutable read-only `HPIN` v1 inventory VMO
 (`huesos_abi::pci_inventory`) retained by `driver-manager`, serving default TSV
 `query:pci` (`pci | count`) and `query:pci:vmo` (`pci -v`, `--bars`, `--iommu`)
-with zero PCI config-bus traffic.
+with zero PCI config-bus traffic. The TSV also carries the boot-chain gate rows
+`authority` (`mint=ok|none`, config-authority readiness, root handoff) and
+`acpi` (`hpci=eligible|withheld|pending`, `status=aml|ready|none|fail`), and —
+when the last ACPI manager generation failed its AML phase — the retained
+plain-text failure diagnostics below the rows (see `ACPI_RING3.md` §8.1).
 
 Publish a read-only topology snapshot to DriverManager/component manager and
 operator tooling.
