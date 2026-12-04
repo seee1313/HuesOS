@@ -19,6 +19,17 @@ LIMINE_BIN="${LIMINE_BIN:-$REPO_ROOT/third_party/limine}"
 ISO_DIR="build/iso"
 ISO_FILE="build/huesos.iso"
 
+# ROADMAP Part I.1: where the installed A/B ESP layout keeps its kernel and
+# HBI copies (mirrors crates/huesos-userspace/install/src/main.rs
+# `slot_kernel_path`/`slot_hbi_path`; keep both in sync). The installer
+# hashes these per slot and writes /limine.conf with both entries; the
+# ISO-time config generated here mirrors the same shape with `boot()` so a
+# single Limine image boots either layout.
+SLOT_A_KERNEL="slots/a/boot/huesos-boot"
+SLOT_A_HBI="slots/a/boot/huesos.hbi"
+SLOT_B_KERNEL="slots/b/boot/huesos-boot"
+SLOT_B_HBI="slots/b/boot/huesos.hbi"
+
 if [ ! -f "$KERNEL" ]; then
     echo "error: kernel not found at $KERNEL (run 'make build' first)" >&2
     exit 1
@@ -60,13 +71,28 @@ cp "build/huesos.hbi" "$ISO_DIR/boot/huesos.hbi"
 KERNEL_B2="$(b2sum "$ISO_DIR/boot/huesos-boot" | awk '{print $1}')"
 HBI_B2="$(b2sum "$ISO_DIR/boot/huesos.hbi" | awk '{print $1}')"
 cat > "$ISO_DIR/boot/limine/limine.conf" <<EOF
-timeout: 0
+# HuesOS ISO configuration (ROADMAP Part I.1).
+#
+# The installed A/B ESP layout (/limine.conf written by the installer) uses
+# a 3-second timeout and two entries naming /slots/a and /slots/b; this ISO
+# config mirrors the same shape with a single /HuesOS entry. The timeout +
+# serial console are the documented manual escape hatch when an automatic
+# boot is suspect: Limine then waits 3 s for a serial keypress before
+# autobooting. hash_mismatch_panic stays yes so a tampered config or module
+# refuses to boot instead of degrading to a warning.
+timeout: 3
+serial: yes
 hash_mismatch_panic: yes
+default_entry: 1
 
 /HuesOS
     protocol: limine
     path: boot():/boot/huesos-boot#${KERNEL_B2}
     module_path: boot():/boot/huesos.hbi#${HBI_B2}
+
+# Slots are populated by the installer at /slots/a and /slots/b — see
+# crates/huesos-userspace/install/src/main.rs and
+# crates/huesos-userspace/driver-manager/src/esp_state.rs.
 EOF
 cp "$LIMINE_BIN/limine-bios.sys" "$ISO_DIR/boot/limine/"
 cp "$LIMINE_BIN/limine-bios-cd.bin" "$ISO_DIR/boot/limine/"

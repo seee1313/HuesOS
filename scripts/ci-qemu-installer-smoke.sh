@@ -69,6 +69,15 @@ case "$profile" in
     *) echo "unsupported profile: $profile" >&2; exit 2 ;;
 esac
 
+# The ISO must carry the token in its HBI *and* the corrected limine.conf
+# (a pre-fix ISO would have an empty config: the heredoc once contained
+# unquoted backticks, which made the shell try to run `timeout` as a
+# command and killed the `cat`).
+if [[ ! -s build/iso/boot/limine/limine.conf ]]; then
+    echo "installer smoke: build/iso/boot/limine/limine.conf is empty (stale ISO?)" >&2
+    exit 1
+fi
+
 run_qemu() {
     # $1 = log file, $2 = timeout, rest = qemu device args
     local log="$1" tmo="$2"; shift 2
