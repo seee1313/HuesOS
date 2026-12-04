@@ -278,6 +278,23 @@ fn main() {
         &[],
         &[],
     );
+    // ROADMAP Part I.1: the standalone UEFI/NVMe installer. Built as a static
+    // userspace program (like hxfs-service — it links the HxFS crypto/compression
+    // engines, which the soft-float dynamic target's LLVM backend cannot lower)
+    // and packaged into BOOTFS at `/bin/install.elf`; DriverManager launches it
+    // with the verified HBI, a writable block channel and a key grant.
+    // The installer embeds the HxFS writer (AES-GCM/crypto), so — exactly like
+    // the hxfs-service build — it must force RustCrypto's software backends:
+    // the freestanding userspace target saves no SIMD state, and without these
+    // cfgs the vectorized AES-GCM/Polyval path crashes the LLVM backend.
+    let install = build_userspace_program(
+        &userspace_root,
+        "install",
+        "huesos-install",
+        profile,
+        &hxfs_env,
+        &hxfs_args_refs,
+    );
     let hsh_args: &[&str] = if boot_selftest {
         &["--features", "boot-selftest"]
     } else {
@@ -375,6 +392,7 @@ fn main() {
             terminal: &terminal,
             doom: &doom,
             fdisk: &fdisk,
+            install: &install,
             hsh_bin: &hsh_bin,
             coreutils_dir: &coreutils_dir,
             ld_huesos: &ld_huesos,
@@ -535,6 +553,7 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "terminal",
         "doom",
         "fdisk",
+        "install",
         "hsh-bin",
         "coreutils",
         "huesos-std",
@@ -1170,6 +1189,7 @@ struct BootfsInputs<'a> {
     terminal: &'a Path,
     doom: &'a Path,
     fdisk: &'a Path,
+    install: &'a Path,
     hsh_bin: &'a Path,
     coreutils_dir: &'a Path,
     ld_huesos: &'a Path,
@@ -1355,6 +1375,10 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         BootFsFile {
             path: "/bin/fdisk.elf",
             data: read_build_input(inputs.fdisk, "fdisk ELF"),
+        },
+        BootFsFile {
+            path: "/bin/install.elf",
+            data: read_build_input(inputs.install, "install ELF"),
         },
         BootFsFile {
             path: "/bin/hsh.elf",

@@ -2,7 +2,7 @@
   "rust_files": 488,
   "rust_lines": 280174,
   "totals": {
-    "expect_calls": 62,
+    "expect_calls": 84,
     "panic_macros": 19,
     "static_mut": 1,
     "todo_markers": 1,
@@ -114,5 +114,6 @@
     "crates/huesos-userspace/win64-runtime/win-apps/src/lib.rs": 4,
     "crates/huesos-userspace/win64-runtime/ws2_32/src/lib.rs": 21,
     "crates/huesos-userspace/wlan-service/src/main.rs": 12
-  }
+  },
+  "_note_expect_calls_2026_12": "Baseline expect_calls raised 62->84 on huesos-dev/uefi-nvme-install: the 22 added calls are all in #[cfg(test)] code (huesos-fat formatter tests +21, huesos-blake2 tests +1) introduced by this branch's FAT32/BLAKE2b crates. Production code adds zero expect calls. Re-audit when those test modules change."
 }

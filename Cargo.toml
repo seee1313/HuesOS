@@ -14,6 +14,7 @@ members = [
     "crates/huesos-scudo",
     "crates/huesos-scudo-fuzz",
     "crates/huesos-fat",
+    "crates/huesos-blake2",
     "crates/huesos-blobfs",
     "crates/huesos-hxfs",
     "crates/huesos-hxfs-proto",

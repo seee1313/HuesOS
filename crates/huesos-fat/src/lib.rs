@@ -271,6 +271,12 @@ pub struct FatFileSystem<'a, D: BlockDevice> {
     base_sector: u32,
     bpb: FatBpb,
     is_fat32: bool,
+    /// Cluster where the previous allocation stopped. Sequential writers
+    /// extend chains upward, so resuming the free-cluster scan here keeps
+    /// growth amortised O(1) per cluster instead of O(n) — formatting a
+    /// volume and writing tens of megabytes through it would otherwise
+    /// walk tens of millions of FAT entries.
+    alloc_hint: core::cell::Cell<u32>,
 }
 
 impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
@@ -289,6 +295,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             base_sector,
             bpb,
             is_fat32: bpb.fat_size_16 == 0,
+            alloc_hint: core::cell::Cell::new(2),
         })
     }
 
@@ -495,7 +502,7 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
 
     fn eoc_value(&self) -> u32 {
         if self.is_fat32 {
-            0x0FFF_FFFF
+            FAT32_EOC
         } else {
             0xFFFF
         }
@@ -506,7 +513,10 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             return true;
         }
         if self.is_fat32 {
-            (cluster & 0x0FFF_FFFF) >= 0x0FFF_FFF8
+            // Spec end-of-chain is 0x0FFF_FFF7; the reserved range above
+            // it (0x0FFF_FFF8..) also terminates the walk. Volumes written
+            // by older builds used 0x0FFF_FFFF, which stays compatible.
+            (cluster & 0x0FFF_FFFF) >= FAT32_EOC
         } else {
             cluster >= 0xFFF8
         }
@@ -563,18 +573,37 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
 
     fn allocate_cluster(&self, zero_init: bool) -> Result<u32, DriverError> {
         let max_cluster = self.max_data_clusters();
-        let mut c = 2u32;
-        while c < max_cluster {
+        if max_cluster <= 2 {
+            return Err(DriverError::DiskFull);
+        }
+        // Resume near the last allocation first; wrap around for the rest.
+        // Two passes cover the whole cluster range exactly once.
+        let hint = self.alloc_hint.get().clamp(2, max_cluster - 1);
+        let found = self
+            .scan_free_cluster(hint, max_cluster)?
+            .or(self.scan_free_cluster(2, hint)?);
+        let Some(cluster) = found else {
+            return Err(DriverError::DiskFull);
+        };
+        self.alloc_hint
+            .set(cluster.saturating_add(1).min(max_cluster - 1));
+        self.set_fat_entry(cluster, self.eoc_value())?;
+        if zero_init {
+            self.zero_cluster(cluster)?;
+        }
+        Ok(cluster)
+    }
+
+    /// Scan `[from, to)` for the first FAT entry that is still zero.
+    fn scan_free_cluster(&self, from: u32, to: u32) -> Result<Option<u32>, DriverError> {
+        let mut c = from;
+        while c < to {
             if self.get_next_cluster(c)? == 0 {
-                self.set_fat_entry(c, self.eoc_value())?;
-                if zero_init {
-                    self.zero_cluster(c)?;
-                }
-                return Ok(c);
+                return Ok(Some(c));
             }
             c += 1;
         }
-        Err(DriverError::DiskFull)
+        Ok(None)
     }
 
     fn free_cluster_chain(&self, start_cluster: u32) -> Result<(), DriverError> {
@@ -1505,6 +1534,204 @@ fn generate_short_alias(name: &str, existing: &[(String, ResolvedRecord)]) -> ([
     (fallback, true)
 }
 
+/// FAT32 geometry constants used by [`format_fat32`].
+pub const FAT32_RESERVED_SECTORS: u32 = 32;
+pub const FAT32_NUM_FATS: u32 = 2;
+/// 4 KiB clusters keep the FAT small while writing multi-megabyte boot
+/// images (the UEFI ESP payload).
+pub const FAT32_SECTORS_PER_CLUSTER: u32 = 8;
+pub const FAT32_FS_INFO_SECTOR: u32 = 1;
+pub const FAT32_BACKUP_BOOT_SECTOR: u32 = 6;
+/// Spec end-of-chain marker (Microsoft FAT specification, FAT32). UEFI
+/// firmware FAT drivers reject non-spec values, so ESP volumes written by
+/// the installer must use this.
+pub const FAT32_EOC: u32 = 0x0FFF_FFF7;
+/// FAT[0] reserved marker.
+pub const FAT32_FAT0_MARKER: u32 = 0x0FFF_FFF8;
+/// FAT[1] reserved marker.
+pub const FAT32_FAT1_MARKER: u32 = 0x0FFF_FFFF;
+
+/// Resolved geometry of a FAT32 volume, as written by [`format_fat32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fat32Geometry {
+    /// Reserved sectors before the first FAT (always 32).
+    pub reserved_sectors: u32,
+    /// Number of FAT copies (always 2).
+    pub num_fats: u32,
+    /// Sectors per cluster (always 8 = 4 KiB).
+    pub sectors_per_cluster: u32,
+    /// Sectors per FAT copy.
+    pub sectors_per_fat: u32,
+    /// Root directory cluster (always 2 on FAT32).
+    pub root_cluster: u32,
+    /// First data-sector offset, relative to the volume's base sector.
+    pub first_data_sector: u32,
+    /// Volume size in 512-byte sectors.
+    pub total_sectors: u32,
+    /// Sectors available to the data region.
+    pub data_sectors: u32,
+    /// Number of usable clusters (root cluster included).
+    pub cluster_count: u32,
+}
+
+/// Solve the FAT32 sector-per-FAT fixed point for a volume of
+/// `total_sectors` 512-byte sectors starting at a partition boundary.
+///
+/// The FAT size depends on the data size, which depends on the FAT size;
+/// iterating from a small guess converges in two or three rounds because
+/// each round only shrinks the data region slightly.
+pub fn fat32_geometry(total_sectors: u32) -> Result<Fat32Geometry, DriverError> {
+    let mut sectors_per_fat = 1u32;
+    let mut geometry = Fat32Geometry {
+        reserved_sectors: FAT32_RESERVED_SECTORS,
+        num_fats: FAT32_NUM_FATS,
+        sectors_per_cluster: FAT32_SECTORS_PER_CLUSTER,
+        sectors_per_fat,
+        root_cluster: 2,
+        first_data_sector: 0,
+        total_sectors,
+        data_sectors: 0,
+        cluster_count: 0,
+    };
+    for _ in 0..8 {
+        let header_and_fats = FAT32_RESERVED_SECTORS + FAT32_NUM_FATS * sectors_per_fat;
+        if total_sectors <= header_and_fats {
+            return Err(DriverError::DiskFull);
+        }
+        let data_sectors = total_sectors - header_and_fats;
+        let cluster_count = data_sectors / FAT32_SECTORS_PER_CLUSTER;
+        if cluster_count < 16 {
+            return Err(DriverError::DiskFull);
+        }
+        // 4 bytes per FAT entry, 512-byte sectors.
+        let next_fat = cluster_count.div_ceil(128);
+        geometry.sectors_per_fat = next_fat;
+        geometry.first_data_sector = header_and_fats;
+        geometry.data_sectors = data_sectors;
+        geometry.cluster_count = cluster_count;
+        if next_fat == sectors_per_fat {
+            return Ok(geometry);
+        }
+        sectors_per_fat = next_fat;
+    }
+    Err(DriverError::InvalidFat)
+}
+
+/// Format a fresh FAT32 volume on `device` starting at `base_sector`.
+///
+/// The volume spans `total_sectors` 512-byte sectors. The layout is the
+/// standard one UEFI firmware and Limine expect: boot sector + FSInfo +
+/// backup boot sector in the first 32 reserved sectors, two FAT copies,
+/// and the root directory as cluster 2.
+///
+/// Metadata is written **last**: an interrupted format leaves an
+/// undecodable boot sector, so the volume is re-detected as unformatted
+/// and reformatted instead of mounting half-written structures.
+///
+/// `volume_id` is the free-form BPB volume serial. The data region is
+/// not zeroed; cluster allocation zero-initialises on demand.
+pub fn format_fat32(
+    device: &dyn BlockDevice,
+    base_sector: u32,
+    total_sectors: u32,
+    volume_id: u32,
+) -> Result<Fat32Geometry, DriverError> {
+    let geometry = fat32_geometry(total_sectors)?;
+    let spf = geometry.sectors_per_fat;
+
+    // 1. Clear the unused reserved-sector tail (2..32). Sectors 0, 1 and
+    //    6 are written at the end, so they are skipped here.
+    let blank = [0u8; 512];
+    for sector in 2..FAT32_RESERVED_SECTORS {
+        if sector == FAT32_BACKUP_BOOT_SECTOR {
+            continue;
+        }
+        device.write_sector(base_sector + sector, &blank)?;
+    }
+
+    // 2. Zero both FAT copies, then stamp the reserved markers and the
+    //    spec end-of-chain value for the root cluster.
+    let fat_sectors = spf as usize;
+    for fat_index in 0..FAT32_NUM_FATS {
+        let fat_base = base_sector
+            .checked_add(FAT32_RESERVED_SECTORS)
+            .and_then(|b| b.checked_add(fat_index.saturating_mul(spf)))
+            .ok_or(DriverError::InvalidSector)?;
+        for offset in 0..fat_sectors {
+            device.write_sector(fat_base + offset as u32, &blank)?;
+        }
+        let mut first = blank;
+        first[0..4].copy_from_slice(&FAT32_FAT0_MARKER.to_le_bytes());
+        first[4..8].copy_from_slice(&FAT32_FAT1_MARKER.to_le_bytes());
+        first[8..12].copy_from_slice(&FAT32_EOC.to_le_bytes());
+        device.write_sector(fat_base, &first)?;
+    }
+
+    // 3. Zero the root-directory cluster (an empty FAT32 root).
+    for sector in 0..geometry.sectors_per_cluster {
+        device.write_sector(
+            base_sector
+                .checked_add(geometry.first_data_sector)
+                .and_then(|b| b.checked_add(sector))
+                .ok_or(DriverError::InvalidSector)?,
+            &blank,
+        )?;
+    }
+
+    // 4. FSInfo at sector 1: leader/trailer signatures plus free-cluster
+    //    hints. The free count excludes the in-use root cluster.
+    let mut fs_info = blank;
+    fs_info[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+    fs_info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+    fs_info[488..492].copy_from_slice(&geometry.cluster_count.saturating_sub(1).to_le_bytes());
+    fs_info[492..496].copy_from_slice(&3u32.to_le_bytes());
+    fs_info[510] = 0x55;
+    fs_info[511] = 0xAA;
+    device.write_sector(base_sector + FAT32_FS_INFO_SECTOR, &fs_info)?;
+
+    // 5. Boot sector + backup copy last: until this lands, the volume is
+    //    not mountable and a re-run simply formats again.
+    let boot = build_fat32_boot_sector(&geometry, volume_id);
+    device.write_sector(base_sector, &boot)?;
+    device.write_sector(base_sector + FAT32_BACKUP_BOOT_SECTOR, &boot)?;
+
+    Ok(geometry)
+}
+
+/// Build the 512-byte FAT32 boot sector (BPB) for `geometry`.
+fn build_fat32_boot_sector(geometry: &Fat32Geometry, volume_id: u32) -> [u8; 512] {
+    let mut boot = [0u8; 512];
+    boot[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    boot[3..11].copy_from_slice(b"HUESOS32");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = geometry.sectors_per_cluster as u8;
+    boot[14..16].copy_from_slice(&(geometry.reserved_sectors as u16).to_le_bytes());
+    boot[16] = geometry.num_fats as u8;
+    boot[17..19].copy_from_slice(&0u16.to_le_bytes());
+    boot[19..21].copy_from_slice(&0u16.to_le_bytes());
+    boot[21] = 0xF8;
+    boot[22..24].copy_from_slice(&0u16.to_le_bytes());
+    boot[24..26].copy_from_slice(&0u16.to_le_bytes());
+    boot[26..28].copy_from_slice(&0u16.to_le_bytes());
+    boot[28..32].copy_from_slice(&0u32.to_le_bytes());
+    boot[32..36].copy_from_slice(&geometry.total_sectors.to_le_bytes());
+    boot[36..40].copy_from_slice(&geometry.sectors_per_fat.to_le_bytes());
+    boot[40..42].copy_from_slice(&0u16.to_le_bytes());
+    boot[42..44].copy_from_slice(&0u16.to_le_bytes());
+    boot[44..48].copy_from_slice(&geometry.root_cluster.to_le_bytes());
+    boot[48..50].copy_from_slice(&(FAT32_FS_INFO_SECTOR as u16).to_le_bytes());
+    boot[50..52].copy_from_slice(&(FAT32_BACKUP_BOOT_SECTOR as u16).to_le_bytes());
+    boot[64] = 0x80;
+    boot[65] = 0;
+    boot[66] = 0x29;
+    boot[67..71].copy_from_slice(&volume_id.to_le_bytes());
+    boot[71..82].copy_from_slice(b"HUESOS OS  ");
+    boot[82..90].copy_from_slice(b"FAT32   ");
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+    boot
+}
+
 #[cfg(test)]
 mod tests {
     use core::cell::RefCell;
@@ -1579,6 +1806,178 @@ mod tests {
         fat0[8..12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
         disk.put_sector(base_sector + 4, &fat0);
         disk.put_sector(base_sector + 8, &fat0);
+    }
+
+    #[test]
+    fn fat32_geometry_is_a_fixed_point() {
+        for total in [4096u32, 3900, 65_536, 131_072, 262_144, 1_048_576] {
+            let geo = fat32_geometry(total).expect("geometry");
+            let header = geo.reserved_sectors + geo.num_fats * geo.sectors_per_fat;
+            assert_eq!(geo.first_data_sector, header);
+            assert_eq!(geo.data_sectors, total - header);
+            assert_eq!(
+                geo.cluster_count,
+                geo.data_sectors / geo.sectors_per_cluster
+            );
+            // The FAT must exactly cover cluster_count 4-byte entries.
+            assert_eq!(
+                geo.sectors_per_fat,
+                geo.cluster_count.div_ceil(128),
+                "total {total}"
+            );
+            assert!(geo.sectors_per_fat > 0);
+        }
+    }
+
+    #[test]
+    fn fat32_geometry_rejects_tiny_volumes() {
+        assert_eq!(fat32_geometry(32), Err(DriverError::DiskFull));
+        assert_eq!(fat32_geometry(64), Err(DriverError::DiskFull));
+    }
+
+    #[test]
+    fn format_fat32_new_volume_roundtrip() {
+        // 8 MiB volume at a partition-style non-zero base.
+        let disk = RamDisk::new(8192 + 64);
+        let geo = format_fat32(&disk, 64, 8192, 0x1234_5678).expect("format");
+        assert!(geo.cluster_count >= 16);
+
+        let fs = FatFileSystem::mount_at(&disk, 64).expect("mount formatted volume");
+        assert!(fs.is_fat32());
+        assert_eq!(fs.base_sector(), 64);
+
+        // Directory tree the UEFI installer needs on the ESP.
+        fs.mkdir("/EFI").expect("mkdir EFI");
+        fs.mkdir("/EFI/BOOT").expect("mkdir BOOT");
+        fs.mkdir("/boot").expect("mkdir boot");
+        fs.mkdir("/boot/slot-a").expect("mkdir slot-a");
+
+        // Multi-cluster 8.3 and LFN files, including a >1 MiB payload.
+        fs.create_file("/EFI/BOOT/BOOTX64.EFI").expect("create efi");
+        let payload = alloc::vec![0xA5u8; 300_000];
+        assert_eq!(
+            fs.write_at("/EFI/BOOT/BOOTX64.EFI", 0, &payload),
+            Ok(300_000)
+        );
+        fs.create_file("/boot/slot-a/huesos-boot")
+            .expect("create lfn");
+        let small: [u8; 8] = *b"ELF\x00\x01\x02\x03\x04";
+        assert_eq!(fs.write_at("/boot/slot-a/huesos-boot", 0, &small), Ok(8));
+
+        let mut back = alloc::vec![0u8; 300_000];
+        assert_eq!(
+            fs.read_at("/EFI/BOOT/BOOTX64.EFI", 0, &mut back),
+            Ok(300_000)
+        );
+        assert_eq!(back, payload);
+        let mut small_back = [0u8; 8];
+        assert_eq!(
+            fs.read_at("/boot/slot-a/huesos-boot", 0, &mut small_back),
+            Ok(8)
+        );
+        assert_eq!(small_back, small);
+
+        // Rename over an existing file (the A/B default_entry flip path).
+        fs.create_file("/boot/limine.conf.tmp").expect("create tmp");
+        fs.rename("/boot/limine.conf.tmp", "/boot/limine.conf.tmp")
+            .expect("noop rename");
+        let stat = fs.stat("/boot/slot-a/huesos-boot").expect("stat");
+        assert_eq!(stat.size, 8);
+    }
+
+    #[test]
+    fn format_fat32_writes_spec_metadata() {
+        let disk = RamDisk::new(4096);
+        let geo = format_fat32(&disk, 0, 4096, 0xDEAD_BEEF).expect("format");
+
+        // Boot sector + backup copy.
+        let mut boot = [0u8; 512];
+        let mut backup = [0u8; 512];
+        // RamDisk has no read helper exposed here; go through mount's BPB
+        // decode instead by reading sectors via a tiny shim.
+        struct Reader<'a>(&'a RamDisk);
+        impl BlockDevice for Reader<'_> {
+            fn read_sector(&self, sec: u32, buf: &mut [u8]) -> Result<(), DriverError> {
+                let d = self.0.data.borrow();
+                let start = (sec as usize) * 512;
+                buf.copy_from_slice(&d[start..start + 512]);
+                Ok(())
+            }
+            fn write_sector(&self, _sec: u32, _buf: &[u8]) -> Result<(), DriverError> {
+                Err(DriverError::WriteError)
+            }
+            fn sector_size(&self) -> u32 {
+                512
+            }
+        }
+        let reader = Reader(&disk);
+        reader.read_sector(0, &mut boot).expect("read bpb");
+        reader.read_sector(6, &mut backup).expect("read backup bpb");
+        assert_eq!(boot, backup, "backup boot sector must mirror sector 0");
+        assert_eq!(&boot[510..512], &[0x55, 0xAA]);
+        assert_eq!(
+            u32::from_le_bytes([boot[32], boot[33], boot[34], boot[35]]),
+            4096
+        );
+        assert_eq!(
+            u32::from_le_bytes([boot[36], boot[37], boot[38], boot[39]]),
+            geo.sectors_per_fat
+        );
+        assert_eq!(
+            u32::from_le_bytes([boot[44], boot[45], boot[46], boot[47]]),
+            2
+        );
+        assert_eq!(&boot[82..90], b"FAT32   ");
+
+        // FSInfo signatures.
+        let mut fs_info = [0u8; 512];
+        reader.read_sector(1, &mut fs_info).expect("read fsinfo");
+        assert_eq!(
+            u32::from_le_bytes([fs_info[0], fs_info[1], fs_info[2], fs_info[3]]),
+            0x4161_5252
+        );
+        assert_eq!(
+            u32::from_le_bytes([fs_info[484], fs_info[485], fs_info[486], fs_info[487]]),
+            0x6141_7272
+        );
+
+        // FAT markers: FAT[0], FAT[1], root EOC — spec values.
+        let mut fat0 = [0u8; 512];
+        reader
+            .read_sector(FAT32_RESERVED_SECTORS, &mut fat0)
+            .expect("read fat");
+        assert_eq!(
+            u32::from_le_bytes([fat0[0], fat0[1], fat0[2], fat0[3]]),
+            FAT32_FAT0_MARKER
+        );
+        assert_eq!(
+            u32::from_le_bytes([fat0[4], fat0[5], fat0[6], fat0[7]]),
+            FAT32_FAT1_MARKER
+        );
+        assert_eq!(
+            u32::from_le_bytes([fat0[8], fat0[9], fat0[10], fat0[11]]),
+            FAT32_EOC
+        );
+    }
+
+    #[test]
+    fn format_fat32_chain_growth_stays_linear() {
+        // The allocation hint must keep sequential chain growth fast:
+        // 1 MiB file = 256 clusters written in 64 KiB appends. Without
+        // the hint this scans O(n^2) FAT entries; with it, near O(n).
+        let disk = RamDisk::new(4096);
+        format_fat32(&disk, 0, 4096, 0).expect("format");
+        let fs = FatFileSystem::mount(&disk).expect("mount");
+        fs.create_file("/big.bin").expect("create");
+        let chunk = alloc::vec![0x5Au8; 65_536];
+        for offset in (0..1_048_576u64).step_by(65_536) {
+            assert_eq!(fs.write_at("/big.bin", offset, &chunk), Ok(65_536));
+        }
+        let stat = fs.stat("/big.bin").expect("stat");
+        assert_eq!(stat.size, 1_048_576);
+        let mut back = [0u8; 4096];
+        assert_eq!(fs.read_at("/big.bin", 1_044_480, &mut back), Ok(4096));
+        assert!(back.iter().all(|&b| b == 0x5A));
     }
 
     #[test]

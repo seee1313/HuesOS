@@ -1,0 +1,7 @@
+[package]
+name = "huesos-blake2"
+version = "0.1.0"
+edition = "2021"
+description = "In-tree BLAKE2b-512 (RFC 7693) for Limine config hashes and boot-slot verification"
+
+[dependencies]

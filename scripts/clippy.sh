@@ -126,7 +126,7 @@ run_clippy_suite() {
     )
 
     local suite_rc=0
-    for program in driver-host-input driver-host-nvme driver-host-xhci driver-host-snd driver-host-eth hxfs-service net-service wlan-service btl-service audio-service terminal doom fdisk hsh-bin huesos-std coreutils fault-probe dyn-rust-smoke acpi-manager uacpi-runtime pci-manager pci-hotplug-test shutdown-broker key-broker ld-huesos ld-pe; do
+    for program in driver-host-input driver-host-nvme driver-host-xhci driver-host-snd driver-host-eth hxfs-service net-service wlan-service btl-service audio-service terminal doom fdisk install hsh-bin huesos-std coreutils fault-probe dyn-rust-smoke acpi-manager uacpi-runtime pci-manager pci-hotplug-test shutdown-broker key-broker ld-huesos ld-pe; do
         (
             cd "crates/huesos-userspace/$program"
             cargo clippy --release -- -D warnings

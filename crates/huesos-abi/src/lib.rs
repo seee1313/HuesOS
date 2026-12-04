@@ -1406,6 +1406,16 @@ pub const INIT_DEVICE_LEASE_AUTH_HANDLE: HandleValue = 9;
 /// kernel from the validated FADT policy and transferred only to the isolated
 /// ACPI manager, which uses it to bind the real SCI to a userspace Port.
 pub const INIT_ACPI_SCI_IRQ_HANDLE: HandleValue = 10;
+/// Read-only copy of the complete verified HBI image installed in the
+/// initial process (ROADMAP Part I.1).
+///
+/// The kernel holds the byte-exact bootloader-supplied HBI after Ed25519
+/// verification; this handle hands the same bytes to ring 3 so the UEFI
+/// installer can write them to the ESP verbatim (kernel module + BOOTFS +
+/// cmdline + sealed key). Init relays the handle to DriverManager, which
+/// passes a duplicate to `/bin/install.elf`. Absent when the bootloader
+/// supplied no HBI; callers must treat that as "no installer payload".
+pub const INIT_HBI_HANDLE: HandleValue = 11;
 
 /// Stable process exit codes used when the kernel terminates a process after
 /// an unhandled ring-3 CPU exception.
