@@ -29,9 +29,21 @@ Work is split into two concrete layers:
 
 ### 1. Self-Hosted UEFI + NVMe Installation & Rollback-Safe Boot
 
-HuesOS currently boots as a Live/RAM image (`BOOTFS`) or mounts an existing
-`HxFS v7` partition, but cannot yet deploy its own boot chain onto an internal
-drive from userspace.
+HuesOS historically booted only as a Live/RAM image (`BOOTFS`) or by mounting
+an existing `HxFS v7` partition; deploying its own boot chain onto an internal
+drive from userspace was the gap this section closed.
+
+> **Status (2026-12-04):** the full chain is now verified end-to-end by
+> `scripts/ci-qemu-installer-smoke.sh` (release, smp 2): bare-disk GPT layout,
+> FAT32 ESP population (A/B slots, hash-locked `limine.conf`), kernel + signed
+> HBI write-verify, atomic slot flip, live HxFS mount without reboot, and a
+> cold boot from the installed ESP that activates the ESP boot state and
+> confirms boot health — with no installer re-run despite the baked
+> `install.auto=1`. Two firmware-compat fixes were needed along the way: the
+> ESP geometry must clear EDK2's 65 525-cluster FAT32 floor, and FAT32 chain
+> terminators must use the spec EOC band (0x0FFF_FFF8+), which EDK2 enforces.
+> Panic-time rollback to the fallback slot still lacks a fault-injection gate;
+> the healthy-boot gate only proves it stays quiet.
 
 - **Standalone bare-metal installer (`/bin/install.elf`):** partition/select a
   target GPT range (`GUID_HXFS_V7`) without disturbing coexisting EFI or user
