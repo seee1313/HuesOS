@@ -1819,9 +1819,21 @@ fn generate_short_alias(name: &str, existing: &[(String, ResolvedRecord)]) -> ([
 /// FAT32 geometry constants used by [`format_fat32`].
 pub const FAT32_RESERVED_SECTORS: u32 = 32;
 pub const FAT32_NUM_FATS: u32 = 2;
+/// Default (largest) sectors-per-cluster candidate for [`fat32_geometry`].
 /// 4 KiB clusters keep the FAT small while writing multi-megabyte boot
-/// images (the UEFI ESP payload).
+/// images (the UEFI ESP payload); the geometry solver steps down to a
+/// smaller power-of-two cluster size when a volume is too small to clear
+/// [`FAT32_FIRMWARE_MIN_CLUSTERS`] at 4 KiB.
 pub const FAT32_SECTORS_PER_CLUSTER: u32 = 8;
+/// EDK2's FAT driver (FatPkg/EnhancedFatDxe/Init.c, `FatOpenDevice`)
+/// refuses to mount a FAT32 volume whose cluster count is below this
+/// minimum (`EFI_VOLUME_CORRUPTED`), so firmware never installs a
+/// SimpleFileSystem on it and an ESP formatted this way silently never
+/// boots. A 256 MiB ESP with 4 KiB clusters yields 65 404 clusters —
+/// 121 short — which is exactly how the first QEMU installer smoke died
+/// in phase 2 (BdsDxe "Not Found", EFI-shell fallback). Formatted ESPs
+/// must clear this bar; [`fat32_geometry`] picks a cluster size that does.
+pub const FAT32_FIRMWARE_MIN_CLUSTERS: u32 = 65_525;
 pub const FAT32_FS_INFO_SECTOR: u32 = 1;
 pub const FAT32_BACKUP_BOOT_SECTOR: u32 = 6;
 /// Spec end-of-chain marker (Microsoft FAT specification, FAT32). UEFI
@@ -1840,7 +1852,10 @@ pub struct Fat32Geometry {
     pub reserved_sectors: u32,
     /// Number of FAT copies (always 2).
     pub num_fats: u32,
-    /// Sectors per cluster (always 8 = 4 KiB).
+    /// Sectors per cluster chosen by the geometry solver: the largest
+    /// power-of-two size (default 8 = 4 KiB) whose cluster count clears
+    /// [`FAT32_FIRMWARE_MIN_CLUSTERS`], stepping down to 4/2/1 for
+    /// mid-size volumes such as a 256 MiB ESP.
     pub sectors_per_cluster: u32,
     /// Sectors per FAT copy.
     pub sectors_per_fat: u32,
@@ -1859,15 +1874,39 @@ pub struct Fat32Geometry {
 /// Solve the FAT32 sector-per-FAT fixed point for a volume of
 /// `total_sectors` 512-byte sectors starting at a partition boundary.
 ///
+/// The cluster size is chosen from {8, 4, 2, 1} sectors: the largest
+/// candidate whose volume clears [`FAT32_FIRMWARE_MIN_CLUSTERS`] wins, so
+/// UEFI firmware (EDK2's FAT driver refuses FAT32 below that cluster
+/// count) can always mount what [`format_fat32`] writes. A 256 MiB ESP
+/// therefore formats with 2 KiB clusters (130 554 clusters) instead of
+/// 4 KiB (65 404 — firmware would reject the volume). When *no* cluster
+/// size clears the minimum the volume is too small to be a
+/// firmware-bootable ESP; the default geometry is returned instead so
+/// driver-level use of small test volumes keeps working.
+///
 /// The FAT size depends on the data size, which depends on the FAT size;
 /// iterating from a small guess converges in two or three rounds because
 /// each round only shrinks the data region slightly.
 pub fn fat32_geometry(total_sectors: u32) -> Result<Fat32Geometry, DriverError> {
+    for spc in [8u32, 4, 2, 1] {
+        if let Some(geometry) = fat32_geometry_with_cluster(total_sectors, spc) {
+            if geometry.cluster_count >= FAT32_FIRMWARE_MIN_CLUSTERS {
+                return Ok(geometry);
+            }
+        }
+    }
+    fat32_geometry_with_cluster(total_sectors, FAT32_SECTORS_PER_CLUSTER)
+        .ok_or(DriverError::DiskFull)
+}
+
+/// Fixed-point solver for one sectors-per-cluster choice; `None` when the
+/// volume is too small or the iteration does not converge.
+fn fat32_geometry_with_cluster(total_sectors: u32, spc: u32) -> Option<Fat32Geometry> {
     let mut sectors_per_fat = 1u32;
     let mut geometry = Fat32Geometry {
         reserved_sectors: FAT32_RESERVED_SECTORS,
         num_fats: FAT32_NUM_FATS,
-        sectors_per_cluster: FAT32_SECTORS_PER_CLUSTER,
+        sectors_per_cluster: spc,
         sectors_per_fat,
         root_cluster: 2,
         first_data_sector: 0,
@@ -1878,12 +1917,12 @@ pub fn fat32_geometry(total_sectors: u32) -> Result<Fat32Geometry, DriverError> 
     for _ in 0..8 {
         let header_and_fats = FAT32_RESERVED_SECTORS + FAT32_NUM_FATS * sectors_per_fat;
         if total_sectors <= header_and_fats {
-            return Err(DriverError::DiskFull);
+            return None;
         }
         let data_sectors = total_sectors - header_and_fats;
-        let cluster_count = data_sectors / FAT32_SECTORS_PER_CLUSTER;
+        let cluster_count = data_sectors / spc;
         if cluster_count < 16 {
-            return Err(DriverError::DiskFull);
+            return None;
         }
         // 4 bytes per FAT entry, 512-byte sectors.
         let next_fat = cluster_count.div_ceil(128);
@@ -1892,11 +1931,11 @@ pub fn fat32_geometry(total_sectors: u32) -> Result<Fat32Geometry, DriverError> 
         geometry.data_sectors = data_sectors;
         geometry.cluster_count = cluster_count;
         if next_fat == sectors_per_fat {
-            return Ok(geometry);
+            return Some(geometry);
         }
         sectors_per_fat = next_fat;
     }
-    Err(DriverError::InvalidFat)
+    None
 }
 
 /// Format a fresh FAT32 volume on `device` starting at `base_sector`.
@@ -2339,18 +2378,23 @@ mod tests {
         /// looping default implementation would issue.
         range_reads: core::cell::Cell<u64>,
         range_writes: core::cell::Cell<u64>,
-        /// Read histogram by region: reserved(<32), FAT0(32..543),
-        /// FAT2(543..1054), data(>=1054).
+        /// Read histogram by region: reserved(<32), FAT0(32..fat0_end),
+        /// FAT1(fat0_end..fat1_end), data(>=fat1_end). The FAT boundaries
+        /// are set from the formatted geometry (they move with the
+        /// solver's sectors-per-cluster choice); the constructor value is
+        /// only a placeholder because formatting itself issues no reads.
         hist: core::cell::Cell<[u64; 4]>,
+        bounds: core::cell::Cell<[u32; 3]>,
     }
 
     impl CountingDisk<'_> {
         fn note_read(&self, sec: u32) {
-            let region = if sec < 32 {
+            let [reserved_end, fat0_end, fat1_end] = self.bounds.get();
+            let region = if sec < reserved_end {
                 0
-            } else if sec < 543 {
+            } else if sec < fat0_end {
                 1
-            } else if sec < 1054 {
+            } else if sec < fat1_end {
                 2
             } else {
                 3
@@ -2416,6 +2460,9 @@ mod tests {
             range_reads: core::cell::Cell::new(0),
             range_writes: core::cell::Cell::new(0),
             hist: core::cell::Cell::new([0; 4]),
+            // Placeholder; replaced with the formatted geometry's FAT
+            // boundaries right below (format issues no reads).
+            bounds: core::cell::Cell::new([32, 543, 1054]),
         };
         let snapshot = |name: &str, r0: u64, w0: u64| {
             let h = dev.take_hist();
@@ -2433,7 +2480,23 @@ mod tests {
             (dev.reads.get(), dev.writes.get())
         };
 
-        format_fat32(&dev, 0, TOTAL, 0x0001_0002).expect("format");
+        let geo = format_fat32(&dev, 0, TOTAL, 0x0001_0002).expect("format");
+        // The 256 MiB ESP must clear EDK2's 65 525-cluster FAT32 minimum
+        // (the solver picks 2 KiB clusters); re-point the histogram at the
+        // real FAT regions, which moved with the geometry.
+        std::println!(
+            "[acct] geometry: spc={} sectors_per_fat={} data_start={} clusters={}",
+            geo.sectors_per_cluster,
+            geo.sectors_per_fat,
+            geo.first_data_sector,
+            geo.cluster_count
+        );
+        assert!(geo.cluster_count >= FAT32_FIRMWARE_MIN_CLUSTERS);
+        dev.bounds.set([
+            geo.reserved_sectors,
+            geo.reserved_sectors + geo.sectors_per_fat,
+            geo.reserved_sectors + 2 * geo.sectors_per_fat,
+        ]);
         let (mut r, mut w) = snapshot("format", 0, 0);
 
         let fat = FatFileSystem::mount_at(&dev, 0).expect("mount");

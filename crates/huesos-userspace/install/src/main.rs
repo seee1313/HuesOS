@@ -943,9 +943,24 @@ fn format_esp(
 ) -> R<()> {
     // Reuse a valid previous A/B volume; format only a bare/foreign ESP.
     if existing_slot.is_none() {
-        huesos_fat::format_fat32(disk, base as u32, size_lbas as u32, volume_id)
+        let geometry = huesos_fat::format_fat32(disk, base as u32, size_lbas as u32, volume_id)
             .map_err(|e| InstallError::new(format!("FAT32 format: {e:?}")))?;
-        println!("[install] ESP volume formatted");
+        // EDK2's FAT driver refuses FAT32 volumes below 65 525 clusters,
+        // so an ESP under the bar installs cleanly and never boots. The
+        // geometry solver picks a firmware-safe cluster size; verify
+        // anyway so a future layout change fails loudly here instead of
+        // bricking the machine at the first cold boot.
+        if geometry.cluster_count < huesos_fat::FAT32_FIRMWARE_MIN_CLUSTERS {
+            return Err(InstallError::new(format!(
+                "ESP geometry not firmware-mountable: {} clusters < {}",
+                geometry.cluster_count,
+                huesos_fat::FAT32_FIRMWARE_MIN_CLUSTERS
+            )));
+        }
+        println!(
+            "[install] ESP volume formatted ({} clusters, {} sectors/FAT)",
+            geometry.cluster_count, geometry.sectors_per_fat
+        );
     }
 
     let fat = huesos_fat::FatFileSystem::mount_at(disk, base as u32)
