@@ -689,10 +689,10 @@ impl<'a, D: BlockDevice> FatFileSystem<'a, D> {
             return true;
         }
         if self.is_fat32 {
-            // Spec end-of-chain is 0x0FFF_FFF7; the reserved range above
-            // it (0x0FFF_FFF8..) also terminates the walk. Volumes written
-            // by older builds used 0x0FFF_FFFF, which stays compatible.
-            (cluster & 0x0FFF_FFFF) >= FAT32_EOC
+            // Permissive on read: the spec EOC band starts at
+            // 0x0FFF_FFF8, but legacy volumes (and 0x0FFF_FFFF) also
+            // terminate the walk here. Writes use FAT32_EOC.
+            (cluster & 0x0FFF_FFFF) >= FAT32_EOC_LEGACY_MIN
         } else {
             cluster >= 0xFFF8
         }
@@ -1836,10 +1836,17 @@ pub const FAT32_SECTORS_PER_CLUSTER: u32 = 8;
 pub const FAT32_FIRMWARE_MIN_CLUSTERS: u32 = 65_525;
 pub const FAT32_FS_INFO_SECTOR: u32 = 1;
 pub const FAT32_BACKUP_BOOT_SECTOR: u32 = 6;
-/// Spec end-of-chain marker (Microsoft FAT specification, FAT32). UEFI
-/// firmware FAT drivers reject non-spec values, so ESP volumes written by
-/// the installer must use this.
-pub const FAT32_EOC: u32 = 0x0FFF_FFF7;
+/// Spec end-of-chain marker range start (Microsoft FAT specification,
+/// FAT32): valid EOC values are 0x0FFF_FFF8..=0x0FFF_FFFF. Values below
+/// that band (0x0FFF_FFF7 and the reserved range under it) are *not* EOC —
+/// UEFI firmware FAT drivers (EDK2 EnhancedFatDxe) treat them as invalid
+/// chain pointers, and directories then read back empty even though the
+/// volume mounts. ESP volumes written by the installer must use this.
+pub const FAT32_EOC: u32 = 0x0FFF_FFF8;
+/// Read-side end-of-chain threshold. Volumes written by older builds used
+/// 0x0FFF_FFF7 (reserved territory) or 0x0FFF_FFFF; both still terminate
+/// the walk on read so pre-fix ESPs stay mountable.
+const FAT32_EOC_LEGACY_MIN: u32 = 0x0FFF_FFF7;
 /// FAT[0] reserved marker.
 pub const FAT32_FAT0_MARKER: u32 = 0x0FFF_FFF8;
 /// FAT[1] reserved marker.
@@ -2281,6 +2288,121 @@ mod tests {
             u32::from_le_bytes([fat0[8], fat0[9], fat0[10], fat0[11]]),
             FAT32_EOC
         );
+    }
+
+    #[test]
+    fn fat32_chain_terminators_use_spec_eoc() {
+        // EDK2's EnhancedFatDxe only accepts 0x0FFF_FFF8..=0x0FFF_FFFF as
+        // end-of-chain; 0x0FFF_FFF7 (reserved territory) makes every
+        // directory read back empty even though the volume mounts. Every
+        // terminator the writer emits must therefore land in the spec band.
+        let disk = RamDisk::new(4096);
+        let geo = format_fat32(&disk, 0, 4096, 0x0102_0304).expect("format");
+        let fs = FatFileSystem::mount(&disk).expect("mount");
+        fs.mkdir("/EFI").expect("mkdir");
+        fs.mkdir("/EFI/BOOT").expect("mkdir boot dir");
+        fs.create_file("/EFI/BOOT/BOOTX64.EFI").expect("create");
+        let payload = alloc::vec![0x5Au8; 5_000];
+        assert_eq!(fs.write_at("/EFI/BOOT/BOOTX64.EFI", 0, &payload), Ok(5_000));
+
+        struct Reader<'a>(&'a RamDisk);
+        impl BlockDevice for Reader<'_> {
+            fn read_sector(&self, sec: u32, buf: &mut [u8]) -> Result<(), DriverError> {
+                let d = self.0.data.borrow();
+                let start = (sec as usize) * 512;
+                buf.copy_from_slice(&d[start..start + 512]);
+                Ok(())
+            }
+            fn write_sector(&self, _sec: u32, _buf: &[u8]) -> Result<(), DriverError> {
+                Err(DriverError::WriteError)
+            }
+            fn sector_size(&self) -> u32 {
+                512
+            }
+        }
+        let reader = Reader(&disk);
+        let mut fat = alloc::vec![0u8; geo.sectors_per_fat as usize * 512];
+        for (i, chunk) in fat.chunks_mut(512).enumerate() {
+            reader
+                .read_sector(FAT32_RESERVED_SECTORS + i as u32, chunk)
+                .expect("read fat");
+        }
+        let entry = |c: u32| -> u32 {
+            let o = (c as usize) * 4;
+            u32::from_le_bytes([fat[o], fat[o + 1], fat[o + 2], fat[o + 3]])
+        };
+        // Root cluster pre-marked EOC at format time.
+        assert_eq!(entry(2), FAT32_EOC, "root cluster must be spec EOC");
+        // Walk the file chain: links stay valid, the tail is exactly the
+        // spec EOC value the writer emits.
+        let stat = fs.stat("/EFI/BOOT/BOOTX64.EFI").expect("stat");
+        let mut c = stat.first_cluster;
+        let mut hops = 0u32;
+        loop {
+            let v = entry(c);
+            assert_ne!(v, 0, "chain hole at cluster {c}");
+            if v >= FAT32_EOC {
+                assert_eq!(v, FAT32_EOC, "chain tail {v:#010x} not spec EOC");
+                break;
+            }
+            assert!((2..geo.cluster_count + 1).contains(&v), "bad link {v}");
+            c = v;
+            hops += 1;
+            assert!(hops <= geo.cluster_count, "chain walk runaway");
+        }
+        // The writer never emits the legacy reserved value anywhere.
+        for (i, w) in fat.chunks(4).enumerate() {
+            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            assert_ne!(
+                v & 0x0FFF_FFFF,
+                FAT32_EOC_LEGACY_MIN,
+                "FAT entry {i} holds legacy 0x0FFF_FFF7"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_f7_terminators_stay_readable() {
+        // Volumes written before the spec-EOC fix terminate chains with
+        // 0x0FFF_FFF7 (reserved territory). Reads stay permissive so
+        // pre-fix ESPs still mount; only writes move to the spec band.
+        let disk = RamDisk::new(4096);
+        let geo = format_fat32(&disk, 0, 4096, 0x0A0B_0C0D).expect("format");
+        let fs = FatFileSystem::mount(&disk).expect("mount");
+        fs.create_file("/legacy.bin").expect("create");
+        let payload = alloc::vec![0xC3u8; 4_096];
+        assert_eq!(fs.write_at("/legacy.bin", 0, &payload), Ok(4_096));
+
+        // Rewrite every spec-EOC terminator in both FATs (clusters >= 2,
+        // so the FAT[0] media marker stays put) to the legacy value.
+        {
+            let mut d = disk.data.borrow_mut();
+            let fat_sectors = (geo.sectors_per_fat * 2) as usize;
+            for s in 0..fat_sectors {
+                let base = ((FAT32_RESERVED_SECTORS + s as u32) * 512) as usize;
+                for o in (2 * 4..512).step_by(4) {
+                    let v = u32::from_le_bytes([
+                        d[base + o],
+                        d[base + o + 1],
+                        d[base + o + 2],
+                        d[base + o + 3],
+                    ]);
+                    if v == FAT32_EOC {
+                        d[base + o..base + o + 4]
+                            .copy_from_slice(&FAT32_EOC_LEGACY_MIN.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        let fs2 = FatFileSystem::mount(&disk).expect("remount legacy volume");
+        let mut back = alloc::vec![0u8; 4_096];
+        assert_eq!(fs2.read_at("/legacy.bin", 0, &mut back), Ok(4_096));
+        assert_eq!(back, payload);
+        let names = fs2.list_dir("/").expect("list");
+        assert!(names
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case("legacy.bin")));
     }
 
     #[test]
