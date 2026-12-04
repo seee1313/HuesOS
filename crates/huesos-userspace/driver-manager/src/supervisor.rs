@@ -4364,44 +4364,6 @@ impl DriverManager {
             acpi
         );
         let _ = registry.write(reply.as_bytes());
-        {
-            use core::fmt::Write as _;
-            let hmcf = if self.hmcf.is_some() {
-                "retained"
-            } else {
-                "absent"
-            };
-            let mint = if self.config_minted.is_some() {
-                "ok"
-            } else {
-                "none"
-            };
-            let acpi = if self.acpi_namespace_initialized {
-                "aml"
-            } else if self.acpi_manager_ready {
-                "ready"
-            } else {
-                "none"
-            };
-            let mut msg = [0u8; 128];
-            let total = msg.len();
-            let mut cursor = &mut msg[..];
-            if write!(
-                cursor,
-                "{} hmcf={} mint={} acpi={}",
-                protocol::PCI_INVENTORY_UNAVAILABLE,
-                hmcf,
-                mint,
-                acpi
-            )
-            .is_ok()
-            {
-                let len = total - cursor.len();
-                let _ = registry.write(&msg[..len]);
-                return;
-            }
-        }
-        let _ = registry.write(protocol::PCI_INVENTORY_UNAVAILABLE.as_bytes());
     }
 
     fn reply_query_usb_vmo_on(&self, registry: &Channel) {
