@@ -42,8 +42,14 @@ drive from userspace was the gap this section closed.
 > `install.auto=1`. Two firmware-compat fixes were needed along the way: the
 > ESP geometry must clear EDK2's 65 525-cluster FAT32 floor, and FAT32 chain
 > terminators must use the spec EOC band (0x0FFF_FFF8+), which EDK2 enforces.
-> Panic-time rollback to the fallback slot still lacks a fault-injection gate;
-> the healthy-boot gate only proves it stays quiet.
+> The rollback half now has its own fault-injection gate,
+> `scripts/ci-qemu-ab-rollback-smoke.sh`: it installs twice (the second
+> install over a host-hidden HXFS GPT entry produces the dual-entry conf
+> rollback requires), hard-kills the VM between the ESP marker pass and the
+> health point to simulate a boot that died before confirmation, then proves
+> the next boot swaps the conf back to the fallback slot (`/default_entry`,
+> backup copy and marker pair asserted on disk), and the boot after that
+> adopts the rolled-back slot without a second rollback.
 
 - **Standalone bare-metal installer (`/bin/install.elf`):** partition/select a
   target GPT range (`GUID_HXFS_V7`) without disturbing coexisting EFI or user
