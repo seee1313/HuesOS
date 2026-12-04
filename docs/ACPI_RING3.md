@@ -342,6 +342,17 @@ replace the last-good snapshots until the new HMCF/HPCI set is validated.
 Static-root identity or aperture changes require controlled PCI reconciliation;
 they are not applied as an implicit live update.
 
+**Failure diagnostics without a serial console.** Every uACPI `ERROR`/`WARN`
+line goes to COM1 only, which a laptop bring-up cannot read. Before the
+failure (or HPCI-withholding degraded) control message of a phase,
+`acpi-manager` therefore transfers a bounded plain-text VMO under
+`DIAG_VMO_LABEL` (`acpi-diag-vmo`): the phase, the `NamespaceLoadError`
+(`UacpiStatus(n)` vs `AmlErrorsLogged`) and the last dozen uACPI log lines.
+DriverManager retains it (`acpi_diag`) and appends it verbatim to the
+`query:acpi` (`acpi --tables`) and `query:pci` (`pci`) replies; `query:pci:vmo`
+reports `acpi=fail` while it is retained. The text is diagnostics only — no
+policy input — and is dropped when a replacement generation launches.
+
 ### 8.2 PCI manager failure
 
 The separately defined PCI policy remains:

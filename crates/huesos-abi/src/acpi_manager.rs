@@ -35,6 +35,13 @@ pub const IOMMU_VMO_LABEL: &[u8] = b"acpi-iommu-vmo";
 /// duplicate of its live `HPWR` laptop power/battery/thermal VMO with this
 /// label while retaining its writable origin for seqlock updates.
 pub const POWER_VMO_LABEL: &[u8] = b"acpi-power-vmo";
+/// `acpi-manager` transfers a small plain-text VMO with this label when the
+/// uACPI namespace load or initialization fails (or degrades below HPCI): the
+/// phase, the `NamespaceLoadError`, and the most recent uACPI ERROR/WARN log
+/// lines. `driver-manager` appends it to `acpi --tables` / `pci` replies so a
+/// bare-metal operator can read the reason on screen without a serial console
+/// (`READ | DUPLICATE | TRANSFER`; diagnostics only, no policy input).
+pub const DIAG_VMO_LABEL: &[u8] = b"acpi-diag-vmo";
 /// Test-only hello detail: generation one exits before readiness.
 pub const HELLO_FLAG_INJECT_PRE_READY_EXIT: u32 = 1 << 0;
 /// Test-only hello detail: the second generation exits right after readiness

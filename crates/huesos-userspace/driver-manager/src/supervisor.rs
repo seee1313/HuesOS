@@ -271,6 +271,11 @@ pub struct DriverManager {
     /// Live `HPWR` v1 power, battery, AC, and thermal snapshot VMO published
     /// by the current ACPI manager generation.
     hpwr: Option<Vmo>,
+    /// Plain-text AML failure diagnostics (`DIAG_VMO_LABEL`) from the last
+    /// ACPI manager generation whose namespace load/initialize failed or
+    /// degraded below HPCI. Appended to `acpi --tables` / `pci` replies so the
+    /// reason is readable on screen; cleared when a new generation launches.
+    acpi_diag: Option<Vmo>,
     /// Latest AMD Zen SMN `THM_TCON_CUR_TMP` temperature in millidegrees C
     /// reported by PCI Manager (`Opcode::ThermalSample`).
     amd_zen_temp_mc: Option<i32>,
@@ -433,6 +438,9 @@ const POLL_BUDGET_PER_TICK: u32 = 64;
 const QUERY_IDLE_EVICT_TICKS: u32 = 3000;
 const ACPI_MANAGER_MAX_RESTARTS: u8 = 3;
 const ACPI_MANAGER_RESTART_BASE_TICKS: u64 = 10;
+/// Bytes of the retained AML failure diagnostics copied into one on-screen
+/// `acpi --tables` / `pci` reply (the reply buffer bounds the total).
+const ACPI_DIAG_REPLY_BYTES: usize = 1024;
 const ACPI_MANAGER_INIT_WATCHDOG_TICKS: u64 = 1000;
 const PCI_MANAGER_MAX_RESTARTS: u8 = 3;
 const PCI_MANAGER_RESTART_BASE_TICKS: u64 = 100;
@@ -689,6 +697,7 @@ impl DriverManager {
             hpci: None,
             hiom: None,
             hpwr: None,
+            acpi_diag: None,
             amd_zen_temp_mc: None,
             pending_quiesce: None,
             pci_inventory_vmo: None,
@@ -2878,6 +2887,9 @@ impl DriverManager {
         self.acpi_manager_ready = false;
         self.acpi_namespace_initialized = false;
         self.acpi_hpci_eligible = false;
+        // A replacement generation gets a clean diagnostics slate; the last
+        // failure text is only kept once restarts are exhausted.
+        self.acpi_diag = None;
         self.acpi_init_watchdog.arm(
             self.acpi_manager_generation,
             now,
@@ -4349,13 +4361,7 @@ impl DriverManager {
         } else {
             "none"
         };
-        let acpi = if self.acpi_namespace_initialized {
-            "aml"
-        } else if self.acpi_manager_ready {
-            "ready"
-        } else {
-            "none"
-        };
+        let acpi = self.acpi_gate_label();
         let reply = alloc::format!(
             "{} hmcf={} mint={} acpi={}",
             protocol::PCI_INVENTORY_UNAVAILABLE,
@@ -4364,6 +4370,22 @@ impl DriverManager {
             acpi
         );
         let _ = registry.write(reply.as_bytes());
+    }
+
+    /// One-word state of the ACPI/AML gate for on-screen diagnostics:
+    /// `fail` (last generation published AML failure diagnostics), `aml`
+    /// (namespace initialized), `ready` (manager up, namespace pending), or
+    /// `none`.
+    fn acpi_gate_label(&self) -> &'static str {
+        if self.acpi_diag.is_some() {
+            "fail"
+        } else if self.acpi_namespace_initialized {
+            "aml"
+        } else if self.acpi_manager_ready {
+            "ready"
+        } else {
+            "none"
+        }
     }
 
     fn reply_query_usb_vmo_on(&self, registry: &Channel) {
@@ -4492,6 +4514,33 @@ impl DriverManager {
                 }
             }
         }
+        // Boot-chain gate state, so a bare-metal operator can tell "mint
+        // rejected" from "ACPI never settled" without a serial console.
+        let mint = if self.config_minted.is_some() {
+            "ok"
+        } else {
+            "none"
+        };
+        let _ = writeln!(
+            out,
+            "authority\t0\t*\tconfig-mint\tmint={}\tready={},roots_handed_off={}",
+            mint,
+            self.pci_config_authority_ready,
+            self.pci_roots_handed_off
+        );
+        let hpci = if self.acpi_hpci_eligible && self.hpci.is_some() {
+            "eligible"
+        } else if self.acpi_namespace_initialized || self.pci_roots_handed_off {
+            "withheld"
+        } else {
+            "pending"
+        };
+        let _ = writeln!(
+            out,
+            "acpi\t0\t*\taml\thpci={}\tstatus={}",
+            hpci,
+            self.acpi_gate_label()
+        );
         if let Ok(k_iommu) = libcanvas::device_lease::system_iommu_status() {
             let _ = writeln!(
                 out,
@@ -4508,6 +4557,7 @@ impl DriverManager {
         if let Some(inv_vmo) = self.pci_inventory_vmo.as_ref() {
             append_hpin_func_rows(inv_vmo, &mut out);
         }
+        self.append_acpi_diag_rows(&mut out);
         for slot in self.pci_bound_leases[..self.pci_bound_leases_len]
             .iter()
             .flatten()
@@ -4553,7 +4603,7 @@ impl DriverManager {
 
     fn reply_query_acpi_on(&self, registry: &Channel) {
         use core::fmt::Write;
-        let mut out = QueryBuf::<2048>::new();
+        let mut out = QueryBuf::<3840>::new();
         let _ = writeln!(out, "sig\trev\tphys_addr\tlength\tgen\tstatus");
         if let Some(vmo) = self.acpi_tables.as_ref() {
             let mut hdr_bytes = [0u8; acpi_archive::HEADER_BYTES];
@@ -4590,7 +4640,53 @@ impl DriverManager {
                 }
             }
         }
+        // Failure reason of the last ACPI manager generation (if any), as
+        // plain lines below the TSV rows.
+        self.append_acpi_diag_rows(&mut out);
         let _ = registry.write(out.as_bytes());
+    }
+
+    /// Retain the plain-text AML failure diagnostics VMO. The text is read
+    /// back once for the serial log (first line only, bounded) and kept for
+    /// the on-screen `acpi --tables` / `pci` replies.
+    fn retain_acpi_diag(&mut self, handle: Handle) {
+        let vmo = Vmo::from_handle(handle);
+        let mut buf = [0u8; ACPI_DIAG_REPLY_BYTES];
+        if let Ok(n) = vmo.read(0, &mut buf) {
+            let first_line = buf[..n].split(|&b| b == b'\n').next().unwrap_or(&[]);
+            let text = core::str::from_utf8(first_line).unwrap_or("<non-utf8>");
+            println!(
+                "[driver-manager] retained ACPI AML diagnostics ({} bytes): {}",
+                n, text
+            );
+            self.acpi_diag = Some(vmo);
+        } else {
+            println!("[driver-manager] ACPI AML diagnostics dropped: short read");
+        }
+    }
+
+    /// Append the retained AML failure diagnostics as plain lines. Tabs and
+    /// non-printable bytes are normalised so `hsh` TSV pipelines skip the
+    /// block cleanly instead of mis-parsing a log line as a row.
+    fn append_acpi_diag_rows<W: core::fmt::Write>(&self, out: &mut W) {
+        let Some(diag) = self.acpi_diag.as_ref() else {
+            return;
+        };
+        let mut buf = [0u8; ACPI_DIAG_REPLY_BYTES];
+        let Ok(n) = diag.read(0, &mut buf) else {
+            return;
+        };
+        for byte in &mut buf[..n] {
+            if *byte != b'\n' && !(*byte).is_ascii_graphic() && *byte != b' ' {
+                *byte = b' ';
+            }
+        }
+        let Ok(text) = core::str::from_utf8(&buf[..n]) else {
+            return;
+        };
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let _ = writeln!(out, "{}", line);
+        }
     }
 
     fn retain_hpwr(&mut self, handle: Handle) {
@@ -7443,6 +7539,10 @@ impl DriverManager {
                 }
                 Ok((length, Some(handle))) if &bytes[..length] == acpi_manager::POWER_VMO_LABEL => {
                     self.retain_hpwr(handle);
+                    continue;
+                }
+                Ok((length, Some(handle))) if &bytes[..length] == acpi_manager::DIAG_VMO_LABEL => {
+                    self.retain_acpi_diag(handle);
                     continue;
                 }
                 Ok((_length, Some(handle))) => {

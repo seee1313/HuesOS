@@ -106,6 +106,83 @@ static DEGRADED_OPREGIONS: AtomicBool = AtomicBool::new(false);
 static LOGGED_AML_ERROR: AtomicBool = AtomicBool::new(false);
 static DEGRADATION_BITS: AtomicU32 = AtomicU32::new(0);
 
+/// Bounded ring of the most recent uACPI ERROR/WARN log lines. The serial
+/// console is the only other sink, so this ring lets `acpi-manager` publish
+/// the reason a namespace load/initialize failed on machines without COM1.
+/// Fixed storage only: the uACPI log callback never allocates.
+const LOG_RING_LINES: usize = 12;
+const LOG_RING_LINE_BYTES: usize = 176;
+
+struct LogRing {
+    /// `head` is the next write index; the oldest retained line lives at
+    /// `(head + LINES - count) % LINES`.
+    lines: [[u8; LOG_RING_LINE_BYTES]; LOG_RING_LINES],
+    lens: [u8; LOG_RING_LINES],
+    head: usize,
+    count: usize,
+}
+
+impl LogRing {
+    const fn new() -> Self {
+        Self {
+            lines: [[0; LOG_RING_LINE_BYTES]; LOG_RING_LINES],
+            lens: [0; LOG_RING_LINES],
+            head: 0,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, level: u32, text: &[u8]) {
+        let body = LOG_RING_LINE_BYTES - 1;
+        let len = text.len().min(body);
+        let slot = self.head;
+        // Byte 0 is the uACPI log level so the copy can label each line.
+        self.lines[slot][0] = u8::try_from(level).unwrap_or(0);
+        self.lines[slot][1..1 + len].copy_from_slice(&text[..len]);
+        self.lens[slot] = u8::try_from(1 + len).unwrap_or(1);
+        self.head = (slot + 1) % LOG_RING_LINES;
+        self.count = (self.count + 1).min(LOG_RING_LINES);
+    }
+
+    /// Append `"[uacpi:E] text"` lines, oldest first, to `out`; returns the
+    /// number of bytes written. Never fails: a short `out` truncates.
+    fn copy_into(&self, out: &mut [u8]) -> usize {
+        let mut written = 0usize;
+        let first = (self.head + LOG_RING_LINES - self.count) % LOG_RING_LINES;
+        for idx in 0..self.count {
+            let slot = (first + idx) % LOG_RING_LINES;
+            let len = usize::from(self.lens[slot]);
+            let tag: &[u8] = match self.lines[slot][0] {
+                1 => b"E",
+                2 => b"W",
+                _ => b"I",
+            };
+            append_bounded(out, &mut written, b"[uacpi:");
+            append_bounded(out, &mut written, tag);
+            append_bounded(out, &mut written, b"] ");
+            append_bounded(out, &mut written, &self.lines[slot][1..len]);
+            append_bounded(out, &mut written, b"\n");
+        }
+        written
+    }
+}
+
+/// Copy `bytes` into `out[*written..]`, truncating at the end of `out`.
+fn append_bounded(out: &mut [u8], written: &mut usize, bytes: &[u8]) {
+    let copy = bytes.len().min(out.len() - *written);
+    out[*written..*written + copy].copy_from_slice(&bytes[..copy]);
+    *written += copy;
+}
+
+static LOG_RING: Mutex<LogRing> = Mutex::new(LogRing::new());
+
+/// Copy the retained uACPI ERROR/WARN log lines (oldest first) into `out`.
+/// Returns the number of bytes written.
+pub fn copy_log_ring(out: &mut [u8]) -> usize {
+    LOG_RING.lock().copy_into(out)
+}
+
+fn note_aml_error() {
 /// One-shot process-local installation of the kernel `AcpiBroker` handle.
 ///
 /// Returns `false` if a broker is already installed or `snapshot_id == 0`.
@@ -454,6 +531,10 @@ pub extern "C" fn hues_uacpi_log(line: LogLine) {
     let text = core::str::from_utf8(&line.bytes[..len]).unwrap_or("<non-utf8>");
     if line.level == 1 {
         note_aml_error();
+    }
+    // Retain ERROR/WARN lines for the on-screen failure diagnostics VMO.
+    if line.level == 1 || line.level == 2 {
+        LOG_RING.lock().push(line.level, text.as_bytes());
     }
     if text.contains("no handler")
         || text.contains("EmbeddedControl")
