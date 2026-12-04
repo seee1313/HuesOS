@@ -293,7 +293,14 @@ fn main() {
         "huesos-install",
         profile,
         &hxfs_env,
-        &hxfs_args_refs,
+        // HUESOS_HXFS_SERVICE_FEATURES is hxfs-service's test wiring
+        // (synthetic-key and friends) and must NOT be forwarded here: the
+        // installer has no features to toggle — it always links the
+        // production crypto/compression stack through its own Cargo.toml.
+        // Forwarding the service's feature list broke every soak injection
+        // build with "the package 'huesos-install' does not contain this
+        // feature: synthetic-key" (2026-12-04).
+        &[],
     );
     let hsh_args: &[&str] = if boot_selftest {
         &["--features", "boot-selftest"]
