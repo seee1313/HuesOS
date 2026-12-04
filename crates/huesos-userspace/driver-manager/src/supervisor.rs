@@ -4339,6 +4339,31 @@ impl DriverManager {
         // bare-metal operator (and `/bin/pci.elf`) can see which gate
         // closed — missing HMCF, rejected mint, or ACPI not ready —
         // without a serial console.
+        let hmcf = if self.hmcf.is_some() {
+            "retained"
+        } else {
+            "absent"
+        };
+        let mint = if self.config_minted.is_some() {
+            "ok"
+        } else {
+            "none"
+        };
+        let acpi = if self.acpi_namespace_initialized {
+            "aml"
+        } else if self.acpi_manager_ready {
+            "ready"
+        } else {
+            "none"
+        };
+        let reply = alloc::format!(
+            "{} hmcf={} mint={} acpi={}",
+            protocol::PCI_INVENTORY_UNAVAILABLE,
+            hmcf,
+            mint,
+            acpi
+        );
+        let _ = registry.write(reply.as_bytes());
         {
             use core::fmt::Write as _;
             let hmcf = if self.hmcf.is_some() {
