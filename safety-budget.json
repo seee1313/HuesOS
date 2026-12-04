@@ -2,7 +2,7 @@
   "rust_files": 488,
   "rust_lines": 280174,
   "totals": {
-    "expect_calls": 88,
+    "expect_calls": 100,
     "panic_macros": 19,
     "static_mut": 1,
     "todo_markers": 1,
@@ -118,5 +118,6 @@
     "crates/huesos-userspace/wlan-service/src/main.rs": 12
   },
   "_note_expect_calls_2026_12": "Baseline expect_calls raised 62->84 on huesos-dev/uefi-nvme-install: the 22 added calls are all in #[cfg(test)] code (huesos-fat formatter tests +21, huesos-blake2 tests +1) introduced by this branch's FAT32/BLAKE2b crates. Production code adds zero expect calls. Re-audit when those test modules change.",
-  "_note_rebaseline_2026_12_03": "unsafe_blocks 1034->1036 and expect_calls 84->88 for the installer write-path rework. The two added unsafe blocks are the one-line static-heap seeds (driver-manager main.rs HEAP.init, install main.rs ALLOCATOR.init) — the same audited pattern hxfs-service already carries; both are first-statement-of-entry with a SAFETY comment. The 4 added expect calls are all inside the new #[cfg(test)] installer_write_path_request_accounting harness in huesos-fat (format/mount/create assertions); production code adds zero expects and zero unwrap calls."
+  "_note_rebaseline_2026_12_03": "unsafe_blocks 1034->1036 and expect_calls 84->88 for the installer write-path rework. The two added unsafe blocks are the one-line static-heap seeds (driver-manager main.rs HEAP.init, install main.rs ALLOCATOR.init) \u2014 the same audited pattern hxfs-service already carries; both are first-statement-of-entry with a SAFETY comment. The 4 added expect calls are all inside the new #[cfg(test)] installer_write_path_request_accounting harness in huesos-fat (format/mount/create assertions); production code adds zero expects and zero unwrap calls.",
+  "_note_rebaseline_eoc_tests_2026_12_04": "expect_calls 88->100 for the FAT32 spec-EOC regression tests in huesos-fat (fat32_chain_terminators_use_spec_eoc, legacy_f7_terminators_stay_readable). All 12 added calls are inside #[cfg(test)] code asserting on-disk chain terminators and the legacy-F7 read path; production code adds zero expect and zero unwrap calls. Re-audit when those test modules change."
 }
