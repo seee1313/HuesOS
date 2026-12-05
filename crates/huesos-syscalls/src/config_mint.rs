@@ -150,10 +150,16 @@ fn log_mint_reject(reject: &MintReject) {
     let mut writer = huesos_arch::serial::SerialWriter;
     match reject {
         MintReject::NoAuthority => {
-            let _ = writeln!(writer, "[pci-mint] rejected: no boot config authority installed");
+            let _ = writeln!(
+                writer,
+                "[pci-mint] rejected: no boot config authority installed"
+            );
         }
         MintReject::SnapshotMismatch => {
-            let _ = writeln!(writer, "[pci-mint] rejected: HMCF snapshot differs from boot snapshot");
+            let _ = writeln!(
+                writer,
+                "[pci-mint] rejected: HMCF snapshot differs from boot snapshot"
+            );
         }
         MintReject::UnknownWindow(index) => {
             let _ = writeln!(

@@ -240,9 +240,7 @@ pub fn ram_safe_prefix(base: u64, span: u64, usable_ram: &[(u64, u64)]) -> Optio
         }
         // An overflowing RAM region is not representable; treat it as
         // covering everything rather than minting something unverifiable.
-        let Some(ram_end) = ram_base.checked_add(ram_len) else {
-            return None;
-        };
+        let ram_end = ram_base.checked_add(ram_len)?;
         if ram_base < end && base < ram_end {
             let hit = if ram_base > base { ram_base } else { base };
             if hit < limit {
@@ -458,10 +456,7 @@ mod tests {
         let windows = [allocation_for(&record)];
         assert_eq!(verify_hmcf_against_mcfg(&view, &windows), Ok(1));
         let ram = [(0x1200_0000u64, 0x0400_0000u64)];
-        assert_eq!(
-            ram_safe_prefix(0x1000_0000, 32 << 20, &ram),
-            Some(32 << 20)
-        );
+        assert_eq!(ram_safe_prefix(0x1000_0000, 32 << 20, &ram), Some(32 << 20));
     }
 
     #[test]
