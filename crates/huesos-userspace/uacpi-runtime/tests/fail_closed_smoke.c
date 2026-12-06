@@ -33,15 +33,14 @@ int main(void)
         return 6;
     if (uacpi_kernel_alloc(64) != UACPI_NULL)
         return 7;
-    if (uacpi_kernel_create_mutex() != UACPI_NULL)
+    if (uacpi_kernel_create_semaphore(1) != UACPI_NULL)
         return 8;
-    if (uacpi_kernel_create_event() != UACPI_NULL)
+    if (uacpi_kernel_create_work_item() != UACPI_NULL)
         return 9;
     if (uacpi_kernel_create_spinlock() != UACPI_NULL)
         return 10;
-    if (expect_denied(uacpi_kernel_schedule_work(
-            UACPI_WORK_GPE_EXECUTION, ignored_work, UACPI_NULL)))
-        return 11;
+    uacpi_kernel_schedule_work(
+        UACPI_WORK_GPE_EXECUTION, UACPI_NULL, ignored_work, UACPI_NULL);
     if (expect_denied(uacpi_kernel_wait_for_work_completion()))
         return 12;
 

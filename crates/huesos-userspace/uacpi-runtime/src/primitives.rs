@@ -24,30 +24,15 @@ static DISPATCH_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static FALLBACK_TICKS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
-struct MutexSlot {
+struct SemaphoreSlot {
     allocated: bool,
-    locked: bool,
-    owner: usize,
+    units: u32,
 }
 
-impl MutexSlot {
+impl SemaphoreSlot {
     const EMPTY: Self = Self {
         allocated: false,
-        locked: false,
-        owner: 0,
-    };
-}
-
-#[derive(Clone, Copy)]
-struct EventSlot {
-    allocated: bool,
-    count: u32,
-}
-
-impl EventSlot {
-    const EMPTY: Self = Self {
-        allocated: false,
-        count: 0,
+        units: 0,
     };
 }
 
@@ -64,8 +49,7 @@ impl SpinSlot {
     };
 }
 
-static MUTEXES: Mutex<Vec<MutexSlot>> = Mutex::new(Vec::new());
-static EVENTS: Mutex<Vec<EventSlot>> = Mutex::new(Vec::new());
+static SEMAPHORES: Mutex<Vec<SemaphoreSlot>> = Mutex::new(Vec::new());
 static SPINLOCKS: Mutex<Vec<SpinSlot>> = Mutex::new(Vec::new());
 
 fn allocation_layout(size: usize) -> Option<Layout> {
@@ -168,16 +152,15 @@ pub extern "C" fn uacpi_kernel_sleep(milliseconds: u64) {
     }
 }
 
-/// Allocate one non-recursive mutex handle from the bounded registry.
+/// Allocate one counting-semaphore handle from the bounded registry.
 #[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_create_mutex() -> *mut c_void {
-    let mut slots = MUTEXES.lock();
+pub extern "C" fn uacpi_kernel_create_semaphore(initial_units: u32) -> *mut c_void {
+    let mut slots = SEMAPHORES.lock();
     for (index, slot) in slots.iter_mut().enumerate() {
         if !slot.allocated {
-            *slot = MutexSlot {
+            *slot = SemaphoreSlot {
                 allocated: true,
-                locked: false,
-                owner: 0,
+                units: initial_units,
             };
             return handle_from_index(index);
         }
@@ -186,51 +169,47 @@ pub extern "C" fn uacpi_kernel_create_mutex() -> *mut c_void {
         return core::ptr::null_mut();
     }
     let index = slots.len();
-    slots.push(MutexSlot {
+    slots.push(SemaphoreSlot {
         allocated: true,
-        locked: false,
-        owner: 0,
+        units: initial_units,
     });
     handle_from_index(index)
 }
 
-/// Free one unlocked mutex handle. Invalid handles are ignored fail-closed.
+/// Free a semaphore handle; any pending units are discarded with the slot.
 #[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_free_mutex(handle: *mut c_void) {
+pub extern "C" fn uacpi_kernel_free_semaphore(handle: *mut c_void) {
     let Some(index) = index_from_handle(handle) else {
         return;
     };
-    let mut slots = MUTEXES.lock();
+    let mut slots = SEMAPHORES.lock();
     if let Some(slot) = slots.get_mut(index) {
-        if slot.allocated && !slot.locked {
-            *slot = MutexSlot::EMPTY;
+        if slot.allocated {
+            *slot = SemaphoreSlot::EMPTY;
         }
     }
 }
 
-/// Acquire one non-recursive mutex using uACPI millisecond timeout semantics.
+/// Take one unit using uACPI millisecond timeout semantics: 0 attempts once,
+/// u16::MAX waits indefinitely, anything else bounds the wait in milliseconds.
 #[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_acquire_mutex(handle: *mut c_void, timeout: u16) -> i32 {
+pub extern "C" fn uacpi_kernel_wait_for_semaphore(handle: *mut c_void, timeout: u16) -> i32 {
     let Some(index) = index_from_handle(handle) else {
         return UACPI_STATUS_DENIED;
     };
     let deadline = finite_deadline(timeout);
     loop {
         {
-            let mut slots = MUTEXES.lock();
+            let mut slots = SEMAPHORES.lock();
             let Some(slot) = slots.get_mut(index) else {
                 return UACPI_STATUS_DENIED;
             };
             if !slot.allocated {
                 return UACPI_STATUS_DENIED;
             }
-            if !slot.locked {
-                slot.locked = true;
-                slot.owner = THREAD_ID;
+            if slot.units != 0 {
+                slot.units -= 1;
                 return UACPI_STATUS_OK;
-            }
-            if slot.owner == THREAD_ID {
-                return UACPI_STATUS_DENIED;
             }
         }
         if timeout == 0 || deadline.is_some_and(|limit| now_ticks() >= limit) {
@@ -240,111 +219,16 @@ pub extern "C" fn uacpi_kernel_acquire_mutex(handle: *mut c_void, timeout: u16) 
     }
 }
 
-/// Release a mutex owned by the current userspace thread.
+/// Give one unit to the semaphore; the count saturates instead of wrapping.
 #[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_release_mutex(handle: *mut c_void) {
+pub extern "C" fn uacpi_kernel_signal_semaphore(handle: *mut c_void) {
     let Some(index) = index_from_handle(handle) else {
         return;
     };
-    let mut slots = MUTEXES.lock();
-    if let Some(slot) = slots.get_mut(index) {
-        if slot.allocated && slot.locked && slot.owner == THREAD_ID {
-            slot.locked = false;
-            slot.owner = 0;
-        }
-    }
-}
-
-/// Allocate one counted event handle.
-#[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_create_event() -> *mut c_void {
-    let mut slots = EVENTS.lock();
-    for (index, slot) in slots.iter_mut().enumerate() {
-        if !slot.allocated {
-            *slot = EventSlot {
-                allocated: true,
-                count: 0,
-            };
-            return handle_from_index(index);
-        }
-    }
-    if slots.len() >= SYNC_SLOT_COUNT || slots.try_reserve(1).is_err() {
-        return core::ptr::null_mut();
-    }
-    let index = slots.len();
-    slots.push(EventSlot {
-        allocated: true,
-        count: 0,
-    });
-    handle_from_index(index)
-}
-
-/// Free an event handle and discard its pending count.
-#[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_free_event(handle: *mut c_void) {
-    let Some(index) = index_from_handle(handle) else {
-        return;
-    };
-    let mut slots = EVENTS.lock();
+    let mut slots = SEMAPHORES.lock();
     if let Some(slot) = slots.get_mut(index) {
         if slot.allocated {
-            *slot = EventSlot::EMPTY;
-        }
-    }
-}
-
-/// Wait for and consume one event count.
-#[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_wait_for_event(handle: *mut c_void, timeout: u16) -> bool {
-    let Some(index) = index_from_handle(handle) else {
-        return false;
-    };
-    let deadline = finite_deadline(timeout);
-    loop {
-        {
-            let mut slots = EVENTS.lock();
-            let Some(slot) = slots.get_mut(index) else {
-                return false;
-            };
-            if !slot.allocated {
-                return false;
-            }
-            if slot.count != 0 {
-                slot.count -= 1;
-                return true;
-            }
-        }
-        if timeout == 0 || deadline.is_some_and(|limit| now_ticks() >= limit) {
-            return false;
-        }
-        cooperative_yield();
-    }
-}
-
-/// Increment an event count without wrapping.
-#[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_signal_event(handle: *mut c_void) {
-    let Some(index) = index_from_handle(handle) else {
-        return;
-    };
-    let mut slots = EVENTS.lock();
-    if let Some(slot) = slots.get_mut(index) {
-        if slot.allocated {
-            slot.count = slot.count.saturating_add(1);
-        }
-    }
-}
-
-/// Reset an event count to zero.
-#[unsafe(no_mangle)]
-pub extern "C" fn uacpi_kernel_reset_event(handle: *mut c_void) {
-    let Some(index) = index_from_handle(handle) else {
-        return;
-    };
-    let mut slots = EVENTS.lock();
-    if let Some(slot) = slots.get_mut(index) {
-        if slot.allocated {
-            slot.count = 0;
+            slot.units = slot.units.saturating_add(1);
         }
     }
 }
@@ -497,15 +381,14 @@ mod tests {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn reset() {
-        MUTEXES.lock().clear();
-        EVENTS.lock().clear();
+        SEMAPHORES.lock().clear();
         SPINLOCKS.lock().clear();
         DISPATCH_DEPTH.store(0, Ordering::Release);
         FALLBACK_TICKS.store(0, Ordering::Release);
     }
 
     #[test]
-    fn allocation_time_mutex_event_and_dispatch_contracts() {
+    fn allocation_time_semaphore_and_dispatch_contracts() {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
 
@@ -520,24 +403,46 @@ mod tests {
         uacpi_kernel_sleep(11);
         assert!(uacpi_kernel_get_nanoseconds_since_boot() >= 20_000_000);
 
-        let mutex = uacpi_kernel_create_mutex();
-        assert!(!mutex.is_null());
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 0), UACPI_STATUS_OK);
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 0), UACPI_STATUS_DENIED);
-        uacpi_kernel_release_mutex(mutex);
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 1), UACPI_STATUS_OK);
-        uacpi_kernel_release_mutex(mutex);
-        uacpi_kernel_free_mutex(mutex);
+        let semaphore = uacpi_kernel_create_semaphore(1);
+        assert!(!semaphore.is_null());
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
+        );
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_TIMEOUT
+        );
+        uacpi_kernel_signal_semaphore(semaphore);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
+        );
+        uacpi_kernel_free_semaphore(semaphore);
 
-        let event = uacpi_kernel_create_event();
-        assert!(!event.is_null());
-        assert!(!uacpi_kernel_wait_for_event(event, 1));
-        uacpi_kernel_signal_event(event);
-        uacpi_kernel_signal_event(event);
-        assert!(uacpi_kernel_wait_for_event(event, 0));
-        uacpi_kernel_reset_event(event);
-        assert!(!uacpi_kernel_wait_for_event(event, 0));
-        uacpi_kernel_free_event(event);
+        // An empty semaphore mirrors the old event contract: waits fail
+        // until units are signaled in.
+        let signaled = uacpi_kernel_create_semaphore(0);
+        assert!(!signaled.is_null());
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(signaled, 0),
+            UACPI_STATUS_TIMEOUT
+        );
+        uacpi_kernel_signal_semaphore(signaled);
+        uacpi_kernel_signal_semaphore(signaled);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(signaled, 0),
+            UACPI_STATUS_OK
+        );
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(signaled, 0),
+            UACPI_STATUS_OK
+        );
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(signaled, 0),
+            UACPI_STATUS_TIMEOUT
+        );
+        uacpi_kernel_free_semaphore(signaled);
 
         let spin = uacpi_kernel_create_spinlock();
         assert!(!spin.is_null());
@@ -554,12 +459,12 @@ mod tests {
         reset();
         let mut handles = [core::ptr::null_mut(); SYNC_SLOT_COUNT];
         for slot in &mut handles {
-            *slot = uacpi_kernel_create_event();
+            *slot = uacpi_kernel_create_semaphore(0);
             assert!(!slot.is_null());
         }
-        assert!(uacpi_kernel_create_event().is_null());
+        assert!(uacpi_kernel_create_semaphore(0).is_null());
         for handle in handles {
-            uacpi_kernel_free_event(handle);
+            uacpi_kernel_free_semaphore(handle);
         }
     }
 
@@ -568,10 +473,11 @@ mod tests {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
         let invalid = (SYNC_SLOT_COUNT + 1) as *mut c_void;
-        assert_eq!(uacpi_kernel_acquire_mutex(invalid, 0), UACPI_STATUS_DENIED);
-        assert!(!uacpi_kernel_wait_for_event(invalid, 0));
-        uacpi_kernel_release_mutex(invalid);
-        uacpi_kernel_signal_event(invalid);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(invalid, 0),
+            UACPI_STATUS_DENIED
+        );
+        uacpi_kernel_signal_semaphore(invalid);
     }
 
     #[test]
@@ -587,23 +493,23 @@ mod tests {
     fn timeout_trio_zero_finite_and_infinite() {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
-        // Own no lock; a foreign thread holding the mutex exercises the wait
-        // paths. Slot 0 is forced into the foreign-locked state directly.
-        let mutex = uacpi_kernel_create_mutex();
-        assert!(!mutex.is_null());
-        {
-            let mut slots = MUTEXES.lock();
-            slots[0].locked = true;
-            slots[0].owner = 999;
-        }
+        // An empty semaphore exercises the wait paths without owning a unit.
+        let semaphore = uacpi_kernel_create_semaphore(0);
+        assert!(!semaphore.is_null());
 
         // Zero timeout: exactly one attempt, then TIMEOUT.
         let ticks_before = FALLBACK_TICKS.load(Ordering::Acquire);
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 0), UACPI_STATUS_TIMEOUT);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_TIMEOUT
+        );
         assert_eq!(FALLBACK_TICKS.load(Ordering::Acquire), ticks_before);
 
         // Finite timeout (30 ms at 10 ms/tick): waits for three ticks, then TIMEOUT.
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 30), UACPI_STATUS_TIMEOUT);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 30),
+            UACPI_STATUS_TIMEOUT
+        );
         let elapsed = FALLBACK_TICKS.load(Ordering::Acquire) - ticks_before;
         assert!(
             elapsed >= 3,
@@ -611,17 +517,15 @@ mod tests {
         );
 
         // Infinite timeout (u16::MAX): the pre-satisfied case answers immediately.
-        {
-            let mut slots = MUTEXES.lock();
-            slots[0].locked = false;
-            slots[0].owner = 0;
-        }
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, u16::MAX), UACPI_STATUS_OK);
-        uacpi_kernel_release_mutex(mutex);
+        uacpi_kernel_signal_semaphore(semaphore);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, u16::MAX),
+            UACPI_STATUS_OK
+        );
         // The indefinite branch is encoded as "no deadline".
         assert!(finite_deadline(u16::MAX).is_none());
         assert!(finite_deadline(0).is_none());
-        uacpi_kernel_free_mutex(mutex);
+        uacpi_kernel_free_semaphore(semaphore);
     }
 
     #[test]
@@ -639,108 +543,115 @@ mod tests {
     fn infinite_timeout_waits_for_foreign_release() {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
-        let mutex = uacpi_kernel_create_mutex();
-        assert!(!mutex.is_null());
-        {
-            let mut slots = MUTEXES.lock();
-            slots[0].locked = true;
-            slots[0].owner = 999;
-        }
+        let semaphore = uacpi_kernel_create_semaphore(0);
+        assert!(!semaphore.is_null());
         let releaser = std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(5));
-            let mut slots = MUTEXES.lock();
-            slots[0].locked = false;
-            slots[0].owner = 0;
+            let mut slots = SEMAPHORES.lock();
+            slots[0].units = 1;
         });
-        // An unbounded wait must not time out while the foreign owner holds the
-        // mutex; it completes only after the releaser runs.
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, u16::MAX), UACPI_STATUS_OK);
+        // An unbounded wait must not time out while the semaphore is empty;
+        // it completes only after the foreign thread signals it.
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, u16::MAX),
+            UACPI_STATUS_OK
+        );
         assert!(releaser.join().is_ok(), "releaser thread panicked");
-        uacpi_kernel_release_mutex(mutex);
-        uacpi_kernel_free_mutex(mutex);
+        uacpi_kernel_free_semaphore(semaphore);
     }
 
     #[test]
-    fn recursion_is_rejected_instead_of_deadlocking() {
+    fn exhaustion_times_out_instead_of_deadlocking() {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
-        let mutex = uacpi_kernel_create_mutex();
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 0), UACPI_STATUS_OK);
-        // Same-thread recursion never borrows the timeout path.
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 0), UACPI_STATUS_DENIED);
+        let semaphore = uacpi_kernel_create_semaphore(1);
         assert_eq!(
-            uacpi_kernel_acquire_mutex(mutex, u16::MAX),
-            UACPI_STATUS_DENIED
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
         );
-        uacpi_kernel_release_mutex(mutex);
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 0), UACPI_STATUS_OK);
-        uacpi_kernel_release_mutex(mutex);
-        uacpi_kernel_free_mutex(mutex);
+        // With no units left the non-blocking take reports TIMEOUT instead of
+        // blocking the cooperative thread forever.
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_TIMEOUT
+        );
+        uacpi_kernel_signal_semaphore(semaphore);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
+        );
+        uacpi_kernel_free_semaphore(semaphore);
     }
 
     #[test]
     fn event_signal_before_wait_and_multiple_signals() {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
-        let event = uacpi_kernel_create_event();
-        assert!(!event.is_null());
+        let semaphore = uacpi_kernel_create_semaphore(0);
+        assert!(!semaphore.is_null());
         // Signals raised before the first wait are preserved and consumable.
-        uacpi_kernel_signal_event(event);
-        uacpi_kernel_signal_event(event);
-        uacpi_kernel_signal_event(event);
-        assert!(uacpi_kernel_wait_for_event(event, 0));
-        assert!(uacpi_kernel_wait_for_event(event, 0));
-        assert!(uacpi_kernel_wait_for_event(event, 0));
-        // All pending counts consumed; the next wait fails immediately.
-        assert!(!uacpi_kernel_wait_for_event(event, 0));
-        uacpi_kernel_free_event(event);
+        uacpi_kernel_signal_semaphore(semaphore);
+        uacpi_kernel_signal_semaphore(semaphore);
+        uacpi_kernel_signal_semaphore(semaphore);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
+        );
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
+        );
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
+        );
+        // All pending units consumed; the next wait times out immediately.
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_TIMEOUT
+        );
+        uacpi_kernel_free_semaphore(semaphore);
     }
 
     #[test]
     fn event_signal_saturation_does_not_wrap() {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
-        let event = uacpi_kernel_create_event();
-        assert!(!event.is_null());
-        EVENTS.lock()[0].count = u32::MAX;
-        uacpi_kernel_signal_event(event);
-        assert_eq!(EVENTS.lock()[0].count, u32::MAX);
-        // All saturated counts remain consumable.
-        assert!(uacpi_kernel_wait_for_event(event, 0));
-        assert_eq!(EVENTS.lock()[0].count, u32::MAX - 1);
-        uacpi_kernel_free_event(event);
+        let semaphore = uacpi_kernel_create_semaphore(0);
+        assert!(!semaphore.is_null());
+        SEMAPHORES.lock()[0].units = u32::MAX;
+        uacpi_kernel_signal_semaphore(semaphore);
+        assert_eq!(SEMAPHORES.lock()[0].units, u32::MAX);
+        // All saturated units remain consumable.
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_OK
+        );
+        assert_eq!(SEMAPHORES.lock()[0].units, u32::MAX - 1);
+        uacpi_kernel_free_semaphore(semaphore);
     }
 
     #[test]
     fn event_teardown_discards_counts_and_slot_reuse_is_clean() {
         let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         reset();
-        let event = uacpi_kernel_create_event();
-        uacpi_kernel_signal_event(event);
-        uacpi_kernel_free_event(event);
+        let semaphore = uacpi_kernel_create_semaphore(1);
+        uacpi_kernel_signal_semaphore(semaphore);
+        uacpi_kernel_free_semaphore(semaphore);
         // Stale handle is inert after teardown.
-        assert!(!uacpi_kernel_wait_for_event(event, 0));
-        uacpi_kernel_signal_event(event);
-        uacpi_kernel_reset_event(event);
-        // Slot reuse starts from count == 0, not the discarded residue.
-        let reused = uacpi_kernel_create_event();
-        assert_eq!(reused, event);
-        assert!(!uacpi_kernel_wait_for_event(reused, 0));
-        uacpi_kernel_free_event(reused);
-    }
-
-    #[test]
-    fn mutex_teardown_rejects_locked_handles() {
-        let _serial_guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-        reset();
-        let mutex = uacpi_kernel_create_mutex();
-        assert_eq!(uacpi_kernel_acquire_mutex(mutex, 0), UACPI_STATUS_OK);
-        // A locked mutex cannot disappear underneath its owner.
-        uacpi_kernel_free_mutex(mutex);
-        assert!(MUTEXES.lock()[0].allocated);
-        uacpi_kernel_release_mutex(mutex);
-        uacpi_kernel_free_mutex(mutex);
-        assert!(!MUTEXES.lock()[0].allocated);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(semaphore, 0),
+            UACPI_STATUS_DENIED
+        );
+        uacpi_kernel_signal_semaphore(semaphore);
+        // Slot reuse starts from the requested unit count, not discarded residue.
+        let reused = uacpi_kernel_create_semaphore(0);
+        assert_eq!(reused, semaphore);
+        assert_eq!(
+            uacpi_kernel_wait_for_semaphore(reused, 0),
+            UACPI_STATUS_TIMEOUT
+        );
+        uacpi_kernel_free_semaphore(reused);
     }
 
     #[test]
@@ -751,16 +662,16 @@ mod tests {
         assert!(uacpi_kernel_alloc(usize::MAX).is_null());
         assert!(uacpi_kernel_alloc_zeroed(usize::MAX).is_null());
         assert_eq!(
-            uacpi_kernel_acquire_mutex(core::ptr::null_mut(), 0),
+            uacpi_kernel_wait_for_semaphore(core::ptr::null_mut(), 0),
             UACPI_STATUS_DENIED
         );
         // Fixed registries report exhaustion instead of reusing a live slot.
-        let mut mutexes = [core::ptr::null_mut(); SYNC_SLOT_COUNT];
-        for handle in &mut mutexes {
-            *handle = uacpi_kernel_create_mutex();
+        let mut semaphores = [core::ptr::null_mut(); SYNC_SLOT_COUNT];
+        for handle in &mut semaphores {
+            *handle = uacpi_kernel_create_semaphore(1);
             assert!(!handle.is_null());
         }
-        assert!(uacpi_kernel_create_mutex().is_null());
+        assert!(uacpi_kernel_create_semaphore(1).is_null());
         let mut spinlocks = [core::ptr::null_mut(); SYNC_SLOT_COUNT];
         for handle in &mut spinlocks {
             *handle = uacpi_kernel_create_spinlock();
@@ -770,8 +681,8 @@ mod tests {
         for handle in spinlocks {
             uacpi_kernel_free_spinlock(handle);
         }
-        for handle in mutexes {
-            uacpi_kernel_free_mutex(handle);
+        for handle in semaphores {
+            uacpi_kernel_free_semaphore(handle);
         }
     }
 

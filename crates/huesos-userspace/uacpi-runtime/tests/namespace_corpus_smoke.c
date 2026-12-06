@@ -264,6 +264,8 @@ void uacpi_kernel_log(uacpi_log_level level, const uacpi_char *msg)
 {
     if (level == UACPI_LOG_ERROR)
         g_error_logs++;
+    if (level == UACPI_LOG_ERROR && msg != NULL)
+        fprintf(stderr, "[uacpi-error] %s", msg);
     if (msg != NULL && strstr(msg, "no handler") != NULL)
         g_no_handler_logs++;
 }
@@ -277,34 +279,34 @@ uacpi_u64 uacpi_kernel_get_nanoseconds_since_boot(void)
 void uacpi_kernel_stall(uacpi_u8 usec) { (void)usec; }
 void uacpi_kernel_sleep(uacpi_u64 msec) { (void)msec; }
 
-uacpi_handle uacpi_kernel_create_mutex(void)
+uacpi_handle uacpi_kernel_create_semaphore(uacpi_u32 initial_units)
 {
-    int *m = (int *)calloc(1, sizeof(int));
-    return m;
+    uacpi_u32 *s = (uacpi_u32 *)calloc(1, sizeof(uacpi_u32));
+    if (s != NULL)
+        *s = initial_units;
+    return s;
 }
-void uacpi_kernel_free_mutex(uacpi_handle h) { free(h); }
-uacpi_status uacpi_kernel_acquire_mutex(uacpi_handle h, uacpi_u16 t)
+void uacpi_kernel_free_semaphore(uacpi_handle h) { free(h); }
+uacpi_status uacpi_kernel_wait_for_semaphore(uacpi_handle h, uacpi_u16 t)
 {
-    (void)h;
+    uacpi_u32 *s = (uacpi_u32 *)h;
     (void)t;
+    if (s == NULL)
+        return UACPI_STATUS_DENIED;
+    if (*s == 0)
+        return UACPI_STATUS_TIMEOUT;
+    (*s)--;
     return UACPI_STATUS_OK;
 }
-void uacpi_kernel_release_mutex(uacpi_handle h) { (void)h; }
+void uacpi_kernel_signal_semaphore(uacpi_handle h)
+{
+    uacpi_u32 *s = (uacpi_u32 *)h;
+    if (s != NULL && *s != 0xFFFFFFFFu)
+        (*s)++;
+}
 
-uacpi_handle uacpi_kernel_create_event(void)
-{
-    int *e = (int *)calloc(1, sizeof(int));
-    return e;
-}
-void uacpi_kernel_free_event(uacpi_handle h) { free(h); }
-uacpi_bool uacpi_kernel_wait_for_event(uacpi_handle h, uacpi_u16 t)
-{
-    (void)h;
-    (void)t;
-    return UACPI_FALSE;
-}
-void uacpi_kernel_signal_event(uacpi_handle h) { (void)h; }
-void uacpi_kernel_reset_event(uacpi_handle h) { (void)h; }
+uacpi_handle uacpi_kernel_create_work_item(void) { return calloc(1, 1); }
+void uacpi_kernel_free_work_item(uacpi_handle h) { free(h); }
 
 uacpi_thread_id uacpi_kernel_get_thread_id(void) { return (uacpi_thread_id)(uintptr_t)1; }
 
@@ -343,9 +345,16 @@ void uacpi_kernel_pci_device_close(uacpi_handle h) { (void)h; }
 uacpi_status uacpi_kernel_pci_read8(uacpi_handle h, uacpi_size o, uacpi_u8 *v)
 {
     g_pci_calls++;
-    if (g_allow_pci_read && h == (uacpi_handle)(uintptr_t)0x1234u && o < 4) {
+    if (g_allow_pci_read && h == (uacpi_handle)(uintptr_t)0x1234u && o < 16) {
         g_pci_reads++;
-        *v = (uacpi_u8)(0x12348086u >> (o * 8));
+        if (o < 4) {
+            *v = (uacpi_u8)(0x12348086u >> (o * 8));
+        } else {
+            /* Header type at 0x0C reads NORMAL (0) so uACPI 7.0.0's
+             * write-protection check does not fail-closed on a denied
+             * probe of an unimplemented header byte. */
+            *v = 0;
+        }
         return UACPI_STATUS_OK;
     }
     (void)v;
@@ -475,12 +484,13 @@ uacpi_status uacpi_kernel_uninstall_interrupt_handler(
     (void)h;
     return UACPI_STATUS_DENIED;
 }
-uacpi_status uacpi_kernel_schedule_work(uacpi_work_type t, uacpi_work_handler h, uacpi_handle c)
+void uacpi_kernel_schedule_work(
+    uacpi_work_type t, uacpi_handle w, uacpi_work_handler h, uacpi_handle c)
 {
     (void)t;
+    (void)w;
     (void)h;
     (void)c;
-    return UACPI_STATUS_DENIED;
 }
 uacpi_status uacpi_kernel_wait_for_work_completion(void) { return UACPI_STATUS_OK; }
 uacpi_status uacpi_kernel_handle_firmware_request(uacpi_firmware_request *req)
@@ -692,13 +702,13 @@ int main(void)
     /* AP-14 Case 3: Denied PCI config write inside _INI degrades cleanly. */
     static const uint8_t init_pci_write_aml[] = {
         /* Scope(\_SB_) pkg_len = 81 (0x51 -> 0x41 0x05) */
-        0x10, 0x41, 0x05, 0x5C, '_', 'S', 'B', '_',
+        0x10, 0x42, 0x05, 0x5C, '_', 'S', 'B', '_',
         /* Device(PCI0) pkg_len = 72 (0x48 -> 0x48 0x04) */
-        0x5B, 0x82, 0x48, 0x04, 'P', 'C', 'I', '0',
+        0x5B, 0x82, 0x49, 0x04, 'P', 'C', 'I', '0',
         /* Name(_HID, EISAID("PNP0A03")) */
         0x08, '_', 'H', 'I', 'D', 0x0C, 0x41, 0xD0, 0x0A, 0x03,
         0x08, '_', 'A', 'D', 'R', 0x00,
-        0x5B, 0x80, 'C', 'F', 'G', '0', 0x02, 0x00, 0x0B, 0x00, 0x01,
+        0x5B, 0x80, 'C', 'F', 'G', '0', 0x02, 0x0A, 0x3C, 0x0B, 0x00, 0x01,
         0x5B, 0x81, 0x0B, 'C', 'F', 'G', '0', 0x03, 'V', 'I', 'D', '0', 0x20,
         0x14, 0x09, '_', 'S', 'T', 'A', 0x00, 0xA4, 0x0A, 0x0F,
         /* Method(_INI, 0) { Store(0x42, VID0) } */
@@ -706,10 +716,15 @@ int main(void)
     };
     setup_corpus(init_pci_write_aml, sizeof(init_pci_write_aml));
     g_allow_pci_read = 1;
-    if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
-        hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
+    uacpi_status load_st = hues_uacpi_load_namespace(5, 64);
+    uacpi_status init_st = hues_uacpi_initialize_namespace(5, 64, &pic_st);
+    if (load_st != UACPI_STATUS_OK || init_st != UACPI_STATUS_OK ||
         g_pci_writes == 0 || g_error_logs == 0) {
-        fprintf(stderr, "AP-14 case 3 denied PCI write check failed\n");
+        fprintf(stderr,
+                "AP-14 case 3 denied PCI write check failed "
+                "(load=%d init=%d writes=%u errs=%u calls=%u)\n",
+                (int)load_st, (int)init_st, g_pci_writes, g_error_logs,
+                g_pci_calls);
         return 1;
     }
     uacpi_state_reset();

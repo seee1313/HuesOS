@@ -219,22 +219,13 @@ void uacpi_kernel_sleep(uacpi_u64 milliseconds)
     (void)milliseconds;
 }
 
-uacpi_handle uacpi_kernel_create_mutex(void)
+uacpi_handle uacpi_kernel_create_semaphore(uacpi_u32 initial_units)
 {
+    (void)initial_units;
     return UACPI_NULL;
 }
 
-void uacpi_kernel_free_mutex(uacpi_handle handle)
-{
-    (void)handle;
-}
-
-uacpi_handle uacpi_kernel_create_event(void)
-{
-    return UACPI_NULL;
-}
-
-void uacpi_kernel_free_event(uacpi_handle handle)
+void uacpi_kernel_free_semaphore(uacpi_handle handle)
 {
     (void)handle;
 }
@@ -254,7 +245,7 @@ void uacpi_kernel_restore_interrupts(uacpi_interrupt_state state)
     (void)state;
 }
 
-uacpi_status uacpi_kernel_acquire_mutex(
+uacpi_status uacpi_kernel_wait_for_semaphore(
     uacpi_handle handle, uacpi_u16 timeout)
 {
     (void)handle;
@@ -262,25 +253,7 @@ uacpi_status uacpi_kernel_acquire_mutex(
     return UACPI_STATUS_DENIED;
 }
 
-void uacpi_kernel_release_mutex(uacpi_handle handle)
-{
-    (void)handle;
-}
-
-uacpi_bool uacpi_kernel_wait_for_event(
-    uacpi_handle handle, uacpi_u16 timeout)
-{
-    (void)handle;
-    (void)timeout;
-    return UACPI_FALSE;
-}
-
-void uacpi_kernel_signal_event(uacpi_handle handle)
-{
-    (void)handle;
-}
-
-void uacpi_kernel_reset_event(uacpi_handle handle)
+void uacpi_kernel_signal_semaphore(uacpi_handle handle)
 {
     (void)handle;
 }
@@ -405,20 +378,38 @@ uacpi_status uacpi_kernel_uninstall_interrupt_handler(
     return UACPI_STATUS_OK;
 }
 
-uacpi_status uacpi_kernel_schedule_work(
-    uacpi_work_type type, uacpi_work_handler handler, uacpi_handle context)
+/*
+ * Work items are pre-allocated tokens: the monotonic counter keeps them
+ * unique, allocation-free, and safe to hand to uACPI from any context.
+ */
+static uacpi_size hues_work_token_seq;
+
+uacpi_handle uacpi_kernel_create_work_item(void)
+{
+    hues_work_token_seq++;
+    if (hues_work_token_seq == 0)
+        hues_work_token_seq++;
+    return (uacpi_handle)(uintptr_t)hues_work_token_seq;
+}
+
+void uacpi_kernel_free_work_item(uacpi_handle handle)
+{
+    (void)handle;
+}
+
+void uacpi_kernel_schedule_work(
+    uacpi_work_type type, uacpi_handle work_item, uacpi_work_handler handler,
+    uacpi_handle context)
 {
     uacpi_size tail;
     (void)type;
-    if (handler == UACPI_NULL)
-        return UACPI_STATUS_INVALID_ARGUMENT;
-    if (hues_work_len >= HUES_WORK_QUEUE_MAX)
-        return UACPI_STATUS_OUT_OF_MEMORY;
+    (void)work_item;
+    if (handler == UACPI_NULL || hues_work_len >= HUES_WORK_QUEUE_MAX)
+        return;
     tail = (hues_work_head + hues_work_len) % HUES_WORK_QUEUE_MAX;
     hues_work_queue[tail].handler = handler;
     hues_work_queue[tail].context = context;
     hues_work_len++;
-    return UACPI_STATUS_OK;
 }
 
 uacpi_status uacpi_kernel_wait_for_work_completion(void)
@@ -470,13 +461,24 @@ int hues_uacpi_install_hotplug_notify(void)
 #endif
 
 #ifndef HUESOS_UACPI_RUST_WORK
-uacpi_status uacpi_kernel_schedule_work(
-    uacpi_work_type type, uacpi_work_handler handler, uacpi_handle context)
+uacpi_handle uacpi_kernel_create_work_item(void)
+{
+    return UACPI_NULL;
+}
+
+void uacpi_kernel_free_work_item(uacpi_handle handle)
+{
+    (void)handle;
+}
+
+void uacpi_kernel_schedule_work(
+    uacpi_work_type type, uacpi_handle work_item, uacpi_work_handler handler,
+    uacpi_handle context)
 {
     (void)type;
+    (void)work_item;
     (void)handler;
     (void)context;
-    return UACPI_STATUS_DENIED;
 }
 
 uacpi_status uacpi_kernel_wait_for_work_completion(void)

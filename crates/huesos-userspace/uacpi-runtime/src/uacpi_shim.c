@@ -1,6 +1,8 @@
 #include <uacpi/acpi.h>
 #include <uacpi/context.h>
 #include <uacpi/internal/context.h>
+#include <uacpi/internal/opregion.h>
+#include <uacpi/internal/types.h>
 #include <uacpi/kernel_api.h>
 #include <uacpi/namespace.h>
 #include <uacpi/opregion.h>
@@ -112,8 +114,30 @@ int hues_uacpi_load_namespace(
     if (st != UACPI_STATUS_OK)
         return (int)st;
 
-    (void)uacpi_uninstall_address_space_handler(
-        uacpi_namespace_root(), UACPI_ADDRESS_SPACE_SYSTEM_MEMORY);
+    /*
+     * uACPI 7.0.0 verifies the exact callback passed to uninstall; the
+     * default SystemMemory handler is file-static inside
+     * default_handlers.c, so look up whichever handler is currently
+     * installed on the root and pass its callback through.
+     */
+    {
+        uacpi_address_space_handlers *handlers;
+        uacpi_address_space_handler *handler;
+
+        handlers =
+            uacpi_node_get_address_space_handlers(uacpi_namespace_root());
+        if (handlers != UACPI_NULL) {
+            for (handler = handlers->head; handler != UACPI_NULL;
+                 handler = handler->next) {
+                if (handler->space == UACPI_ADDRESS_SPACE_SYSTEM_MEMORY) {
+                    (void)uacpi_uninstall_address_space_handler(
+                        uacpi_namespace_root(),
+                        UACPI_ADDRESS_SPACE_SYSTEM_MEMORY, handler->callback);
+                    break;
+                }
+            }
+        }
+    }
 
     st = uacpi_install_address_space_handler(
         uacpi_namespace_root(),

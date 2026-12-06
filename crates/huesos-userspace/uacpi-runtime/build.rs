@@ -11,7 +11,6 @@ fn main() {
         "opcodes.c",
         "namespace.c",
         "stdlib.c",
-        "shareable.c",
         "opregion.c",
         "default_handlers.c",
         "io.c",
