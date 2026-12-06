@@ -254,6 +254,12 @@ pub struct DriverManager {
     acpi_init_watchdog: acpi_manager::WatchdogDeadline,
     acpi_namespace_initialized: bool,
     acpi_hpci_eligible: bool,
+    /// Last `NamespaceInitialized` status/detail, exposed on the `pci`
+    /// state line so a stalled boot chain is diagnosable without serial.
+    acpi_init_status: i32,
+    acpi_init_detail: u32,
+    /// Set once the no-HPCI frozen path notified `pci-manager`.
+    acpi_frozen_notified: bool,
     /// Last `PHASE_*` announced by the current acpi-manager generation.
     acpi_phase: u32,
     /// Post-mortem of the last generation that died before/at Ready.
@@ -702,6 +708,9 @@ impl DriverManager {
             acpi_init_watchdog: acpi_manager::WatchdogDeadline::new(),
             acpi_namespace_initialized: false,
             acpi_hpci_eligible: false,
+            acpi_init_status: 0,
+            acpi_init_detail: 0,
+            acpi_frozen_notified: false,
             acpi_phase: 0,
             acpi_last_failure: None,
             acpi_last_koid: 0,
@@ -2910,6 +2919,9 @@ impl DriverManager {
         self.acpi_manager_ready = false;
         self.acpi_namespace_initialized = false;
         self.acpi_hpci_eligible = false;
+        self.acpi_init_status = 0;
+        self.acpi_init_detail = 0;
+        self.acpi_frozen_notified = false;
         self.acpi_init_watchdog.arm(
             self.acpi_manager_generation,
             now,
@@ -2952,6 +2964,9 @@ impl DriverManager {
         self.acpi_init_watchdog.disarm();
         self.acpi_namespace_initialized = false;
         self.acpi_hpci_eligible = false;
+        self.acpi_init_status = 0;
+        self.acpi_init_detail = 0;
+        self.acpi_frozen_notified = false;
         self.config_mediation_established = false;
         // The retained endpoint is paired with the old ACPI generation and
         // must never be offered to a replacement PCI manager.
@@ -4591,6 +4606,22 @@ impl DriverManager {
                 );
             }
         }
+        // Boot-chain gate state: shows exactly which step stalled
+        // (namespace detail, HPCI eligibility, write upgrade, storage).
+        let _ = writeln!(
+            out,
+            "state\tns={}\tstatus={}\tdetail=0x{:x}\thpci_eligible={}\tfrozen={}\thiom={}\troots_off={}\twr_upg={}\twr_ready={}\tstorage_off={}",
+            self.acpi_namespace_initialized,
+            self.acpi_init_status,
+            self.acpi_init_detail,
+            self.acpi_hpci_eligible,
+            self.acpi_frozen_notified,
+            self.hiom.is_some(),
+            self.pci_roots_handed_off,
+            self.pci_write_upgrade_requested,
+            self.pci_write_authority_ready,
+            self.storage_off
+        );
         if let Err(error) = registry.write(out.as_bytes()) {
             println!(
                 "[driver-manager] pci reply write failed: {}",
@@ -7309,6 +7340,7 @@ impl DriverManager {
             return;
         }
         if self.acpi_namespace_initialized && !self.acpi_hpci_eligible {
+            self.acpi_frozen_notified = true;
             self.pci_roots_handed_off = true;
             self.notify_pci_acpi_frozen(true);
             self.pci_bindings_settled = true;
@@ -7572,6 +7604,8 @@ impl DriverManager {
                             self.acpi_init_watchdog.disarm();
                             self.acpi_namespace_initialized = true;
                             self.acpi_hpci_eligible = self.hpci.is_some();
+                            self.acpi_init_status = acpi_manager::Status::NamespaceInitOk as i32;
+                            self.acpi_init_detail = message.detail;
                             println!(
                                 "[driver-manager] ACPI namespace initialized generation {} hpci_eligible={} detail=0x{:x}",
                                 message.manager_generation, self.acpi_hpci_eligible, message.detail
@@ -7593,6 +7627,8 @@ impl DriverManager {
                                 self.hiom = None;
                             }
                             self.acpi_hpci_eligible = eligible;
+                            self.acpi_init_status = status as i32;
+                            self.acpi_init_detail = message.detail;
                             println!(
                                 "[driver-manager] ACPI namespace initialized generation {} hpci_eligible={} status={} detail=0x{:x} (HMCF retained)",
                                 message.manager_generation, eligible, status as i32, message.detail
