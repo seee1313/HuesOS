@@ -30,6 +30,13 @@ pub struct NamespaceLoadStatus {
     pub loaded: bool,
     /// Whether any unsupported or denied OpRegion access occurred during load.
     pub degraded_opregions: bool,
+    /// Whether uACPI logged any `UACPI_LOG_ERROR` message during load.
+    ///
+    /// Load tolerates these the way uACPI, ACPICA, and NT do: the table
+    /// loader counts failures and continues, so a messy real-firmware DSDT
+    /// degrades the generation instead of killing it. The flag surfaces in
+    /// the AP-14 `INIT_DETAIL_AML_ERROR` detail bit.
+    pub aml_errors_logged: bool,
     /// Raw uACPI status code (0 = `UACPI_STATUS_OK`).
     pub status_code: i32,
 }
@@ -60,8 +67,6 @@ pub enum NamespaceLoadError {
     NotReady,
     /// Real uACPI C phase returned an error status.
     UacpiStatus(i32),
-    /// uACPI logged a critical AML/table load error (`UACPI_LOG_ERROR`).
-    AmlErrorsLogged,
 }
 
 fn run_shim_phase(phase: u32) -> i64 {
@@ -123,13 +128,15 @@ pub fn load_namespace(snapshot_id: u64) -> Result<NamespaceLoadStatus, Namespace
     if status != 0 {
         return Err(NamespaceLoadError::UacpiStatus(status));
     }
-    if crate::broker::had_logged_aml_error() {
-        return Err(NamespaceLoadError::AmlErrorsLogged);
-    }
+    // AML/table errors logged during load are degradation, not death:
+    // uACPI's namespace loader counts failed blobs and returns OK, and
+    // Linux/NT keep the boot alive on messy firmware the same way.
+    let aml_errors_logged = crate::broker::had_logged_aml_error();
     Ok(NamespaceLoadStatus {
         snapshot_id,
         loaded: true,
         degraded_opregions: crate::broker::had_degraded_opregion(),
+        aml_errors_logged,
         status_code: status,
     })
 }

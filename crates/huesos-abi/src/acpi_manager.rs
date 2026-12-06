@@ -71,6 +71,10 @@ pub enum Opcode {
     PreparePowerOff = 6,
     /// ACPI Manager completed bounded `S5` preparation (`detail` carries `pack_s5_detail`).
     PowerOffPrepared = 7,
+    /// ACPI Manager entered a bootstrap phase (`detail` is a `PHASE_*` code).
+    /// Supervisor records the last phase so a silent exit or watchdog hang
+    /// can be attributed to the step that was in flight.
+    Phase = 8,
 }
 
 impl Opcode {
@@ -83,6 +87,7 @@ impl Opcode {
             5 => Some(Self::NamespaceInitialized),
             6 => Some(Self::PreparePowerOff),
             7 => Some(Self::PowerOffPrepared),
+            8 => Some(Self::Phase),
             _ => None,
         }
     }
@@ -157,6 +162,49 @@ pub const fn detail_blocks_hpci(detail: u32) -> bool {
     (detail & INIT_HPCI_BLOCKING_MASK) != 0
 }
 
+/// Bootstrap phase codes carried by [`Opcode::Phase`]. One code is emitted
+/// before each risky pre-ready step; the last code received pins the step
+/// in flight when a generation dies without a [`Opcode::Failed`] message.
+pub const PHASE_BOOTSTRAP: u32 = 1;
+/// HMCF publish / HIOM encode from the archive.
+pub const PHASE_IMAGES: u32 = 2;
+/// Archive installation into the uACPI runtime.
+pub const PHASE_ARCHIVE: u32 = 3;
+/// Broker deny-by-default verification and installation.
+pub const PHASE_BROKER: u32 = 4;
+/// FADT SCI binding and the private hotplug channel.
+pub const PHASE_IRQ: u32 = 5;
+/// AML namespace load (`uacpi_initialize` + `uacpi_namespace_load`).
+pub const PHASE_LOAD: u32 = 6;
+/// Root Notify handler installation through the Ready announcement.
+pub const PHASE_NOTIFY: u32 = 7;
+
+/// Unique `detail` codes for [`Opcode::Failed`] so `ps -s` distinguishes the
+/// failure site even though several sites share a `Status` class.
+/// Archive validation additionally reports the raw `ArchiveReadError` in
+/// `detail` instead of a site code.
+pub const FAIL_ARCHIVE_MISSING: u32 = 1;
+/// Broker capability absent at bootstrap.
+pub const FAIL_BROKER_MISSING: u32 = 2;
+/// Self-VMAR capability absent at bootstrap.
+pub const FAIL_SELF_VMAR_MISSING: u32 = 3;
+/// Private hotplug channel capability absent at bootstrap.
+pub const FAIL_HOTPLUG_MISSING: u32 = 4;
+/// Private hotplug channel installation failed.
+pub const FAIL_HOTPLUG_INSTALL: u32 = 5;
+/// Archive installation into the uACPI runtime failed.
+pub const FAIL_ARCHIVE_INSTALL: u32 = 6;
+/// Broker deny-by-default self-test failed.
+pub const FAIL_VERIFY: u32 = 21;
+/// Broker runtime installation failed.
+pub const FAIL_INSTALL_BROKER: u32 = 22;
+/// FADT SCI Port/Interrupt installation failed.
+pub const FAIL_INSTALL_SCI: u32 = 23;
+/// AML namespace load failed (see `NamespaceLoadError`).
+pub const FAIL_LOAD: u32 = 24;
+/// Root Notify handler installation failed.
+pub const FAIL_NOTIFY: u32 = 25;
+
 /// One fixed lifecycle message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Message {
@@ -206,6 +254,16 @@ impl Message {
                 Status::NamespaceInitOk
             },
             detail: detail & INIT_DETAIL_MASK,
+        }
+    }
+
+    /// Construct a bootstrap phase marker.
+    pub const fn phase(manager_generation: u64, phase: u32) -> Self {
+        Self {
+            opcode: Opcode::Phase,
+            manager_generation,
+            status: Status::Ok,
+            detail: phase,
         }
     }
 }

@@ -188,8 +188,8 @@ allocation, zeroed allocation, and deallocation. Both allocation callbacks
 construct one checked 16-byte-aligned `Layout`; `UACPI_SIZED_FREES` makes the
 foreign caller return the exact original size to the matching free callback.
 Null and unrepresentable requests fail without dereference. Synchronization,
-time, event, and dispatch callbacks use atomics and fixed safe Rust registries
-and add no unsafe code.
+time, semaphore, and dispatch callbacks use atomics and fixed safe Rust
+registries and add no unsafe code.
 
 The global budget changes from 370 to 373, all three blocks are localized in
 this one reviewed allocator adapter, and unsafe-function/impl/static-mut and

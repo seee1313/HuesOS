@@ -105,13 +105,13 @@ boundary, without enabling AML or hardware access:
   global allocator;
 - monotonic nanoseconds derived from the current 100 Hz hardware clock;
 - bounded microsecond stall and cooperative tick-rounded millisecond sleep;
-- non-recursive mutexes with exact uACPI timeout values;
-- semaphore-like counted events;
+- counting semaphores with exact uACPI timeout values (uACPI's mutex and
+  event objects are layered on top of them since 7.0);
 - process-local spin/dispatch guards;
 - stable identity for the current single userspace thread.
 
-Mutex, event, and spin handles come from independent 64-slot fixed registries;
-exhaustion returns null instead of aliasing an existing object. Deferred work,
+Semaphore and spin handles come from independent fixed registries (4096 sync
+slots); exhaustion returns null instead of aliasing an existing object. Deferred work,
 firmware fatal/breakpoint handling, and IRQ delivery remain fail-closed until
 their later AP stages.
 
@@ -168,6 +168,13 @@ receive archive-v2 duplicate, broker, generation, and snapshot ID
 → publish HPCI root descriptors
 → enable only the GPE/notification classes with complete teardown support
 ```
+
+Namespace load follows uACPI's count-and-continue policy: a table that fails
+to load, or any `UACPI_LOG_ERROR` logged during load, degrades the generation
+(AP-14 `INIT_DETAIL_AML_ERROR` detail) instead of aborting the bootstrap —
+matching uACPI, ACPICA, and NT. Only a non-zero uACPI status aborts load; a
+hard AP-14 blocker (`_PIC` failure, denied PCI write, watchdog expiry) still
+forbids HPCI publication.
 
 Entering ACPI mode must not occur before the fixed FADT broker policy and
 required runtime primitives are ready. If the pinned uACPI API uses
@@ -227,13 +234,17 @@ granted resources and operations that do not need new AML evaluation.
 
 A fatal AML request, namespace timeout, work-queue overflow, malformed result,
 or broker denial is observable. It is never translated into silent success.
+AML errors logged during namespace load are observable too — surfaced as the
+AP-14 `INIT_DETAIL_AML_ERROR` detail bit — but follow the count-and-continue
+load policy and degrade the generation instead of aborting it.
 
 ---
 
 ## 8. Lock and execution rules
 
-- uACPI mutexes are non-recursive and implement timeout `0`, finite
-  milliseconds, and `0xFFFF` infinite wait exactly;
+- the kernel counting-semaphore callback implements timeout `0`, finite
+  milliseconds, and `0xFFFF` infinite wait exactly, and uACPI's
+  non-recursive mutexes are layered on top;
 - callbacks do not hold Rust allocator internals across IPC;
 - no ACPI lock is held while waiting for DriverManager;
 - synchronous PCI mediation has a bounded deadline and does not run while

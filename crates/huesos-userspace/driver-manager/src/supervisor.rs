@@ -125,6 +125,28 @@ impl PendingResources {
     }
 }
 
+/// How the last acpi-manager generation died (for the `ps -s` post-mortem).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AcpiDeathCause {
+    /// A `Failed` message arrived; `status`/`detail` name the site.
+    Message,
+    /// The bootstrap channel closed (or returned garbage) with no `Failed`.
+    NoMessage,
+    /// The pre-Ready watchdog expired.
+    Watchdog,
+}
+
+/// Post-mortem record for the last acpi-manager generation that failed to
+/// reach (or stay at) Ready. Cleared when a generation reaches Ready.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AcpiFailure {
+    status: i32,
+    detail: u32,
+    phase: u32,
+    generation: u64,
+    cause: AcpiDeathCause,
+}
+
 /// DriverManager runtime.
 pub struct DriverManager {
     registry: ServiceRegistry,
@@ -232,6 +254,13 @@ pub struct DriverManager {
     acpi_init_watchdog: acpi_manager::WatchdogDeadline,
     acpi_namespace_initialized: bool,
     acpi_hpci_eligible: bool,
+    /// Last `PHASE_*` announced by the current acpi-manager generation.
+    acpi_phase: u32,
+    /// Post-mortem of the last generation that died before/at Ready.
+    acpi_last_failure: Option<AcpiFailure>,
+    /// KOID of the last acpi-manager process, kept after death so `ps -s`
+    /// can still show a row once the restart budget is exhausted.
+    acpi_last_koid: u64,
     /// Privileged userspace PCI Manager. PCI-9 starts it without physical
     /// config authority; no-root readiness is explicitly fail-closed.
     pci_manager: Option<ManagedHost>,
@@ -673,6 +702,9 @@ impl DriverManager {
             acpi_init_watchdog: acpi_manager::WatchdogDeadline::new(),
             acpi_namespace_initialized: false,
             acpi_hpci_eligible: false,
+            acpi_phase: 0,
+            acpi_last_failure: None,
+            acpi_last_koid: 0,
             pci_manager: None,
             pci_hotplug_test: None,
             hotplug_pending: [const { None }; MAX_HOTPLUG_HOSTS],
@@ -2890,8 +2922,24 @@ impl DriverManager {
         self.acpi_manager = Some(ManagedHost { process, bootstrap });
     }
 
+    fn record_acpi_failure(&mut self, status: i32, detail: u32, cause: AcpiDeathCause) {
+        self.acpi_last_failure = Some(AcpiFailure {
+            status,
+            detail,
+            phase: self.acpi_phase,
+            generation: self.acpi_manager_generation,
+            cause,
+        });
+    }
+
     fn schedule_acpi_manager_restart(&mut self) {
+        if let Some(host) = self.acpi_manager.as_ref() {
+            // Capture before the handle drops: the process is already dead
+            // on every path that reaches this function.
+            self.acpi_last_koid = host.process.koid().unwrap_or(self.acpi_last_koid);
+        }
         self.acpi_manager = None;
+        self.acpi_phase = 0;
         #[cfg(feature = "hotplug-test")]
         if let Some(test) = self.pci_hotplug_test.take() {
             // The probe owns a duplicate of the old ACPI endpoint. Close it
@@ -4849,18 +4897,58 @@ impl DriverManager {
             );
         }
         if let Some(h) = self.acpi_manager.as_ref() {
-            let _ = writeln!(
-                out,
-                "{:#x}\tacpi-manager\t{}\t{}\t{}",
-                h.process.koid().unwrap_or(0),
-                if self.acpi_manager_ready {
-                    "online"
+            let koid = h.process.koid().unwrap_or(0);
+            let generation = self.acpi_manager_generation;
+            let restarts = self.acpi_manager_restart.failures();
+            let _ = if self.acpi_manager_ready {
+                writeln!(
+                    out,
+                    "{:#x}\tacpi-manager\tonline\t{}\t{}",
+                    koid, generation, restarts
+                )
+            } else if self.acpi_phase != 0 {
+                writeln!(
+                    out,
+                    "{:#x}\tacpi-manager\tstarting@{}\t{}\t{}",
+                    koid, self.acpi_phase, generation, restarts
+                )
+            } else {
+                writeln!(
+                    out,
+                    "{:#x}\tacpi-manager\tstarting\t{}\t{}",
+                    koid, generation, restarts
+                )
+            };
+        } else if let Some(failure) = self.acpi_last_failure.as_ref() {
+            // Post-mortem row: survives budget exhaustion, so the last
+            // death stays visible instead of the row simply vanishing.
+            if self.acpi_last_koid != 0 {
+                let cause = match failure.cause {
+                    AcpiDeathCause::Message => "msg",
+                    AcpiDeathCause::NoMessage => "exit",
+                    AcpiDeathCause::Watchdog => "hang",
+                };
+                let generation = failure.generation;
+                let restarts = self.acpi_manager_restart.failures();
+                let _ = if failure.cause == AcpiDeathCause::Message {
+                    writeln!(
+                        out,
+                        "{:#x}\tacpi-manager\tdead p{} dt{} {}\t{}\t{}",
+                        self.acpi_last_koid,
+                        failure.phase,
+                        failure.detail,
+                        cause,
+                        generation,
+                        restarts
+                    )
                 } else {
-                    "starting"
-                },
-                self.acpi_manager_generation,
-                self.acpi_manager_restart.failures()
-            );
+                    writeln!(
+                        out,
+                        "{:#x}\tacpi-manager\tdead p{} {}\t{}\t{}",
+                        self.acpi_last_koid, failure.phase, cause, generation, restarts
+                    )
+                };
+            }
         }
         if let Some(h) = self.pci_manager.as_ref() {
             let _ = writeln!(
@@ -7402,6 +7490,7 @@ impl DriverManager {
                 "[driver-manager] ACPI manager init watchdog expired for generation {}; scheduling restart",
                 self.acpi_manager_generation
             );
+            self.record_acpi_failure(0, 0, AcpiDeathCause::Watchdog);
             self.schedule_acpi_manager_restart();
             return;
         }
@@ -7453,6 +7542,7 @@ impl DriverManager {
                 Ok((length, None)) => {
                     let Some(message) = acpi_manager::decode(&bytes[..length]) else {
                         println!("[driver-manager] malformed ACPI manager control message");
+                        self.record_acpi_failure(0, 0, AcpiDeathCause::NoMessage);
                         self.schedule_acpi_manager_restart();
                         return;
                     };
@@ -7463,6 +7553,7 @@ impl DriverManager {
                     match (message.opcode, message.status) {
                         (acpi_manager::Opcode::Ready, acpi_manager::Status::ArchiveBrokerReady) => {
                             self.acpi_manager_ready = true;
+                            self.acpi_last_failure = None;
                             self.acpi_init_watchdog.disarm();
                             self.acpi_manager_restart.record_ready();
                             self.acpi_availability.record_runtime_ready();
@@ -7511,6 +7602,11 @@ impl DriverManager {
                         (acpi_manager::Opcode::Heartbeat, acpi_manager::Status::Ok) => {
                             self.acpi_heartbeat_count = self.acpi_heartbeat_count.wrapping_add(1);
                         }
+                        (acpi_manager::Opcode::Phase, acpi_manager::Status::Ok) => {
+                            // Track the bootstrap step in flight; a silent
+                            // exit or watchdog hang is attributed to it.
+                            self.acpi_phase = message.detail;
+                        }
                         (acpi_manager::Opcode::PowerOffPrepared, _) => {
                             if let Some(q) = self.pending_quiesce.as_mut() {
                                 let (v, a, b) = huesos_abi::power::unpack_s5_detail(message.detail);
@@ -7527,11 +7623,17 @@ impl DriverManager {
                                 "[driver-manager] ACPI manager reported failure status {} detail {}",
                                 status as i32, message.detail
                             );
+                            self.record_acpi_failure(
+                                status as i32,
+                                message.detail,
+                                AcpiDeathCause::Message,
+                            );
                             self.schedule_acpi_manager_restart();
                             return;
                         }
                         _ => {
                             println!("[driver-manager] unexpected ACPI manager control message");
+                            self.record_acpi_failure(0, 0, AcpiDeathCause::NoMessage);
                             self.schedule_acpi_manager_restart();
                             return;
                         }
@@ -7548,6 +7650,7 @@ impl DriverManager {
                         "[driver-manager] ACPI manager channel failed: {}",
                         error.as_str()
                     );
+                    self.record_acpi_failure(0, 0, AcpiDeathCause::NoMessage);
                     self.schedule_acpi_manager_restart();
                     return;
                 }

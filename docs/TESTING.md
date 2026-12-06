@@ -52,16 +52,20 @@ This runs, e.g.:
   remains in `huesos-pci`.
 - `huesos-uacpi-runtime`: AP-3 compiles the full pinned interpreter in a
   separate userspace crate; AP-4 activates only process-local allocation,
-  time, mutex, event, and dispatch callbacks. From a temporary directory (so
+  time, semaphore, and dispatch callbacks. From a temporary directory (so
   the bare-metal Cargo config is not selected), run
   `cargo test --manifest-path <repo>/crates/huesos-userspace/uacpi-runtime/Cargo.toml`
-  for the primitive plus archive-translation tests (twenty-two: timeout trio
-  zero/finite/infinite, recursion rejection, event signal-before-wait,
-  multiple-signal, reset, saturation, teardown and slot-reuse races,
-  monotonicity/overflow, allocation-failure points, registry exhaustion,
-  dispatch nesting, synthetic RSDP→XSDT→FADT/DSDT/FACS translation graph,
-  unaligned and full-table boundaries, page-boundary-in-record, adjacent-record
-  and gap rejection, and a deterministic 2000-iteration translator fuzz). The
+  for the primitive plus archive-translation tests (twenty-one: semaphore
+  timeout trio zero/finite/infinite, finite-deadline rounding, infinite-wait
+  foreign release, exhaustion timeouts, signal-before-wait/multiple-signal,
+  signal saturation, teardown and slot-reuse races, fixed-registry exhaustion
+  without aliasing, invalid-handle fail-closed, allocation-failure points,
+  allocation layout bounds, allocation/time/semaphore/dispatch contracts,
+  monotonicity/overflow, stable thread id and dispatch nesting, synthetic
+  RSDP→XSDT→FADT/DSDT/FACS translation graph, indexed-range containment,
+  mapping geometry, unaligned and full-table boundaries,
+  page-boundary-in-record, adjacent-record and gap rejection, unmap no-op, and
+  a deterministic 2000-iteration translator fuzz). The
   suites are serialized because the callbacks and fixtures share process-global
   registries. Run `bash scripts/test-uacpi-runtime.sh` to link every callback
   and execute the remaining privileged-denial smoke under

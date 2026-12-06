@@ -398,7 +398,7 @@ Required host evidence includes:
 - HMCF decode and kernel cross-check reject widened/stale/configured ranges;
 - old ACPI broker PCI opcodes remain denied;
 - generation, restart, last-good-snapshot, and freeze-state transitions;
-- uACPI mutex/event/work-queue timeout and teardown semantics;
+- uACPI semaphore/work-item timeout and teardown semantics;
 - malformed AML/resource/package output bounds.
 
 Required QEMU evidence includes:

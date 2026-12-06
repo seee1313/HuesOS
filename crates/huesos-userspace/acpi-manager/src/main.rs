@@ -10,6 +10,7 @@
 #![no_main]
 
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
 use huesos_abi::acpi_archive::{
     ArchiveReadError, ArchiveReader, ArchiveSummary, TABLE_ENTRY_BYTES,
 };
@@ -21,6 +22,10 @@ use libcanvas::{println, wait_any, Channel, ErrorCode, Signals, Vmar, Vmo, WaitI
 
 #[global_allocator]
 static HEAP: libcanvas::heap::ScudoHeap = libcanvas::heap::ScudoHeap::new();
+
+/// Set when the AP-13 namespace load logged `UACPI_LOG_ERROR` messages.
+/// Survives into AP-14 so the degradation reaches `NamespaceInitialized`.
+static LOAD_AML_ERRORS: AtomicBool = AtomicBool::new(false);
 
 struct BootstrapInputs {
     generation: Option<u64>,
@@ -73,6 +78,7 @@ pub extern "C" fn _start() -> ! {
     let Some(generation) = inputs.generation else {
         libcanvas::process::exit(-2);
     };
+    send_phase(&bootstrap, generation, acpi_manager::PHASE_BOOTSTRAP);
 
     #[cfg(feature = "restart-smoke")]
     if generation == 1 && inputs.hello_flags & acpi_manager::HELLO_FLAG_INJECT_PRE_READY_EXIT != 0 {
@@ -121,6 +127,7 @@ pub extern "C" fn _start() -> ! {
     // Never blocks readiness: absence of a valid MCFG is reported and
     // the lifecycle continues fail-closed (no HMCF, no config
     // authority downstream).
+    send_phase(&bootstrap, generation, acpi_manager::PHASE_IMAGES);
     let hmcf_image = publish_hmcf(&bootstrap, generation, &archive, &summary);
     let hiom_image = encode_hiom_from_archive(generation, &archive, &summary);
 
@@ -133,13 +140,14 @@ pub extern "C" fn _start() -> ! {
         );
         libcanvas::process::exit(-7);
     };
+    send_phase(&bootstrap, generation, acpi_manager::PHASE_ARCHIVE);
     if let Err(err) = huesos_uacpi_runtime::install_archive(archive, self_vmar) {
         println!("[acpi-manager] archive installation failed: {:?}", err);
         send_failure(
             &bootstrap,
             generation,
             acpi_manager::Status::InvalidArchive,
-            0,
+            acpi_manager::FAIL_ARCHIVE_INSTALL,
         );
         libcanvas::process::exit(-7);
     }
@@ -153,13 +161,14 @@ pub extern "C" fn _start() -> ! {
         );
         libcanvas::process::exit(-5);
     };
+    send_phase(&bootstrap, generation, acpi_manager::PHASE_BROKER);
     if !verify_deny_by_default(&broker) {
         println!("[acpi-manager] broker deny-by-default self-test failed");
         send_failure(
             &bootstrap,
             generation,
             acpi_manager::Status::BrokerDenied,
-            0,
+            acpi_manager::FAIL_VERIFY,
         );
         libcanvas::process::exit(-6);
     }
@@ -170,11 +179,12 @@ pub extern "C" fn _start() -> ! {
             &bootstrap,
             generation,
             acpi_manager::Status::BrokerDenied,
-            0,
+            acpi_manager::FAIL_INSTALL_BROKER,
         );
         libcanvas::process::exit(-6);
     }
     huesos_uacpi_runtime::work::reset_generation(generation);
+    send_phase(&bootstrap, generation, acpi_manager::PHASE_IRQ);
     if let Some(sci_irq) = inputs.sci_irq.take() {
         if !huesos_uacpi_runtime::work::install_sci_irq(sci_irq) {
             println!("[acpi-manager] SCI Port/Interrupt installation failed");
@@ -182,7 +192,7 @@ pub extern "C" fn _start() -> ! {
                 &bootstrap,
                 generation,
                 acpi_manager::Status::BrokerDenied,
-                0,
+                acpi_manager::FAIL_INSTALL_SCI,
             );
             libcanvas::process::exit(-7);
         }
@@ -195,7 +205,7 @@ pub extern "C" fn _start() -> ! {
             &bootstrap,
             generation,
             acpi_manager::Status::MissingCapability,
-            3,
+            acpi_manager::FAIL_HOTPLUG_MISSING,
         );
         libcanvas::process::exit(-7);
     };
@@ -208,27 +218,32 @@ pub extern "C" fn _start() -> ! {
             &bootstrap,
             generation,
             acpi_manager::Status::MissingCapability,
-            3,
+            acpi_manager::FAIL_HOTPLUG_INSTALL,
         );
         libcanvas::process::exit(-7);
     }
+    send_phase(&bootstrap, generation, acpi_manager::PHASE_LOAD);
     match huesos_uacpi_runtime::namespace::load_namespace(summary.firmware_snapshot_id) {
-        Ok(ns) => println!(
-            "[acpi-manager] AML namespace loaded (snapshot {}, degraded={})",
-            ns.snapshot_id, ns.degraded_opregions
-        ),
+        Ok(ns) => {
+            LOAD_AML_ERRORS.store(ns.aml_errors_logged, Ordering::Release);
+            println!(
+                "[acpi-manager] AML namespace loaded (snapshot {}, degraded={}, aml_errors={})",
+                ns.snapshot_id, ns.degraded_opregions, ns.aml_errors_logged
+            );
+        }
         Err(err) => {
             println!("[acpi-manager] AML namespace load failed: {:?}", err);
             send_failure(
                 &bootstrap,
                 generation,
                 acpi_manager::Status::BrokerDenied,
-                0,
+                acpi_manager::FAIL_LOAD,
             );
             libcanvas::process::exit(-7);
         }
     }
 
+    send_phase(&bootstrap, generation, acpi_manager::PHASE_NOTIFY);
     if let Err(err) = huesos_uacpi_runtime::namespace::install_hotplug_notify() {
         println!(
             "[acpi-manager] ACPI Notify handler installation failed: {:?}",
@@ -238,7 +253,7 @@ pub extern "C" fn _start() -> ! {
             &bootstrap,
             generation,
             acpi_manager::Status::BrokerDenied,
-            0,
+            acpi_manager::FAIL_NOTIFY,
         );
         libcanvas::process::exit(-8);
     }
@@ -453,6 +468,9 @@ fn run_namespace_initialize(
                 init.pic_status
             );
             let mut detail_flags = init.detail_flags;
+            if LOAD_AML_ERRORS.load(Ordering::Acquire) {
+                detail_flags |= acpi_manager::INIT_DETAIL_AML_ERROR;
+            }
             if init.hpci_eligible {
                 if let Some(hmcf) = hmcf_bytes {
                     if publish_hpci(bootstrap, generation, firmware_snapshot_id, hmcf) {
@@ -474,9 +492,10 @@ fn run_namespace_initialize(
                     detail_flags
                 );
             }
+            let load_aml_errors = LOAD_AML_ERRORS.load(Ordering::Acquire);
             let msg = acpi_manager::Message::namespace_initialized(
                 generation,
-                init.degraded || acpi_manager::detail_blocks_hpci(detail_flags),
+                init.degraded || load_aml_errors || acpi_manager::detail_blocks_hpci(detail_flags),
                 detail_flags,
             );
             if !send_control(bootstrap, msg) {
@@ -699,6 +718,12 @@ fn send_control(bootstrap: &Channel, message: acpi_manager::Message) -> bool {
         return false;
     };
     bootstrap.write(&bytes[..length]).is_ok()
+}
+
+/// Best-effort phase marker: a dead channel is already being diagnosed by
+/// the supervisor, so a failed phase send never aborts the bootstrap.
+fn send_phase(bootstrap: &Channel, generation: u64, phase: u32) {
+    let _ = send_control(bootstrap, acpi_manager::Message::phase(generation, phase));
 }
 
 fn monotonic_or(fallback: &mut u64) -> u64 {
