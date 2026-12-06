@@ -214,10 +214,6 @@ pub fn collect_and_encode_hpci(
     if status != 0 {
         return Err(RootCollectError::UacpiStatus(status));
     }
-    if crate::broker::had_logged_aml_error() || crate::broker::had_degraded_opregion() {
-        return Err(RootCollectError::DegradedEvaluation);
-    }
-
     let root_count = usize::from(raw.root_count);
     let aperture_count = usize::from(raw.aperture_count);
     let prt_count = usize::from(raw.prt_count);

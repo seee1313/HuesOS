@@ -147,12 +147,21 @@ pub const INIT_DETAIL_DENIED_PCI_WRITE: u32 = 1 << 2;
 pub const INIT_DETAIL_AML_ERROR: u32 = 1 << 3;
 /// Detail bit: an external or internal watchdog deadline expired.
 pub const INIT_DETAIL_WATCHDOG_EXPIRED: u32 = 1 << 4;
-/// All AP-14 namespace-init detail flags.
+/// Detail bit: HPCI publication was withheld (root collection, VMO, or
+/// transfer failed, or HMCF was absent). Bits 6..12 then carry the
+/// [`hpci_fail_code`] diagnostic.
+pub const INIT_DETAIL_HPCI_WITHHELD: u32 = 1 << 5;
+/// Bit position of the [`INIT_DETAIL_HPCI_WITHHELD`] diagnostic code.
+pub const INIT_DETAIL_HPCI_FAIL_SHIFT: u32 = 6;
+/// All AP-14 namespace-init detail flags (bits 6..12 hold the HPCI
+/// withheld code and ride along so `NamespaceInitialized` preserves them).
 pub const INIT_DETAIL_MASK: u32 = INIT_DETAIL_PIC_FAILED
     | INIT_DETAIL_DENIED_OPREGION
     | INIT_DETAIL_DENIED_PCI_WRITE
     | INIT_DETAIL_AML_ERROR
-    | INIT_DETAIL_WATCHDOG_EXPIRED;
+    | INIT_DETAIL_WATCHDOG_EXPIRED
+    | INIT_DETAIL_HPCI_WITHHELD
+    | (0x3F << INIT_DETAIL_HPCI_FAIL_SHIFT);
 
 /// Detail flags that permanently block HPCI publication for this manager
 /// generation even when non-root devices also experienced OpRegion denials.
@@ -165,6 +174,11 @@ pub const INIT_HPCI_BLOCKING_MASK: u32 =
 /// Whether `detail` carries a hard blocker that forbids HPCI root publication.
 pub const fn detail_blocks_hpci(detail: u32) -> bool {
     (detail & INIT_HPCI_BLOCKING_MASK) != 0
+}
+
+/// Extract the HPCI-withheld failure code (0 when HPCI was not withheld).
+pub const fn hpci_fail_code(detail: u32) -> u32 {
+    (detail >> INIT_DETAIL_HPCI_FAIL_SHIFT) & 0x3F
 }
 
 /// Bootstrap phase codes carried by [`Opcode::Phase`]. One code is emitted

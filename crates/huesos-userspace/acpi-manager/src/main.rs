@@ -473,18 +473,24 @@ fn run_namespace_initialize(
             }
             if init.hpci_eligible {
                 if let Some(hmcf) = hmcf_bytes {
-                    if publish_hpci(bootstrap, generation, firmware_snapshot_id, hmcf) {
-                        if let Some(hiom) = hiom_bytes {
-                            publish_hiom(bootstrap, generation, firmware_snapshot_id, hiom);
+                    match publish_hpci(bootstrap, generation, firmware_snapshot_id, hmcf) {
+                        Ok(()) => {
+                            if let Some(hiom) = hiom_bytes {
+                                publish_hiom(bootstrap, generation, firmware_snapshot_id, hiom);
+                            }
                         }
-                    } else {
-                        detail_flags |= acpi_manager::INIT_DETAIL_AML_ERROR;
+                        Err(code) => {
+                            detail_flags |= acpi_manager::INIT_DETAIL_HPCI_WITHHELD
+                                | (code << acpi_manager::INIT_DETAIL_HPCI_FAIL_SHIFT);
+                        }
                     }
                 } else {
                     println!(
                         "[acpi-manager] HMCF absent; withholding HPCI publication (snapshot {})",
                         firmware_snapshot_id
                     );
+                    detail_flags |= acpi_manager::INIT_DETAIL_HPCI_WITHHELD
+                        | (10 << acpi_manager::INIT_DETAIL_HPCI_FAIL_SHIFT);
                 }
             } else {
                 println!(
@@ -524,7 +530,7 @@ fn publish_hpci(
     generation: u64,
     firmware_snapshot_id: u64,
     hmcf_bytes: &[u8],
-) -> bool {
+) -> Result<(), u32> {
     let mut hpci_buf = [0u8; huesos_abi::pci::MAX_ENCODED_BYTES];
     let (hpci_len, table) = match huesos_uacpi_runtime::roots::collect_and_encode_hpci(
         firmware_snapshot_id,
@@ -537,32 +543,32 @@ fn publish_hpci(
                 "[acpi-manager] HPCI root collection failed (withholding HPCI): {:?}",
                 error
             );
-            return false;
+            return Err(root_collect_fail_code(&error));
         }
     };
     let Ok(vmo) = Vmo::create(hpci_len as u64) else {
         println!("[acpi-manager] failed to create HPCI VMO; withholding HPCI");
-        return false;
+        return Err(6);
     };
     match vmo.write(0, &hpci_buf[..hpci_len]) {
         Ok(written) if written == hpci_len => {}
         _ => {
             println!("[acpi-manager] failed to populate HPCI VMO; withholding HPCI");
-            return false;
+            return Err(7);
         }
     }
     let rights =
         huesos_abi::rights::READ | huesos_abi::rights::DUPLICATE | huesos_abi::rights::TRANSFER;
     let Ok(duplicate) = vmo.duplicate(rights) else {
         println!("[acpi-manager] failed to seal HPCI VMO rights; withholding HPCI");
-        return false;
+        return Err(8);
     };
     drop(vmo);
     if let Err((error, _handle)) =
         bootstrap.write_handle(acpi_manager::HPCI_VMO_LABEL, duplicate.into_handle())
     {
         println!("[acpi-manager] HPCI transfer failed: {}", error.as_str());
-        return false;
+        return Err(9);
     }
     println!(
         "[acpi-manager] published HPCI: {} root(s), {} aperture(s), {} prt(s), snapshot {}, generation {}",
@@ -587,7 +593,20 @@ fn publish_hpci(
             root.osc_error_flags
         );
     }
-    true
+    Ok(())
+}
+
+/// Map root-collection failures to the `INIT_DETAIL_HPCI_WITHHELD` code
+/// that rides in `NamespaceInitialized.detail` bits 6..12.
+fn root_collect_fail_code(error: &huesos_uacpi_runtime::roots::RootCollectError) -> u32 {
+    use huesos_uacpi_runtime::roots::RootCollectError;
+    match error {
+        RootCollectError::NotReady => 1,
+        RootCollectError::UacpiStatus(_) => 2,
+        RootCollectError::DegradedEvaluation => 3,
+        RootCollectError::Consistency(_) => 4,
+        RootCollectError::Encode(_) => 5,
+    }
 }
 
 /// Parse `pci-config-read-gen:<decimal>` with a non-zero result.

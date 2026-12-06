@@ -260,6 +260,9 @@ pub struct DriverManager {
     acpi_init_detail: u32,
     /// Set once the no-HPCI frozen path notified `pci-manager`.
     acpi_frozen_notified: bool,
+    /// HPCI retain outcome: 0 never arrived, 1 retained, 2 no HMCF,
+    /// 3 HMCF unreadable, 4 HPCI unreadable, 5 validation rejected.
+    hpci_recv: u8,
     /// Last `PHASE_*` announced by the current acpi-manager generation.
     acpi_phase: u32,
     /// Post-mortem of the last generation that died before/at Ready.
@@ -711,6 +714,7 @@ impl DriverManager {
             acpi_init_status: 0,
             acpi_init_detail: 0,
             acpi_frozen_notified: false,
+            hpci_recv: 0,
             acpi_phase: 0,
             acpi_last_failure: None,
             acpi_last_koid: 0,
@@ -2922,6 +2926,7 @@ impl DriverManager {
         self.acpi_init_status = 0;
         self.acpi_init_detail = 0;
         self.acpi_frozen_notified = false;
+        self.hpci_recv = 0;
         self.acpi_init_watchdog.arm(
             self.acpi_manager_generation,
             now,
@@ -2967,6 +2972,7 @@ impl DriverManager {
         self.acpi_init_status = 0;
         self.acpi_init_detail = 0;
         self.acpi_frozen_notified = false;
+        self.hpci_recv = 0;
         self.config_mediation_established = false;
         // The retained endpoint is paired with the old ACPI generation and
         // must never be offered to a replacement PCI manager.
@@ -4610,12 +4616,13 @@ impl DriverManager {
         // (namespace detail, HPCI eligibility, write upgrade, storage).
         let _ = writeln!(
             out,
-            "state\tns={}\tstatus={}\tdetail=0x{:x}\thpci_eligible={}\thpci_vmo={}\thmcf={}\tfrozen={}\thiom={}\troots_off={}\twr_upg={}\twr_ready={}\tstorage_off={}",
+            "state\tns={}\tstatus={}\tdetail=0x{:x}\thpci_eligible={}\thpci_vmo={}\thpci_recv={}\thmcf={}\tfrozen={}\thiom={}\troots_off={}\twr_upg={}\twr_ready={}\tstorage_off={}",
             self.acpi_namespace_initialized,
             self.acpi_init_status,
             self.acpi_init_detail,
             self.acpi_hpci_eligible,
             self.hpci.is_some(),
+            self.hpci_recv,
             self.hmcf.is_some(),
             self.acpi_frozen_notified,
             self.hiom.is_some(),
@@ -7165,63 +7172,68 @@ impl DriverManager {
     /// Validate and retain one `HPCI` root-bridge table received from
     /// the current ACPI manager generation against the already-retained `HMCF`.
     fn retain_hpci(&mut self, handle: Handle) {
+        self.hpci_recv = self.retain_hpci_inner(handle);
+    }
+
+    fn retain_hpci_inner(&mut self, handle: Handle) -> u8 {
         let vmo = Vmo::from_handle(handle);
         let Some(hmcf_vmo) = self.hmcf.as_ref() else {
             println!("[driver-manager] HPCI rejected: no retained HMCF");
-            return;
+            return 2;
         };
         let mut hmcf_hdr = [0u8; hmcf::HEADER_BYTES];
         if !read_vmo_exact(hmcf_vmo, 0, &mut hmcf_hdr) {
             println!("[driver-manager] HPCI rejected: retained HMCF header unreadable");
-            return;
+            return 3;
         }
         let Ok(hmcf_declared) = hmcf::declared_size(&hmcf_hdr) else {
             println!("[driver-manager] HPCI rejected: retained HMCF header invalid");
-            return;
+            return 3;
         };
         let mut hmcf_buf = [0u8; hmcf::MAX_BYTES];
         if !read_vmo_exact(hmcf_vmo, 0, &mut hmcf_buf[..hmcf_declared]) {
             println!("[driver-manager] HPCI rejected: retained HMCF body unreadable");
-            return;
+            return 3;
         }
         let Ok(hmcf_view) = hmcf::decode(&hmcf_buf[..hmcf_declared]) else {
             println!("[driver-manager] HPCI rejected: retained HMCF decode failed");
-            return;
+            return 3;
         };
 
         let mut hpci_hdr = [0u8; huesos_abi::pci::HEADER_BYTES];
         if !read_vmo_exact(&vmo, 0, &mut hpci_hdr) {
             println!("[driver-manager] HPCI rejected: short header read");
-            return;
+            return 4;
         }
         let declared = match huesos_abi::pci::declared_size(&hpci_hdr) {
             Ok(len) => len,
             Err(error) => {
                 println!("[driver-manager] HPCI rejected: {:?}", error);
-                return;
+                return 4;
             }
         };
         let mut hpci_buf = [0u8; huesos_abi::pci::MAX_ENCODED_BYTES];
         if !read_vmo_exact(&vmo, 0, &mut hpci_buf[..declared]) {
             println!("[driver-manager] HPCI rejected: short image read");
-            return;
+            return 4;
         }
         let table = match huesos_abi::pci::decode(&hpci_buf[..declared]) {
             Ok(table) => table,
             Err(error) => {
                 println!("[driver-manager] HPCI rejected: {:?}", error);
-                return;
+                return 4;
             }
         };
         if let Err(error) = huesos_abi::pci::validate_roots_and_hmcf(&table, &hmcf_view) {
             println!("[driver-manager] HPCI consistency rejected: {:?}", error);
-            return;
+            return 5;
         }
         println!(
             "[driver-manager] retained HPCI: {} root(s), {} aperture(s), generation {}",
             table.root_count, table.aperture_count, self.acpi_manager_generation
         );
         self.hpci = Some(vmo);
+        1
     }
 
     /// Validate and retain one `HIOM` IOMMU discovery snapshot received
