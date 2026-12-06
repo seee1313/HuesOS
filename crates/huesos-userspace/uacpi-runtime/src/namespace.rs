@@ -145,8 +145,10 @@ pub fn load_namespace(snapshot_id: u64) -> Result<NamespaceLoadStatus, Namespace
 /// `_REG`/`_STA`/`_INI`) under bounded uACPI loop timeout and stack depth.
 ///
 /// Any denied PCI config write, unsupported/denied OpRegion access, `_PIC`
-/// failure, or logged AML error degrades cleanly: `hpci_eligible` is set to
-/// `false` while base ACPI service and HMCF remain alive.
+/// failure, or logged AML error degrades cleanly while base ACPI service and
+/// HMCF remain alive. Only a denied PCI config write or an init watchdog
+/// expiry clears `hpci_eligible`; `_PIC`/OpRegion/AML findings stay
+/// diagnostic.
 pub fn initialize_namespace(snapshot_id: u64) -> Result<NamespaceInitStatus, NamespaceLoadError> {
     if snapshot_id == 0 || !crate::broker_installed() || !crate::pci_mediation_installed() {
         return Err(NamespaceLoadError::NotReady);

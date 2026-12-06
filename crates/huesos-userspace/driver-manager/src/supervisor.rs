@@ -4610,11 +4610,13 @@ impl DriverManager {
         // (namespace detail, HPCI eligibility, write upgrade, storage).
         let _ = writeln!(
             out,
-            "state\tns={}\tstatus={}\tdetail=0x{:x}\thpci_eligible={}\tfrozen={}\thiom={}\troots_off={}\twr_upg={}\twr_ready={}\tstorage_off={}",
+            "state\tns={}\tstatus={}\tdetail=0x{:x}\thpci_eligible={}\thpci_vmo={}\thmcf={}\tfrozen={}\thiom={}\troots_off={}\twr_upg={}\twr_ready={}\tstorage_off={}",
             self.acpi_namespace_initialized,
             self.acpi_init_status,
             self.acpi_init_detail,
             self.acpi_hpci_eligible,
+            self.hpci.is_some(),
+            self.hmcf.is_some(),
             self.acpi_frozen_notified,
             self.hiom.is_some(),
             self.pci_roots_handed_off,

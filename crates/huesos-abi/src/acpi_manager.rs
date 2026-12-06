@@ -135,7 +135,9 @@ impl Status {
     }
 }
 
-/// Detail bit: `_PIC` evaluation existed and failed.
+/// Detail bit: `_PIC` evaluation existed and failed. Diagnostic only —
+/// `_PIC` is an advisory interrupt-model notification (our IRQ routing comes
+/// from MADT/IVRS plus the pci-manager planner), so this never blocks HPCI.
 pub const INIT_DETAIL_PIC_FAILED: u32 = 1 << 0;
 /// Detail bit: an OpRegion access was denied or unsupported (`EC`/`GPIO`/`SMBus`).
 pub const INIT_DETAIL_DENIED_OPREGION: u32 = 1 << 1;
@@ -154,8 +156,11 @@ pub const INIT_DETAIL_MASK: u32 = INIT_DETAIL_PIC_FAILED
 
 /// Detail flags that permanently block HPCI publication for this manager
 /// generation even when non-root devices also experienced OpRegion denials.
+/// `_PIC` failure is deliberately absent: real firmware commonly errors in
+/// `_PIC` while the rest of the namespace is healthy, and every mainstream
+/// OS treats it as advisory.
 pub const INIT_HPCI_BLOCKING_MASK: u32 =
-    INIT_DETAIL_PIC_FAILED | INIT_DETAIL_DENIED_PCI_WRITE | INIT_DETAIL_WATCHDOG_EXPIRED;
+    INIT_DETAIL_DENIED_PCI_WRITE | INIT_DETAIL_WATCHDOG_EXPIRED;
 
 /// Whether `detail` carries a hard blocker that forbids HPCI root publication.
 pub const fn detail_blocks_hpci(detail: u32) -> bool {

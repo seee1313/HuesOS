@@ -173,8 +173,8 @@ Namespace load follows uACPI's count-and-continue policy: a table that fails
 to load, or any `UACPI_LOG_ERROR` logged during load, degrades the generation
 (AP-14 `INIT_DETAIL_AML_ERROR` detail) instead of aborting the bootstrap —
 matching uACPI, ACPICA, and NT. Only a non-zero uACPI status aborts load; a
-hard AP-14 blocker (`_PIC` failure, denied PCI write, watchdog expiry) still
-forbids HPCI publication.
+hard AP-14 blocker (denied PCI write, watchdog expiry) still forbids HPCI
+publication; `_PIC` failure and OpRegion denials stay diagnostic-only.
 
 Entering ACPI mode must not occur before the fixed FADT broker policy and
 required runtime primitives are ready. If the pinned uACPI API uses
