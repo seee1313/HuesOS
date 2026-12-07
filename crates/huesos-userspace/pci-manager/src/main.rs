@@ -3914,21 +3914,23 @@ fn run_driver_binding_and_handoff(
                     None
                 };
 
+                fn next_irq_vector_window(count: u32) -> u32 {
+                    static NEXT: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0xD0);
+                    NEXT.fetch_add(count, core::sync::atomic::Ordering::Relaxed)
+                }
+                let available_vectors: u16 = if manifest.driver_name == "driver-host-xhci" {
+                    8
+                } else {
+                    16
+                };
                 let irq_ctx = InterruptAllocatorContext {
                     destination_apic_id: 0,
                     interrupt_remapping_active: false,
-                    available_vectors: if manifest.driver_name == "driver-host-xhci" {
-                        8
-                    } else {
-                        16
-                    },
-                    next_base_vector: if manifest.driver_name == "driver-host-xhci" {
-                        0xE0
-                    } else {
-                        0xD0
-                    },
+                    available_vectors,
+                    next_base_vector: next_irq_vector_window(u32::from(available_vectors)),
                 };
-                let Ok(irq_plan) = driver_binding::plan_interrupt_transaction(
+                let irq_plan = match driver_binding::plan_interrupt_transaction(
                     lease.address,
                     &policy,
                     gen_id,
@@ -3939,17 +3941,20 @@ fn run_driver_binding_and_handoff(
                     prt_info,
                     irq_ctx,
                     current_command,
-                ) else {
-                    println!(
-                        "[pci-manager] obs i1-irq bdf={:02x}:{:02x}.{} status=plan-failed",
-                        lease.address.bus(),
-                        lease.address.device(),
-                        lease.address.function()
-                    );
-                    if manifest.driver_name == "nvme-host" {
-                        authority.bind_code = 2;
+                ) {
+                    Ok(planned) => planned,
+                    Err(err) => {
+                        println!(
+                            "[pci-manager] obs i1-irq bdf={:02x}:{:02x}.{} status=plan-failed err={err:?}",
+                            lease.address.bus(),
+                            lease.address.device(),
+                            lease.address.function()
+                        );
+                        if manifest.driver_name == "nvme-host" {
+                            authority.bind_code = 2;
+                        }
+                        continue;
                     }
-                    continue;
                 };
 
                 let all_writes_valid = irq_plan

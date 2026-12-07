@@ -426,11 +426,20 @@ pub fn plan_interrupt_transaction(
         return Err(InterruptPlanError::X2ApicDestinationRequiresRemapping);
     }
 
+    // A vector window running past 0x100 would wrap in the MSI data field, so
+    // MSI/MSI-X are unusable then (INTx/polling do not consume vectors).
+    let vector_space_ok = ctx.next_base_vector + u32::from(ctx.available_vectors) <= 0x100;
+
     // 1. Validate MSI-X if present and preferred.
     if manifest.irq_preference == IrqPreference::MsixThenMsiThenIntx {
         if let Some(msix_info) = msix {
-            validate_msix_bounds(address, plan, msix_info)?;
-            if ctx.available_vectors > 0 && manifest.max_vectors > 0 {
+            // A broken MSI-X table must not sink the whole plan: the MSI/INTx/
+            // polling fallbacks below exist exactly for that. The programming
+            // arms only map the table through BAR0 (table_bir must be 0).
+            let msix_usable = validate_msix_bounds(address, plan, msix_info).is_ok()
+                && msix_info.table_bir == 0
+                && vector_space_ok;
+            if msix_usable && ctx.available_vectors > 0 && manifest.max_vectors > 0 {
                 let count = msix_info
                     .table_entries
                     .min(manifest.max_vectors)
@@ -454,10 +463,12 @@ pub fn plan_interrupt_transaction(
     }
 
     // 2. Fall back to MSI if present, preferred, and vectors remain.
-    if matches!(
-        manifest.irq_preference,
-        IrqPreference::MsixThenMsiThenIntx | IrqPreference::MsiThenIntx
-    ) {
+    if vector_space_ok
+        && matches!(
+            manifest.irq_preference,
+            IrqPreference::MsixThenMsiThenIntx | IrqPreference::MsiThenIntx
+        )
+    {
         if let Some(msi_info) = msi {
             if ctx.available_vectors > 0 && manifest.max_vectors > 0 && msi_info.max_vectors > 0 {
                 let requested = msi_info
@@ -1009,7 +1020,8 @@ mod tests {
         let (_snap, plan) = make_plan(addr, 0x4000);
         let manifest = nvme_manifest();
 
-        // Bad MSI-X table BIR or out-of-bounds table offset rejected.
+        // Bad MSI-X table BIR / out-of-bounds table offset falls back instead
+        // of sinking the plan (polling here: no MSI/INTx sources in fixture).
         let bad_msix = MsixCapabilityInfo {
             cap_offset: 0x60,
             table_entries: 4,
@@ -1024,21 +1036,20 @@ mod tests {
             available_vectors: 8,
             next_base_vector: 0xD0,
         };
-        assert_eq!(
-            plan_interrupt_transaction(
-                addr,
-                &lease,
-                gen1,
-                &manifest,
-                &plan,
-                Some(bad_msix),
-                None,
-                None,
-                good_ctx,
-                0x0006,
-            ),
-            Err(InterruptPlanError::InvalidMsixTableBounds)
-        );
+        let bad_plan = plan_interrupt_transaction(
+            addr,
+            &lease,
+            gen1,
+            &manifest,
+            &plan,
+            Some(bad_msix),
+            None,
+            None,
+            good_ctx,
+            0x0006,
+        )
+        .expect("broken MSI-X must fall back, not fail the plan");
+        assert!(matches!(bad_plan.mode, InterruptMode::Polling));
 
         // x2APIC destination > 255 without remapping refused.
         let x2apic_ctx = InterruptAllocatorContext {
