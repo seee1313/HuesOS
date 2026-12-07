@@ -350,6 +350,15 @@ pub struct DriverManager {
     /// Whether DriverManager initiated the B.4 write-authority upgrade
     /// after `HPCI` acceptance (AP-17).
     pci_write_upgrade_requested: bool,
+    /// Write-upgrade progress stage for the boot-chain state line:
+    /// 0=idle, 1=prepare sent, 2=`WriteUpgradePrepared` received,
+    /// 3=`WriteAuthorityComplete` sent, 4=`WriteAuthorityReady` received.
+    pci_write_upgrade_stage: u8,
+    /// First failure observed while handing off the write authority
+    /// (0=none): 1=HMCF unreadable, 2=authority missing, 3=mint count
+    /// mismatch, 4=capability missing, 5=RW handle transfer failed,
+    /// 6=sentinel delivery failed, 7=mint rejected.
+    pci_write_upgrade_error: u8,
     /// Whether the current PCI Manager generation reported
     /// [`pci_manager::Status::WriteAuthorityReady`] (AP-17).
     pci_write_authority_ready: bool,
@@ -747,6 +756,8 @@ impl DriverManager {
             pci_roots_handed_off: false,
             pci_iommu_handed_off: false,
             pci_write_upgrade_requested: false,
+            pci_write_upgrade_stage: 0,
+            pci_write_upgrade_error: 0,
             pci_write_authority_ready: false,
             pci_bound_leases: [const { None }; 16],
             pci_bound_leases_len: 0,
@@ -2666,6 +2677,8 @@ impl DriverManager {
         self.pci_device_lease_handed_off = false;
         self.pci_iommu_handed_off = false;
         self.pci_write_upgrade_requested = false;
+        self.pci_write_upgrade_stage = 0;
+        self.pci_write_upgrade_error = 0;
         self.pci_write_authority_ready = false;
         for slot in &mut self.pci_bound_leases {
             *slot = None;
@@ -2699,6 +2712,8 @@ impl DriverManager {
         self.pci_roots_handed_off = false;
         self.pci_iommu_handed_off = false;
         self.pci_write_upgrade_requested = false;
+        self.pci_write_upgrade_stage = 0;
+        self.pci_write_upgrade_error = 0;
         self.pci_write_authority_ready = false;
         for slot in &mut self.pci_bound_leases {
             *slot = None;
@@ -4616,7 +4631,7 @@ impl DriverManager {
         // (namespace detail, HPCI eligibility, write upgrade, storage).
         let _ = writeln!(
             out,
-            "state\tns={}\tstatus={}\tdetail=0x{:x}\thpci_eligible={}\thpci_vmo={}\thpci_recv={}\thmcf={}\tfrozen={}\thiom={}\troots_off={}\twr_upg={}\twr_ready={}\tstorage_off={}",
+            "state\tns={}\tstatus={}\tdetail=0x{:x}\thpci_eligible={}\thpci_vmo={}\thpci_recv={}\thmcf={}\tfrozen={}\thiom={}\troots_off={}\twr_upg={}\twr_stage={}\twr_err={}\twr_ready={}\tstorage_off={}",
             self.acpi_namespace_initialized,
             self.acpi_init_status,
             self.acpi_init_detail,
@@ -4628,6 +4643,8 @@ impl DriverManager {
             self.hiom.is_some(),
             self.pci_roots_handed_off,
             self.pci_write_upgrade_requested,
+            self.pci_write_upgrade_stage,
+            self.pci_write_upgrade_error,
             self.pci_write_authority_ready,
             self.storage_off
         );
@@ -6627,6 +6644,8 @@ impl DriverManager {
                             );
                             if !self.pci_write_upgrade_requested && self.acpi_hpci_eligible {
                                 self.pci_write_upgrade_requested = true;
+                                self.pci_write_upgrade_stage = 1;
+                                self.pci_write_upgrade_error = 0;
                                 let upgrade_msg = if cfg!(feature = "pci-force-legacy") {
                                     pci_manager::Message::write_authority_complete(
                                         self.pci_manager_generation,
@@ -6646,6 +6665,7 @@ impl DriverManager {
                         }
                         (pci_manager::Opcode::WriteUpgradePrepared, pci_manager::Status::Ok) => {
                             self.pci_manager = Some(host);
+                            self.pci_write_upgrade_stage = 2;
                             self.handoff_write_config_authority();
                             self.maybe_publish_mediation();
                             self.maybe_handoff_pci_roots();
@@ -6656,6 +6676,7 @@ impl DriverManager {
                             pci_manager::Status::WriteAuthorityReady,
                         ) => {
                             self.pci_write_authority_ready = true;
+                            self.pci_write_upgrade_stage = 4;
                             println!(
                                 "[driver-manager] PCI manager ready (write-capable config authority, windows {})",
                                 message.detail
@@ -7443,12 +7464,14 @@ impl DriverManager {
         });
 
         let Some((snapshot, producer_generation, record_count)) = decoded else {
+            self.pci_write_upgrade_error = 1;
             println!("[driver-manager] write config authority mint rejected: HMCF unreadable");
             self.pci_manager = Some(host);
             return;
         };
         let (Some(authority), Some(hmcf_vmo)) = (self.config_mint.as_ref(), self.hmcf.as_ref())
         else {
+            self.pci_write_upgrade_error = 2;
             println!("[driver-manager] write config authority mint rejected: authority missing");
             self.pci_manager = Some(host);
             return;
@@ -7464,6 +7487,7 @@ impl DriverManager {
         match libcanvas::pci_config::mint(authority, &request) {
             Ok(mut capabilities) => {
                 if capabilities.len() != record_count {
+                    self.pci_write_upgrade_error = 3;
                     println!(
                         "[driver-manager] write config authority mint rejected: {} capability(ies), expected {}",
                         capabilities.len(),
@@ -7474,6 +7498,7 @@ impl DriverManager {
                 }
                 for index in 0..record_count {
                     let Some(handle) = capabilities.take(index) else {
+                        self.pci_write_upgrade_error = 4;
                         println!(
                             "[driver-manager] write config authority transfer failed: capability {} missing",
                             index
@@ -7486,6 +7511,7 @@ impl DriverManager {
                         .bootstrap
                         .write_handle(pci_manager::CONFIG_ECAM_RW_LABEL, handle)
                     {
+                        self.pci_write_upgrade_error = 5;
                         println!(
                             "[driver-manager] write config authority transfer failed: {}",
                             error.as_str()
@@ -7502,6 +7528,7 @@ impl DriverManager {
                 let mut bytes = [0u8; pci_manager::MESSAGE_BYTES];
                 if let Some(len) = pci_manager::encode(sentinel, &mut bytes) {
                     if host.bootstrap.write(&bytes[..len]).is_err() {
+                        self.pci_write_upgrade_error = 6;
                         println!(
                             "[driver-manager] write config authority sentinel delivery failed"
                         );
@@ -7510,6 +7537,7 @@ impl DriverManager {
                         return;
                     }
                 }
+                self.pci_write_upgrade_stage = 3;
                 self.pci_manager = Some(host);
                 println!(
                     "[driver-manager] minted {} write-capable config capability(ies) for PCI manager generation {} (snapshot {})",
@@ -7517,6 +7545,7 @@ impl DriverManager {
                 );
             }
             Err(error) => {
+                self.pci_write_upgrade_error = 7;
                 println!(
                     "[driver-manager] write config authority mint rejected: {}",
                     error.as_str()
