@@ -50,6 +50,10 @@ const FONT: TextFont = TextFont::Cozette6x13;
 const CELL_W: u32 = 6;
 const CELL_H: u32 = 13;
 
+/// Timer frequency of `monotonic_ticks`, in ticks per second. Shared
+/// with the boot loop so the elapsed counters agree with its deadlines.
+pub(crate) const TICKS_PER_SEC: u64 = 100;
+
 const TITLE: &str = "HuesOS";
 
 const COLOR_TITLE: Rgb = Rgb::new(228, 238, 255);
@@ -163,16 +167,25 @@ impl Splash {
     /// Redraw whatever changed: the status list and/or the progress bar.
     ///
     /// Safe to call on every poll iteration; it returns early when
-    /// neither band changed. The list signature changes only on stage
-    /// state transitions, so a long "Starting ..." phase re-uploads the
-    /// list once and then just moves the bar.
-    pub fn render(&mut self, progress: &mut BootProgress) {
+    /// neither band changed. The list signature changes on stage state
+    /// transitions, on each elapsed second of a running stage, and on
+    /// the waiting-status text — so a stalled boot keeps its counters
+    /// ticking instead of freezing on one frame.
+    ///
+    /// `status` is the "init waiting for ..." line: `Some` while the
+    /// boot loop is blocked in `wait_ready`/`drain`, `None` otherwise.
+    pub fn render(&mut self, progress: &mut BootProgress, status: Option<&str>) {
         if !self.background_ready {
             return;
         }
         let permille = progress.permille();
         let bar_changed = permille != self.last_permille;
-        let signature = list_signature(progress);
+        let mut signature = list_signature(progress);
+        if let Some(status) = status {
+            for byte in status.as_bytes() {
+                signature = signature.rotate_left(3) ^ u64::from(*byte);
+            }
+        }
         let list_changed = signature != self.last_signature;
         if !bar_changed && !list_changed {
             return;
@@ -184,7 +197,7 @@ impl Splash {
         }
         if list_changed {
             self.last_signature = signature;
-            self.draw_list(progress);
+            self.draw_list(progress, status);
         }
     }
 
@@ -252,7 +265,7 @@ impl Splash {
     }
 
     /// Redraw the whole status list and present its band.
-    fn draw_list(&self, progress: &BootProgress) {
+    fn draw_list(&self, progress: &BootProgress, status: Option<&str>) {
         let layout = self.layout;
         self.repaint_band(layout.list_y, layout.list_h);
 
@@ -264,12 +277,25 @@ impl Splash {
                 continue;
             }
             let mut message = [0u8; 80];
-            let written = format_line(
+            let mut written = format_line(
                 &mut message,
                 line_prefix(stage.state),
                 unit_name(stage),
                 line_suffix(stage.state),
             );
+            // A running stage shows how long it has held the boot, so a
+            // stall reads as "Starting X... (12s)" rather than a line
+            // that simply never changes.
+            if stage.state == StageState::Running {
+                if let (Some(started), Ok(now)) =
+                    (stage.started_tick, libcanvas::system::monotonic_ticks())
+                {
+                    let secs = now.saturating_sub(started) / TICKS_PER_SEC;
+                    paint::push_text(&mut message, &mut written, " (");
+                    paint::push_number(&mut message, &mut written, secs.min(9999));
+                    paint::push_text(&mut message, &mut written, "s)");
+                }
+            }
             let text = core::str::from_utf8(&message[..written]).unwrap_or("");
             self.draw_line(
                 layout.list_y + row * layout.line_h,
@@ -277,6 +303,17 @@ impl Splash {
                 text,
             );
             row += 1;
+        }
+
+        // One line saying whom init is blocked on, so a waiting boot
+        // reads as "init waiting for: X (12s)" instead of a frozen
+        // "Starting ..." with no hint of who is holding it.
+        if let Some(status) = status {
+            self.draw_line(
+                layout.list_y + row * layout.line_h,
+                paint::StageTag::Blank,
+                status,
+            );
         }
 
         // Every stage has reported: close the boot with the target
@@ -383,7 +420,8 @@ impl Splash {
     pub fn finish(&mut self, progress: &mut BootProgress) {
         self.last_permille = u32::MAX;
         self.last_signature = u64::MAX;
-        self.render(progress);
+        // No wait line on the final frame: by then every wait settled.
+        self.render(progress, None);
         if progress.any_failed() {
             self.render_failure(progress);
         }
@@ -419,12 +457,25 @@ fn list_signature(progress: &BootProgress) -> u64 {
         };
         signature |= code << (index * 4);
     }
+    // Fold in how long each stage has been running: a waiting boot
+    // must repaint the list once a second so the elapsed counters
+    // next to "Starting ..." keep ticking.
+    if let Ok(now) = libcanvas::system::monotonic_ticks() {
+        for stage in progress.stages() {
+            if stage.state == StageState::Running {
+                if let Some(started) = stage.started_tick {
+                    let secs = now.saturating_sub(started) / TICKS_PER_SEC;
+                    signature = signature.rotate_left(5) ^ secs.min(999);
+                }
+            }
+        }
+    }
     signature
 }
 
 /// systemd-style unit name for a stage id. Custom stages fall back to
 /// the operator-configured label.
-fn unit_name(stage: &Stage) -> &str {
+pub(crate) fn unit_name(stage: &Stage) -> &str {
     match stage.id.as_str() {
         "selftest" => "HuesOS Kernel Self-Test",
         "driver-manager" => "HuesOS Driver Manager",

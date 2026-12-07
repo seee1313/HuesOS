@@ -236,6 +236,38 @@ pub fn layout(width: u32, height: u32, cell_h: u32, stage_count: usize) -> Layou
     }
 }
 
+/// Append `text` to `out` at `*written`, advancing the cursor.
+/// Truncates silently at the buffer end: these are diagnostic lines,
+/// and a cut one still says more than none.
+pub fn push_text(out: &mut [u8], written: &mut usize, text: &str) {
+    for byte in text.as_bytes() {
+        if *written < out.len() {
+            out[*written] = *byte;
+            *written += 1;
+        }
+    }
+}
+
+/// Append the decimal rendering of `value` (see [`push_text`]).
+pub fn push_number(out: &mut [u8], written: &mut usize, mut value: u64) {
+    let mut digits = [0u8; 10];
+    let mut count = 0usize;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in (0..count).rev() {
+        if *written < out.len() {
+            out[*written] = digits[index];
+            *written += 1;
+        }
+    }
+}
+
 /// Filled width of the progress bar for a given permille.
 ///
 /// Saturates at the track width and never exceeds it, so a rounding
