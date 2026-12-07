@@ -4,7 +4,9 @@
 #include <uacpi/internal/opregion.h>
 #include <uacpi/internal/types.h>
 #include <uacpi/kernel_api.h>
+#include <uacpi/internal/log.h>
 #include <uacpi/namespace.h>
+#include <uacpi/osi.h>
 #include <uacpi/opregion.h>
 #include <uacpi/platform/libc.h>
 #include <uacpi/resources.h>
@@ -99,6 +101,23 @@ static uacpi_status hues_system_memory_region_handler(
     }
 }
 
+/*
+ * Log every \\_OSI query: real firmware records OSYS from these probes,
+ * and the boot console line tells us which interfaces were queried.
+ */
+static uacpi_bool hues_osi_query_logger(
+    const uacpi_char *name, uacpi_bool supported)
+{
+    uacpi_info("hues: \\_OSI query \"%s\" => %d", name,
+               supported ? 1 : 0);
+    return supported;
+}
+
+static void hues_install_osi_logger(void)
+{
+    (void)uacpi_set_interface_query_handler(hues_osi_query_logger);
+}
+
 int hues_uacpi_load_namespace(
     uacpi_u32 loop_timeout_secs,
     uacpi_u32 max_stack_depth)
@@ -113,6 +132,9 @@ int hues_uacpi_load_namespace(
     st = uacpi_initialize(UACPI_FLAG_NO_ACPI_MODE);
     if (st != UACPI_STATUS_OK)
         return (int)st;
+
+    /* Install before namespace_load so module-level _OSI probes log. */
+    hues_install_osi_logger();
 
     /*
      * uACPI 7.0.0 verifies the exact callback passed to uninstall; the
@@ -767,6 +789,46 @@ static uacpi_iteration_decision on_pci_root(
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
+struct hues_root_walk_diag {
+    uacpi_u32 hid_matched;
+    uacpi_u32 sta_err;
+    uacpi_u32 sta_zero;
+    uacpi_u32 sta_nonzero;
+};
+
+/*
+ * Re-walk devices without the silent _STA gate of find_one_device so an
+ * EmptyRoots result can say WHY no bridge was visible: HID present but
+ * _STA errored (0xFFFF sentinel -> Rust code 19), _STA reports absent
+ * (0xFFFE -> code 20). No HID at all keeps root_count 0 (code 16).
+ */
+static uacpi_iteration_decision hues_diag_root_visit(
+    void *user, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    struct hues_root_walk_diag *diag = (struct hues_root_walk_diag *)user;
+    static const uacpi_char *const root_hids[] = {
+        "PNP0A08",
+        "PNP0A03",
+        UACPI_NULL,
+    };
+    uacpi_u32 sta = 0;
+    uacpi_status ret;
+
+    (void)depth;
+    if (!uacpi_device_matches_pnp_id(node, root_hids))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
+    diag->hid_matched++;
+    ret = uacpi_eval_sta(node, &sta);
+    if (ret != UACPI_STATUS_OK)
+        diag->sta_err++;
+    else if (sta == 0)
+        diag->sta_zero++;
+    else
+        diag->sta_nonzero++;
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
 int hues_uacpi_collect_pci_roots(HuesPciRootsOut *out)
 {
     static const uacpi_char *const root_hids[] = {
@@ -789,6 +851,29 @@ int hues_uacpi_collect_pci_roots(HuesPciRootsOut *out)
         return (int)st;
     if (fctx.error != UACPI_STATUS_OK)
         return (int)fctx.error;
+    if (out->root_count == 0) {
+        struct hues_root_walk_diag diag = { 0, 0, 0, 0 };
+        uacpi_u64 osys = 0;
+        uacpi_status osys_st;
+        uacpi_u32 osi_latest;
+
+        (void)uacpi_namespace_for_each_child(
+            uacpi_namespace_root(), hues_diag_root_visit, UACPI_NULL,
+            UACPI_OBJECT_DEVICE_BIT, UACPI_MAX_DEPTH_ANY, &diag);
+        osys_st = uacpi_eval_simple_integer(
+            uacpi_namespace_root(), "OSYS", &osys);
+        osi_latest = (uacpi_u32)uacpi_latest_queried_vendor_interface();
+        uacpi_info(
+            "hues: pci root walk: hid=%u sta_err=%u sta_zero=%u "
+            "sta_nonzero=%u osys=%u osys_eval=%u osi_latest=%u",
+            diag.hid_matched, diag.sta_err, diag.sta_zero,
+            diag.sta_nonzero, (uacpi_u32)osys, (uacpi_u32)osys_st,
+            osi_latest);
+        if (diag.hid_matched > 0 && diag.sta_err > 0)
+            out->root_count = 0xFFFFu;
+        else if (diag.hid_matched > 0 && diag.sta_zero > 0)
+            out->root_count = 0xFFFEu;
+    }
     return (int)UACPI_STATUS_OK;
 }
 

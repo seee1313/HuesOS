@@ -292,3 +292,27 @@ qualification gates (`Stage O`) are tracked in
 [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md). No future change may
 weaken the broker or snapshot-binding boundaries by adding a permissive stub or
 raw hardware grant.
+
+
+## HPCI root-collection fail codes (state-line `detail`)
+
+`acpi-manager` withholds HPCI and reports `root_collect_fail_code` in the
+supervisor state line as `detail = 0x29 | (code << 6)`:
+
+| code | meaning |
+|------|---------|
+| 1 | namespace/HMCF not ready |
+| 2 | non-OK uACPI collector status |
+| 3 | degraded evaluation (diagnostic-only) |
+| 5 | encode failure |
+| 16 | `EmptyRoots` — no bridge passed the HID + `_STA` gate |
+| 17 | root bus range outside HMCF coverage |
+| 18 | other `ConsistencyError` |
+| 19 | `RootHidStaError` — bridge HID matched, `_STA` evaluation failed |
+| 20 | `RootHidStaZero` — bridge HID matched, `_STA` reports absent |
+
+Codes 19/20 come from the C-side diagnostic walk that re-checks every
+`PNP0A08`/`PNP0A03` device when the collector returns zero roots; the same
+walk logs `hues: pci root walk: ...` (plus every `\_OSI` query) to the boot
+console for photo capture. Decoded photo values: 16 -> `0x429`, 19 -> `0x4E9`,
+20 -> `0x529`.

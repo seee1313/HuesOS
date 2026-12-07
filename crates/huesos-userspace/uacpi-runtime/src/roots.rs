@@ -217,6 +217,17 @@ pub fn collect_and_encode_hpci(
     let root_count = usize::from(raw.root_count);
     let aperture_count = usize::from(raw.aperture_count);
     let prt_count = usize::from(raw.prt_count);
+    // C-side diagnostic sentinels from the root walk (u16 range).
+    if raw.root_count == 0xFFFF {
+        return Err(RootCollectError::Consistency(
+            ConsistencyError::RootHidStaError,
+        ));
+    }
+    if raw.root_count == 0xFFFE {
+        return Err(RootCollectError::Consistency(
+            ConsistencyError::RootHidStaZero,
+        ));
+    }
     if root_count == 0
         || root_count > MAX_ROOTS
         || aperture_count > MAX_APERTURES

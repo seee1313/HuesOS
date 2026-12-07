@@ -475,6 +475,12 @@ pub enum ConsistencyError {
     RootTable(Error),
     /// Root table contains zero root bridges.
     EmptyRoots,
+    /// A `PNP0A08`/`PNP0A03` bridge exists but its `_STA` evaluation
+    /// failed (diagnostic walk sentinel `0xFFFF`).
+    RootHidStaError,
+    /// A `PNP0A08`/`PNP0A03` bridge exists but `_STA` reports it
+    /// absent/non-functioning (diagnostic walk sentinel `0xFFFE`).
+    RootHidStaZero,
     /// Two roots share the same `root_id`.
     DuplicateRootId,
     /// Two roots in the same segment claim overlapping bus numbers.

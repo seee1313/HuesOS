@@ -607,6 +607,8 @@ fn root_collect_fail_code(error: &huesos_uacpi_runtime::roots::RootCollectError)
         RootCollectError::DegradedEvaluation => 3,
         RootCollectError::Consistency(ConsistencyError::EmptyRoots) => 16,
         RootCollectError::Consistency(ConsistencyError::MissingHmcfCoverage) => 17,
+        RootCollectError::Consistency(ConsistencyError::RootHidStaError) => 19,
+        RootCollectError::Consistency(ConsistencyError::RootHidStaZero) => 20,
         RootCollectError::Consistency(_) => 18,
         RootCollectError::Encode(_) => 5,
     }
