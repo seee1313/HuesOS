@@ -117,8 +117,9 @@ fn run_hpin_report(show_iommu: bool, show_functions: bool, show_bars: bool) -> i
     let bound = (hdr.flags & pci_inventory::INVENTORY_FLAG_BINDING_COMPLETE) != 0;
     let obs_stage = pci_inventory::inventory_obs_stage(hdr.flags);
     let obs_detail = pci_inventory::inventory_obs_detail(hdr.flags);
+    let bind_code = pci_inventory::inventory_bind_code(hdr.flags);
     cu::outln(&format!(
-        "HPIN v1 snapshot=0x{:016x} pci_gen={} topo_gen={} functions={} backend={} live_sized={} bound={} obs={}/{}",
+        "HPIN v1 snapshot=0x{:016x} pci_gen={} topo_gen={} functions={} backend={} live_sized={} bound={} obs={}/{} bind={}",
         hdr.firmware_snapshot_id,
         hdr.manager_generation,
         hdr.topology_generation,
@@ -127,7 +128,8 @@ fn run_hpin_report(show_iommu: bool, show_functions: bool, show_bars: bool) -> i
         live_sized,
         bound,
         obs_stage,
-        obs_detail
+        obs_detail,
+        bind_code
     ));
 
     if show_iommu {

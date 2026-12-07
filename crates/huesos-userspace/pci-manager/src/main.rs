@@ -233,6 +233,10 @@ struct ConfigAuthority {
     obs_stage: u8,
     /// Detail code for `obs_stage` (e.g. `BarSizingError` variant).
     obs_detail: u8,
+    /// NVMe bind/handoff outcome (0 = not reached, 1 = no match, 2 = IRQ plan
+    /// failed, 3 = missing BAR0, 4 = MMIO mint failed, 5 = IRQ mint failed,
+    /// 6 = RO lease handed off, 7 = storage disabled).
+    bind_code: u8,
     #[cfg_attr(feature = "force-legacy", allow(dead_code))]
     rw_ecam: [Option<Handle>; hmcf::MAX_RECORDS as usize],
     #[cfg_attr(feature = "force-legacy", allow(dead_code))]
@@ -338,6 +342,7 @@ impl Default for ConfigAuthority {
             storage_off: false,
             obs_stage: 0,
             obs_detail: 0,
+            bind_code: 0,
             rw_ecam: [const { None }; hmcf::MAX_RECORDS as usize],
             rw_ecam_count: 0,
             writable: false,
@@ -2358,6 +2363,7 @@ fn publish_hpin_vmo(bootstrap: &Channel, authority: &ConfigAuthority, manager_ge
     if authority.inventory.is_frozen() {
         inv_flags |= pci_inventory::INVENTORY_FLAG_FROZEN;
     }
+    inv_flags |= u32::from(authority.bind_code) << 8;
     inv_flags |= u32::from(authority.obs_stage) << 16;
     inv_flags |= u32::from(authority.obs_detail) << 24;
 
@@ -3830,6 +3836,9 @@ fn run_driver_binding_and_handoff(
                     fc.subclass,
                     fc.prog_if
                 );
+                if fc.class == 0x01 && fc.subclass == 0x08 {
+                    authority.bind_code = 1;
+                }
             }
             BindingDecision::Matched {
                 manifest_index,
@@ -3848,6 +3857,7 @@ fn run_driver_binding_and_handoff(
                         fc.subclass,
                         fc.prog_if
                     );
+                    authority.bind_code = 7;
                     continue;
                 }
                 bound_count = bound_count.saturating_add(1);
@@ -3936,6 +3946,9 @@ fn run_driver_binding_and_handoff(
                         lease.address.device(),
                         lease.address.function()
                     );
+                    if manifest.driver_name == "nvme-host" {
+                        authority.bind_code = 2;
+                    }
                     continue;
                 };
 
@@ -3959,6 +3972,7 @@ fn run_driver_binding_and_handoff(
                             lease.address.device(),
                             lease.address.function()
                         );
+                        authority.bind_code = 3;
                         continue;
                     };
                     let bar0_base = bar0.cpu_base;
@@ -3977,6 +3991,7 @@ fn run_driver_binding_and_handoff(
                             lease.address.device(),
                             lease.address.function()
                         );
+                        authority.bind_code = 4;
                         continue;
                     };
 
@@ -4157,6 +4172,7 @@ fn run_driver_binding_and_handoff(
                             lease.address.device(),
                             lease.address.function()
                         );
+                        authority.bind_code = 5;
                         continue;
                     };
 
@@ -4175,6 +4191,7 @@ fn run_driver_binding_and_handoff(
                         );
                         let _ = bootstrap
                             .write_handle(pci_manager::DEVICE_LEASE_NVME_RO_LABEL, ro_lease);
+                        authority.bind_code = 6;
                     }
                     if let Ok(rw_lease) = lease
                         .handle
