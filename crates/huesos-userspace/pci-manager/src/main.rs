@@ -227,6 +227,12 @@ struct ConfigAuthority {
     binding_published: bool,
     /// Whether `init.storage=off` disabled NVMe binding/programming (AP-22).
     storage_off: bool,
+    /// Last live-probe/planner stage code (0 = never ran, 1 = `e1-bar` error,
+    /// 2 = `f2` validation skip, 3 = plan error, 4 = commit build error,
+    /// 5 = commit write error, 6 = ok, 10/11 = early bailouts).
+    obs_stage: u8,
+    /// Detail code for `obs_stage` (e.g. `BarSizingError` variant).
+    obs_detail: u8,
     #[cfg_attr(feature = "force-legacy", allow(dead_code))]
     rw_ecam: [Option<Handle>; hmcf::MAX_RECORDS as usize],
     #[cfg_attr(feature = "force-legacy", allow(dead_code))]
@@ -330,6 +336,8 @@ impl Default for ConfigAuthority {
             gone_probe_done: false,
             binding_published: false,
             storage_off: false,
+            obs_stage: 0,
+            obs_detail: 0,
             rw_ecam: [const { None }; hmcf::MAX_RECORDS as usize],
             rw_ecam_count: 0,
             writable: false,
@@ -2350,6 +2358,8 @@ fn publish_hpin_vmo(bootstrap: &Channel, authority: &ConfigAuthority, manager_ge
     if authority.inventory.is_frozen() {
         inv_flags |= pci_inventory::INVENTORY_FLAG_FROZEN;
     }
+    inv_flags |= u32::from(authority.obs_stage) << 16;
+    inv_flags |= u32::from(authority.obs_detail) << 24;
 
     let hdr = pci_inventory::PciInventoryHeader {
         firmware_snapshot_id: authority.firmware_snapshot_id,
@@ -2984,18 +2994,34 @@ fn resource_status_label(status: ResourceStatus) -> &'static str {
     }
 }
 
+/// Compact `BarSizingError` code for the HPIN `obs_detail` field.
+fn sizing_error_code(err: &bar_sizing::BarSizingError) -> u8 {
+    use bar_sizing::BarSizingError;
+    match err {
+        BarSizingError::DeviceOnlineLeased(_) => 1,
+        BarSizingError::TransportReadFailed(_, _) => 2,
+        BarSizingError::WriteFailed(_, _, _) => 3,
+        BarSizingError::MalformedBarMask { .. } => 4,
+        BarSizingError::CapacityExceeded => 5,
+        BarSizingError::ValidationFailed => 6,
+    }
+}
+
 fn run_live_bar_inventory_and_planner(
     bootstrap: &Channel,
     authority: &mut ConfigAuthority,
     manager_generation: u64,
 ) {
     let Some(table) = authority.roots.as_ref() else {
+        authority.obs_stage = 10;
         return;
     };
     let Some(inv) = authority.inventory.last_good() else {
+        authority.obs_stage = 11;
         return;
     };
     let snapshot = inv.snapshot.clone();
+    let firmware_validation = inv.validation.clone();
     let mut apertures = Vec::new();
     for ap in &table.apertures[..table.aperture_count] {
         let Some(owner) = table.roots.get(usize::from(ap.root_index)) else {
@@ -3018,17 +3044,32 @@ fn run_live_bar_inventory_and_planner(
         legacy_ioport: authority.legacy_ioport.as_ref(),
     };
 
-    let live = match bar_sizing::collect_live_bar_inventory(
+    let collect = bar_sizing::collect_live_bar_inventory(
         &mut transport,
         &snapshot,
         &apertures,
         &NoActiveLeases,
-    ) {
+    );
+    let live_probe_ok = collect.is_ok();
+    let live = match collect {
         Ok(live) => live,
         Err(err) => {
             println!("[pci-manager] obs e1-bar status=error detail={:?}", err);
-            publish_zero_bindings_if_needed(bootstrap, authority, manager_generation);
-            return;
+            authority.obs_stage = 1;
+            authority.obs_detail = sizing_error_code(&err);
+            let Some(fw_validation) = firmware_validation else {
+                publish_zero_bindings_if_needed(bootstrap, authority, manager_generation);
+                return;
+            };
+            // Fall back to the firmware validation report: the planner, lease
+            // and bind pipeline can proceed from it even when live probing
+            // fails. The commit step is skipped below (`live_probe_ok` is
+            // false) because firmware already programmed the resources.
+            bar_sizing::LiveBarInventory {
+                resources: Vec::new(),
+                rom_bars: Vec::new(),
+                validation: fw_validation,
+            }
         }
     };
 
@@ -3089,6 +3130,7 @@ fn run_live_bar_inventory_and_planner(
                     "[pci-manager] obs f2-plan status=skipped reason=validation-not-conflict-free roms={}",
                     live.rom_bars.len()
                 );
+                authority.obs_stage = 2;
                 authority.live_validation = Some(live.validation);
                 publish_zero_bindings_if_needed(bootstrap, authority, manager_generation);
                 return;
@@ -3115,6 +3157,7 @@ fn run_live_bar_inventory_and_planner(
                 "[pci-manager] obs f2-plan status=plan-error detail={:?}",
                 err
             );
+            authority.obs_stage = 3;
             authority.live_validation = Some(effective_validation);
             publish_zero_bindings_if_needed(bootstrap, authority, manager_generation);
             return;
@@ -3128,6 +3171,7 @@ fn run_live_bar_inventory_and_planner(
                 "[pci-manager] obs f2-plan status=commit-build-error detail={:?}",
                 err
             );
+            authority.obs_stage = 4;
             authority.live_validation = Some(effective_validation);
             authority.resource_plan = Some(plan);
             publish_zero_bindings_if_needed(bootstrap, authority, manager_generation);
@@ -3136,14 +3180,15 @@ fn run_live_bar_inventory_and_planner(
     };
 
     let writes_len = commit_plan.writes().len();
-    if writes_len > 0 {
+    if live_probe_ok && writes_len > 0 {
         if let Err(err) = resource_planner::execute_commit_plan(&commit_plan, &mut transport) {
+            // Firmware already programmed these resources; a failed commit
+            // write must not block leases/binding (the stage code records it).
             println!(
                 "[pci-manager] obs f2-plan status=commit-error detail={:?} writes={}",
                 err, writes_len
             );
-            publish_zero_bindings_if_needed(bootstrap, authority, manager_generation);
-            return;
+            authority.obs_stage = 5;
         }
     }
 
@@ -3153,6 +3198,8 @@ fn run_live_bar_inventory_and_planner(
         writes_len,
         live.rom_bars.len()
     );
+    authority.obs_stage = 6;
+    authority.obs_detail = 0;
     authority.live_validation = Some(effective_validation);
     authority.resource_plan = Some(plan);
     establish_device_leases(bootstrap, authority, manager_generation);

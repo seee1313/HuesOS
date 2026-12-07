@@ -34,9 +34,27 @@ pub const INVENTORY_FLAG_LIVE_SIZED: u32 = 1 << 0;
 pub const INVENTORY_FLAG_BINDING_COMPLETE: u32 = 1 << 1;
 /// Snapshot flag: ACPI runtime is frozen; snapshot is retained last-good state.
 pub const INVENTORY_FLAG_FROZEN: u32 = 1 << 2;
+/// Bits `16..24`: last live-probe/planner stage code (`0` = never ran).
+pub const INVENTORY_OBS_STAGE_MASK: u32 = 0x00FF_0000;
+/// Bits `24..32`: detail code for the recorded stage (for example the
+/// `BarSizingError` variant when the stage is the `e1-bar` error).
+pub const INVENTORY_OBS_DETAIL_MASK: u32 = 0xFF00_0000;
 /// Known snapshot flags in v1.
-pub const INVENTORY_FLAGS_V1: u32 =
-    INVENTORY_FLAG_LIVE_SIZED | INVENTORY_FLAG_BINDING_COMPLETE | INVENTORY_FLAG_FROZEN;
+pub const INVENTORY_FLAGS_V1: u32 = INVENTORY_FLAG_LIVE_SIZED
+    | INVENTORY_FLAG_BINDING_COMPLETE
+    | INVENTORY_FLAG_FROZEN
+    | INVENTORY_OBS_STAGE_MASK
+    | INVENTORY_OBS_DETAIL_MASK;
+
+/// Stage code recorded in [`INVENTORY_OBS_STAGE_MASK`].
+pub const fn inventory_obs_stage(flags: u32) -> u8 {
+    ((flags & INVENTORY_OBS_STAGE_MASK) >> 16) as u8
+}
+
+/// Detail code recorded in [`INVENTORY_OBS_DETAIL_MASK`].
+pub const fn inventory_obs_detail(flags: u32) -> u8 {
+    ((flags & INVENTORY_OBS_DETAIL_MASK) >> 24) as u8
+}
 
 /// Capability bit: PCI Express capability (`0x10`).
 pub const CAP_FLAG_PCIE: u16 = 1 << 0;
