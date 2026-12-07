@@ -90,16 +90,23 @@ impl Table {
         if !header.contains('\t') {
             return None;
         }
-        let columns: Vec<String> = header.split('\t').map(|s| String::from(s.trim())).collect();
-        let ncols = columns.len();
-        if ncols == 0 {
+        let mut columns: Vec<String> = header.split('\t').map(|s| String::from(s.trim())).collect();
+        if columns.is_empty() {
             return None;
         }
-        let mut rows = Vec::new();
+        let mut rows: Vec<Vec<String>> = Vec::new();
         for line in lines {
-            let mut row: Vec<String> = line.split('\t').map(|s| String::from(s.trim())).collect();
+            rows.push(line.split('\t').map(|s| String::from(s.trim())).collect());
+        }
+        // Keep rows wider than the header (the supervisor `state` row carries
+        // more fields than the `pci` table header names): widen the header
+        // with empty names instead of silently dropping the extra cells.
+        let ncols = columns
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        columns.resize(ncols, String::new());
+        for row in &mut rows {
             row.resize(ncols, String::new());
-            rows.push(row);
         }
         Some(Self { columns, rows })
     }
@@ -1014,5 +1021,21 @@ impl<'a> JsonParser<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tsv_wide_row_tests {
+    use super::Table;
+
+    #[test]
+    fn from_tsv_keeps_cells_beyond_header_width() {
+        let tsv = "kind\tstatus\nstate\tns=true\twr_stage=3\twr_ready=false\n";
+        let tbl = Table::from_tsv(tsv).expect("tsv parses");
+        assert_eq!(tbl.columns.len(), 4);
+        assert_eq!(tbl.rows.len(), 1);
+        assert_eq!(tbl.rows[0].len(), 4);
+        assert_eq!(tbl.rows[0][3], "wr_ready=false");
+        assert!(tbl.render().contains("wr_ready=false"));
     }
 }
