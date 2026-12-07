@@ -228,12 +228,24 @@ pub fn collect_and_encode_hpci(
     let mut table = RootBridgeTable::empty();
     for raw_root in &raw.roots[..root_count] {
         let mut matched_ecam = None;
+        let mut start_bus = raw_root.start_bus;
+        let mut end_bus = raw_root.end_bus;
         for record in hmcf_view.records() {
             if record.segment == raw_root.segment
-                && raw_root.start_bus >= record.start_bus
-                && raw_root.end_bus <= record.end_bus
+                && raw_root.start_bus <= record.end_bus
+                && raw_root.end_bus >= record.start_bus
             {
-                let bus_off = u64::from(raw_root.start_bus - record.start_bus);
+                // Real firmware routinely advertises a wider bus window in
+                // `_CRS` (e.g. 0x00-0xFF) than the MCFG ECAM window covers
+                // (e.g. 128 buses). MCFG is the ground truth for config
+                // space, so clip the root to the overlapping record instead
+                // of withholding HPCI over the overclaim.
+                start_bus = raw_root.start_bus.max(record.start_bus);
+                end_bus = raw_root.end_bus.min(record.end_bus);
+                if start_bus > end_bus {
+                    break;
+                }
+                let bus_off = u64::from(start_bus - record.start_bus);
                 if let Some(base) = record.ecam_base.checked_add(bus_off << 20) {
                     matched_ecam = Some(base);
                 }
@@ -249,15 +261,10 @@ pub fn collect_and_encode_hpci(
             return Err(RootCollectError::Encode(pci::Error::UnknownKind));
         };
         let root = RootBridge {
-            root_id: canonical_root_id(
-                snapshot_id,
-                raw_root.segment,
-                raw_root.start_bus,
-                raw_root.end_bus,
-            ),
+            root_id: canonical_root_id(snapshot_id, raw_root.segment, start_bus, end_bus),
             segment: raw_root.segment,
-            start_bus: raw_root.start_bus,
-            end_bus: raw_root.end_bus,
+            start_bus,
+            end_bus,
             backend: ConfigBackend::Ecam,
             flags: raw_root.flags,
             ecam_base,

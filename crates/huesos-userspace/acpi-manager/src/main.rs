@@ -599,12 +599,15 @@ fn publish_hpci(
 /// Map root-collection failures to the `INIT_DETAIL_HPCI_WITHHELD` code
 /// that rides in `NamespaceInitialized.detail` bits 6..12.
 fn root_collect_fail_code(error: &huesos_uacpi_runtime::roots::RootCollectError) -> u32 {
+    use huesos_abi::pci::ConsistencyError;
     use huesos_uacpi_runtime::roots::RootCollectError;
     match error {
         RootCollectError::NotReady => 1,
         RootCollectError::UacpiStatus(_) => 2,
         RootCollectError::DegradedEvaluation => 3,
-        RootCollectError::Consistency(_) => 4,
+        RootCollectError::Consistency(ConsistencyError::EmptyRoots) => 16,
+        RootCollectError::Consistency(ConsistencyError::MissingHmcfCoverage) => 17,
+        RootCollectError::Consistency(_) => 18,
         RootCollectError::Encode(_) => 5,
     }
 }
