@@ -191,6 +191,147 @@ fn prt_source_kind_from_raw(raw: u8) -> Option<PrtSourceKind> {
     }
 }
 
+/// Identity window sizes for the HMCF fallback (cpu base == pci base). The
+/// non-I/O classes partition cpu space so no two apertures overlap
+/// (`validate_roots_and_hmcf` checks that globally): Mmio32 owns the first
+/// 4 GiB, Mmio64 the rest up to 48 bits; prefetchable resources reclassify
+/// into whichever containing class `classify_mem_bar` picks, so no separate
+/// Prefetchable window is required. The ECAM hole is punched out of both
+/// MMIO windows (I/O space is exempt in validation).
+const FALLBACK_IO_LEN: u64 = 0x1_0000;
+const FALLBACK_MMIO32_LEN: u64 = 1u64 << 32;
+const FALLBACK_MMIO64_END: u64 = 1u64 << 48;
+
+/// Push `[win_lo, win_hi)` minus optional `[hole_lo, hole_hi)` as identity
+/// apertures owned by `root_index`; returns how many pieces were pushed.
+fn push_identity_window(
+    table: &mut RootBridgeTable,
+    root_index: u16,
+    kind: ApertureKind,
+    win_lo: u64,
+    win_hi: u64,
+    hole: Option<(u64, u64)>,
+) -> Result<u16, RootCollectError> {
+    let mut segments = [(0u64, 0u64); 2];
+    let segment_count = match hole {
+        None => {
+            segments[0] = (win_lo, win_hi);
+            1
+        }
+        Some((hole_lo, hole_hi)) => {
+            let mut count = 0;
+            let first_end = win_hi.min(hole_lo);
+            if win_lo < first_end {
+                segments[count] = (win_lo, first_end);
+                count += 1;
+            }
+            let second_start = win_lo.max(hole_hi);
+            if second_start < win_hi {
+                segments[count] = (second_start, win_hi);
+                count += 1;
+            }
+            count
+        }
+    };
+
+    let mut pushed = 0u16;
+    for &(base, end) in &segments[..segment_count] {
+        let aperture = Aperture {
+            root_index,
+            kind,
+            flags: 0,
+            pci_base: base,
+            cpu_base: base,
+            len: end - base,
+        };
+        if !table.push_aperture(aperture) {
+            return Err(RootCollectError::Encode(pci::Error::BadLength));
+        }
+        pushed += 1;
+    }
+    Ok(pushed)
+}
+
+/// Build and encode `HPCI` straight from the firmware-signed `HMCF`/MCFG
+/// records when the ACPI namespace yields no usable root bridges (firmware
+/// hides `PNP0A03`/`PNP0A08` behind `_STA` or omits them). A single MCFG
+/// window is the common laptop/desktop layout and the only one the identity
+/// fallback can express without cross-root cpu-range collisions; additional
+/// records keep the original diagnostic failure (precise `_CRS` windows are
+/// required there). Mirrors the Linux `pci=nocrs` policy — trust the
+/// firmware-programmed BAR assignments and only check containment.
+fn synth_roots_from_hmcf(
+    snapshot_id: u64,
+    hmcf_view: &hmcf::HmcfView<'_>,
+    acpi_failure: ConsistencyError,
+    out_buf: &mut [u8; MAX_ENCODED_BYTES],
+) -> Result<(usize, RootBridgeTable), RootCollectError> {
+    let mut records = hmcf_view.records();
+    let Some(record) = records.next() else {
+        return Err(RootCollectError::Consistency(acpi_failure));
+    };
+    if records.next().is_some() {
+        return Err(RootCollectError::Consistency(acpi_failure));
+    }
+
+    let ecam_hole = (
+        record.ecam_base,
+        record.ecam_base.saturating_add(record.span_bytes),
+    );
+    let mut table = RootBridgeTable::empty();
+    // Push apertures first (root_index 0), then the root carrying their count.
+    let io_pieces =
+        push_identity_window(&mut table, 0, ApertureKind::Io, 0, FALLBACK_IO_LEN, None)?;
+    let mmio32_pieces = push_identity_window(
+        &mut table,
+        0,
+        ApertureKind::Mmio32,
+        0,
+        FALLBACK_MMIO32_LEN,
+        Some(ecam_hole),
+    )?;
+    let mmio64_pieces = push_identity_window(
+        &mut table,
+        0,
+        ApertureKind::Mmio64,
+        FALLBACK_MMIO32_LEN,
+        FALLBACK_MMIO64_END,
+        Some(ecam_hole),
+    )?;
+    let aperture_count = io_pieces + mmio32_pieces + mmio64_pieces;
+
+    let root = RootBridge {
+        root_id: canonical_root_id(
+            snapshot_id,
+            record.segment,
+            record.start_bus,
+            record.end_bus,
+        ),
+        segment: record.segment,
+        start_bus: record.start_bus,
+        end_bus: record.end_bus,
+        backend: ConfigBackend::Ecam,
+        flags: 0,
+        ecam_base: record.ecam_base,
+        aperture_start: 0,
+        aperture_count,
+        prt_start: 0,
+        prt_count: 0,
+        osc_status: OscStatus::NotPresent,
+        osc_support: 0,
+        osc_requested_control: 0,
+        osc_granted_control: 0,
+        osc_error_flags: 0,
+    };
+    if !table.push_root(root) {
+        return Err(RootCollectError::Encode(pci::Error::BadLength));
+    }
+
+    pci::validate_roots_and_hmcf(&table, hmcf_view).map_err(RootCollectError::Consistency)?;
+    let encoded_len = pci::encode(&table, out_buf).map_err(RootCollectError::Encode)?;
+    Ok((encoded_len, table))
+}
+
 /// Discover `PNP0A03`/`PNP0A08` PCI roots from the initialized uACPI
 /// namespace, evaluate bounded `_SEG`, `_BBN`, and `_CRS` resources, validate
 /// consistency against `hmcf_bytes`, and encode the canonical `HPCI` blob.
@@ -217,22 +358,24 @@ pub fn collect_and_encode_hpci(
     let root_count = usize::from(raw.root_count);
     let aperture_count = usize::from(raw.aperture_count);
     let prt_count = usize::from(raw.prt_count);
-    // C-side diagnostic sentinels from the root walk (u16 range).
-    if raw.root_count == 0xFFFF {
-        return Err(RootCollectError::Consistency(
-            ConsistencyError::RootHidStaError,
-        ));
+    // ACPI yielded no usable roots: count 0, or the C-side diagnostic
+    // sentinels 0xFFFF (HID matched, _STA errored) / 0xFFFE (_STA reports
+    // absent). Fall back to deriving roots from the firmware-signed
+    // HMCF/MCFG records; the specific diagnostic code survives only when
+    // HMCF itself carries no records to derive roots from.
+    let acpi_failure = if raw.root_count == 0xFFFF {
+        Some(ConsistencyError::RootHidStaError)
+    } else if raw.root_count == 0xFFFE {
+        Some(ConsistencyError::RootHidStaZero)
+    } else if root_count == 0 {
+        Some(ConsistencyError::EmptyRoots)
+    } else {
+        None
+    };
+    if let Some(failure) = acpi_failure {
+        return synth_roots_from_hmcf(snapshot_id, &hmcf_view, failure, out_buf);
     }
-    if raw.root_count == 0xFFFE {
-        return Err(RootCollectError::Consistency(
-            ConsistencyError::RootHidStaZero,
-        ));
-    }
-    if root_count == 0
-        || root_count > MAX_ROOTS
-        || aperture_count > MAX_APERTURES
-        || prt_count > MAX_PRT_ENTRIES
-    {
+    if root_count > MAX_ROOTS || aperture_count > MAX_APERTURES || prt_count > MAX_PRT_ENTRIES {
         return Err(RootCollectError::Consistency(ConsistencyError::EmptyRoots));
     }
 
@@ -333,4 +476,79 @@ pub fn collect_and_encode_hpci(
     pci::validate_roots_and_hmcf(&table, &hmcf_view).map_err(RootCollectError::Consistency)?;
     let encoded_len = pci::encode(&table, out_buf).map_err(RootCollectError::Encode)?;
     Ok((encoded_len, table))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_builds_roots_from_hmcf_records() {
+        let records = [
+            hmcf::HmcfRecord::new(0, 0, 127, 0xF000_0000).expect("fixture record must construct")
+        ];
+        let mut hmcf_buf = [0u8; 4096];
+        let hmcf_len = hmcf::encode(0x1122_3344_5566_7788, 7, &records, &mut hmcf_buf)
+            .expect("fixture hmcf must encode");
+        let view = hmcf::decode(&hmcf_buf[..hmcf_len]).expect("fixture hmcf must decode");
+
+        let mut out = [0u8; MAX_ENCODED_BYTES];
+        let (encoded_len, table) =
+            synth_roots_from_hmcf(1, &view, ConsistencyError::EmptyRoots, &mut out)
+                .expect("HMCF fallback must succeed");
+
+        assert_eq!(table.root_count, 1);
+        let root = table.roots[0];
+        assert_eq!((root.segment, root.start_bus, root.end_bus), (0, 0, 127));
+        assert_eq!(root.ecam_base, 0xF000_0000);
+        assert_eq!(root.backend, ConfigBackend::Ecam);
+        assert_eq!(root.prt_count, 0);
+        // Io [0,64 KiB) + Mmio32 split around the 128 MiB ECAM window
+        // [0xF000_0000, 0xF800_0000) (buses 0..=127) + Mmio64 above 4 GiB:
+        // the ECAM hole keeps ApertureOverlapsEcam quiet and the classes
+        // stay disjoint on cpu.
+        assert_eq!(root.aperture_count, 4);
+        assert_eq!(table.aperture_count, 4);
+        assert_eq!(table.apertures[0].kind, ApertureKind::Io);
+        assert_eq!(table.apertures[1].kind, ApertureKind::Mmio32);
+        assert_eq!(
+            (table.apertures[1].cpu_base, table.apertures[1].len),
+            (0, 0xF000_0000)
+        );
+        assert_eq!(table.apertures[2].kind, ApertureKind::Mmio32);
+        assert_eq!(
+            (table.apertures[2].cpu_base, table.apertures[2].len),
+            (0xF800_0000, 0x1_0000_0000 - 0xF800_0000)
+        );
+        assert_eq!(table.apertures[3].kind, ApertureKind::Mmio64);
+        assert_eq!(
+            (table.apertures[3].cpu_base, table.apertures[3].len),
+            (0x1_0000_0000, FALLBACK_MMIO64_END - 0x1_0000_0000)
+        );
+
+        let decoded = pci::decode(&out[..encoded_len]).expect("HPCI must round-trip");
+        assert_eq!(decoded.root_count, 1);
+        assert_eq!(decoded.roots[0].root_id, root.root_id);
+        assert_eq!(decoded.aperture_count, 4);
+    }
+
+    #[test]
+    fn fallback_keeps_diagnostic_failure_for_multi_record_hmcf() {
+        let records = [
+            hmcf::HmcfRecord::new(0, 0, 63, 0x8000_0000).expect("fixture record must construct"),
+            hmcf::HmcfRecord::new(0, 64, 127, 0xA000_0000).expect("fixture record must construct"),
+        ];
+        let mut hmcf_buf = [0u8; 4096];
+        let hmcf_len = hmcf::encode(0x1122_3344_5566_7788, 7, &records, &mut hmcf_buf)
+            .expect("fixture hmcf must encode");
+        let view = hmcf::decode(&hmcf_buf[..hmcf_len]).expect("fixture hmcf must decode");
+
+        let mut out = [0u8; MAX_ENCODED_BYTES];
+        let err = synth_roots_from_hmcf(1, &view, ConsistencyError::RootHidStaZero, &mut out)
+            .expect_err("multi-record HMCF must keep the diagnostic failure");
+        assert!(matches!(
+            err,
+            RootCollectError::Consistency(ConsistencyError::RootHidStaZero)
+        ));
+    }
 }

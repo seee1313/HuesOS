@@ -316,3 +316,17 @@ Codes 19/20 come from the C-side diagnostic walk that re-checks every
 walk logs `hues: pci root walk: ...` (plus every `\_OSI` query) to the boot
 console for photo capture. Decoded photo values: 16 -> `0x429`, 19 -> `0x4E9`,
 20 -> `0x529`.
+
+
+### HMCF/MCFG fallback for hidden roots
+
+When the namespace yields no usable root bridges (codes 16/19/20 above),
+`collect_and_encode_hpci` builds `HPCI` directly from a single-window
+firmware-signed `HMCF`/MCFG record: an ECAM root
+`(segment, start_bus..=end_bus, ecam_base)` plus identity apertures that
+partition cpu space (Io 64 KiB, Mmio32 below 4 GiB, Mmio64 up to 48 bits)
+with the ECAM window punched out. This mirrors the Linux `pci=nocrs`
+policy — trust the firmware-programmed BAR assignments and only check
+containment — and never triggers on machines where ACPI reports roots
+(QEMU included) or on multi-record `HMCF` images, which keep the
+diagnostic codes because they need the precise `_CRS` windows.
