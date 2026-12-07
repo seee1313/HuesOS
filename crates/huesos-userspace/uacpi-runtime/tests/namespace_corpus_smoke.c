@@ -8,6 +8,7 @@
 #include <uacpi/status.h>
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
+#include <uacpi/internal/osi.h>
 
 extern int hues_uacpi_load_namespace(
     uacpi_u32 loop_timeout_secs,
@@ -614,6 +615,39 @@ int main(void)
     if (uacpi_namespace_node_find(UACPI_NULL, "\\_SB.MTH0", &node) != UACPI_STATUS_OK) {
         fprintf(stderr, "missing \\_SB.MTH0 node\n");
         return 1;
+    }
+
+    /*
+     * _OSI advertising: real firmware gates modern features on Windows 10+
+     * queries. The builtin \\_OSI method answers via uacpi_handle_osi, so
+     * assert the registry reports every Windows string as supported and
+     * unknown OS names as unsupported (the interface query logger installed
+     * by hues_uacpi_load_namespace must not alter answers).
+     */
+    {
+        uacpi_bool sup = 0;
+        static const char *supported_ids[] = {
+            "Windows 2001", "Windows 2006", "Windows 2009",
+            "Windows 2012", "Windows 2015", "Windows 2021", "Windows 2022",
+        };
+        static const char *unknown_ids[] = {
+            "Linux", "FreeBSD", "SomeUnknownOS",
+        };
+        size_t i;
+        for (i = 0; i < sizeof(supported_ids) / sizeof(supported_ids[0]); ++i) {
+            if (uacpi_handle_osi(supported_ids[i], &sup) != UACPI_STATUS_OK || !sup) {
+                fprintf(stderr, "_OSI \"%s\" not advertised as supported\n",
+                        supported_ids[i]);
+                return 1;
+            }
+        }
+        for (i = 0; i < sizeof(unknown_ids) / sizeof(unknown_ids[0]); ++i) {
+            if (uacpi_handle_osi(unknown_ids[i], &sup) != UACPI_STATUS_OK || sup) {
+                fprintf(stderr, "_OSI \"%s\" unexpectedly supported\n",
+                        unknown_ids[i]);
+                return 1;
+            }
+        }
     }
     uacpi_state_reset();
 
