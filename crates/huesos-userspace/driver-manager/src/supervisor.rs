@@ -393,6 +393,11 @@ pub struct DriverManager {
     storage_skipped_pending: bool,
     storage_skipped_sent: bool,
     nvme_lease_ro: Option<Handle>,
+    /// First failure tail the NVMe host reported (`:reason...`), kept
+    /// for the `ps -s` row (`failed:reason`).
+    nvme_failure: [u8; 64],
+    /// Valid length of `nvme_failure`.
+    nvme_failure_len: u8,
     nvme_lease_rw: Option<Handle>,
     net_lease_rw: Option<Handle>,
     wlan_lease_rw: Option<Handle>,
@@ -781,6 +786,8 @@ impl DriverManager {
             storage_skipped_pending: false,
             storage_skipped_sent: false,
             nvme_lease_ro: None,
+            nvme_failure: [0; 64],
+            nvme_failure_len: 0,
             nvme_lease_rw: None,
             net_lease_rw: None,
             wlan_lease_rw: None,
@@ -4927,15 +4934,30 @@ impl DriverManager {
             );
         }
         if let Some(h) = self.nvme_host.as_ref() {
+            let mut state_buf = [0u8; 96];
+            let state_str = match self.registry.state("block:nvme") {
+                Some(ServiceState::Online) => "online",
+                Some(ServiceState::Failed) => {
+                    let mut n = 0usize;
+                    for byte in b"failed" {
+                        state_buf[n] = *byte;
+                        n += 1;
+                    }
+                    for byte in &self.nvme_failure[..usize::from(self.nvme_failure_len)] {
+                        if n < state_buf.len() {
+                            state_buf[n] = *byte;
+                            n += 1;
+                        }
+                    }
+                    core::str::from_utf8(&state_buf[..n]).unwrap_or("failed")
+                }
+                _ => "starting",
+            };
             let _ = writeln!(
                 out,
                 "{:#x}\tdriver-host-nvme\t{}\t1\t0",
                 h.process.koid().unwrap_or(0),
-                if self.registry.state("block:nvme") == Some(ServiceState::Online) {
-                    "online"
-                } else {
-                    "starting"
-                }
+                state_str
             );
         }
         if let Some(h) = self.hxfs_service.as_ref() {
@@ -5441,7 +5463,7 @@ impl DriverManager {
     }
 
     fn poll_nvme_host(&mut self) {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 128];
         // Bounded per tick. Under the high queue-depth soak the NVMe
         // host produces messages continuously, so an unbounded drain
         // never returns and every later service in the main loop --
@@ -7743,6 +7765,16 @@ impl DriverManager {
         }
     }
 
+    /// Record the first failure tail (`:reason`) the NVMe host sends;
+    /// later failures must not overwrite the root cause.
+    fn note_nvme_failure(&mut self, tail: &[u8]) {
+        if self.nvme_failure_len == 0 {
+            let n = tail.len().min(self.nvme_failure.len());
+            self.nvme_failure[..n].copy_from_slice(&tail[..n]);
+            self.nvme_failure_len = n as u8;
+        }
+    }
+
     fn handle_nvme_host_message(&mut self, msg: &[u8]) {
         if msg == protocol::NVME_HOST_STARTING.as_bytes() {
             println!("[driver-manager] NVMe DriverHost starting");
@@ -7765,13 +7797,23 @@ impl DriverManager {
             self.registry.mark_online("block:nvme");
             // Controller enumerated; the Hxfs mount is what remains.
             self.storage_milestone(60);
-        } else if msg == protocol::NVME_BLOCK_BRINGUP_FAILED.as_bytes() {
-            println!("[driver-manager] NVMe controller bring-up failed");
+        } else if msg.starts_with(protocol::NVME_BLOCK_BRINGUP_FAILED.as_bytes()) {
+            let tail = &msg[protocol::NVME_BLOCK_BRINGUP_FAILED.len()..];
+            self.note_nvme_failure(tail);
+            println!(
+                "[driver-manager] NVMe controller bring-up failed{}",
+                core::str::from_utf8(tail).unwrap_or("")
+            );
             self.registry.mark_failed("block:nvme");
         } else if msg == protocol::NVME_HOST_READY.as_bytes() {
             println!("[driver-manager] NVMe DriverHost ready (resource-only Stage A)");
-        } else if msg == protocol::NVME_HOST_MISSING_RESOURCES.as_bytes() {
-            println!("[driver-manager] NVMe DriverHost missing required resources");
+        } else if msg.starts_with(protocol::NVME_HOST_MISSING_RESOURCES.as_bytes()) {
+            let tail = &msg[protocol::NVME_HOST_MISSING_RESOURCES.len()..];
+            self.note_nvme_failure(tail);
+            println!(
+                "[driver-manager] NVMe DriverHost missing required resources{}",
+                core::str::from_utf8(tail).unwrap_or("")
+            );
             self.registry.mark_failed("block:nvme");
         } else if msg == b"heartbeat:nvme" {
             self.nvme_heartbeat_count = self.nvme_heartbeat_count.wrapping_add(1);

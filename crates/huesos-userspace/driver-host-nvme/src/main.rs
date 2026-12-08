@@ -360,7 +360,7 @@ pub extern "C" fn _start() -> ! {
     let _ = bootstrap.write(b"driver-host:nvme:starting");
 
     let mut state = NvmeBootstrap::new();
-    drain_bootstrap_resources(&bootstrap, &mut state);
+    let transfer_timed_out = drain_bootstrap_resources(&bootstrap, &mut state);
     state.log_summary();
 
     let mut runtime: Option<DriverRuntime> = None;
@@ -385,11 +385,41 @@ pub extern "C" fn _start() -> ! {
                         println!("[driver-host:nvme] controller bring-up failed: {}", error);
                     }
                 }
-                let _ = bootstrap.write(b"service:block:nvme:bringup-failed");
+                let mut fail_msg = [0u8; 128];
+                let mut fail_len = 0usize;
+                push_bytes(
+                    &mut fail_msg,
+                    &mut fail_len,
+                    b"service:block:nvme:bringup-failed:",
+                );
+                push_bytes(&mut fail_msg, &mut fail_len, error.as_bytes());
+                if let Some(reason) = detail {
+                    push_bytes(&mut fail_msg, &mut fail_len, b":");
+                    push_bytes(&mut fail_msg, &mut fail_len, reason.as_bytes());
+                }
+                let _ = bootstrap.write(&fail_msg[..fail_len]);
             }
         }
     } else {
-        let _ = bootstrap.write(b"service:block:nvme:missing-resources");
+        let mut miss_msg = [0u8; 128];
+        let mut miss_len = 0usize;
+        push_bytes(
+            &mut miss_msg,
+            &mut miss_len,
+            b"service:block:nvme:missing-resources:",
+        );
+        if transfer_timed_out {
+            push_bytes(&mut miss_msg, &mut miss_len, b"transfer-timeout");
+        }
+        let mut wrote_any = transfer_timed_out;
+        for slot in state.slots.iter() {
+            if !slot.is_present() {
+                push_bytes(&mut miss_msg, &mut miss_len, if wrote_any { b"," } else { b"" });
+                push_bytes(&mut miss_msg, &mut miss_len, slot.kind.as_str().as_bytes());
+                wrote_any = true;
+            }
+        }
+        let _ = bootstrap.write(&miss_msg[..miss_len]);
     }
 
     loop {
@@ -1014,7 +1044,28 @@ fn nvme_error_label(error: NvmeError) -> &'static str {
     }
 }
 
-fn drain_bootstrap_resources(bootstrap: &Channel, state: &mut NvmeBootstrap) {
+/// Append `bytes` to `out` at `*len`, truncating silently.
+fn push_bytes(out: &mut [u8], len: &mut usize, bytes: &[u8]) {
+    for byte in bytes {
+        if *len < out.len() {
+            out[*len] = *byte;
+            *len += 1;
+        }
+    }
+}
+
+/// Drain manifest resources from the bootstrap channel until the
+/// transfer-complete sentinel arrives.
+///
+/// Returns `true` when the wait timed out. The supervisor writes the
+/// sentinel before this process is even scheduled, so a healthy boot
+/// never sees the timeout; without a bound, a lost sentinel would park
+/// the driver in `starting` forever with nothing on screen to say why.
+fn drain_bootstrap_resources(bootstrap: &Channel, state: &mut NvmeBootstrap) -> bool {
+    const TRANSFER_TIMEOUT_TICKS: u64 = 500; // 5s at 100Hz
+    const SPIN_BUDGET: u32 = 10_000_000; // clockless fallback
+    let started = libcanvas::system::monotonic_ticks().ok();
+    let mut spins = 0u32;
     let mut buf = [0u8; 96];
     loop {
         match bootstrap.read_optional_handle(&mut buf) {
@@ -1025,13 +1076,23 @@ fn drain_bootstrap_resources(bootstrap: &Channel, state: &mut NvmeBootstrap) {
                 state.record_lease(handle);
             }
             Ok((_n, Some(handle))) => drop(handle),
-            Ok((n, None)) if &buf[..n] == RESOURCE_TRANSFER_COMPLETE => return,
+            Ok((n, None)) if &buf[..n] == RESOURCE_TRANSFER_COMPLETE => return false,
             Ok((_n, None)) => {}
             Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                spins = spins.wrapping_add(1);
+                if let (Some(started), Some(now)) =
+                    (started, libcanvas::system::monotonic_ticks().ok())
+                {
+                    if now.saturating_sub(started) >= TRANSFER_TIMEOUT_TICKS {
+                        return true;
+                    }
+                } else if spins >= SPIN_BUDGET {
+                    return true;
+                }
                 libcanvas::process::yield_now();
             }
-            Err(ErrorCode::PeerClosed) => return,
-            Err(_) => return,
+            Err(ErrorCode::PeerClosed) => return false,
+            Err(_) => return false,
         }
     }
 }
