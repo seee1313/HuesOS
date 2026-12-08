@@ -3529,6 +3529,29 @@ fn parse_virtio_modern_caps(
     }
 }
 
+/// Send `handle` to DriverManager, retrying while the peer's bounded
+/// inbox is full (`ShouldWait`). A dropped lease handoff strands the
+/// whole driver chain with no error on either side — `bind=6` here,
+/// no lease there — so the critical writes must not ignore the result.
+fn write_handle_reliable(
+    bootstrap: &Channel,
+    label: &[u8],
+    mut handle: Handle,
+) -> Result<(), (ErrorCode, Handle)> {
+    let mut attempts = 0u32;
+    loop {
+        match bootstrap.write_handle(label, handle) {
+            Ok(()) => return Ok(()),
+            Err((ErrorCode::ShouldWait, returned)) if attempts < 10_000 => {
+                attempts += 1;
+                handle = returned;
+                libcanvas::process::yield_now();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn run_driver_binding_and_handoff(
     bootstrap: &Channel,
     authority: &mut ConfigAuthority,
@@ -4182,6 +4205,7 @@ fn run_driver_binding_and_handoff(
                     };
 
                     let mut ro_lease_mint_denied = false;
+                    let mut handoff_ok = true;
                     if let Ok(ro_lease) = lease.handle.duplicate(rights::READ | rights::TRANSFER) {
                         ro_lease_mint_denied = matches!(
                             libcanvas::device_lease::mint_resource(
@@ -4194,16 +4218,47 @@ fn run_driver_binding_and_handoff(
                             ),
                             Err(ErrorCode::AccessDenied)
                         );
-                        let _ = bootstrap
-                            .write_handle(pci_manager::DEVICE_LEASE_NVME_RO_LABEL, ro_lease);
-                        authority.bind_code = 6;
+                        if let Err((error, _)) = write_handle_reliable(
+                            bootstrap,
+                            pci_manager::DEVICE_LEASE_NVME_RO_LABEL,
+                            ro_lease,
+                        ) {
+                            handoff_ok = false;
+                            println!(
+                                "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=lease-ro-write-failed err={}",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                error.as_str()
+                            );
+                        }
+                    } else {
+                        handoff_ok = false;
+                        println!(
+                            "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=lease-dup-failed",
+                            lease.address.bus(),
+                            lease.address.device(),
+                            lease.address.function()
+                        );
                     }
                     if let Ok(rw_lease) = lease
                         .handle
                         .duplicate(rights::READ | rights::WRITE | rights::TRANSFER)
                     {
-                        let _ = bootstrap
-                            .write_handle(pci_manager::DEVICE_LEASE_NVME_RW_LABEL, rw_lease);
+                        if let Err((error, _)) = write_handle_reliable(
+                            bootstrap,
+                            pci_manager::DEVICE_LEASE_NVME_RW_LABEL,
+                            rw_lease,
+                        ) {
+                            handoff_ok = false;
+                            println!(
+                                "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=lease-rw-write-failed err={}",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                error.as_str()
+                            );
+                        }
                     }
                     let mut mmio_label = StackLabel::new();
                     let _ = write!(
@@ -4219,8 +4274,39 @@ fn run_driver_binding_and_handoff(
                         irq_len,
                         if irq_excl { "excl" } else { "shared" }
                     );
-                    let _ = bootstrap.write_handle(mmio_label.as_bytes(), mmio_handle);
-                    let _ = bootstrap.write_handle(irq_label.as_bytes(), irq_handle);
+                    if let Err((error, _)) =
+                        write_handle_reliable(bootstrap, mmio_label.as_bytes(), mmio_handle)
+                    {
+                        handoff_ok = false;
+                        println!(
+                            "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=mmio-label-write-failed err={}",
+                            lease.address.bus(),
+                            lease.address.device(),
+                            lease.address.function(),
+                            error.as_str()
+                        );
+                    }
+                    if let Err((error, _)) =
+                        write_handle_reliable(bootstrap, irq_label.as_bytes(), irq_handle)
+                    {
+                        handoff_ok = false;
+                        println!(
+                            "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=irq-label-write-failed err={}",
+                            lease.address.bus(),
+                            lease.address.device(),
+                            lease.address.function(),
+                            error.as_str()
+                        );
+                    }
+                    // bind=6 means "the supervisor holds every capability
+                    // this handoff promised"; a lost write reports bind=8
+                    // instead of claiming success the other side cannot
+                    // see.
+                    if handoff_ok {
+                        authority.bind_code = 6;
+                    } else {
+                        authority.bind_code = 8;
+                    }
 
                     println!(
                         "[pci-manager] obs i1-irq bdf={:02x}:{:02x}.{} mode={} irq={} writes={} valid_b4={} minted=2 ro_lease_mint_denied={}",
@@ -4251,6 +4337,21 @@ fn run_driver_binding_and_handoff(
                         irq_len,
                         mode_str
                     );
+                    if handoff_ok {
+                        let inv_irq_mode = match irq_plan.mode {
+                            InterruptMode::Msix { .. } => pci_inventory::InventoryIrqMode::Msix,
+                            InterruptMode::Msi { .. } => pci_inventory::InventoryIrqMode::Msi,
+                            InterruptMode::Intx { .. } => pci_inventory::InventoryIrqMode::Intx,
+                            InterruptMode::Polling => pci_inventory::InventoryIrqMode::Polling,
+                        };
+                        meta_updates.push((
+                            lease.address,
+                            inv_irq_mode,
+                            irq_base as u16,
+                            pci_inventory::InventoryRelocationClass::Fixed,
+                        ));
+                        bound_count += 1;
+                    }
                     continue;
                 }
 

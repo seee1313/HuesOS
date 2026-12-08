@@ -6519,12 +6519,18 @@ impl DriverManager {
                         if libcanvas::device_lease::query(&handle).is_ok() {
                             self.nvme_lease_ro = Some(handle);
                         } else {
+                            println!(
+                                "[driver-manager] NVMe RO lease query failed; dropping handoff"
+                            );
                             drop(handle);
                         }
                     } else if label == pci_manager::DEVICE_LEASE_NVME_RW_LABEL {
                         if libcanvas::device_lease::query(&handle).is_ok() {
                             self.nvme_lease_rw = Some(handle);
                         } else {
+                            println!(
+                                "[driver-manager] NVMe RW lease query failed; dropping handoff"
+                            );
                             drop(handle);
                         }
                     } else if label == pci_manager::DEVICE_LEASE_NET_RW_LABEL {
