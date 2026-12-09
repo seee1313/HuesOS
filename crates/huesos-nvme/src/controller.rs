@@ -757,8 +757,7 @@ impl<T: NvmeTransport> Controller<T> {
         // two encodings is exactly the kind of off-by-shift that makes a wait
         // time out on a controller that did everything right.
         let complete = self.wait_until(timeout_ns.max(SHUTDOWN_TIMEOUT_NS), |this| {
-            this.t.read32(off::CSTS) & csts::SHST_MASK
-                == csts::SHST_COMPLETE << csts::SHST_SHIFT
+            this.t.read32(off::CSTS) & csts::SHST_MASK == csts::SHST_COMPLETE << csts::SHST_SHIFT
         });
         if !complete {
             return Err(NvmeError::NotReady);
@@ -769,7 +768,10 @@ impl<T: NvmeTransport> Controller<T> {
 
     /// CC entry-size bits matching the page size in use.
     fn cc_size_bits(&self) -> u32 {
-        let mps = (u64::from(self.page_size).trailing_zeros().saturating_sub(12) & 0xF) as u32;
+        let mps = (u64::from(self.page_size)
+            .trailing_zeros()
+            .saturating_sub(12)
+            & 0xF) as u32;
         cc::enable(mps, 6, 4, cc::CSS_NVM) & !cc::EN
     }
 

@@ -20,6 +20,9 @@ dependencies = [
 [[package]]
 name = "huesos-pci"
 version = "0.1.0"
+dependencies = [
+ "huesos-abi",
+]
 
 [[package]]
 name = "huesos-pci-manager"

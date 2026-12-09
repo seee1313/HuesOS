@@ -31,10 +31,19 @@ use huesos_iommu::{
 use super::vtd::{
     // Reuse the identifier defined alongside the VT-d path: one name for the
     // x86 MSI doorbell page, mapped by both IOMMU back ends.
-    map_uncached_mmio, mmio_read64, mmio_write64, phys_read64, phys_write64, zero_frame_4k,
-    MSI_DOORBELL_BASE,
-    VtdHwError, VtdReservedRegion, VtdUnitInit, MAX_DRHD_UNITS, MAX_RESERVED_REGIONS,
+    map_uncached_mmio,
+    mmio_read64,
+    mmio_write64,
+    phys_read64,
+    phys_write64,
+    zero_frame_4k,
+    VtdHwError,
+    VtdReservedRegion,
+    VtdUnitInit,
+    MAX_DRHD_UNITS,
+    MAX_RESERVED_REGIONS,
     MAX_UNIT_SCOPE_BDFS,
+    MSI_DOORBELL_BASE,
 };
 use crate::{LockRank, RankedIrqSafeTicketLock};
 

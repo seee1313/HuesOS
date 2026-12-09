@@ -47,7 +47,8 @@ const MSI_VECTOR_BASE: u64 = huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE as u64
 /// One slot per vector the ABI window can ever hand this device. It used to be
 /// 16, which silently truncated a 24-vector device and left the driver
 /// waiting on vectors it had never bound.
-const MAX_BOUND_INTERRUPTS: usize = huesos_abi::msi_vectors::PCI_MSI_MAX_VECTORS_PER_DEVICE;
+const MAX_BOUND_INTERRUPTS: usize =
+    huesos_abi::msi_vectors::PCI_MSI_MAX_VECTORS_PER_DEVICE as usize;
 const MAX_BLOCK_CLIENTS: usize = 16;
 const MAX_CLIENT_BUFFERS: usize = 8;
 const TRANSFER_CHUNK_BYTES: usize = 4096;
@@ -421,7 +422,11 @@ pub extern "C" fn _start() -> ! {
         let mut wrote_any = transfer_timed_out;
         for slot in state.slots.iter() {
             if !slot.is_present() {
-                push_bytes(&mut miss_msg, &mut miss_len, if wrote_any { b"," } else { b"" });
+                push_bytes(
+                    &mut miss_msg,
+                    &mut miss_len,
+                    if wrote_any { b"," } else { b"" },
+                );
                 push_bytes(&mut miss_msg, &mut miss_len, slot.kind.as_str().as_bytes());
                 wrote_any = true;
             }

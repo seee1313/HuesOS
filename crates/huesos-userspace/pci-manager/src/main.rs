@@ -3022,6 +3022,32 @@ fn resource_status_label(status: ResourceStatus) -> &'static str {
 }
 
 /// Compact `BarSizingError` code for the HPIN `obs_detail` field.
+/// APIC ID of the CPU this manager runs on.
+///
+/// Programmed as the `MSI` destination address. It used to be a literal `0`,
+/// which is only correct when the BSP happens to have APIC ID 0 -- true in
+/// QEMU, frequently false on a laptop, where the resulting message went to an
+/// APIC ID that no CPU owns and the interrupt was dropped.
+///
+/// The value comes from `SchedCpuRecord::apic_id`, which the kernel fills from
+/// the MADT/lapic table. Falls back to `0` (the previous behaviour) when the
+/// record cannot be read.
+fn local_apic_id() -> u32 {
+    let current = match libcanvas::system::current_cpu() {
+        Ok(cpu) => cpu as u32,
+        Err(_) => return 0,
+    };
+    let mut selected = 0u32;
+    let mut matched = false;
+    let _ = libcanvas::system::sched_cpus(|record| {
+        if !matched && record.cpu == current {
+            selected = record.apic_id & huesos_abi::SchedCpuRecord::APIC_ID_MASK;
+            matched = true;
+        }
+    });
+    selected
+}
+
 fn sizing_error_code(err: &bar_sizing::BarSizingError) -> u8 {
     use bar_sizing::BarSizingError;
     match err {
@@ -3968,25 +3994,33 @@ fn run_driver_binding_and_handoff(
                 // it ever reached the polling fallback. Whether that hits
                 // NVMe, xHCI or the NIC depended purely on BDF order.
                 let want_vectors: u32 = 8;
-                let (next_base_vector, available_vectors) =
-                    match IRQ_VECTOR_WINDOW.allocate(want_vectors) {
-                        Some((base, count)) => (base, count as u16),
-                        None => {
-                            // Exhausted: plan with zero vectors so the planner
-                            // lands on INTx/polling instead of minting a vector
-                            // the kernel cannot deliver.
-                            println!(
+                let (next_base_vector, available_vectors) = match IRQ_VECTOR_WINDOW
+                    .allocate(want_vectors)
+                {
+                    Some((base, count)) => (base, count as u16),
+                    None => {
+                        // Exhausted: plan with zero vectors so the planner
+                        // lands on INTx/polling instead of minting a vector
+                        // the kernel cannot deliver.
+                        println!(
                                 "[pci-manager] obs i1-irq bdf={:02x}:{:02x}.{} status=vector-window-exhausted fallback=polling",
                                 lease.address.bus(),
                                 lease.address.device(),
                                 lease.address.function()
                             );
-                            (u32::from(huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE), 0)
-                        }
-                    };
+                        (u32::from(huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE), 0)
+                    }
+                };
                 let irq_ctx = InterruptAllocatorContext {
-                    destination_apic_id: 0,
-                    interrupt_remapping_active: false,
+                    destination_apic_id: local_apic_id(),
+                    // Interrupt remapping is reported as inactive until the
+                    // IR unit is actually initialised; the destination above
+                    // is a physical APIC ID, which is what an unremapped MSI
+                    // data field carries.
+                    interrupt_remapping_active: matches!(
+                        authority.iommu.as_ref().map(|s| s.active_mode),
+                        Some(pci_iommu::IommuMode::Isolated)
+                    ),
                     available_vectors,
                     next_base_vector,
                 };
@@ -4472,8 +4506,7 @@ fn run_driver_binding_and_handoff(
                             // previous `| 0x0406` masked every interrupt.
                             value: (u32::from(current_command) | cmd_bits)
                                 & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
-                            write_mask: cmd_bits
-                                | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            write_mask: cmd_bits | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
                             expected_readback_mask: cmd_bits,
                             allowlist_entry: None,
                         };
@@ -4662,8 +4695,7 @@ fn run_driver_binding_and_handoff(
                             max_config_bytes,
                             value: (u32::from(current_command) | cmd_bits)
                                 & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
-                            write_mask: cmd_bits
-                                | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            write_mask: cmd_bits | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
                             expected_readback_mask: cmd_bits,
                             allowlist_entry: None,
                         };
@@ -4810,9 +4842,7 @@ fn run_driver_binding_and_handoff(
                                 & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
                             write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
                                 | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
-                            expected_readback_mask: u32::from(
-                                pci_inventory::COMMAND_DECODE_BITS,
-                            ),
+                            expected_readback_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS),
                             allowlist_entry: None,
                         };
                         let cmd_ok =
@@ -4926,9 +4956,7 @@ fn run_driver_binding_and_handoff(
                                 & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
                             write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
                                 | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
-                            expected_readback_mask: u32::from(
-                                pci_inventory::COMMAND_DECODE_BITS,
-                            ),
+                            expected_readback_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS),
                             allowlist_entry: None,
                         };
                         let cmd_ok =

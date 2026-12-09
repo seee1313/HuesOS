@@ -230,7 +230,10 @@ mod tests {
         // per-device grant: the allocator hands out the single remaining
         // vector rather than refusing, so the device still gets an interrupt.
         let mut tail = PciMsiVectorAllocator { next: 0xE7 };
-        assert_eq!(tail.allocate(PCI_MSI_MAX_VECTORS_PER_DEVICE), Some((0xE7, 1)));
+        assert_eq!(
+            tail.allocate(PCI_MSI_MAX_VECTORS_PER_DEVICE),
+            Some((0xE7, 1))
+        );
         assert_eq!(tail.remaining(), 0);
         assert_eq!(tail.allocate(1), None);
     }

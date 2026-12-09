@@ -861,6 +861,45 @@ driver quiesce/restart timeout
 A topology snapshot and resource plan must be exportable in deterministic text
 or JSON form so field failures can be reproduced in host tests.
 
+### Decoding `obs=<stage>/<detail> bind=<code>`
+
+`pci.elf` (`huesos-pci-manager --bars`, `-v`, `--iommu`) prints a per-function
+line whose `obs=` and `bind=` numbers are the packed fields of the HPIN
+snapshot (`huesos_abi::pci_inventory`): bits 16..24 are the stage, 24..32 the
+detail, 8..16 the bind code. Without this table the numbers say nothing, which
+is exactly the situation the first bare-metal run produced.
+
+`obs` stage (live BAR inventory and planner):
+
+| stage | meaning |
+| --- | --- |
+| 0 | not reached |
+| 1 | BAR sizing failed; `detail` is the `BarSizingError` code (1 device leased, 2 transport read failed, 3 write failed, 4 malformed BAR mask, 5 capacity exceeded, 6 validation failed) |
+| 2 | planner skipped: validation not conflict-free |
+| 3 | allocation plan error |
+| 4 | commit plan could not be built |
+| 5 | commit write failed (firmware resources preserved) |
+| 6 | plan committed |
+| 10 | no ECAM/`HPCI` roots available |
+| 11 | no last-good inventory |
+
+`bind` code (NVMe handoff, and the class-matching path that shares the field):
+
+| code | meaning |
+| --- | --- |
+| 0 | not reached |
+| 1 | controller-class function matched, legacy controller (SATA/AHCI programming interface) |
+| 2 | interrupt plan failed |
+| 3 | NVMe BAR0 missing from the plan |
+| 4 | `Mmio` resource mint failed |
+| 5 | `Irq` resource mint failed |
+| 6 | handoff published |
+| 7 | `nvme-host` matched but storage is disabled (`STORAGE_OFF`) |
+| 8 | handoff not acknowledged |
+
+The same codes are what `tools/observation-decode.py` prints for the
+structured ring, so a serial capture can be read without this document at hand.
+
 ---
 
 ## 19. Security invariants

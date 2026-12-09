@@ -90,9 +90,15 @@ The driver accesses the device through two abstractions:
 
 On-target, these are backed by kernel-provided capabilities:
 
-- **Resource-backed BAR mapping**: Stage A discovers NVMe PCI functions using
-  legacy config-space access, validates BAR0 as a memory BAR, sizes it, and
-  forwards an exclusive `Mmio` Resource label to `driver-host-nvme`. Stage B adds
+- **Resource-backed BAR mapping**: Stage A discovers NVMe PCI functions through
+  the validated ECAM/`HPCI` roots (legacy `0xCF8/0xCFC` only under
+  `--features force-legacy`, which exists to exercise that path on machines
+  without ECAM), validates BAR0 as a memory BAR, sizes it, and forwards an
+  exclusive `Mmio` Resource label to `driver-host-nvme`. A 64-bit BAR0 (what
+  every real consumer NVMe presents; QEMU's is 32-bit) contributes both its
+  halves to sizing and only its low half to the requirement list, and an
+  unassigned BAR (`base == 0`) is never forwarded: `driver-host-nvme` rejects
+  it as `mmio-unassigned` rather than mapping the zero page. Stage B adds
   `Syscall::ResourceMap`, allowing a process that already holds an `Mmio` or
   `DmaPool` Resource handle to map only that Resource's page-aligned range into
   its own root VMAR. MMIO mappings are installed user-accessible, writable, NX,
@@ -105,6 +111,21 @@ On-target, these are backed by kernel-provided capabilities:
   Interrupt objects from that Resource and bind them to a userspace Port. If
   neither MSI-X nor MSI can be programmed, the driver stays on the polling
   fallback path.
+
+  The vector range is not a local convention: `huesos_abi::msi_vectors` owns the
+  window (`0xD0..=0xE7`, 24 vectors), the per-device cap (8), and the
+  `is_pci_msi_vector` / `pci_msi_window_fits` predicates. The IDT installer, the
+  `InterruptCreateForResource` gate, the interrupt planner and the `pci-manager`
+  allocator all read those constants. An exhausted window is *planned* as the
+  INTx/polling fallback (`status=vector-window-exhausted fallback=polling`), not
+  discovered as a failed `Interrupt::create_from_resource` after the device has
+  already been programmed.
+
+  Under an IOMMU the MSI doorbell page (`0xFEE0_0000`) is mapped into the device
+  domain by both the VT-d and AMD-Vi bind paths. It belongs to no `DeviceLease`,
+  so without that mapping a device's interrupt write faults and no interrupt is
+  ever delivered, a failure mode that cannot appear on a machine without
+  interrupt remapping.
 - **Coherent DMA buffers**: boot reserves a preallocated `DmaPool` resource for
   the DriverHost. The first production target is a 64 MiB pool, physically
   contiguous, pinned, below 4 GiB when available, and device-visible. Stage B maps
@@ -147,6 +168,34 @@ returns the raw NVMe namespace geometry, `Volume.OpenBlockRange` returns a
 range-relative BlockDevice handle with bounds enforcement, and
 `Volume.OpenFsCandidate` returns the first block range future BlobFS/Hxfs code
 should probe.
+
+## Controller bring-up details that differ from QEMU
+
+QEMU's NVMe model is forgiving in ways real controllers are not. The driver now
+matches the spec on these points:
+
+- **Page size** comes from `CAP.MPSMIN`, not from a hard-coded 4 KiB. A
+  controller whose minimum page is larger rejects a lower `CC.MPS` and never
+  enables.
+- **Waits are wall-clock.** `CAP.TO` (500 ms units, floored at 500 ms) is the
+  deadline for `CC.EN`/`CC.EN=0`; admin and I/O commands are bounded by the same
+  timeout. A loop-iteration counter is not a timeout on real MMIO, where one
+  read can cost microseconds. The ring-3 driver supplies the clock through
+  `ClockGetMonotonicNs`; without a clock the loop guards still bound the wait.
+- **Barriers.** The queue bases, `AQA`, and `CC` are separated by fences so the
+  device cannot observe `CC.EN=1` before its queues exist.
+- **Clean shutdown.** `Controller::shutdown` sets `CC.SHN = normal shutdown`,
+  waits for `CSTS.SHST == complete`, and only then clears `CC.EN`. Previously
+  shutdown jumped straight to `CC.EN=0`, leaving a real SSD to reset without
+  flushing.
+- **Namespace selection** comes from Identify CNS `0x02` (active namespace
+  list), not from the assumption that NSID 1 exists.
+- **LBA format fallback** is reported (`Controller::lba_format_fallback`) when
+  the block size came from LBAF0 because the FLBAS-selected descriptor was
+  unusable, instead of being silently papered over.
+- **MSI Enable readback** verifies `MME` as well as `Enable`: a controller that
+  implements fewer vectors keeps a smaller `MME`, and checking only bit 0 let the
+  driver wait forever on a vector the device was never allowed to use.
 
 ## On-target verification checklist
 
