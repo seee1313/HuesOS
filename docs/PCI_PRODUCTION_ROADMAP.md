@@ -756,8 +756,8 @@ Exit criterion:
 Use pre-reserved bus numbers/windows and allocate only the new subtree.
 
 Implemented in `AP-24` (PR #293): generation-bound live `DriverHost` handoff,
-rollback, restart cleanup, and kernel-owned `[76..92 MiB)` dynamic 4×4 MiB DMA
-slots inside `BOOT_DMA_POOL_LEN = 92 MiB` (`crates/huesos-object/src/dma_pool.rs`).
+rollback, restart cleanup, and kernel-owned `[84..100 MiB)` dynamic 4×4 MiB DMA
+slots inside `BOOT_DMA_POOL_LEN = 100 MiB` (`crates/huesos-object/src/dma_pool.rs`).
 
 Exit criterion:
 
@@ -948,7 +948,8 @@ Required before broad "modern PC" claim:
 
 PCI production-ready remains false while any of these are true:
 
-- kernel boot/storage PCI policy is still required;
+- kernel boot/storage PCI policy is reintroduced or not enforced by
+  `tools/check-kernel-no-pci.py`;
 - config writes can originate outside PCI Manager;
 - root apertures are guessed rather than firmware/controller declared;
 - stale DeviceLease generations can create resources;
@@ -990,7 +991,7 @@ platform profile), and `Stage O` (1,000-cycle QMP Root-Port hotplug soak,
 | F.1–F.3 Planner, rollback & hotplug reserves | Complete | `PCI-7`, `AP-19`, `AP-23` bottom-up bridge synthesis + `HotplugReservePolicy` |
 | G.1–G.3 `DeviceLease` & `DeviceGone` | Complete | `PCI-8` + `AP-20` kernel `DeviceLease` revocation & `PORT_PACKET_DEVICE_GONE` |
 | H.1–H.3 PCI Manager & driver binding | Complete | `AP-9`..`AP-22`, PRs #282/#283/#291 (`nvme-host`, `xhci-host`, `net-service`, `wlan-service`) |
-| I.1–I.2 Interrupt transaction & DMA pools | Complete | `AP-21` + `AP-24` MSI-X/MSI/INTx programming + `DmaPoolGrant` (`BOOT_DMA_POOL_LEN = 92 MiB`) |
+| I.1–I.2 Interrupt transaction & DMA pools | Complete | `AP-21` + `AP-24` MSI-X/MSI/INTx programming + `DmaPoolGrant` (`BOOT_DMA_POOL_LEN = 100 MiB`) |
 | J.1–J.3 NVMe migration & shim removal | Complete | `AP-22` (`1f83e29`); `tools/check-kernel-no-pci.py` CI gate |
 | K.1–K.3 Reserved-space hotplug | Complete (policy + runtime SCI/Notify/handoff) | `huesos_pci::hotplug` 10,000-storm coalescing + 1,000-cycle suite (`AP-23`) + live `HPHG` v1 / dynamic DMA slots / syscall-98 smoke (`AP-24`, PR #293) |
 | L.1–L.3 Restart rebalance & rollback | Complete (policy + fault injection) | `huesos_pci::rebalance` NVMe `Fixed` enforcement + 8-step rollback fault-injection suite (`AP-23`) |

@@ -43,8 +43,8 @@ machine.
   `DeviceLease` revocation (`PORT_PACKET_DEVICE_GONE`), hardware **Intel VT-d**
   (`DMAR`) & **AMD-Vi** (`IVRS`) second-stage DMA domains (`huesos-iommu` +
   `Syscall::DeviceLeaseAttachDma = 96`, synchronous teardown on `revoke`/`Drop`),
-  bounded live PCI hotplug (`HPHG` v1 + `[76..92 MiB)` dynamic DMA slots inside
-  `BOOT_DMA_POOL_LEN = 92 MiB` + `Syscall::PciHotplugTrigger = 98`), MSI-X/MSI/INTx
+  bounded live PCI hotplug (`HPHG` v1 + `[84..100 MiB)` dynamic DMA slots inside
+  `BOOT_DMA_POOL_LEN = 100 MiB` + `Syscall::PciHotplugTrigger = 98`), MSI-X/MSI/INTx
   + `DmaPoolGrant` handoff, and zero-bus-traffic `HPIN` v1 inventory (`pci -v`,
   `pci --iommu`). Zero PCI enumeration remains in the kernel
   (`tools/check-kernel-no-pci.py`).

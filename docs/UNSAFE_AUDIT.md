@@ -273,7 +273,9 @@ Answers to the review rules above:
    `map_mmio_window` (HHDM, `PRESENT|WRITABLE|NO_CACHE|NO_EXECUTE`), and the
    offset is a 4-byte-aligned register (`0x00`, `0x60`, `0x64`).
 2. Established by `find_edu` + `size_bar0` (BAR decode and sizing, config space
-   restored) and `map_mmio_window`, both in `boot/storage.rs`.
+   restored) and `map_mmio_window`, all in `boot/irq_probe.rs` (these helpers
+   were relocated from `boot/storage.rs` when the kernel PCI shim was removed
+   in `AP-22`/Stage J).
 3. Valid for the whole probe, which runs once on the BSP and unmaps nothing.
 4. No aliasing: the probe is the only accessor, and the device is not claimed
    by any other driver on a boot that requests `irq_test=1`.
@@ -2202,14 +2204,23 @@ panic_macros:       5 ->   5 (unchanged).
 
 ## NVMe Stage-A boot hardware plumbing (dedicated safety-budget review)
 
-Stage A introduces the first on-target storage hardware shim while preserving
-HuesOS's userspace-driver architecture. The kernel now reserves a 64 MiB
-physically contiguous boot DMA pool before heap setup, performs bounded legacy
-PCI config-space discovery for NVMe class-code functions, sizes BAR0, records
-legacy/MSI/MSI-X metadata, and passes a read-only storage boot-info VMO to init.
-Init remains the root Resource minter and forwards `Mmio`, `Irq`, and `DmaPool`
-capabilities to DriverManager/`driver-host-nvme`; the NVMe DriverHost still runs
-in ring 3 and no filesystem logic enters the kernel.
+> **Status (AP-22 / Stage J):** the kernel-side NVMe config-space discovery,
+> BAR sizing, and MSI/MSI-X programming described in this historical review
+> were **removed** from the kernel and moved to userspace `pci-manager`. The
+> `read_config_u32`/`write_config_u32` helpers referenced below now live only
+> in the test-only `boot/irq_probe.rs` (`irq_test=1` `edu` probe), and
+> `program_msix_entry` was deleted entirely. The boot DMA-pool reservation in
+> `init.rs::reserve_boot_dma_pool` remains. This section is retained as the
+> historical record of the Stage-A safety review.
+
+Stage A introduced the first on-target storage hardware shim while preserving
+HuesOS's userspace-driver architecture. At the time the kernel reserved a 64 MiB
+physically contiguous boot DMA pool before heap setup, performed bounded legacy
+PCI config-space discovery for NVMe class-code functions, sized BAR0, recorded
+legacy/MSI/MSI-X metadata, and passed a read-only storage boot-info VMO to init.
+Init remained the root Resource minter and forwarded `Mmio`, `Irq`, and `DmaPool`
+capabilities to DriverManager/`driver-host-nvme`; the NVMe DriverHost ran
+in ring 3 and no filesystem logic entered the kernel.
 
 New unsafe blocks are narrow hardware/physical-memory boundaries:
 
@@ -2217,9 +2228,11 @@ New unsafe blocks are narrow hardware/physical-memory boundaries:
    reserved DMA pool through the HHDM with `ptr::write_bytes`. The PMM has
    already marked the run used, paging has published `phys_to_virt`, and the
    range is ordinary usable RAM, not MMIO.
-2. `crates/huesos-kernel/src/boot/storage.rs::read_config_u32` performs one
+2. `crates/huesos-kernel/src/boot/irq_probe.rs::read_config_u32` (formerly
+   `boot/storage.rs`, relocated in `AP-22`; now test-only) performs one
    architected x86 PCI Configuration Mechanism #1 CF8/CFC DWORD read.
-3. `crates/huesos-kernel/src/boot/storage.rs::write_config_u32` performs the
+3. `crates/huesos-kernel/src/boot/irq_probe.rs::write_config_u32` (formerly
+   `boot/storage.rs`, relocated in `AP-22`; now test-only) performs the
    matching CF8/CFC DWORD write. BAR sizing restores BAR0/BAR1 and COMMAND after
    the all-ones probe.
 
@@ -2284,23 +2297,29 @@ panic_macros:       5 ->   5 (unchanged).
 
 ## NVMe MSI-X/MSI programming boundary (dedicated safety-budget review)
 
-The NVMe interrupt slice programs real message-signalled interrupts while keeping
-NVMe itself in userspace. During boot hardware discovery, the kernel prefers
-MSI-X, falls back to MSI, and leaves polling as the final fallback. For MSI-X the
-kernel validates the table BIR/offset/size against BAR0, maps only the table
-window as uncached MMIO, masks the function, writes each MSI-X table entry with
-an LAPIC message address and vector in the reserved `0xD0..0xDF` range, unmasks
-the entries, enables MSI-X, and disables INTx. For MSI the kernel writes the
-standard message address/data fields and enables one vector. The programmed
-vector range is exposed as an `Irq` Resource; `driver-host-nvme` creates
-Interrupt objects from that Resource and binds them to a Port.
+> **Status (AP-22 / Stage J):** MSI-X/MSI programming was moved out of the
+> kernel into userspace `pci-manager`; `boot/storage.rs::program_msix_entry`
+> was deleted and no longer exists. `driver-host-nvme` now binds MSI-X/MSI
+> vectors delivered through a `DeviceLease` `Irq` Resource. This section is the
+> historical record of the kernel-side review.
 
-New safety surface:
+The NVMe interrupt slice programmed real message-signalled interrupts while
+keeping NVMe itself in userspace. During boot hardware discovery, the kernel
+preferred MSI-X, fell back to MSI, and left polling as the final fallback. For
+MSI-X the kernel validated the table BIR/offset/size against BAR0, mapped only
+the table window as uncached MMIO, masked the function, wrote each MSI-X table
+entry with an LAPIC message address and vector in the reserved `0xD0..0xDF`
+range, unmasked the entries, enabled MSI-X, and disabled INTx. For MSI the
+kernel wrote the standard message address/data fields and enabled one vector.
+The programmed vector range was exposed as an `Irq` Resource; `driver-host-nvme`
+created Interrupt objects from that Resource and bound them to a Port.
 
-1. `crates/huesos-kernel/src/boot/storage.rs::program_msix_entry` performs
-   volatile writes to MSI-X table MMIO entries after the table window has been
-   bounds-checked and mapped uncached. The writes are the architected MSI-X
-   message address/data/vector-control fields.
+Historical safety surface:
+
+1. `crates/huesos-kernel/src/boot/storage.rs::program_msix_entry` (removed in
+   `AP-22`) performed volatile writes to MSI-X table MMIO entries after the
+   table window had been bounds-checked and mapped uncached. The writes were
+   the architected MSI-X message address/data/vector-control fields.
 2. `crates/huesos-userspace/libcanvas/src/interrupt.rs::create_from_resource`
    wraps the fresh raw Interrupt handle returned by the kernel in the existing
    RAII `Handle` type, mirroring the older keyboard-only `Interrupt::create`
