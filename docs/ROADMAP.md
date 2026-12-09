@@ -202,7 +202,7 @@ without altering core kernel invariants:
   live Type-0/Type-1 BAR & 64-bit bridge window sizing/planning with rollback
   and hotplug reserves, kernel `DeviceLease` + `PORT_PACKET_DEVICE_GONE`,
   hardware Intel VT-d & AMD-Vi second-stage DMA domains (`huesos-iommu`),
-  `[76..92 MiB)` dynamic hotplug DMA slots + `Syscall::PciHotplugTrigger = 98`,
+  `[84..100 MiB)` dynamic hotplug DMA slots + `Syscall::PciHotplugTrigger = 98`,
   MSI-X/MSI/INTx + `DmaPoolGrant` binding, deletion of kernel PCI bootstrap scan,
   and zero-bus-traffic `HPIN` v1 inventory (`pci -v`, `pci --iommu`).
 - **Ring-3 USB 3.x (`xHCI`) & `#![forbid(unsafe_code)]` FAT32 `/mnt/usb0` (PRs #291, #292):**

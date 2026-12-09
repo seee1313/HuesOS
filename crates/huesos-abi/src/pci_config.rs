@@ -223,6 +223,12 @@ pub fn verify_hmcf_against_mcfg(
 /// intersect any usable RAM region, or `None` when even the first bus
 /// page aliases RAM (or the arithmetic is unrepresentable).
 ///
+/// This is the **strict** variant: a declared window whose very first bus
+/// page overlaps usable RAM is rejected outright. Use
+/// [`ram_safe_prefix_for_window`] for real firmware, where the boot
+/// memory map can misclassify the `MCFG`-declared ECAM aperture itself
+/// as usable RAM and the declared aperture must take precedence.
+///
 /// Real firmware — notably AMD platforms — publishes `MCFG` allocations
 /// whose declared bus range extends past the low 4 GiB MMIO hole into
 /// above-4 GiB system memory (e.g. base `0xF800_0000`, buses `0..=255`
@@ -253,6 +259,84 @@ pub fn ram_safe_prefix(base: u64, span: u64, usable_ram: &[(u64, u64)]) -> Optio
     // the ECAM layout even if the RAM boundary is only page-aligned.
     let prefix = prefix - (prefix % crate::hmcf::BUS_BYTES);
     (prefix >= crate::hmcf::BUS_BYTES).then_some(prefix)
+}
+
+/// Largest bus-page-multiple prefix of `[base, base+span)` that does not
+/// intersect any usable RAM region, **except** where that RAM overlaps a
+/// firmware-declared ECAM aperture, which is configuration MMIO rather
+/// than general-purpose memory.
+///
+/// This is the real-hardware variant of [`ram_safe_prefix`]. On genuine
+/// AMD platforms the boot memory map can classify the ECAM base itself
+/// (e.g. `0xF800_0000`) as usable DRAM even though the `MCFG` table —
+/// the authoritative declaration of PCI config windows — names that exact
+/// range as configuration space. Treating that overlap as a RAM alias
+/// rejects the whole window ([`ram_safe_prefix`] returns `None`), so no
+/// PCI device is ever configured and the PCI-E bus never starts on
+/// physical hardware. The `MCFG` declaration is authoritative: the
+/// portion of any usable-RAM region that overlaps a declared ECAM
+/// aperture is excluded from the alias check.
+///
+/// `reserved` is the set of declared ECAM aperture spans (`(base, len)`),
+/// taken from the kernel's own boot-time `MCFG` decode and cross-checked
+/// against the `HMCF` image before minting. Any usable RAM *outside*
+/// those apertures still clamps the span, so a genuinely over-declared
+/// window that crosses into above-4 GiB DRAM keeps its correct prefix.
+pub fn ram_safe_prefix_for_window(
+    base: u64,
+    span: u64,
+    usable_ram: &[(u64, u64)],
+    reserved: &[(u64, u64)],
+) -> Option<u64> {
+    let end = base.checked_add(span)?;
+    // First address at or after `base` that is usable RAM and not covered
+    // by any declared config aperture; the prefix ends there.
+    let limit = first_unreserved_ram(base, usable_ram, reserved).unwrap_or(end);
+    let mut prefix = limit.checked_sub(base)?;
+    prefix -= prefix % crate::hmcf::BUS_BYTES;
+    (prefix >= crate::hmcf::BUS_BYTES).then_some(prefix)
+}
+
+/// Smallest address `>= start` that lies in a usable RAM region and is
+/// not covered by any declared config aperture, or `None` if none exists.
+fn first_unreserved_ram(
+    start: u64,
+    usable_ram: &[(u64, u64)],
+    reserved: &[(u64, u64)],
+) -> Option<u64> {
+    for &(ram_base, ram_len) in usable_ram {
+        if ram_len == 0 {
+            continue;
+        }
+        let ram_end = ram_base.checked_add(ram_len)?;
+        if ram_end <= start {
+            continue;
+        }
+        // Candidate: this RAM region beginning at or after `start`.
+        let mut cur = if ram_base > start { ram_base } else { start };
+        // Skip past every declared config aperture that covers `cur`.
+        // The apertures are physically disjoint (the `MCFG` decoder
+        // rejects overlapping allocations), so a bounded pass converges;
+        // loop defensively for degenerate input.
+        let mut advanced = true;
+        while advanced {
+            advanced = false;
+            for &(res_base, res_len) in reserved {
+                if res_len == 0 {
+                    continue;
+                }
+                let res_end = res_base.checked_add(res_len)?;
+                if res_base <= cur && cur < res_end {
+                    cur = res_end;
+                    advanced = true;
+                }
+            }
+        }
+        if cur < ram_end {
+            return Some(cur);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -469,6 +553,73 @@ mod tests {
         assert_eq!(
             ram_safe_prefix(0xE000_0000, 256 << 20, &[]),
             Some(256 << 20)
+        );
+    }
+
+    #[test]
+    fn ecam_base_in_ram_excluded_when_declared() {
+        // Real AMD firmware: the MCFG-declared ECAM base 0xF800_0000 is
+        // classified as usable RAM by the boot memory map. The aperture
+        // itself is config MMIO, so excluding the declared span must let
+        // the window through instead of rejecting it.
+        let ram = [(0xF000_0000u64, 0x1_0000_0000u64)];
+        let reserved = [(0xF800_0000u64, 0x1_0000_0000u64)];
+        assert_eq!(
+            ram_safe_prefix_for_window(0xF800_0000, 256 << 20, &ram, &reserved),
+            Some(256 << 20)
+        );
+    }
+
+    #[test]
+    fn ecam_excluded_still_clamps_real_ram_crossing() {
+        // Excluding the declared aperture must not let real usable RAM
+        // further into the span grant an unsafe prefix. The aperture
+        // covers the low half (the misclassified ECAM base); real DRAM
+        // begins at 0x1_0000_0000 and clamps the prefix to 128 MiB.
+        let ram = [
+            (0xF000_0000u64, 0x1_0000_0000u64),
+            (0x1_0000_0000u64, 0x3_0000_0000u64),
+        ];
+        let reserved = [(0xF800_0000u64, 0x800_0000u64)];
+        assert_eq!(
+            ram_safe_prefix_for_window(0xF800_0000, 256 << 20, &ram, &reserved),
+            Some(128 << 20)
+        );
+    }
+
+    #[test]
+    fn ecam_exclusion_requires_declared_aperture() {
+        // Without a declared aperture covering the base, the strict
+        // rejection still applies: a base inside RAM stays rejected.
+        let ram = [(0xF000_0000u64, 0x1_0000_0000u64)];
+        let reserved: [(u64, u64); 0] = [];
+        assert_eq!(
+            ram_safe_prefix_for_window(0xF800_0000, 256 << 20, &ram, &reserved),
+            None
+        );
+    }
+
+    #[test]
+    fn ecam_exclusion_never_grants_past_end() {
+        // A declared aperture that covers the whole span yields the full
+        // prefix, but never more than the requested span.
+        let ram = [(0x0000_0000u64, 0x2_0000_0000u64)];
+        let reserved = [(0xF800_0000u64, 256 << 20)];
+        assert_eq!(
+            ram_safe_prefix_for_window(0xF800_0000, 256 << 20, &ram, &reserved),
+            Some(256 << 20)
+        );
+    }
+
+    #[test]
+    fn ecam_exclusion_partial_aperture_at_base() {
+        // Declared aperture covers only the base bus page; the next bus
+        // page is real RAM, so the prefix is exactly one bus page.
+        let ram = [(0xF800_0000u64, 0x1_0000_0000u64)];
+        let reserved = [(0xF800_0000u64, 1 << 20)];
+        assert_eq!(
+            ram_safe_prefix_for_window(0xF800_0000, 8 << 20, &ram, &reserved),
+            Some(1 << 20)
         );
     }
 

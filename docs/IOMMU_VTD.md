@@ -61,9 +61,9 @@ Following the microkernel policy-crate split enforced by
   handle; Ring-3 drivers (`driver-host-nvme`, `driver-host-xhci`, `net-service`,
   `wlan-service`) receive read-only `DeviceLease` duplicates (`READ | TRANSFER`)
   and cannot widen their own IOMMU mappings. Before forwarding a `DmaPool`
-  `Resource` handle to a child driver (from the static `[0..76 MiB)` boot slices
-  or the four `[76..92 MiB)` `(lease_koid, generation)`-claimed live hotplug
-  slices inside `BOOT_DMA_POOL_LEN = 92 MiB`), `DriverManager` calls
+  `Resource` handle to a child driver (from the static `[0..84 MiB)` boot slices
+  or the four `[84..100 MiB)` `(lease_koid, generation)`-claimed live hotplug
+  slices inside `BOOT_DMA_POOL_LEN = 100 MiB`), `DriverManager` calls
   `DeviceLeaseAttachDma`, which maps strictly `[base, base + len)`
   (`IOVA == HPA`, `R | W`) into that device's dedicated VT-d/AMD-Vi `DomainId`
   and flushes the hardware Context/Device-Table cache and IOTLB.

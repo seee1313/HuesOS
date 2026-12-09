@@ -80,39 +80,40 @@ HuesOS does not copy any wire ABI from those systems.
 > **Migration status (`AP-22`..`AP-24`):** Stage J migration is complete on
 > `main`. The legacy kernel `0xCF8/0xCFC` bootstrap scan described below has
 > been deleted (`tools/check-kernel-no-pci.py`), `StorageBootInfo` v2 carries
-> only the canonical `BOOT_DMA_POOL_LEN = 92 MiB` physical reservation and
+> only the canonical `BOOT_DMA_POOL_LEN = 100 MiB` physical reservation and
 > `storage_off` flag, and NVMe, `xHCI`, VirtIO-Net, and `rtw88` all bind
 > exclusively through `pci-manager` + `DeviceLease` + hardware VT-d/AMD-Vi
 > IOMMU domains. The historical transition criteria below are retained as
 > architectural context.
 
-The current production path is a bootstrap shim, not the target architecture:
+The production path is the userspace PCI Manager, not a kernel shim:
 
-- `huesos-kernel::boot::storage` scans all segment-0 BDFs through PCI
-  Configuration Mechanism #1 (`0xCF8/0xCFC`).
-- It identifies up to four NVMe functions, sizes BAR0, programs MSI-X/MSI,
-  enables bus mastering, and serializes `StorageBootInfo` for init.
-- Init mints `Mmio`, `Irq`, and `DmaPool` Resources from that descriptor.
-- DriverManager launches `driver-host-nvme`, which is already a real ring-3
-  hardware driver.
-- `huesos-pci` currently parses a conventional 256-byte configuration image,
-  BAR encodings, class codes, and MSI/MSI-X capabilities. It does not yet own
-  on-target configuration access, root-bridge discovery, bridge topology,
-  resource allocation, or hotplug.
+- `huesos-kernel` performs **no** PCI enumeration, BAR sizing, or NVMe boot
+  discovery. The legacy kernel `0xCF8/0xCFC` bootstrap scan was deleted in
+  `AP-22` (Stage J) and is now an invariant enforced by
+  `tools/check-kernel-no-pci.py`; `crates/huesos-kernel/src/boot/storage.rs`
+  only reserves and reports the boot DMA pool plus the `init.storage=off`
+  kill-switch flag, touching no configuration space.
+- `acpi-manager` archives the firmware `MCFG` table and publishes the
+  immutable `HMCF` config-window snapshot plus the `HPCI` root-bridge table
+  (`_SEG`/`_BBN`/`_CRS`/`_PRT`/`_OSC`).
+- `pci-manager` is the **sole** configuration executor. It maps the ECAM
+  windows (or the forced-legacy `0xCF8/0xCFC` backend on platforms without a
+  usable ECAM transport), enumerates devices, sizes BARs, plans resources,
+  and binds each function through a kernel `DeviceLease`.
+- Init/DriverManager mint `Mmio`, `Irq`, and `DmaPool` Resources only from
+  the lease-backed handoff, and launch the Ring-3 drivers (`driver-host-nvme`,
+  `driver-host-xhci`, `driver-host-snd`, `driver-host-eth`), which are real
+  ring-3 hardware drivers.
+- `huesos-pci` owns the policy core: ECAM/legacy transport, BAR sizing,
+  resource planning, topology, driver binding, IOMMU domains, hotplug, and
+  rebalance.
 
-The bootstrap shim remains in place until the userspace PCI Manager boots the
-same NVMe service reliably. It must not be removed merely because an ECAM
-parser compiles.
+The migration that removed the kernel shim is complete; the historical
+transition criteria are retained below only as architectural context.
 
-Migration is complete only when:
-
-```text
-pci-manager discovers/configures NVMe
-→ DeviceLease/resources reach driver-host-nvme
-→ the ordinary BlockDevice/Volume/Hxfs path is green
-→ QEMU and bare-metal fallback tests are green
-→ kernel boot/storage PCI scanning is deleted
-```
+The kernel shim was removed only after the userspace PCI Manager booted the
+same NVMe service reliably, with QEMU and bare-metal fallback coverage green.
 
 ---
 

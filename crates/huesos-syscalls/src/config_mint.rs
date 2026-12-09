@@ -15,9 +15,11 @@
 //!   claims about the firmware;
 //! * every claimed window must match exactly one stashed window (subset
 //!   semantics) and is clamped to its RAM-free bus prefix before a
-//!   resource is created — a declared span crossing into usable RAM
-//!   (oversized AMD MCFG allocations) mints only the reachable prefix,
-//!   and only a window whose first bus page aliases RAM is rejected;
+//!   resource is created. The firmware-declared ECAM apertures are
+//!   configuration MMIO, so they are excluded from the RAM alias check:
+//!   a declared span crossing into usable RAM (oversized AMD MCFG
+//!   allocations) mints only the reachable prefix, while a window whose
+//!   base aliases RAM *outside* any declared aperture is still rejected;
 //! * nothing is minted unless every check passes; on any failure the call
 //!   is all-or-nothing (already-minted capabilities of this call are
 //!   rolled back).
@@ -272,11 +274,27 @@ pub(crate) fn sys_pci_config_mint(
         let mut count = 0usize;
         match request.kind {
             MINT_KIND_ECAM_WINDOWS | MINT_KIND_ECAM_WINDOWS_RW => {
+                // The firmware-declared ECAM apertures are configuration
+                // MMIO, not general-purpose RAM, even when the boot memory
+                // map misclassifies them as usable DRAM (real AMD
+                // platforms put the ECAM base such as 0xF800_0000 in a
+                // RAM region). Exclude every declared aperture from the
+                // RAM alias check so a genuine config window is never
+                // rejected for "aliasing RAM"; usable RAM outside the
+                // apertures still clamps the span.
+                let mut reserved = [(0u64, 0u64); MAX_WINDOWS];
+                let declared = authority.windows();
+                let reserved_count = declared.len().min(MAX_WINDOWS);
+                for (slot, w) in reserved.iter_mut().zip(declared.iter()) {
+                    *slot = (w.ecam_base, w.span_bytes);
+                }
+                let reserved = &reserved[..reserved_count];
                 for (record_index, record) in view.records().enumerate() {
-                    let Some(span) = pci_config::ram_safe_prefix(
+                    let Some(span) = pci_config::ram_safe_prefix_for_window(
                         record.ecam_base,
                         record.span_bytes,
                         authority.usable_ram(),
+                        reserved,
                     ) else {
                         return Err(MintReject::RamAliasedBase {
                             record_index,
