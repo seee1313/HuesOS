@@ -238,6 +238,9 @@ pub fn syscall_init() {
     huesos_syscalls::set_yield_fn(crate::scheduler::yield_now);
     huesos_syscalls::set_exit_fn(crate::scheduler::exit_current_task);
     huesos_syscalls::set_debug_write_fn(debug_write);
+    // Give `SystemLogRead` a reader and stop gating ring-3 output on the serial
+    // console being present and verbose.
+    crate::klog::init();
     huesos_syscalls::set_clock_fn(crate::scheduler::global_ticks);
     // Stamp observation records with the same monotonic tick source the
     // text trace uses, so the two channels can be correlated line by
@@ -404,10 +407,18 @@ extern "C" fn handle_syscall(f: &mut huesos_arch::syscall::SyscallFrame) {
 }
 
 fn debug_write(b: &[u8]) {
+    // Ring 3 output always lands in the text log ring. On a machine with a UART
+    // and verbose logging on, that is a cheap duplicate; on a laptop with no
+    // UART at all it is the difference between having a trace and having
+    // nothing, because `serial::write_error_bytes` writes into a port that no
+    // firmware wired up.
+    crate::klog::record(huesos_klog::LogLevel::Info, huesos_klog::LogSource::User, b);
     // One lock for the whole userspace chunk: keeps a DebugWrite line intact
     // against kernel log lines emitted on other CPUs. In quiet release mode,
     // only ring-3 PANIC / ERROR / FAILED diagnostics pass through to COM1.
-    if huesos_arch::serial::is_verbose() || is_userspace_error_line(b) {
+    if huesos_arch::serial::is_verbose()
+        || huesos_syscalls::callbacks::debug_on_error_only() && is_userspace_error_line(b)
+    {
         huesos_arch::serial::write_error_bytes(b);
     }
 }

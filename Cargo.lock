@@ -408,6 +408,7 @@ dependencies = [
  "huesos-fb",
  "huesos-hal",
  "huesos-iommu",
+ "huesos-klog",
  "huesos-lifecycle",
  "huesos-object",
  "huesos-pci",
@@ -422,6 +423,10 @@ dependencies = [
  "spin",
  "x86_64",
 ]
+
+[[package]]
+name = "huesos-klog"
+version = "0.1.0"
 
 [[package]]
 name = "huesos-lifecycle"

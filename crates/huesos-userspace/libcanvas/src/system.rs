@@ -274,6 +274,26 @@ pub fn observation_read(after_sequence: u64, out: &mut [u8]) -> crate::Result<us
     raw::decode(ret).map(|written| written as usize)
 }
 
+/// Drain whole records from the kernel text log ring (`dmesg`).
+///
+/// `after_sequence == 0` starts from the oldest record still stored; pass the
+/// highest sequence seen plus one to follow the ring. Returns the bytes
+/// written, which is always a whole number of
+/// [`huesos_abi::log_record::HEADER_BYTES`]-prefixed records, or `0` when
+/// nothing newer exists -- a normal poll result, not an error.
+///
+/// Each record is `16` bytes of header (`sequence` u64, `level` u8, `source`
+/// u8, `text_len` u16, `crc32` u32) followed by `text_len` bytes of text.
+pub fn log_read(after_sequence: u64, out: &mut [u8]) -> crate::Result<usize> {
+    let ret = raw::syscall3(
+        Syscall::SystemLogRead,
+        after_sequence,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    );
+    raw::decode(ret).map(|written| written as usize)
+}
+
 /// Largest snapshot the kernel can produce: the summary plus one record per
 /// possible dense CPU index.
 const MAX_SNAPSHOT_BYTES: usize = core::mem::size_of::<huesos_abi::SchedSummary>()

@@ -1432,6 +1432,12 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
             data: read_build_input(&inputs.coreutils_dir.join("pci"), "pci ELF"),
         },
         BootFsFile {
+            // `dmesg` reads the kernel text log ring. Without it, a machine
+            // with no UART has no way to show its own boot log after the fact.
+            path: "/bin/dmesg.elf",
+            data: read_build_input(&inputs.coreutils_dir.join("dmesg"), "dmesg ELF"),
+        },
+        BootFsFile {
             path: "/bin/lsusb.elf",
             data: read_build_input(&inputs.coreutils_dir.join("lsusb"), "lsusb ELF"),
         },
