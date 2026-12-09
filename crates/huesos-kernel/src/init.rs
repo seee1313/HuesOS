@@ -417,7 +417,7 @@ fn debug_write(b: &[u8]) {
     // against kernel log lines emitted on other CPUs. In quiet release mode,
     // only ring-3 PANIC / ERROR / FAILED diagnostics pass through to COM1.
     if huesos_arch::serial::is_verbose()
-        || huesos_syscalls::callbacks::debug_on_error_only() && is_userspace_error_line(b)
+        || huesos_syscalls::debug_on_error_only() && is_userspace_error_line(b)
     {
         huesos_arch::serial::write_error_bytes(b);
     }

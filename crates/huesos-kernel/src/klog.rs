@@ -13,6 +13,14 @@
 //! the text of the whole boot in `.bss`, readable from ring 3 through
 //! [`huesos_abi::Syscall::SystemLogRead`] and dumpable by a `dmesg` tool.
 //!
+//! # Import path
+//!
+//! Everything here comes from the *root* of `huesos_syscalls`. The callbacks
+//! live in a private `callbacks` module that re-exports nothing outward on its
+//! own: reaching in as `huesos_syscalls::callbacks::...` compiles inside that
+//! crate and fails with `E0603` in the only crate that matters, the kernel.
+//! `tools/check-kernel-syscalls-surface.py` exists to catch that before a push.
+//!
 //! # Ordering and locking
 //!
 //! The ring lives behind an IRQ-safe ticket lock. It is written from normal
@@ -24,11 +32,9 @@
 
 use core::fmt;
 
+use huesos_klog::LogRing;
 pub use huesos_klog::{LogLevel, LogSource};
-use huesos_klog::{LogRing, MAX_TEXT_BYTES};
-use huesos_syscalls::callbacks::{
-    read_kernel_log_into, set_debug_on_error_only, set_kernel_log_read_fn,
-};
+use huesos_syscalls::{set_debug_on_error_only, set_kernel_log_read_fn};
 
 /// Bytes of `.bss` the ring occupies.
 ///
