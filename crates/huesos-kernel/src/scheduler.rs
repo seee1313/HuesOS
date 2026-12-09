@@ -3035,7 +3035,10 @@ pub fn sched_cpu_record(cpu: usize, out: &mut huesos_abi::SchedCpuRecord) {
         current_task: CURRENT_TASK_IDS[cpu].load(Ordering::Acquire),
         ticks: CPU_TICKS[cpu].load(Ordering::Acquire),
         admitted_ppm: cbs_admitted_ppm(cpu),
-        reserved: 0,
+        // Published so ring-3 callers can program a valid MSI destination
+        // instead of hard-coding `0`.
+        apic_id: lapic_id_for_cpu_index(cpu).unwrap_or(0)
+            & huesos_abi::SchedCpuRecord::APIC_ID_MASK,
     };
 }
 

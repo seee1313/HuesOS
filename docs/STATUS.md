@@ -1,8 +1,9 @@
 # HuesOS status and evidence map
 
-Status reviewed against `main` at `fb2e67b` (2026-11-27; through PR #300). This
-is a versioned snapshot, not a live dashboard and not a claim that every current
-CI job passed. Docs-only follow-ups do not change implementation status.
+Status reviewed against `main` at `f471a0b` (2026-12-09; through PR #311), plus
+the bare-metal PCIe/NVMe fix branch `fix/baremetal-pci-nvme` at `8559b85`. This is a
+versioned snapshot, not a live dashboard and not a claim that every current CI
+job passed. Docs-only follow-ups do not change implementation status.
 
 ## Read this first
 

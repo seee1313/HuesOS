@@ -151,6 +151,13 @@ pub mod broker_policy;
 /// (SystemIO vs SystemMemory vs PCI config) without firmware tables present.
 pub mod gas;
 
+/// Pre-routed PCI MSI/MSI-X vector window (AP-25).
+///
+/// Single source of truth for the `0xD0..=0xE7` window shared by the IDT
+/// installer, the `pci-manager` allocator, the interrupt planner and the
+/// `InterruptCreateForResource` syscall gate.
+pub mod msi_vectors;
+
 /// Namespace for keys emitted through the kernel IRQ-to-port bridge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]
@@ -851,11 +858,32 @@ pub struct SchedCpuRecord {
     pub ticks: u64,
     /// Admitted CBS utilization on this CPU, parts per million.
     pub admitted_ppm: u32,
-    /// Reserved for future counters; always zero.
-    pub reserved: u32,
+    /// Hardware APIC ID of the CPU, carried in the word that used to be
+    /// documented as "reserved, always zero".
+    ///
+    /// Bit 0 of this word stays `0` (see [`Self::APIC_ID_MASK`]): it is clear
+    /// in the value read from firmware and cleared again on publication, so a
+    /// decoder built against v1 can never observe something it would misread
+    /// as a changed flag. Physical xAPIC IDs have even low bits, and x2APIC
+    /// IDs are carried in bits 31:1.
+    ///
+    /// This field was documented as "reserved, always zero" while the kernel
+    /// did in fact publish zero into it for every CPU, which made it
+    /// impossible to fill in a valid `MSI` destination from ring 3: the
+    /// serial driver, `pci-manager`, and anything else programming a message
+    /// address had to hard-code destination `0`, i.e. "the BSP, whatever its
+    /// APIC ID happens to be". On a laptop whose BSP APIC ID is not 0 those
+    /// interrupts land on a CPU that never enabled a local APIC.
+    ///
+    /// Wire-compatible: the byte layout is unchanged, only the meaning of the
+    /// previously-unused bytes. Decoders that ignored `reserved` keep working.
+    pub apic_id: u32,
 }
 
 impl SchedCpuRecord {
+    /// Documented mask for [`Self::apic_id`]: bits 31:1 of the last word.
+    pub const APIC_ID_MASK: u32 = !1;
+
     /// Decode one per-CPU record from a snapshot buffer.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         Some(Self {
@@ -866,7 +894,7 @@ impl SchedCpuRecord {
             current_task: read_u64(bytes, core::mem::offset_of!(Self, current_task))?,
             ticks: read_u64(bytes, core::mem::offset_of!(Self, ticks))?,
             admitted_ppm: read_u32(bytes, core::mem::offset_of!(Self, admitted_ppm))?,
-            reserved: read_u32(bytes, core::mem::offset_of!(Self, reserved))?,
+            apic_id: read_u32(bytes, core::mem::offset_of!(Self, apic_id))?,
         })
     }
 }

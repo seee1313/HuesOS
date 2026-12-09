@@ -10,6 +10,11 @@ license.workspace = true
 # and a mock PCI bus. The actual config-space access mechanism (ECAM MMIO or
 # port 0xCF8/0xCFC) is on-target.
 [dependencies]
+# `huesos-abi` is a dependency-free `no_std` constant/ABI crate. `huesos-pci`
+# uses it for the shared MSI vector window (`huesos_abi::msi_vectors`) so the
+# interrupt planner, the IDT installer and the `pci-manager` allocator cannot
+# disagree about which vectors the kernel can deliver (AP-25).
+huesos-abi = { path = "../huesos-abi" }
 
 # `alloc` gates the host-side Vec-based API (`parse` and the mock
 # helpers). The Ring-3 `acpi-manager` depends on this crate with

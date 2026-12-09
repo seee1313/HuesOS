@@ -19,6 +19,20 @@ switch has been proven on that box.
 3. Confirm serial/framebuffer shows `[storage] disabled by init.storage=off`
    and that the original OS still boots after you remove the stick.
 
+> **Status of the kill switch.** The `STORAGE_OFF=1` build option and the
+> `init.storage=off` boot flag both exist in the tree, and the boot path logs
+> `[storage] disabled by init.storage=off` when the flag is set. That log line is
+> the *only* evidence this document has ever claimed for it: the storage-disabled
+> path has been exercised in QEMU, **not** on a laptop with a live internal NVMe
+> next to another OS. Treat step 1 as "the reviewed procedure", not as a
+> completed safety test, and prefer booting with the internal drive unplugged or
+> the slot disabled in firmware for the first physical run.
+>
+> NVMe on bare metal was never part of the report below. The MSI Modern 15 B5M
+> entry says "all tested functionality reportedly worked"; storage was not one
+> of the things tested. See [NVME.md](NVME.md) for the on-target path and the
+> fixes made for real hardware in `fix/baremetal-pci-nvme`.
+
 See [OPERATIONS.md](OPERATIONS.md#disabling-storage-on-a-live-disk).
 
 ## Successful smoke tests

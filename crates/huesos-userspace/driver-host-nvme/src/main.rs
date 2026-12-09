@@ -39,8 +39,16 @@ const TELEMETRY_REPORT_INTERVAL: u64 = 512;
 const LABEL_CAP: usize = 96;
 const MMIO_MAP_ADDR: u64 = 0x0000_7000_0000_0000;
 const DMA_MAP_ADDR: u64 = 0x0000_7100_0000_0000;
-const MSI_VECTOR_BASE: u64 = 0xD0;
-const MAX_BOUND_INTERRUPTS: usize = 16;
+/// Base of the MSI/MSI-X vector window. Single source of truth is the ABI
+/// (`huesos_abi::msi_vectors`), which the IDT installer and `pci-manager`
+/// also read; a local copy is how the driver ended up binding vectors
+/// outside the window (0xE8+) and failing with `irq-create`.
+const MSI_VECTOR_BASE: u64 = huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE as u64;
+/// One slot per vector the ABI window can ever hand this device. It used to be
+/// 16, which silently truncated a 24-vector device and left the driver
+/// waiting on vectors it had never bound.
+const MAX_BOUND_INTERRUPTS: usize =
+    huesos_abi::msi_vectors::PCI_MSI_MAX_VECTORS_PER_DEVICE as usize;
 const MAX_BLOCK_CLIENTS: usize = 16;
 const MAX_CLIENT_BUFFERS: usize = 8;
 const TRANSFER_CHUNK_BYTES: usize = 4096;
@@ -414,7 +422,11 @@ pub extern "C" fn _start() -> ! {
         let mut wrote_any = transfer_timed_out;
         for slot in state.slots.iter() {
             if !slot.is_present() {
-                push_bytes(&mut miss_msg, &mut miss_len, if wrote_any { b"," } else { b"" });
+                push_bytes(
+                    &mut miss_msg,
+                    &mut miss_len,
+                    if wrote_any { b"," } else { b"" },
+                );
                 push_bytes(&mut miss_msg, &mut miss_len, slot.kind.as_str().as_bytes());
                 wrote_any = true;
             }
@@ -458,6 +470,13 @@ fn bring_up_controller(
     let dma = state
         .slot(ResourceSlotKind::DmaPool)
         .ok_or(("dma-slot", None))?;
+    // A BAR that the manager could not assign arrives with `base == 0` (and
+    // often `len == 0`). Publishing it produced a mapping over the zero page
+    // and a controller that read all-ones from "BAR0" and reported NotReady
+    // forever. The NVMe register block also needs at least one 4 KiB page.
+    if mmio.base == 0 || mmio.len < 0x1000 {
+        return Err(("mmio-unassigned", None));
+    }
     let Some(mmio_handle) = mmio.handle() else {
         return Err(("mmio-handle", None));
     };
@@ -492,6 +511,10 @@ fn bring_up_controller(
     let interrupt_first = interrupt_state.count != 0;
     let transport = PciMmioTransport::new(resources);
     let mut controller = Controller::new(transport, dma.base, dma.len);
+    // Bound every controller wait on the monotonic clock instead of on an
+    // iteration counter: a laptop SSD that needs 200 ms to enable is slow,
+    // not broken, and the counter tuned for QEMU declared it dead.
+    controller.set_clock(system_clock_ns);
     let cpu_count = match libcanvas::system::cpu_count() {
         Ok(count) => count.max(1),
         Err(_) => 1,
@@ -540,6 +563,16 @@ fn bring_up_controller(
         "[driver-host:nvme] queue depth={} (knob cap={})",
         info.queue_plan.io_depth, max_queue_depth
     );
+    // A drive whose FLBAS does not name a usable format is served with
+    // LBAF0's geometry. That is the right policy, but it means the host and
+    // the drive disagree about the format, so it must be visible rather than
+    // silently assumed away.
+    if let Some((nsid, block_size)) = controller.transport_mut().take_lba_format_fallback() {
+        println!(
+            "[driver-host:nvme] obs lba-format nsid={} block_size={} status=lbaf0-fallback",
+            nsid, block_size
+        );
+    }
     Ok(DriverRuntime {
         controller,
         interrupt_state,
@@ -550,6 +583,15 @@ fn bring_up_controller(
         telemetry: NvmeTelemetry::default(),
         tick: 0,
     })
+}
+
+/// Monotonic nanoseconds for the controller's wait deadlines.
+///
+/// Returns `None` if the syscall is unavailable, in which case the controller
+/// falls back to its loop guards: a missing clock must not turn a slow SSD
+/// into a failed one, and must not hang either.
+fn system_clock_ns() -> Option<u64> {
+    libcanvas::system::monotonic_ns().ok()
 }
 
 fn bind_interrupts(irq: &ResourceSlot) -> Result<InterruptState, &'static str> {

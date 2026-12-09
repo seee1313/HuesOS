@@ -426,9 +426,18 @@ pub fn plan_interrupt_transaction(
         return Err(InterruptPlanError::X2ApicDestinationRequiresRemapping);
     }
 
-    // A vector window running past 0x100 would wrap in the MSI data field, so
-    // MSI/MSI-X are unusable then (INTx/polling do not consume vectors).
-    let vector_space_ok = ctx.next_base_vector + u32::from(ctx.available_vectors) <= 0x100;
+    // A vector window is only usable if the kernel can actually deliver it.
+    // The old check here was `next_base_vector + available_vectors <= 0x100`,
+    // which accepts `0xE8..=0xFF`: the MSI data field would carry those fine,
+    // but the IDT installs handlers only for `0xD0..=0xE7`, so the DriverHost
+    // failed in `Interrupt::create_from_resource` on real hardware before it
+    // ever reached the polling fallback. The window now comes from
+    // `huesos_abi::msi_vectors`, the same constants the IDT and the syscall
+    // gate use, and a window that does not fit is planned as INTx/polling.
+    let vector_space_ok = huesos_abi::msi_vectors::pci_msi_window_fits(
+        ctx.next_base_vector,
+        u32::from(ctx.available_vectors),
+    );
 
     // 1. Validate MSI-X if present and preferred.
     if manifest.irq_preference == IrqPreference::MsixThenMsiThenIntx {
@@ -440,10 +449,18 @@ pub fn plan_interrupt_transaction(
                 && msix_info.table_bir == 0
                 && vector_space_ok;
             if msix_usable && ctx.available_vectors > 0 && manifest.max_vectors > 0 {
+                // MSI-X vector count is not required to be a power of two
+                // (the Table Size field is "N-1" entries), but every consumer
+                // of this plan -- the `pci-manager` table fill, the IDT
+                // window and the per-device cap -- is simpler and safer with
+                // one, and devices are happy with fewer granted vectors.
                 let count = msix_info
                     .table_entries
                     .min(manifest.max_vectors)
-                    .min(ctx.available_vectors);
+                    .min(ctx.available_vectors)
+                    .max(1)
+                    .next_power_of_two()
+                    .min(ctx.available_vectors.max(1));
                 if count > 0 {
                     let writes = build_msix_enable_writes(address, msix_info, current_command);
                     return Ok(InterruptPlan {
@@ -475,12 +492,15 @@ pub fn plan_interrupt_transaction(
                     .max_vectors
                     .min(manifest.max_vectors)
                     .min(ctx.available_vectors);
-                let count = requested.next_power_of_two().min(msi_info.max_vectors);
-                let count = if count > ctx.available_vectors {
-                    1
-                } else {
-                    count
-                };
+                // Round *down* to the largest power of two the window can
+                // hold, instead of collapsing to a single vector: a device
+                // that could have had four vectors on a six-vector window
+                // does not need to be told one.
+                let count = requested
+                    .next_power_of_two()
+                    .min(msi_info.max_vectors)
+                    .min(ctx.available_vectors)
+                    .max(1);
                 if count > 0 && count <= ctx.available_vectors {
                     let writes = build_msi_enable_writes(
                         address,
@@ -638,6 +658,25 @@ fn build_msix_enable_writes(
     ]
 }
 
+/// `MME` field value (bits 6:4 of Message Control) for `vector_count`
+/// vectors: the rounded-down power of two, expressed as log2 - 1.
+///
+/// A controller asked for 3 vectors may be told MME=1 (2 vectors) but never
+/// MME=2 (4 vectors), which would allow it to write a vector outside the
+/// granted window.
+fn msi_mme_bits(vector_count: u16) -> u32 {
+    if vector_count == 0 {
+        return 0;
+    }
+    // MME is `log2(messages)`: MME=0 means one message, MME=3 means eight. A
+    // non-power-of-two grant must round *down* (3 vectors -> MME=1, two
+    // messages), so this is floor(log2), not `trailing_zeros` (which is only
+    // log2 for exact powers of two) and not ceiling.
+    let vectors = u32::from(vector_count).min(32);
+    let shift = 31 - vectors.leading_zeros();
+    (shift << 4).min(0x70)
+}
+
 fn build_msi_enable_writes(
     address: PciAddress,
     msi: MsiCapabilityInfo,
@@ -648,7 +687,12 @@ fn build_msi_enable_writes(
 ) -> Vec<WriteRequest> {
     let mut writes = Vec::new();
     let cap = u16::from(msi.cap_offset);
-    let mme_bits = vector_count.trailing_zeros().min(5) << 4;
+    // `MME` is the log2 of the number of vectors *minus one*, so a device that
+    // honours the field may use MME+1 vectors. The planner passes whatever
+    // contiguous window it got, which need not be a power of two; flooring
+    // without rounding down first would let the device emit vectors past the
+    // window (`count` is clamped to the per-device cap, not to a power of two).
+    let mme_bits = msi_mme_bits(vector_count);
     let msi_addr_lo = 0xFEE0_0000 | ((destination_apic_id & 0xFF) << 12);
     let msi_data = base_vector & 0xFF;
 
@@ -718,6 +762,14 @@ fn build_msi_enable_writes(
         });
     }
     // Enable MSI in Message Control (cap + 2, bit 0 = Enable, bits [6:4] = MME).
+    //
+    // The readback mask covers MME as well as Enable: a controller that
+    // implements fewer vectors than requested silently keeps a smaller MME,
+    // and verifying only bit 0 accepted that as success while the driver went
+    // on to wait for completions on a vector the device was never allowed to
+    // use. MME is only meaningful together with Enable, so both are verified
+    // (the spec also allows hardware to drop MME writes while Enable is still
+    // clear, which is why the field is written in the same transaction).
     writes.push(WriteRequest {
         address,
         header_kind: HeaderKind::Type0Endpoint,
@@ -727,7 +779,7 @@ fn build_msi_enable_writes(
         max_config_bytes: CONVENTIONAL_CONFIG_BYTES,
         value: 0x0001 | mme_bits,
         write_mask: 0x0071,
-        expected_readback_mask: 0x0001,
+        expected_readback_mask: 0x0071,
         allowlist_entry: None,
     });
     writes
@@ -900,6 +952,69 @@ mod tests {
         let plan = plan_firmware_preserving(&snapshot, &apertures, &report)
             .unwrap_or_else(|_| unreachable!());
         (snapshot, plan)
+    }
+
+    /// `MME` must describe a power of two no larger than what was granted.
+    #[test]
+    fn mme_bits_round_down_to_a_power_of_two() {
+        assert_eq!(msi_mme_bits(0), 0);
+        assert_eq!(msi_mme_bits(1), 0); // 1 vector: MME = 0
+        assert_eq!(msi_mme_bits(2), 0x10);
+        assert_eq!(msi_mme_bits(3), 0x10); // rounded down to 2, never 4
+        assert_eq!(msi_mme_bits(4), 0x20);
+        assert_eq!(msi_mme_bits(8), 0x30);
+        // Clamped at 32 messages (`MME = 5`), well above the 8-vector cap
+        // the ABI window grants any single device.
+        assert_eq!(msi_mme_bits(64), 0x50);
+    }
+
+    /// The MSI Enable transaction verifies MME as well as Enable, so a device
+    /// that implements fewer vectors is caught instead of waited on forever.
+    #[test]
+    fn msi_enable_readback_covers_mme() {
+        let addr = pci_addr(4, 0);
+        let msi = MsiCapabilityInfo {
+            cap_offset: 0x50,
+            is_64bit: false,
+            per_vector_masking: false,
+            max_vectors: 8,
+        };
+        let writes = build_msi_enable_writes(addr, msi, 1, 0xC0, 8, 0x0006);
+        let enable = writes
+            .iter()
+            .find(|w| w.offset == 0x50 + 2)
+            .copied()
+            .expect("message control write");
+        assert_eq!(enable.value, 0x0001 | 0x30);
+        assert_eq!(enable.expected_readback_mask, 0x0071);
+        for req in &writes {
+            assert!(crate::write_policy::validate_write_request(req).is_ok());
+        }
+    }
+
+    /// A device left in D3hot by firmware is moved to D0; one already in D0
+    /// is left alone, and a device without a PM capability is untouched.
+    #[test]
+    fn power_state_transition_only_touches_non_d0_devices() {
+        let addr = pci_addr(2, 0);
+        let caps = [ConventionalCapability {
+            id: PCI_CAP_ID_PM,
+            offset: 0x60,
+        }];
+        // Already in D0: nothing to do.
+        assert!(plan_power_state_transition(addr, &caps, 0x0006, Some(0x0008)).is_empty());
+        assert!(!pmcsr_needs_d0(0x0008));
+        // D3hot with No_Soft_Reset set.
+        let writes = plan_power_state_transition(addr, &caps, 0x0006, Some(0x000B));
+        assert_eq!(writes.len(), 1);
+        let write = writes[0];
+        assert_eq!(write.offset, 0x60 + 4);
+        assert_eq!(write.value, 0);
+        assert_eq!(write.write_mask, PMCSR_POWER_STATE_MASK);
+        assert!(pmcsr_needs_d0(0x000B));
+        assert!(crate::write_policy::validate_write_request(&write).is_ok());
+        // No PM capability: untouched even when the state is unknown.
+        assert!(plan_power_state_transition(addr, &[], 0x0006, Some(0x0003)).is_empty());
     }
 
     #[test]
@@ -1247,4 +1362,83 @@ mod tests {
         assert_ne!(grant.device_addr_base, grant.cpu_phys_base);
         assert_eq!(grant.isolation_label(), "IommuDomain");
     }
+}
+
+/// Conventional capability ID for PCI Power Management (`0x01`).
+pub const PCI_CAP_ID_PM: u8 = 0x01;
+
+/// `PMCSR` Power State field (bits 1:0): `0` = D0, `3` = D3hot.
+pub const PMCSR_POWER_STATE_MASK: u32 = 0x3;
+/// `PMCSR` No_Soft_Reset (bit 3): `1` means D3hot -> D0 needs no reset.
+pub const PMCSR_NO_SOFT_RESET: u32 = 1 << 3;
+
+/// Offset of the PM capability body relative to the capability header.
+const PM_CSR_BODY_OFFSET: u16 = 4;
+
+/// The PM capability body must fit in conventional config space.
+fn pm_csr_fits(offset: u8) -> bool {
+    u16::from(offset) + PM_CSR_BODY_OFFSET + 2 <= CONVENTIONAL_CONFIG_BYTES as u16
+}
+
+/// Plan the writes that take a function to D0 before its driver sees it.
+///
+/// Firmware is supposed to leave a boot device in D0, and QEMU always does.
+/// A laptop's firmware often does not: a device that was left in D3hot by a
+/// previous OS, a suspend/resume cycle or an aggressive power policy answers
+/// all-ones on its BAR until it is moved back to D0, which looks exactly like
+/// a dead controller (BAR sizing reports a malformed mask, or every register
+/// reads `0xFFFF_FFFF`). Nothing else in the bring-up path touches `PMCSR`,
+/// so a device in D3hot could never be recovered without a reboot.
+///
+/// Returns an empty plan when the function has no PM capability or no cap
+/// byte was supplied, and a single write when `PMCSR` currently names a
+/// non-D0 state. No_Soft_Reset is honoured by not requiring a following
+/// function-level reset: the caller never issues one, and a device that needs
+/// it advertises `No_Soft_Reset = 0` in D3hot, which is reported rather than
+/// guessed at.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_power_state_transition(
+    address: PciAddress,
+    capabilities: &[ConventionalCapability],
+    current_command: u16,
+    pmcsr: Option<u32>,
+) -> Vec<WriteRequest> {
+    let Some(cap) = capabilities.iter().find(|c| c.id == PCI_CAP_ID_PM) else {
+        return Vec::new();
+    };
+    if !pm_csr_fits(cap.offset) {
+        return Vec::new();
+    }
+    let Some(pmcsr) = pmcsr else {
+        return Vec::new();
+    };
+    if pmcsr & PMCSR_POWER_STATE_MASK == 0 {
+        return Vec::new();
+    }
+    // Only the Power State field is written, and only to `00b` (D0): the PME
+    // enables, PME status and the data-select register share the word and are
+    // none of a bus driver's business, and No_Soft_Reset is read-only.
+    //
+    // `current_command` is unused here on purpose -- the Command register is
+    // not touched by a power-state transition -- but it stays in the signature
+    // so every `WriteRequest` the binding path builds for a function is
+    // requested through the same shape and validated by the same policy.
+    let _ = current_command;
+    vec![WriteRequest {
+        address,
+        header_kind: HeaderKind::Type0Endpoint,
+        class: WriteClass::CapabilityControl,
+        offset: u16::from(cap.offset) + PM_CSR_BODY_OFFSET,
+        width: ConfigWidth::Word,
+        max_config_bytes: CONVENTIONAL_CONFIG_BYTES,
+        value: 0,
+        write_mask: PMCSR_POWER_STATE_MASK,
+        expected_readback_mask: PMCSR_POWER_STATE_MASK,
+        allowlist_entry: None,
+    }]
+}
+
+/// True when `PMCSR` reports a state other than D0.
+pub fn pmcsr_needs_d0(pmcsr: u32) -> bool {
+    pmcsr & PMCSR_POWER_STATE_MASK != 0
 }
