@@ -100,6 +100,10 @@ audit-check:
 	python3 tools/check-poll-budgets.py
 	python3 tools/check-huesos-object-lock-policy.py
 	python3 tools/check-kernel-no-pci.py
+	# `huesos-kernel` cannot be built on a small host, so this compiles the
+	# kernel's `huesos_syscalls::` surface against the real crate: a missing
+	# re-export is an E0603 here instead of a broken `make build-release`.
+	python3 tools/check-kernel-syscalls-surface.py
 	python3 tools/check-doc-links.py
 	python3 tools/fmt-all.py --check
 

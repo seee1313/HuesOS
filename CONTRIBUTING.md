@@ -62,6 +62,7 @@ python3 tools/audit-safety.py             # report current surface
 python3 tools/check-safety-budget.py      # hard gate (CI runs this)
 python3 tools/check-policy-crates.py      # policy crate/documentation gate
 python3 tools/check-hues-async-noalloc.py # hues-async alloc-free gate (CI runs this)
+python3 tools/check-kernel-syscalls-surface.py # kernel's syscall surface resolves (CI runs this)
 python3 tools/fmt-all.py                  # format kernel workspace + standalone userspace
 python3 tools/fmt-all.py --check          # rustfmt gate (CI runs this via make fmt-check)
 ```
