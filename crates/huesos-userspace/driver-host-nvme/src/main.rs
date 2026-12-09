@@ -563,6 +563,16 @@ fn bring_up_controller(
         "[driver-host:nvme] queue depth={} (knob cap={})",
         info.queue_plan.io_depth, max_queue_depth
     );
+    // A drive whose FLBAS does not name a usable format is served with
+    // LBAF0's geometry. That is the right policy, but it means the host and
+    // the drive disagree about the format, so it must be visible rather than
+    // silently assumed away.
+    if let Some((nsid, block_size)) = controller.transport_mut().take_lba_format_fallback() {
+        println!(
+            "[driver-host:nvme] obs lba-format nsid={} block_size={} status=lbaf0-fallback",
+            nsid, block_size
+        );
+    }
     Ok(DriverRuntime {
         controller,
         interrupt_state,

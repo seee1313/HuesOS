@@ -668,8 +668,13 @@ fn msi_mme_bits(vector_count: u16) -> u32 {
     if vector_count == 0 {
         return 0;
     }
-    let power = vector_count.trailing_zeros().min(5);
-    (power << 4).min(0x70)
+    // MME is `log2(messages)`: MME=0 means one message, MME=3 means eight. A
+    // non-power-of-two grant must round *down* (3 vectors -> MME=1, two
+    // messages), so this is floor(log2), not `trailing_zeros` (which is only
+    // log2 for exact powers of two) and not ceiling.
+    let vectors = u32::from(vector_count).min(32);
+    let shift = 31 - vectors.leading_zeros();
+    (shift << 4).min(0x70)
 }
 
 fn build_msi_enable_writes(
@@ -947,6 +952,69 @@ mod tests {
         let plan = plan_firmware_preserving(&snapshot, &apertures, &report)
             .unwrap_or_else(|_| unreachable!());
         (snapshot, plan)
+    }
+
+    /// `MME` must describe a power of two no larger than what was granted.
+    #[test]
+    fn mme_bits_round_down_to_a_power_of_two() {
+        assert_eq!(msi_mme_bits(0), 0);
+        assert_eq!(msi_mme_bits(1), 0); // 1 vector: MME = 0
+        assert_eq!(msi_mme_bits(2), 0x10);
+        assert_eq!(msi_mme_bits(3), 0x10); // rounded down to 2, never 4
+        assert_eq!(msi_mme_bits(4), 0x20);
+        assert_eq!(msi_mme_bits(8), 0x30);
+        // Clamped at 32 messages (`MME = 5`), well above the 8-vector cap
+        // the ABI window grants any single device.
+        assert_eq!(msi_mme_bits(64), 0x50);
+    }
+
+    /// The MSI Enable transaction verifies MME as well as Enable, so a device
+    /// that implements fewer vectors is caught instead of waited on forever.
+    #[test]
+    fn msi_enable_readback_covers_mme() {
+        let addr = pci_addr(4, 0);
+        let msi = MsiCapabilityInfo {
+            cap_offset: 0x50,
+            is_64bit: false,
+            per_vector_masking: false,
+            max_vectors: 8,
+        };
+        let writes = build_msi_enable_writes(addr, msi, 1, 0xC0, 8, 0x0006);
+        let enable = writes
+            .iter()
+            .find(|w| w.offset == 0x50 + 2)
+            .copied()
+            .expect("message control write");
+        assert_eq!(enable.value, 0x0001 | 0x30);
+        assert_eq!(enable.expected_readback_mask, 0x0071);
+        for req in &writes {
+            assert!(crate::write_policy::validate_write_request(req).is_ok());
+        }
+    }
+
+    /// A device left in D3hot by firmware is moved to D0; one already in D0
+    /// is left alone, and a device without a PM capability is untouched.
+    #[test]
+    fn power_state_transition_only_touches_non_d0_devices() {
+        let addr = pci_addr(2, 0);
+        let caps = [ConventionalCapability {
+            id: PCI_CAP_ID_PM,
+            offset: 0x60,
+        }];
+        // Already in D0: nothing to do.
+        assert!(plan_power_state_transition(addr, &caps, 0x0006, Some(0x0008)).is_empty());
+        assert!(!pmcsr_needs_d0(0x0008));
+        // D3hot with No_Soft_Reset set.
+        let writes = plan_power_state_transition(addr, &caps, 0x0006, Some(0x000B));
+        assert_eq!(writes.len(), 1);
+        let write = writes[0];
+        assert_eq!(write.offset, 0x60 + 4);
+        assert_eq!(write.value, 0);
+        assert_eq!(write.write_mask, PMCSR_POWER_STATE_MASK);
+        assert!(pmcsr_needs_d0(0x000B));
+        assert!(crate::write_policy::validate_write_request(&write).is_ok());
+        // No PM capability: untouched even when the state is unknown.
+        assert!(plan_power_state_transition(addr, &[], 0x0006, Some(0x0003)).is_empty());
     }
 
     #[test]
@@ -1294,4 +1362,83 @@ mod tests {
         assert_ne!(grant.device_addr_base, grant.cpu_phys_base);
         assert_eq!(grant.isolation_label(), "IommuDomain");
     }
+}
+
+/// Conventional capability ID for PCI Power Management (`0x01`).
+pub const PCI_CAP_ID_PM: u8 = 0x01;
+
+/// `PMCSR` Power State field (bits 1:0): `0` = D0, `3` = D3hot.
+pub const PMCSR_POWER_STATE_MASK: u32 = 0x3;
+/// `PMCSR` No_Soft_Reset (bit 3): `1` means D3hot -> D0 needs no reset.
+pub const PMCSR_NO_SOFT_RESET: u32 = 1 << 3;
+
+/// Offset of the PM capability body relative to the capability header.
+const PM_CSR_BODY_OFFSET: u16 = 4;
+
+/// The PM capability body must fit in conventional config space.
+fn pm_csr_fits(offset: u8) -> bool {
+    u16::from(offset) + PM_CSR_BODY_OFFSET + 2 <= CONVENTIONAL_CONFIG_BYTES as u16
+}
+
+/// Plan the writes that take a function to D0 before its driver sees it.
+///
+/// Firmware is supposed to leave a boot device in D0, and QEMU always does.
+/// A laptop's firmware often does not: a device that was left in D3hot by a
+/// previous OS, a suspend/resume cycle or an aggressive power policy answers
+/// all-ones on its BAR until it is moved back to D0, which looks exactly like
+/// a dead controller (BAR sizing reports a malformed mask, or every register
+/// reads `0xFFFF_FFFF`). Nothing else in the bring-up path touches `PMCSR`,
+/// so a device in D3hot could never be recovered without a reboot.
+///
+/// Returns an empty plan when the function has no PM capability or no cap
+/// byte was supplied, and a single write when `PMCSR` currently names a
+/// non-D0 state. No_Soft_Reset is honoured by not requiring a following
+/// function-level reset: the caller never issues one, and a device that needs
+/// it advertises `No_Soft_Reset = 0` in D3hot, which is reported rather than
+/// guessed at.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_power_state_transition(
+    address: PciAddress,
+    capabilities: &[ConventionalCapability],
+    current_command: u16,
+    pmcsr: Option<u32>,
+) -> Vec<WriteRequest> {
+    let Some(cap) = capabilities.iter().find(|c| c.id == PCI_CAP_ID_PM) else {
+        return Vec::new();
+    };
+    if !pm_csr_fits(cap.offset) {
+        return Vec::new();
+    }
+    let Some(pmcsr) = pmcsr else {
+        return Vec::new();
+    };
+    if pmcsr & PMCSR_POWER_STATE_MASK == 0 {
+        return Vec::new();
+    }
+    // Only the Power State field is written, and only to `00b` (D0): the PME
+    // enables, PME status and the data-select register share the word and are
+    // none of a bus driver's business, and No_Soft_Reset is read-only.
+    //
+    // `current_command` is unused here on purpose -- the Command register is
+    // not touched by a power-state transition -- but it stays in the signature
+    // so every `WriteRequest` the binding path builds for a function is
+    // requested through the same shape and validated by the same policy.
+    let _ = current_command;
+    vec![WriteRequest {
+        address,
+        header_kind: HeaderKind::Type0Endpoint,
+        class: WriteClass::CapabilityControl,
+        offset: u16::from(cap.offset) + PM_CSR_BODY_OFFSET,
+        width: ConfigWidth::Word,
+        max_config_bytes: CONVENTIONAL_CONFIG_BYTES,
+        value: 0,
+        write_mask: PMCSR_POWER_STATE_MASK,
+        expected_readback_mask: PMCSR_POWER_STATE_MASK,
+        allowlist_entry: None,
+    }]
+}
+
+/// True when `PMCSR` reports a state other than D0.
+pub fn pmcsr_needs_d0(pmcsr: u32) -> bool {
+    pmcsr & PMCSR_POWER_STATE_MASK != 0
 }

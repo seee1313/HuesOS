@@ -654,6 +654,10 @@ impl<T: NvmeTransport> Controller<T> {
             self.identify_buf,
         ))?;
 
+        // Read the namespace page into its own buffer: overwriting the
+        // controller Identify page (which the old code did) threw away the
+        // model/serial/MDTS data that `ControllerInitInfo::controller` hands
+        // back to the caller, so the bring-up trace lost the drive identity.
         let mut ns_id = [0u8; IDENTIFY_BYTES];
         self.t.dma_read(self.identify_buf, &mut ns_id);
         let namespace_info = parse_namespace(self.nsid, &ns_id).map_err(|e| {
@@ -663,6 +667,13 @@ impl<T: NvmeTransport> Controller<T> {
         self.nsze = namespace_info.block_count;
         self.lba_size = namespace_info.block_size;
         self.lba_format_fallback = namespace_info.lba_format_fallback;
+        if self.lba_format_fallback {
+            // Surfaced through the DriverHost trace: falling back to LBAF0
+            // means the drive is formatted differently from what the FLBAS
+            // field described, and the host will serve it with LBAF0's
+            // geometry.
+            self.t.note_lba_format_fallback(self.nsid, self.lba_size);
+        }
 
         let requested = plan.io_queue_count.clamp(1, u16::MAX as usize) as u16;
         let set_queues = self.admin_command(build::set_number_of_queues(requested, requested))?;

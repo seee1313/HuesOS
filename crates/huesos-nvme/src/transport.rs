@@ -26,6 +26,13 @@ pub trait NvmeTransport {
     fn dma_read(&mut self, addr: u64, buf: &mut [u8]);
     /// Write `buf` to DMA memory at physical address `addr`.
     fn dma_write(&mut self, addr: u64, buf: &[u8]);
+
+    /// Report that the namespace block size came from the LBAF0 fallback.
+    ///
+    /// Default: ignore. The ring-3 transport overrides it to emit one trace
+    /// line, so a drive formatted differently from what `FLBAS` describes is
+    /// visible in the observation log instead of only in the caller's heart.
+    fn note_lba_format_fallback(&mut self, _nsid: u32, _block_size: u32) {}
 }
 
 /// One simulated I/O queue pair (SQ + CQ in DMA memory).

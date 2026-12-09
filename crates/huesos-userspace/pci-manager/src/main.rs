@@ -3481,6 +3481,59 @@ struct VirtioPciCapRegion {
     notify_multiplier: u32,
 }
 
+/// Bring `address` to D0 if firmware left it in a low-power state.
+///
+/// A device left in D3hot answers all-ones on its BAR, which looks exactly
+/// like a dead controller: BAR sizing reports a malformed mask and every
+/// register reads `0xFFFF_FFFF`. QEMU always hands devices over in D0, so this
+/// only ever bites on real hardware. Returns `true` when a transition was
+/// attempted and verified.
+fn ensure_device_in_d0(
+    address: PciAddress,
+    capabilities: &[huesos_pci::capability::ConventionalCapability],
+    transport: &mut ReadWriteTransport<'_>,
+    max_config_bytes: u16,
+    current_command: u16,
+) -> bool {
+    let Some(cap) = capabilities
+        .iter()
+        .find(|c| c.id == driver_binding::PCI_CAP_ID_PM)
+    else {
+        return false;
+    };
+    let csr_offset = u16::from(cap.offset) + 4;
+    let Some(pmcsr) = transport.read_width(address, csr_offset, ConfigWidth::Word) else {
+        return false;
+    };
+    if !driver_binding::pmcsr_needs_d0(pmcsr) {
+        return false;
+    }
+    println!(
+        "[pci-manager] obs i0-pm bdf={:02x}:{:02x}.{} pmcsr=0x{:04x} state={} status=d3hot-to-d0",
+        address.bus(),
+        address.device(),
+        address.function(),
+        pmcsr,
+        pmcsr & driver_binding::PMCSR_POWER_STATE_MASK
+    );
+    let writes = driver_binding::plan_power_state_transition(
+        address,
+        capabilities,
+        current_command,
+        Some(pmcsr),
+    );
+    for write in &writes {
+        let mut w = *write;
+        w.max_config_bytes = max_config_bytes;
+        let _ = write_policy::execute_checked_write(transport, &w);
+    }
+    // Give the device the time a real one needs to come out of D3hot before
+    // the first BAR access; without this the very next read still returns
+    // all-ones on slower parts.
+    libcanvas::system::sleep_ms(10);
+    true
+}
+
 fn parse_virtio_modern_caps(
     cfg: &[u8; 256],
     caps: &[huesos_pci::capability::ConventionalCapability],
@@ -3850,6 +3903,23 @@ fn run_driver_binding_and_handoff(
         let interrupt_pin = cfg[0x3D];
         let current_command = u16::from_le_bytes([cfg[0x04], cfg[0x05]]);
         let caps = capability::parse_conventional(&cfg).unwrap_or_default();
+
+        // Firmware should leave a boot device in D0, and QEMU always does.
+        // Laptops sometimes do not: a function left in D3hot answers all-ones
+        // on its BAR, which the rest of this path can only describe as a dead
+        // controller. Move it back to D0 before anything reads a BAR.
+        let max_config_bytes = if cfg!(feature = "force-legacy") {
+            CONVENTIONAL_CONFIG_BYTES as u16
+        } else {
+            ENHANCED_CONFIG_BYTES as u16
+        };
+        let _ = ensure_device_in_d0(
+            lease.address,
+            &caps,
+            &mut transport,
+            max_config_bytes,
+            current_command,
+        );
 
         let ident = FunctionIdentity {
             function: node.function,

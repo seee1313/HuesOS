@@ -53,6 +53,10 @@ pub struct PciMmioTransport {
     dma_phys: u64,
     /// DMA window size in bytes.
     dma_size: u64,
+    /// `Some((nsid, block_size))` once the controller reported that the
+    /// namespace geometry came from the LBAF0 fallback. Drains through
+    /// [`PciMmioTransport::take_lba_format_fallback`].
+    lba_format_fallback: Option<(u32, u32)>,
 }
 
 impl PciMmioTransport {
@@ -71,7 +75,16 @@ impl PciMmioTransport {
             dma_virt: resources.dma.virt,
             dma_phys: resources.dma.phys,
             dma_size: resources.dma.size,
+            lba_format_fallback: None,
         }
+    }
+
+    /// Take the pending LBAF0-fallback report, if any.
+    ///
+    /// The DriverHost drains this after `init` and prints one line, so a drive
+    /// whose `FLBAS` does not name a usable format is visible in the trace.
+    pub fn take_lba_format_fallback(&mut self) -> Option<(u32, u32)> {
+        self.lba_format_fallback.take()
     }
 
     /// BAR0 physical address (for diagnostics).
@@ -195,6 +208,12 @@ impl NvmeTransport for PciMmioTransport {
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), virt as *mut u8, buf.len());
         }
+    }
+
+    /// The ring-3 DriverHost traces this through its own port; the library has
+    /// no logger, so the callback is installed by the caller.
+    fn note_lba_format_fallback(&mut self, nsid: u32, block_size: u32) {
+        self.lba_format_fallback = Some((nsid, block_size));
     }
 }
 
