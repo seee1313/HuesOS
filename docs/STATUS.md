@@ -7,6 +7,10 @@ job passed. Docs-only follow-ups do not change implementation status.
 
 ## Read this first
 
+**Diagnostics without a UART.** HuesOS keeps its text log in a kernel ring
+(`huesos-klog`, `Syscall::SystemLogRead`) and ships `dmesg`, so a machine with no
+serial port can still show its own boot log. See [DMESG.md](DMESG.md).
+
 Implementation, host tests, QEMU evidence, and physical hardware evidence are
 separate dimensions. A workflow definition is a configured gate, not its result.
 A checked box in a roadmap is not a release approval.
