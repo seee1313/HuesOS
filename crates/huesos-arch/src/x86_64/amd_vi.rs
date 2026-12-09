@@ -29,7 +29,10 @@ use huesos_iommu::{
 };
 
 use super::vtd::{
+    // Reuse the identifier defined alongside the VT-d path: one name for the
+    // x86 MSI doorbell page, mapped by both IOMMU back ends.
     map_uncached_mmio, mmio_read64, mmio_write64, phys_read64, phys_write64, zero_frame_4k,
+    MSI_DOORBELL_BASE,
     VtdHwError, VtdReservedRegion, VtdUnitInit, MAX_DRHD_UNITS, MAX_RESERVED_REGIONS,
     MAX_UNIT_SCOPE_BDFS,
 };
@@ -362,6 +365,18 @@ pub fn bind_lease_dma(
                     }
                 }
                 r_idx += 1;
+            }
+            // Map the MSI/MSI-X doorbell page into the domain.
+            //
+            // The MSI address (`0xFEE0_0000` + dest) is not part of any lease,
+            // so under AMD-Vi the device's interrupt write faults in the I/O
+            // page table and no interrupt is ever delivered. Without an IOMMU
+            // it lands in the local APIC and works, which is why this only
+            // shows up on bare metal with `iommu=on`.
+            if let Err(err) = map_range_in_amd_pt(pt_phys, MSI_DOORBELL_BASE, PAGE_SIZE_4K) {
+                let _ = guard.domains.release_lease(lease_koid, lease_generation);
+                free_amd_pt_tree(pt_phys, 4);
+                return Err(err);
             }
             (idx, did, pt_phys, true)
         }

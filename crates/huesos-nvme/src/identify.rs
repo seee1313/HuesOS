@@ -92,6 +92,13 @@ pub struct NamespaceInfo {
     pub block_count: u64,
     /// Logical block size in bytes.
     pub block_size: u32,
+    /// True when the size came from the LBAF0 fallback rather than the
+    /// FLBAS-selected format descriptor.
+    ///
+    /// The bring-up path logs this so a drive formatted differently from the
+    /// host's assumption is visible in the observation trace instead of
+    /// silently serving the wrong geometry.
+    pub lba_format_fallback: bool,
 }
 
 /// Parse Identify Controller data.
@@ -159,6 +166,12 @@ pub fn parse_namespace(nsid: u32, data: &[u8]) -> Result<NamespaceInfo, Identify
         // LBAF0 has a valid LBADS, prefer LBAF0. This matches the policy
         // already used by the BlockDevice bring-up code: the first
         // namespace is always served as LBAF0 regardless of FLBAS.
+        //
+        // The fallback is recorded in the returned `lba_format_fallback`
+        // flag: it means the drive is formatted with a format the host did
+        // not choose, and silently serving 512 B sectors while the drive
+        // says otherwise is how a filesystem gets written with the wrong
+        // geometry on a real laptop.
         if let Some(fallback) = data.get(128 + 2) {
             if (9..=16).contains(fallback) {
                 let block_size = 1u32
@@ -168,6 +181,7 @@ pub fn parse_namespace(nsid: u32, data: &[u8]) -> Result<NamespaceInfo, Identify
                     nsid,
                     block_count,
                     block_size,
+                    lba_format_fallback: true,
                 });
             }
         }
@@ -180,6 +194,7 @@ pub fn parse_namespace(nsid: u32, data: &[u8]) -> Result<NamespaceInfo, Identify
         nsid,
         block_count,
         block_size,
+        lba_format_fallback: false,
     })
 }
 
@@ -263,6 +278,7 @@ mod tests {
                 nsid: 7,
                 block_count: 4096,
                 block_size: 4096,
+                lba_format_fallback: false,
             })
         );
     }
@@ -299,6 +315,9 @@ mod tests {
                 nsid: 1,
                 block_count: 2048,
                 block_size: 512,
+                // The fallback is now part of the result, so the bring-up
+                // trace can say "the drive chose a format we did not ask for".
+                lba_format_fallback: true,
             })
         );
     }

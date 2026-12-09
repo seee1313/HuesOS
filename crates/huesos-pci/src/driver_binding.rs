@@ -449,10 +449,18 @@ pub fn plan_interrupt_transaction(
                 && msix_info.table_bir == 0
                 && vector_space_ok;
             if msix_usable && ctx.available_vectors > 0 && manifest.max_vectors > 0 {
+                // MSI-X vector count is not required to be a power of two
+                // (the Table Size field is "N-1" entries), but every consumer
+                // of this plan -- the `pci-manager` table fill, the IDT
+                // window and the per-device cap -- is simpler and safer with
+                // one, and devices are happy with fewer granted vectors.
                 let count = msix_info
                     .table_entries
                     .min(manifest.max_vectors)
-                    .min(ctx.available_vectors);
+                    .min(ctx.available_vectors)
+                    .max(1)
+                    .next_power_of_two()
+                    .min(ctx.available_vectors.max(1));
                 if count > 0 {
                     let writes = build_msix_enable_writes(address, msix_info, current_command);
                     return Ok(InterruptPlan {
@@ -484,12 +492,15 @@ pub fn plan_interrupt_transaction(
                     .max_vectors
                     .min(manifest.max_vectors)
                     .min(ctx.available_vectors);
-                let count = requested.next_power_of_two().min(msi_info.max_vectors);
-                let count = if count > ctx.available_vectors {
-                    1
-                } else {
-                    count
-                };
+                // Round *down* to the largest power of two the window can
+                // hold, instead of collapsing to a single vector: a device
+                // that could have had four vectors on a six-vector window
+                // does not need to be told one.
+                let count = requested
+                    .next_power_of_two()
+                    .min(msi_info.max_vectors)
+                    .min(ctx.available_vectors)
+                    .max(1);
                 if count > 0 && count <= ctx.available_vectors {
                     let writes = build_msi_enable_writes(
                         address,
@@ -647,6 +658,20 @@ fn build_msix_enable_writes(
     ]
 }
 
+/// `MME` field value (bits 6:4 of Message Control) for `vector_count`
+/// vectors: the rounded-down power of two, expressed as log2 - 1.
+///
+/// A controller asked for 3 vectors may be told MME=1 (2 vectors) but never
+/// MME=2 (4 vectors), which would allow it to write a vector outside the
+/// granted window.
+fn msi_mme_bits(vector_count: u16) -> u32 {
+    if vector_count == 0 {
+        return 0;
+    }
+    let power = vector_count.trailing_zeros().min(5);
+    (power << 4).min(0x70)
+}
+
 fn build_msi_enable_writes(
     address: PciAddress,
     msi: MsiCapabilityInfo,
@@ -657,7 +682,12 @@ fn build_msi_enable_writes(
 ) -> Vec<WriteRequest> {
     let mut writes = Vec::new();
     let cap = u16::from(msi.cap_offset);
-    let mme_bits = vector_count.trailing_zeros().min(5) << 4;
+    // `MME` is the log2 of the number of vectors *minus one*, so a device that
+    // honours the field may use MME+1 vectors. The planner passes whatever
+    // contiguous window it got, which need not be a power of two; flooring
+    // without rounding down first would let the device emit vectors past the
+    // window (`count` is clamped to the per-device cap, not to a power of two).
+    let mme_bits = msi_mme_bits(vector_count);
     let msi_addr_lo = 0xFEE0_0000 | ((destination_apic_id & 0xFF) << 12);
     let msi_data = base_vector & 0xFF;
 

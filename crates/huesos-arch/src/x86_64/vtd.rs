@@ -353,6 +353,12 @@ pub fn initialize(
     Ok(parsed_caps[0])
 }
 
+/// Base of the x86 MSI/MSI-X doorbell page (local-APIC MMIO window).
+///
+/// Every device's MSI address register points into this page; under an IOMMU
+/// it has to be mapped in the device's domain or interrupt delivery faults.
+pub const MSI_DOORBELL_BASE: u64 = 0xFEE0_0000;
+
 /// Bind `[base, base + len)` (`IOVA == HPA`, `READ | WRITE`) into the hardware VT-d
 /// domain owned by `(lease_koid, lease_generation)` for `pci_address_packed`.
 ///
@@ -453,6 +459,29 @@ pub fn bind_lease_dma(
                     }
                 }
                 r_idx += 1;
+            }
+            // The MSI/MSI-X doorbell page must be mapped into the domain.
+            //
+            // Identify and every other DMA buffer come from the DMA pool and
+            // are mapped below, but the MSI address a device writes to
+            // (`0xFEE0_0000` + dest) is *not* part of any lease, so under
+            // VT-d the write faults and the interrupt is never delivered.
+            // Without IOMMU the write goes straight to the local APIC and
+            // everything works, which is why this only breaks on bare metal
+            // with VT-d enabled (and why QEMU without `intremap` never
+            // showed it). The page is mapped read-only-in-spirit but the SLLT
+            // has no write permission granularity for this purpose; the
+            // address is an interrupt doorbell, not storage.
+            if let Err(err) = map_range_in_slpt(
+                slpt_phys,
+                caps.address_width,
+                MSI_DOORBELL_BASE,
+                PAGE_SIZE_4K,
+                caps.page_walk_coherent,
+            ) {
+                let _ = guard.domains.release_lease(lease_koid, lease_generation);
+                free_slpt_tree(slpt_phys, caps.address_width.levels());
+                return Err(err);
             }
             (idx, did, slpt_phys, true)
         }

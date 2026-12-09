@@ -12,14 +12,26 @@ use crate::identify::{
     IDENTIFY_BYTES, IDENTIFY_MODEL_BYTES, IDENTIFY_SERIAL_BYTES,
 };
 use crate::queue_plan::{plan_queues, InterruptMode, QueuePlan, QueuePlanInput};
-// Synchronous completion-poll budget. Iterations are cheap (one
-// 16-byte DMA read of the CQ slot); a slow emulated controller
-// (QEMU under TCG on a contended CI runner) can take longer than
-// 1M iterations to post a completion, and an exhausted budget
-// surfaces as NvmeError::Timeout -> an Io error to the Hxfs
-// service. 50M is still a bounded wait (a few seconds worst
-// case) but absorbs realistic emulation jitter.
-const IO_POLL_BUDGET: u32 = 50_000_000;
+// Synchronous completion-poll loop bounds.
+//
+// These are *loop guards*, not timeouts. The real timeout is wall-clock:
+// the controller advertises `CAP.TO` (500 ms units), and a poll loop that
+// counts iterations is meaningless on real hardware, where one MMIO read can
+// cost orders of magnitude more than on TCG. A laptop controller that needs
+// 200 ms to post a completion is slow, not broken, and a counter tuned for
+// QEMU declares it dead and resets it mid-bring-up.
+//
+// `IO_POLL_BUDGET` is kept only as a hard ceiling so a wedged device cannot
+// spin forever if the clock source is unavailable; time decides first.
+const IO_POLL_BUDGET: u64 = 200_000_000;
+// How many loop iterations pass between wall-clock samples. Reading the
+// monotonic clock is a syscall in ring 3, so it must not happen per spin.
+const POLL_CLOCK_STRIDE: u64 = 4096;
+// Floor applied to `CAP.TO`-derived timeouts. Firmware that reports TO=0
+// (or a nonsensical value) must not produce an instant timeout.
+const MIN_TIMEOUT_NS: u64 = 500_000_000;
+// One NVMe shutdown-notification wait (`CSTS.SHST == complete`).
+const SHUTDOWN_TIMEOUT_NS: u64 = 5_000_000_000;
 
 /// PRP-list pages allocated beyond the first, for chaining.
 ///
@@ -38,6 +50,25 @@ const MAX_PRP_SLOTS: usize = (1 + MAX_EXTRA_PRP_LIST_PAGES) * 512;
 
 use crate::regs::{aqa, cap, cc, csts, off};
 use crate::transport::NvmeTransport;
+
+/// Source of the monotonic clock, in nanoseconds, used to bound every wait.
+///
+/// A plain function pointer rather than a trait object on purpose: the ring-3
+/// DriverHost that owns this controller has **no heap** (it installs a
+/// null-returning `GlobalAlloc`), so `Box<dyn ClockSource>` cannot even be
+/// allocated there. The callback keeps `huesos-nvme` free of syscalls while
+/// still letting ring 3 pass `ClockGetMonotonicNs` and host tests pass a fake.
+pub type ClockFn = fn() -> Option<u64>;
+
+/// A clock that is never available: waits fall back to the loop guards.
+fn no_clock() -> Option<u64> {
+    None
+}
+
+/// True when `now` has reached the deadline derived from `start + timeout`.
+fn deadline_passed(start: u64, now: u64, timeout_ns: u64) -> bool {
+    now.saturating_sub(start) >= timeout_ns
+}
 
 /// Errors from controller operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +145,11 @@ pub struct ControllerInitInfo {
 /// A polling NVMe controller over a transport `T`.
 pub struct Controller<T: NvmeTransport> {
     t: T,
+    /// Wall clock used to bound every wait. Defaults to [`no_clock`], which
+    /// keeps the loop guards as the only bound (host tests).
+    clock: ClockFn,
+    /// `CAP.TO` in nanoseconds, latched at init.
+    timeout_ns: u64,
     page_size: u32,
     doorbell_stride: u32,
     dma_next: u64,
@@ -144,6 +180,9 @@ pub struct Controller<T: NvmeTransport> {
     nsid: u32,
     nsze: u64,
     lba_size: u32,
+    /// True when `lba_size` came from the LBAF0 fallback (see
+    /// [`crate::identify::NamespaceInfo::lba_format_fallback`]).
+    lba_format_fallback: bool,
     // Last Identify parser error (for diagnostics; `None` until a parse
     // failure is observed). Public accessor exposes the reason so the
     // userspace DriverHost can print a precise failure marker without
@@ -177,6 +216,8 @@ impl<T: NvmeTransport> Controller<T> {
         };
         Self {
             t,
+            clock: no_clock,
+            timeout_ns: MIN_TIMEOUT_NS,
             page_size: 4096,
             doorbell_stride: 4,
             dma_next: dma_base,
@@ -200,6 +241,7 @@ impl<T: NvmeTransport> Controller<T> {
             nsid: 1,
             nsze: 0,
             lba_size: 0,
+            lba_format_fallback: false,
             last_identify_error: None,
             identify_buf: 0,
             io_data_buf: 0,
@@ -222,6 +264,13 @@ impl<T: NvmeTransport> Controller<T> {
     /// LBA size in bytes (valid after `init`).
     pub fn lba_size(&self) -> u32 {
         self.lba_size
+    }
+
+    /// True when the namespace's logical block size came from the LBAF0
+    /// fallback, i.e. the drive is formatted with a format the FLBAS field
+    /// did not describe. Callers should surface this in their trace.
+    pub fn lba_format_fallback(&self) -> bool {
+        self.lba_format_fallback
     }
 
     /// Maximum data transfer size in bytes (MDTS).
@@ -267,6 +316,59 @@ impl<T: NvmeTransport> Controller<T> {
     /// Borrow the underlying transport.
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.t
+    }
+
+    /// Install the monotonic clock used to bound waits.
+    ///
+    /// Ring 3 passes a clock backed by `ClockGetMonotonicNs`; host tests keep
+    /// the default, where the loop guards remain the only bound. Must be
+    /// installed before [`Self::init`] so `CAP.TO` bounds the enable wait.
+    pub fn set_clock(&mut self, clock: ClockFn) {
+        self.clock = clock;
+    }
+
+    /// The `CAP.TO`-derived timeout latched at the last init, in nanoseconds.
+    pub fn timeout_ns(&self) -> u64 {
+        self.timeout_ns
+    }
+
+    fn now_ns(&self) -> Option<u64> {
+        (self.clock)()
+    }
+
+    /// Wait until `predicate(now)` says stop, bounded by `timeout_ns` on the
+    /// wall clock and by `IO_POLL_BUDGET` iterations.
+    ///
+    /// Returns `false` when the deadline (or the iteration ceiling) passed
+    /// without the predicate accepting. `pause` in the spin keeps the loop
+    /// from hammering the MMIO aperture on one core and, more importantly,
+    /// stops the CPU from reordering the following MMIO reads and writes
+    /// around each other.
+    fn wait_until(
+        &mut self,
+        timeout_ns: u64,
+        mut predicate: impl FnMut(&mut Self) -> bool,
+    ) -> bool {
+        let start = self.now_ns();
+        let mut iterations: u64 = 0;
+        loop {
+            if predicate(self) {
+                return true;
+            }
+            iterations += 1;
+            if iterations >= IO_POLL_BUDGET {
+                return false;
+            }
+            // Sample the clock only every stride: it is a syscall in ring 3.
+            if iterations % POLL_CLOCK_STRIDE == 0 {
+                if let (Some(start), Some(now)) = (start, self.now_ns()) {
+                    if deadline_passed(start, now, timeout_ns) {
+                        return false;
+                    }
+                }
+            }
+            core::hint::spin_loop();
+        }
     }
 
     fn dma_alloc(&mut self, bytes: u64, align: u64) -> Result<u64, NvmeError> {
@@ -348,28 +450,42 @@ impl<T: NvmeTransport> Controller<T> {
         self.t.write32(db, self.admin_sq_tail as u32);
     }
 
-    fn poll_admin(&mut self, budget: u32) -> Result<Cqe, NvmeError> {
-        for _ in 0..budget {
-            let base = self.admin_cq + (self.admin_cq_head as u64) * 16;
-            let mut b = [0u8; 16];
-            self.t.dma_read(base, &mut b);
-            let cqe = cqe_from_bytes(&b);
-            if cqe.phase() == self.admin_cq_phase {
-                self.admin_cq_head = (self.admin_cq_head + 1) % self.admin_size.max(1);
-                if self.admin_cq_head == 0 {
-                    self.admin_cq_phase = !self.admin_cq_phase;
-                }
-                let db = off::DOORBELL_BASE + self.doorbell_stride; // CQ0 head
-                self.t.write32(db, self.admin_cq_head as u32);
-                return Ok(cqe);
-            }
+    fn poll_admin(&mut self, timeout_ns: u64) -> Result<Cqe, NvmeError> {
+        let mut landed: Option<Cqe> = None;
+        // The closure may consume a completion and ring the CQ head doorbell;
+        // that is safe to repeat, so a deadline miss simply re-checks.
+        self.wait_until(timeout_ns, |this| {
+            landed = this.take_admin_cqe();
+            landed.is_some()
+        });
+        landed.ok_or(NvmeError::Timeout)
+    }
+
+    /// Consume the next admin CQE when its phase bit matches, else `None`.
+    fn take_admin_cqe(&mut self) -> Option<Cqe> {
+        if self.admin_cq == 0 || self.admin_size == 0 {
+            return None;
         }
-        Err(NvmeError::Timeout)
+        let base = self.admin_cq + (self.admin_cq_head as u64) * 16;
+        let mut b = [0u8; 16];
+        self.t.dma_read(base, &mut b);
+        let cqe = cqe_from_bytes(&b);
+        if cqe.phase() != self.admin_cq_phase {
+            return None;
+        }
+        self.admin_cq_head = (self.admin_cq_head + 1) % self.admin_size.max(1);
+        if self.admin_cq_head == 0 {
+            self.admin_cq_phase = !self.admin_cq_phase;
+        }
+        let db = off::DOORBELL_BASE + self.doorbell_stride; // CQ0 head
+        self.t.write32(db, self.admin_cq_head as u32);
+        Some(cqe)
     }
 
     fn admin_command(&mut self, sqe: Sqe) -> Result<Cqe, NvmeError> {
+        let timeout_ns = self.timeout_ns;
         self.submit_admin(sqe);
-        let cqe = self.poll_admin(IO_POLL_BUDGET)?;
+        let cqe = self.poll_admin(timeout_ns)?;
         if cqe.is_success() {
             Ok(cqe)
         } else {
@@ -403,6 +519,11 @@ impl<T: NvmeTransport> Controller<T> {
         // Best-effort disable. A controller that is already wedged may
         // never clear CSTS.RDY; that is not a reason to skip the
         // re-init attempt, since CC.EN=0 has still been written.
+        //
+        // Waiting for RDY here (inside `disable_controller`) matters: a
+        // second CC.EN=1 written while the device still has EN=1 is undefined
+        // behaviour and on real controllers leaves CSTS.CFS set, which the
+        // next bring-up then reports as "not ready" forever.
         let _ = self.disable_controller(capv);
         self.init_with_config(config)
     }
@@ -441,7 +562,17 @@ impl<T: NvmeTransport> Controller<T> {
         self.cid = 0;
         self.io_queue_count = 0;
         let capv = self.t.read64(off::CAP);
-        self.page_size = cap::min_page_size(capv) as u32;
+        // The controller's own enable/shutdown timeout promise (`CAP.TO`,
+        // 500 ms units). Every wait below is bounded by this instead of by an
+        // iteration counter, which is meaningless on real MMIO.
+        self.timeout_ns = ready_timeout_ns(capv);
+        // `CAP.MPSMIN` is the *smallest* page the controller supports. A
+        // controller that reports MPSMIN > 0 (8 KiB on some embedded and
+        // older parts) rejects CC.MPS below it, so the previous hard-coded
+        // `cc::enable(0, ...)` never enabled on such a device.
+        let min_page_size = cap::min_page_size(capv);
+        self.page_size = u32::try_from(min_page_size).map_err(|_| NvmeError::InvalidArgs)?;
+        let mps = (min_page_size.trailing_zeros().saturating_sub(12) & 0xF) as u32;
         self.doorbell_stride = cap::doorbell_stride_bytes(capv);
         let mqes_entries = cap::mqes(capv).max(2);
         self.max_queue_size = mqes_entries;
@@ -469,7 +600,12 @@ impl<T: NvmeTransport> Controller<T> {
         self.t.write64(off::ASQ, self.admin_sq);
         self.t.write64(off::ACQ, self.admin_cq);
 
-        self.t.write32(off::CC, cc::enable(0, 6, 4, cc::CSS_NVM));
+        // Program CC with the page size the controller actually supports, and
+        // order it against the register writes above: the queue bases and AQA
+        // must be visible to the device before CC.EN is raised.
+        self.mmio_fence();
+        self.t.write32(off::CC, cc::enable(mps, 6, 4, cc::CSS_NVM));
+        self.mmio_fence();
         self.wait_ready(capv, true)?;
 
         self.identify_buf = self.dma_alloc_zeroed(IDENTIFY_BYTES as u64, ps)?;
@@ -502,6 +638,15 @@ impl<T: NvmeTransport> Controller<T> {
         }
         self.io_prp_list_count = 1 + MAX_EXTRA_PRP_LIST_PAGES;
 
+        // Pick the namespace to serve from the controller's active namespace
+        // list instead of assuming NSID 1. A single-namespace consumer SSD
+        // always answers 1, so QEMU never showed the difference; a formatted
+        // or multi-namespace device can answer something else, and Identify
+        // Namespace with NSID 1 then returns Invalid Namespace and the whole
+        // driver fails to initialise.
+        if let Some(first) = self.first_active_namespace()? {
+            self.nsid = first;
+        }
         self.admin_command(build::identify(
             identify::NAMESPACE,
             0,
@@ -517,6 +662,7 @@ impl<T: NvmeTransport> Controller<T> {
         })?;
         self.nsze = namespace_info.block_count;
         self.lba_size = namespace_info.block_size;
+        self.lba_format_fallback = namespace_info.lba_format_fallback;
 
         let requested = plan.io_queue_count.clamp(1, u16::MAX as usize) as u16;
         let set_queues = self.admin_command(build::set_number_of_queues(requested, requested))?;
@@ -537,20 +683,116 @@ impl<T: NvmeTransport> Controller<T> {
         })
     }
 
+    /// First NSID in the controller's active namespace list (CNS 0x02).
+    ///
+    /// Returns `None` when the list is empty or the command is unsupported;
+    /// the caller then keeps its default and lets Identify Namespace decide,
+    /// which preserves the old single-namespace behaviour exactly.
+    fn first_active_namespace(&mut self) -> Result<Option<u32>, NvmeError> {
+        if self.identify_buf == 0 {
+            return Ok(None);
+        }
+        let cqe = match self.admin_command(build::identify(
+            identify::ACTIVE_NS_LIST,
+            0,
+            0,
+            self.identify_buf,
+        )) {
+            Ok(cqe) => cqe,
+            // An unsupported command is not a bring-up failure: fall back.
+            Err(NvmeError::CommandFailed { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let _ = cqe;
+        let mut list = [0u8; IDENTIFY_BYTES];
+        self.t.dma_read(self.identify_buf, &mut list);
+        // Identify CNS 0x02 carries up to 1024 little-endian NSIDs; the list
+        // is terminated by a zero entry.
+        let mut offset = 0usize;
+        while offset + 4 <= list.len() {
+            let nsid = u32::from_le_bytes([
+                list[offset],
+                list[offset + 1],
+                list[offset + 2],
+                list[offset + 3],
+            ]);
+            if nsid != 0 {
+                return Ok(Some(nsid));
+            }
+            offset += 4;
+        }
+        Ok(None)
+    }
+
+    /// Order prior MMIO writes against a following register write that changes
+    /// device-visible state (CC.EN, CC.SHN).
+    ///
+    /// `write_volatile` alone does not order two MMIO writes against each
+    /// other on x86 with WC/UC mappings reachable through different paths, and
+    /// the queue-base writes must be visible before CC.EN is raised. A full
+    /// fence is cheap at bring-up frequency.
+    fn mmio_fence(&self) {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Ask the controller to flush its volatile cache and enter a clean
+    /// shutdown (`CC.SHN = normal shutdown`) and wait for `CSTS.SHST` to
+    /// report completion.
+    ///
+    /// Skipping this (the previous behaviour: CC.EN=0 straight away) leaves
+    /// the device to reset without flushing, which is how a clean HxFS
+    /// checkpoint on a real SSD can come back as uncommitted after power-off.
+    /// Returns `Ok(())` when the controller reached SHST=complete; a
+    /// controller that never answers is reported as `NotReady` after the
+    /// bounded wait rather than hanging the poweroff path.
+    pub fn shutdown(&mut self) -> Result<(), NvmeError> {
+        let capv = self.t.read64(off::CAP);
+        let timeout_ns = ready_timeout_ns(capv);
+        let shn = (1u32 << cc::SHN_SHIFT) & cc::SHN_MASK;
+        self.mmio_fence();
+        self.t.write32(off::CC, cc::EN | shn | self.cc_size_bits());
+        self.mmio_fence();
+        // Compared against the masked constant rather than a shifted one:
+        // `SHST_COMPLETE` is the field value (bits 3:2 = 10b) and mixing the
+        // two encodings is exactly the kind of off-by-shift that makes a wait
+        // time out on a controller that did everything right.
+        let complete = self.wait_until(timeout_ns.max(SHUTDOWN_TIMEOUT_NS), |this| {
+            this.t.read32(off::CSTS) & csts::SHST_MASK
+                == csts::SHST_COMPLETE << csts::SHST_SHIFT
+        });
+        if !complete {
+            return Err(NvmeError::NotReady);
+        }
+        // Now it is safe to disable.
+        self.disable_controller(capv)
+    }
+
+    /// CC entry-size bits matching the page size in use.
+    fn cc_size_bits(&self) -> u32 {
+        let mps = (u64::from(self.page_size).trailing_zeros().saturating_sub(12) & 0xF) as u32;
+        cc::enable(mps, 6, 4, cc::CSS_NVM) & !cc::EN
+    }
+
     fn disable_controller(&mut self, capv: u64) -> Result<(), NvmeError> {
         self.t.write32(off::CC, 0);
         self.wait_ready(capv, false)
     }
 
     fn wait_ready(&mut self, capv: u64, ready: bool) -> Result<(), NvmeError> {
-        let budget = ready_poll_budget(capv);
+        // `CAP.TO` is the controller's own promise for how long CC.EN may take
+        // to take effect. Trusting it (with a floor) instead of counting loop
+        // iterations is the difference between "slow laptop SSD" and "dead
+        // controller" on real hardware.
+        let timeout_ns = ready_timeout_ns(capv);
         let target = if ready { csts::RDY } else { 0 };
-        for _ in 0..budget {
-            if self.t.read32(off::CSTS) & csts::RDY == target {
-                return Ok(());
-            }
+        let ok = self.wait_until(timeout_ns, |this| {
+            this.t.read32(off::CSTS) & csts::RDY == target
+        });
+        if ok {
+            Ok(())
+        } else {
+            Err(NvmeError::NotReady)
         }
-        Err(NvmeError::NotReady)
     }
 
     fn create_io_queues(
@@ -681,25 +923,41 @@ impl<T: NvmeTransport> Controller<T> {
         cid
     }
 
-    fn poll_io(&mut self, want_cid: u16, budget: u32) -> Result<Cqe, NvmeError> {
-        for _ in 0..budget {
-            let base = self.io_cq + (self.io_cq_head as u64) * 16;
-            let mut b = [0u8; 16];
-            self.t.dma_read(base, &mut b);
-            let cqe = cqe_from_bytes(&b);
-            if cqe.phase() == self.io_cq_phase {
-                self.io_cq_head = (self.io_cq_head + 1) % self.io_size.max(1);
-                if self.io_cq_head == 0 {
-                    self.io_cq_phase = !self.io_cq_phase;
-                }
-                let db = off::DOORBELL_BASE + 3 * self.doorbell_stride; // CQ1 head
-                self.t.write32(db, self.io_cq_head as u32);
+    fn poll_io(&mut self, want_cid: u16, timeout_ns: u64) -> Result<Cqe, NvmeError> {
+        let mut matched: Option<Cqe> = None;
+        self.wait_until(timeout_ns, |this| {
+            // Completions for other in-flight commands are consumed and
+            // dropped here, which is what the old loop did as well.
+            while let Some(cqe) = this.take_io_cqe() {
                 if cqe.cid() == want_cid {
-                    return Ok(cqe);
+                    matched = Some(cqe);
+                    return true;
                 }
             }
+            false
+        });
+        matched.ok_or(NvmeError::Timeout)
+    }
+
+    /// Consume the next I/O CQE when its phase bit matches, else `None`.
+    fn take_io_cqe(&mut self) -> Option<Cqe> {
+        if self.io_cq == 0 || self.io_size == 0 {
+            return None;
         }
-        Err(NvmeError::Timeout)
+        let base = self.io_cq + (self.io_cq_head as u64) * 16;
+        let mut b = [0u8; 16];
+        self.t.dma_read(base, &mut b);
+        let cqe = cqe_from_bytes(&b);
+        if cqe.phase() != self.io_cq_phase {
+            return None;
+        }
+        self.io_cq_head = (self.io_cq_head + 1) % self.io_size.max(1);
+        if self.io_cq_head == 0 {
+            self.io_cq_phase = !self.io_cq_phase;
+        }
+        let db = off::DOORBELL_BASE + 3 * self.doorbell_stride; // CQ1 head
+        self.t.write32(db, self.io_cq_head as u32);
+        Some(cqe)
     }
 
     fn check(cqe: &Cqe) -> Result<(), NvmeError> {
@@ -719,8 +977,9 @@ impl<T: NvmeTransport> Controller<T> {
         if buf.len() < nbytes as usize {
             return Err(NvmeError::BufferTooSmall);
         }
+        let timeout_ns = self.timeout_ns;
         let (cid, dma, nbytes) = self.prepare_read(lba, nlb)?;
-        let cqe = self.poll_io(cid, IO_POLL_BUDGET)?;
+        let cqe = self.poll_io(cid, timeout_ns)?;
         Self::check(&cqe)?;
         self.finish_read(dma, nbytes, buf);
         Ok(())
@@ -732,8 +991,9 @@ impl<T: NvmeTransport> Controller<T> {
         if buf.len() < nbytes as usize {
             return Err(NvmeError::BufferTooSmall);
         }
+        let timeout_ns = self.timeout_ns;
         let (cid, _, _) = self.prepare_write(lba, nlb, buf)?;
-        let cqe = self.poll_io(cid, IO_POLL_BUDGET)?;
+        let cqe = self.poll_io(cid, timeout_ns)?;
         Self::check(&cqe)
     }
 
@@ -742,8 +1002,9 @@ impl<T: NvmeTransport> Controller<T> {
         if self.io_size == 0 {
             return Err(NvmeError::NotReady);
         }
+        let timeout_ns = self.timeout_ns;
         let cid = self.submit_io(build::flush(self.nsid));
-        let cqe = self.poll_io(cid, IO_POLL_BUDGET)?;
+        let cqe = self.poll_io(cid, timeout_ns)?;
         Self::check(&cqe)
     }
 
@@ -815,9 +1076,11 @@ impl<T: NvmeTransport> Controller<T> {
     }
 }
 
-fn ready_poll_budget(capv: u64) -> u32 {
-    let timeout_ms = cap::timeout_ms(capv).max(500);
-    timeout_ms.saturating_mul(200).min(u32::MAX as u64) as u32
+/// `CAP.TO` as a nanosecond timeout, with a floor.
+fn ready_timeout_ns(capv: u64) -> u64 {
+    cap::timeout_ms(capv)
+        .saturating_mul(1_000_000)
+        .max(MIN_TIMEOUT_NS)
 }
 
 fn identify_error_label(error: IdentifyError) -> &'static str {
@@ -859,6 +1122,105 @@ mod tests {
     use super::*;
     use crate::transport::MockNvme;
     use alloc::vec;
+
+    /// A clock that advances 1 ms per reading, so a bounded wait can be
+    /// proven to give up on time instead of looping forever.
+    fn fast_forward_clock() -> Option<u64> {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        Some(NOW.fetch_add(1_000_000, Ordering::Relaxed))
+    }
+
+    /// A controller that never becomes ready must fail on the clock, not spin.
+    #[test]
+    fn wait_ready_is_bounded_by_the_clock() {
+        struct NeverReady(MockNvme);
+        impl NvmeTransport for NeverReady {
+            fn read32(&mut self, off: u32) -> u32 {
+                if off == crate::regs::off::CSTS {
+                    0
+                } else {
+                    self.0.read32(off)
+                }
+            }
+            fn write32(&mut self, off: u32, val: u32) {
+                self.0.write32(off, val)
+            }
+            fn read64(&mut self, off: u32) -> u64 {
+                self.0.read64(off)
+            }
+            fn write64(&mut self, off: u32, val: u64) {
+                self.0.write64(off, val)
+            }
+            fn dma_read(&mut self, addr: u64, out: &mut [u8]) {
+                self.0.dma_read(addr, out)
+            }
+            fn dma_write(&mut self, addr: u64, data: &[u8]) {
+                self.0.dma_write(addr, data)
+            }
+        }
+
+        let mut c = Controller::new(NeverReady(MockNvme::new(1 << 20, 1024, 9)), 0, 1 << 20);
+        // 1 ms per reading, sampled every POLL_CLOCK_STRIDE iterations: the
+        // 500 ms floor is reached long before the loop ceiling.
+        c.set_clock(fast_forward_clock);
+        let started = std::time::Instant::now();
+        assert_eq!(c.init(), Err(NvmeError::NotReady));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "a dead controller must be bounded by the clock, not by iteration count"
+        );
+    }
+
+    /// `CAP.TO` is latched as a timeout, with a floor for firmware that
+    /// reports a zero timeout.
+    #[test]
+    fn timeout_comes_from_cap_to_with_a_floor() {
+        assert_eq!(ready_timeout_ns(0), MIN_TIMEOUT_NS);
+        let capv = 1u64 << cap::TO_SHIFT; // TO = 1 -> 500 ms
+        assert_eq!(ready_timeout_ns(capv), 500_000_000);
+        let capv = 8u64 << cap::TO_SHIFT; // TO = 8 -> 4 s
+        assert_eq!(ready_timeout_ns(capv), 4_000_000_000);
+    }
+
+    /// The page size programmed into CC must follow `CAP.MPSMIN`, and the
+    /// controller must accept the value we ask of it.
+    #[test]
+    fn controller_programs_the_page_size_from_cap_mpsmin() {
+        // MPSMIN = 1 asks for 8 KiB pages; a driver hard-coding MPS=0 is
+        // rejected by such a controller.
+        let mut mock = MockNvme::new(2 << 20, 1024, 9);
+        mock.force_cap_mpsmin(1);
+        let mut c = Controller::new(mock, 0, 2 << 20);
+        // The mock rejects CC.MPS below MPSMIN, so a hard-coded 4 KiB page
+        // would surface as NotReady here.
+        assert!(c.init().is_ok(), "controller must honour CAP.MPSMIN");
+        assert_eq!(c.page_size, 8192);
+    }
+
+    /// The namespace to serve comes from the controller, not from an
+    /// assumption that NSID 1 exists.
+    #[test]
+    fn nsid_is_taken_from_the_active_namespace_list() {
+        let mut mock = MockNvme::new(1 << 20, 1024, 9);
+        mock.set_first_nsid(3);
+        let mut c = Controller::new(mock, 0, 1 << 20);
+        assert!(c.init().is_ok());
+        assert_eq!(c.nsid, 3);
+        assert_eq!(c.namespace_size(), 1024);
+    }
+
+    /// Shutdown must move the controller through CC.SHN and only then drop
+    /// CC.EN; a controller that never reports SHST completes is reported.
+    #[test]
+    fn shutdown_uses_the_shutdown_notification() {
+        let mock = MockNvme::new(1 << 20, 1024, 9);
+        let mut c = Controller::new(mock, 0, 1 << 20);
+        assert!(c.init().is_ok());
+        assert!(c.shutdown().is_ok(), "clean shutdown must succeed");
+        // After shutdown the controller is disabled and can be brought back.
+        assert!(c.reset().is_ok());
+    }
 
     #[test]
     fn init_and_identify() {

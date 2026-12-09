@@ -66,6 +66,8 @@ pub struct MockNvme {
     num_io_queues: u16,
     admin_sq_tail: u16,
     mdts_raw: u8,
+    /// NSID the mock reports in its active namespace list (CNS 0x02).
+    first_nsid: u32,
 }
 
 impl MockNvme {
@@ -96,7 +98,16 @@ impl MockNvme {
             num_io_queues: 0,
             admin_sq_tail: 0,
             mdts_raw: 5,
+            first_nsid: 1,
         }
+    }
+
+    /// Report `nsid` as the first entry of the active namespace list.
+    ///
+    /// Models a device whose first namespace is not NSID 1, which the driver
+    /// must discover through Identify CNS 0x02 rather than assume.
+    pub fn set_first_nsid(&mut self, nsid: u32) {
+        self.first_nsid = nsid;
     }
 
     /// Borrow the DMA memory (for the test/driver to set up buffers).
@@ -111,6 +122,12 @@ impl MockNvme {
     pub fn lba_size(&self) -> u32 {
         1 << self.lba_shift
     }
+    /// Force `CAP.MPSMIN`, modelling a controller with a page size floor
+    /// above 4 KiB (it must reject a lower `CC.MPS`).
+    pub fn force_cap_mpsmin(&mut self, mpsmin: u64) {
+        self.cap = (self.cap & !cap::MPSMIN_MASK) | ((mpsmin & 0xF) << cap::MPSMIN_SHIFT);
+    }
+
     /// Set the Identify Controller MDTS byte returned by the mock.
     pub fn set_mdts_raw(&mut self, mdts_raw: u8) {
         self.mdts_raw = mdts_raw;
@@ -200,6 +217,11 @@ impl MockNvme {
                 data[1] = 0x80; // VID
                                 // MDTS at offset 77: max transfer = 2^MDTS * page_size.
                 data[77] = self.mdts_raw;
+            }
+            identify::ACTIVE_NS_LIST => {
+                // Odd byte offsets carry NSIDs; entry 0 is the first active
+                // namespace, terminated by a zero entry.
+                data[0..4].copy_from_slice(&self.first_nsid.to_le_bytes());
             }
             identify::NAMESPACE => {
                 // NSZE (bytes 7:0), NCAP (15:8), LBAF0 descriptor at 128.
@@ -441,9 +463,29 @@ impl NvmeTransport for MockNvme {
         }
         match off {
             off::CC => {
+                // Real controllers reject CC.MPS below CAP.MPSMIN by refusing
+                // to enable; model that instead of silently accepting any
+                // page size, which is how a hard-coded MPS=0 passed here and
+                // failed on hardware.
+                let mpsmin = ((self.cap & cap::MPSMIN_MASK) >> cap::MPSMIN_SHIFT) as u32;
+                let mps = (val & cc::MPS_MASK) >> cc::MPS_SHIFT;
+                if val & cc::EN != 0 && mps < mpsmin {
+                    self.cc = val;
+                    self.csts &= !csts::RDY;
+                    return;
+                }
                 self.cc = val;
                 if val & cc::EN != 0 {
                     self.csts |= csts::RDY;
+                    // A shutdown notification is only accepted while enabled;
+                    // completion is reported through CSTS.SHST.
+                    let shn = (val & cc::SHN_MASK) >> cc::SHN_SHIFT;
+                    self.csts = (self.csts & !csts::SHST_MASK)
+                        | if shn != 0 {
+                            csts::SHST_COMPLETE << csts::SHST_SHIFT
+                        } else {
+                            0
+                        };
                 } else {
                     // CC.EN=0 is a controller reset: the device drops
                     // its queues, and its doorbell/phase state
