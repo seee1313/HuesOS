@@ -151,6 +151,7 @@ pub fn dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Syscal
         S::SystemObservationRead => {
             observe::sys_system_observation_read(a1, a2 as *mut u8, a3 as usize)
         }
+        S::SystemLogRead => observe::sys_system_log_read(a1, a2 as *mut u8, a3 as usize),
         S::InterruptCreate => {
             port_interrupt::sys_interrupt_create(a1 as u32, a2 as *mut HandleValue)
         }

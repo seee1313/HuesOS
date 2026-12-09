@@ -17,6 +17,56 @@ pub type ShutdownFn = fn() -> Result<(), ErrorCode>;
 
 /// Global debug-write callback (set by kernel to point at the serial writer).
 pub(crate) static DEBUG_WRITE_FN: Mutex<Option<DebugWriteFn>> = Mutex::new(None);
+
+/// Kernel text log snapshot callback.
+///
+/// `(after_sequence, out)` fills `out` with whole log records newer than
+/// `after_sequence` and returns the byte count. The kernel owns the ring; this
+/// layer only validates the syscall arguments, so the callback keeps
+/// `huesos-syscalls` free of a dependency on `huesos-klog` and lets host tests
+/// substitute their own ring.
+pub type KernelLogReadFn = fn(u64, &mut [u8]) -> usize;
+/// Global kernel log reader (set by kernel init).
+pub(crate) static KERNEL_LOG_READ_FN: Mutex<Option<KernelLogReadFn>> = Mutex::new(None);
+/// Whether `DebugWrite` from ring 3 should only reach the serial console for
+/// error-looking lines.
+///
+/// Defaults to `true`, which is the historical quiet-release behaviour. The
+/// kernel clears it once the text log ring exists: the gate was there to keep
+/// non-emergency output out of a serial capture, and once every line is also
+/// kept in the ring there is nothing left to protect -- while on a machine with
+/// no UART the gate silently discards the entire ring-3 trace.
+static DEBUG_ON_ERROR_ONLY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Set the [`DEBUG_ON_ERROR_ONLY`] policy.
+pub fn set_debug_on_error_only(enabled: bool) {
+    DEBUG_ON_ERROR_ONLY.store(enabled, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether ring-3 `DebugWrite` should only surface error-looking lines on the
+/// serial console.
+pub fn debug_on_error_only() -> bool {
+    DEBUG_ON_ERROR_ONLY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Set the kernel text log reader. Called once by kernel init.
+pub fn set_kernel_log_read_fn(f: KernelLogReadFn) {
+    *KERNEL_LOG_READ_FN.lock() = Some(f);
+}
+
+/// Copy kernel log records newer than `after_sequence` into `out`.
+///
+/// Returns `0` when no reader is installed (a host-test build, or a kernel that
+/// never initialised the ring) rather than an error: a missing log is a reason
+/// for `dmesg` to print nothing, not a reason for it to fail.
+pub(crate) fn read_kernel_log_into(after_sequence: u64, out: &mut [u8]) -> usize {
+    let guard = KERNEL_LOG_READ_FN.lock();
+    match *guard {
+        Some(f) => f(after_sequence, out),
+        None => 0,
+    }
+}
 /// Global monotonic-clock callback.
 pub(crate) static CLOCK_FN: Once<fn() -> u64> = Once::new();
 /// Global monotonic-nanoseconds callback.

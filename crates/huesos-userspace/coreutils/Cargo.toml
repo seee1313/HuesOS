@@ -48,6 +48,10 @@ name = "pci"
 path = "src/bin/pci.rs"
 
 [[bin]]
+name = "dmesg"
+path = "src/bin/dmesg.rs"
+
+[[bin]]
 name = "lsusb"
 path = "src/bin/lsusb.rs"
 

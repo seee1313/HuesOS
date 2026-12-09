@@ -151,3 +151,34 @@ mod tests {
         assert_eq!(result, Err(ErrorCode::InvalidArgs));
     }
 }
+
+/// Bytes drained from the kernel text log ring per call.
+///
+/// Mirrors [`huesos_abi::log_record::MAX_READ_BYTES`]; the kernel copies into a
+/// stack buffer first and releases the ring before touching user memory, for
+/// the same reason the observation path does: a faulting user page must never
+/// hold the log lock.
+const MAX_LOG_READ_BYTES: usize = huesos_abi::log_record::MAX_READ_BYTES;
+
+/// `SystemLogRead` — drain the kernel text log ring (`dmesg`).
+///
+/// `after_sequence == 0` means "from the oldest record still stored", which is
+/// what a tool that just started wants. A non-zero value asks for records newer
+/// than that sequence, so a poller can follow the ring without re-reading.
+///
+/// Returns the bytes copied (whole records) or `0` when nothing newer exists.
+/// A return of `0` is not an error: it is the normal answer on an idle system.
+pub(crate) fn sys_system_log_read(after_sequence: u64, out: *mut u8, len: usize) -> SyscallResult {
+    if len == 0 || out.is_null() {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    let capped = len.min(MAX_LOG_READ_BYTES);
+    user_memory::validate_write(out)?;
+    let mut buffer = [0u8; MAX_LOG_READ_BYTES];
+    let written = crate::callbacks::read_kernel_log_into(after_sequence, &mut buffer[..capped]);
+    if written == 0 {
+        return Ok(0);
+    }
+    user_memory::copy_to_user(out, &buffer[..written])?;
+    Ok(written as i64)
+}

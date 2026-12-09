@@ -702,6 +702,16 @@ pub enum Syscall {
     /// Unprivileged read-only query of bare-metal CPU Digital Thermal Sensor
     /// telemetry (`a1` points to a writable [`power::CpuThermalInfo`]).
     SystemCpuThermal = 100,
+    /// Drain the kernel text log ring (`dmesg`).
+    ///
+    /// `a1` = sequence to start after (`0` = oldest record still stored),
+    /// `a2` = user pointer, `a3` = buffer length in bytes. Returns the bytes
+    /// written (a whole number of records), or `0` when nothing newer exists.
+    ///
+    /// Unlike [`Syscall::DebugWrite`], which is a *push* to a serial port that
+    /// may not exist, this is a *pull*: the log survives on machines with no
+    /// UART, and can be dumped to disk or the screen after a failure.
+    SystemLogRead = 101,
 }
 
 /// Userspace execution personality tracked per [`Process`] and published in
@@ -762,6 +772,92 @@ pub const OBSERVATION_RECORD_SIZE: usize = 32;
 /// produce. Bounds the time spent copying with the ring lock held; a
 /// caller wanting more loops on the returned sequence number.
 pub const MAX_OBSERVATION_BYTES: usize = 4096;
+
+/// Wire layout of one kernel text log record, mirrored from `huesos-klog`.
+///
+/// The ring belongs to the kernel and the decoder belongs to ring 3, so the
+/// numbers are stated twice; `huesos-klog`'s tests and this module's tests pin
+/// both sides to the same values.
+pub mod log_record {
+    /// Bytes of header in front of every record's text.
+    pub const HEADER_BYTES: usize = 16;
+    /// Largest text payload one record carries.
+    pub const MAX_TEXT_BYTES: usize = 240;
+    /// Largest whole record.
+    pub const MAX_RECORD_BYTES: usize = HEADER_BYTES + MAX_TEXT_BYTES;
+    /// Maximum bytes one [`super::Syscall::SystemLogRead`] call produces.
+    pub const MAX_READ_BYTES: usize = 4096;
+}
+
+/// Severity levels carried in [`log_record`] records.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum LogLevelAbi {
+    /// Ordinary progress.
+    Info = 0,
+    /// A fallback or skip; boot continues.
+    Warn = 1,
+    /// A subsystem failed.
+    Error = 2,
+    /// Fatal or about to stop.
+    Fatal = 3,
+}
+
+impl LogLevelAbi {
+    /// Decode a wire byte.
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Info,
+            1 => Self::Warn,
+            2 => Self::Error,
+            3 => Self::Fatal,
+            _ => return None,
+        })
+    }
+
+    /// Single-character syslog-style marker, as `dmesg` prints it.
+    pub const fn marker(self) -> char {
+        match self {
+            Self::Info => 'I',
+            Self::Warn => 'W',
+            Self::Error => 'E',
+            Self::Fatal => 'F',
+        }
+    }
+}
+
+/// Record origin carried in [`log_record`] records.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogSourceAbi {
+    /// Kernel proper.
+    Kernel = 0,
+    /// A ring-3 process writing through `DebugWrite`.
+    User = 1,
+    /// Boot loader / pre-kernel.
+    Boot = 2,
+}
+
+impl LogSourceAbi {
+    /// Decode a wire byte.
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Kernel,
+            1 => Self::User,
+            2 => Self::Boot,
+            _ => return None,
+        })
+    }
+
+    /// Canonical short label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Kernel => "kern",
+            Self::User => "user",
+            Self::Boot => "boot",
+        }
+    }
+}
 
 /// Aggregate scheduler counters, the first record of a
 /// [`Syscall::SystemSchedStats`] reply.
@@ -1182,6 +1278,7 @@ impl Syscall {
             98 => Self::PciHotplugTrigger,
             99 => Self::PowerTransition,
             100 => Self::SystemCpuThermal,
+            101 => Self::SystemLogRead,
             _ => return None,
         })
     }
@@ -2084,9 +2181,10 @@ pub struct ResourceUnmapArgs {
 #[cfg(test)]
 mod tests {
     use super::{
-        hbi_boot, rights, vmar_flags, CpuMask256, ErrorCode, InterruptEventKey, InterruptEventKind,
-        KnobIdAbi, ResourceKindAbi, ResourceMapArgs, ResourceUnmapArgs, Syscall, TaskRecord,
-        MAX_OBSERVATION_BYTES, MAX_TASK_SLOTS, OBSERVATION_RECORD_SIZE, TASK_ID_SLOT_BITS,
+        hbi_boot, log_record, rights, vmar_flags, CpuMask256, ErrorCode, InterruptEventKey,
+        InterruptEventKind, KnobIdAbi, LogLevelAbi, LogSourceAbi, ResourceKindAbi, ResourceMapArgs,
+        ResourceUnmapArgs, Syscall, TaskRecord, MAX_OBSERVATION_BYTES, MAX_TASK_SLOTS,
+        OBSERVATION_RECORD_SIZE, TASK_ID_SLOT_BITS,
     };
 
     #[test]
@@ -2205,6 +2303,8 @@ mod tests {
         assert_eq!(Syscall::PciHotplugTrigger as u64, 98);
         assert_eq!(Syscall::PowerTransition as u64, 99);
         assert_eq!(Syscall::SystemCpuThermal as u64, 100);
+        assert_eq!(Syscall::SystemLogRead as u64, 101);
+        assert_eq!(Syscall::from_raw(101), Some(Syscall::SystemLogRead));
         assert_eq!(Syscall::ProcessTerminate as u64, 83);
         assert_eq!(Syscall::FutexWait as u64, 84);
         assert_eq!(Syscall::FutexWake as u64, 85);
@@ -2244,7 +2344,8 @@ mod tests {
         assert_eq!(Syscall::from_raw(98), Some(Syscall::PciHotplugTrigger));
         assert_eq!(Syscall::from_raw(99), Some(Syscall::PowerTransition));
         assert_eq!(Syscall::from_raw(100), Some(Syscall::SystemCpuThermal));
-        assert_eq!(Syscall::from_raw(101), None);
+        assert_eq!(Syscall::from_raw(101), Some(Syscall::SystemLogRead));
+        assert_eq!(Syscall::from_raw(102), None);
         assert_eq!(Syscall::from_raw(28), Some(Syscall::VmoCreateEx));
         assert_eq!(Syscall::from_raw(30), Some(Syscall::VmarProtect));
         assert_eq!(Syscall::from_raw(31), Some(Syscall::ChannelPeek));
@@ -2338,8 +2439,9 @@ mod tests {
         assert_eq!(Syscall::from_raw(98), Some(Syscall::PciHotplugTrigger));
         assert_eq!(Syscall::from_raw(99), Some(Syscall::PowerTransition));
         assert_eq!(Syscall::from_raw(100), Some(Syscall::SystemCpuThermal));
+        assert_eq!(Syscall::from_raw(101), Some(Syscall::SystemLogRead));
         // Append-only: the next number past the newest syscall stays unmapped.
-        assert_eq!(Syscall::from_raw(101), None);
+        assert_eq!(Syscall::from_raw(102), None);
     }
 
     #[test]
@@ -2460,6 +2562,27 @@ mod tests {
         assert_eq!(OBSERVATION_RECORD_SIZE, 32);
         assert_eq!(MAX_OBSERVATION_BYTES % OBSERVATION_RECORD_SIZE, 0);
         assert!(MAX_OBSERVATION_BYTES >= OBSERVATION_RECORD_SIZE);
+    }
+
+    #[test]
+    fn log_record_layout_matches_the_kernel_ring() {
+        // huesos-klog states the same numbers for the kernel side. A mismatch
+        // means `dmesg` decodes a shifted stream, where every field still
+        // looks plausible -- the worst failure mode for a diagnostic.
+        assert_eq!(log_record::HEADER_BYTES, 16);
+        assert_eq!(log_record::MAX_TEXT_BYTES, 240);
+        assert_eq!(log_record::MAX_RECORD_BYTES, 256);
+        assert!(log_record::MAX_READ_BYTES >= log_record::MAX_RECORD_BYTES);
+        // Every level and source round-trips, and nothing above the last
+        // variant decodes into a plausible value.
+        for raw in 0..=3u8 {
+            assert_eq!(LogLevelAbi::from_raw(raw).map(|l| l as u8), Some(raw));
+        }
+        assert_eq!(LogLevelAbi::from_raw(4), None);
+        for raw in 0..=2u8 {
+            assert_eq!(LogSourceAbi::from_raw(raw).map(|s| s as u8), Some(raw));
+        }
+        assert_eq!(LogSourceAbi::from_raw(3), None);
     }
 
     #[test]

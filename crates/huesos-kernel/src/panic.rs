@@ -1,5 +1,6 @@
 //! Fatal kernel panic policy and non-returning diagnostics.
 
+use crate::klog::LogLevel;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 use huesos_arch::fault::FaultInfo;
@@ -46,6 +47,13 @@ pub fn from_cpu_fault(info: FaultInfo) -> ! {
     if !become_panic_owner() {
         halt_forever();
     }
+    // Record before stopping the machine: on hardware without a UART the panic
+    // report only exists on the framebuffer, and a photo of a screen is a poor
+    // substitute for a line that can be read back with `dmesg` after reboot --
+    // except that a halted machine cannot run `dmesg` either. The ring entry is
+    // the one copy that survives if the fault happens before the framebuffer is
+    // usable, and it is what a serial-less bring-up actually needs.
+    crate::klog::record_panic(LogLevel::Fatal, "kernel panic (CPU fault)");
     let stopped_peers = stop_machine();
 
     let cpu = huesos_arch::cpu::current_id();
@@ -102,6 +110,7 @@ pub fn from_rust(info: &core::panic::PanicInfo<'_>) -> ! {
     if !become_panic_owner() {
         halt_forever();
     }
+    crate::klog::record_panic(LogLevel::Fatal, "kernel panic (Rust panic)");
     let stopped_peers = stop_machine();
 
     let cpu = huesos_arch::cpu::current_id();

@@ -14,6 +14,7 @@ pub mod boot;
 pub mod boot_key;
 pub mod extable;
 pub mod init;
+pub mod klog;
 pub mod mem;
 pub mod panic;
 pub mod process;
@@ -1356,8 +1357,31 @@ fn err_dbg(msg: &str) {
 
 fn dbg(msg: &str) {
     use core::fmt::Write;
+    // Every kernel progress line goes to the text ring as well as the serial
+    // console: on a machine without a UART the ring is the only record that
+    // exists, and "the screen stopped updating" is not a diagnostic.
+    klog::record(
+        huesos_klog::LogLevel::Info,
+        huesos_klog::LogSource::Kernel,
+        msg.trim_end().as_bytes(),
+    );
     let mut w = huesos_arch::serial::SerialWriter;
     let _ = w.write_str(msg);
+}
+
+/// Log one kernel line at `level`, to the text ring and the serial console.
+///
+/// `klog!` is the macro form used by code that wants a severity other than
+/// `Info`; `dbg` stays for the existing call sites.
+#[macro_export]
+macro_rules! klog {
+    ($level:expr, $($arg:tt)*) => {{
+        $crate::klog::record_fmt(
+            $level,
+            $crate::klog::LogSource::Kernel,
+            format_args!($($arg)*),
+        );
+    }};
 }
 
 fn dbg_num(v: u64) {

@@ -1,0 +1,10 @@
+[package]
+name = "huesos-klog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The kernel's text log ring (`dmesg`). Dependency-free, allocation-free and
+# host-testable: the ring is a set of indices over caller-owned `.bss`, which is
+# what lets it work before the heap exists and be tested without a machine.
+[dependencies]

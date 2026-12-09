@@ -197,7 +197,15 @@ name = "huesos-abi"
 version = "0.1.0"
 
 [[package]]
+name = "huesos-audio"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-blobfs"
+version = "0.1.0"
+
+[[package]]
+name = "huesos-bt"
 version = "0.1.0"
 
 [[package]]
@@ -205,10 +213,12 @@ name = "huesos-coreutils"
 version = "0.1.0"
 dependencies = [
  "huesos-abi",
+ "huesos-fat",
  "huesos-gpt",
  "huesos-hxfs",
  "huesos-std",
  "huesos-tls",
+ "huesos-web",
  "libcanvas",
  "spin",
 ]
@@ -219,6 +229,10 @@ version = "0.1.0"
 dependencies = [
  "log",
 ]
+
+[[package]]
+name = "huesos-fat"
+version = "0.1.0"
 
 [[package]]
 name = "huesos-gpt"
@@ -240,6 +254,9 @@ name = "huesos-std"
 version = "0.1.0"
 dependencies = [
  "huesos-abi",
+ "huesos-audio",
+ "huesos-bt",
+ "huesos-fat",
  "libcanvas",
  "spin",
 ]
@@ -257,6 +274,10 @@ dependencies = [
  "sha2",
  "subtle",
 ]
+
+[[package]]
+name = "huesos-web"
+version = "0.1.0"
 
 [[package]]
 name = "inout"
