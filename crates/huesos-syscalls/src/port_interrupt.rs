@@ -87,7 +87,13 @@ pub(crate) fn sys_interrupt_create_for_resource(
     irq: u32,
     out: *mut HandleValue,
 ) -> SyscallResult {
-    if irq >= 16 && !(0xD0..=0xE7).contains(&irq) {
+    // Legacy ISA IRQs stay below 16; everything above that must be a vector
+    // the IDT actually installs a handler for. Reading the window from
+    // `huesos_abi::msi_vectors` keeps this gate, the planner's ceiling and
+    // the IDT table in lockstep (AP-25): the previous literal `0xD0..=0xE7`
+    // here was correct, but the planner could still hand out `0xE8..0x100`,
+    // which failed exactly at this point and looked like a broken driver.
+    if irq >= 16 && !huesos_abi::msi_vectors::is_pci_msi_vector(irq) {
         return Err(ErrorCode::NotSupported);
     }
     validate_irq_resource(resource_handle, irq)?;

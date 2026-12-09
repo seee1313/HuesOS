@@ -17,9 +17,15 @@ pub const SHUTDOWN_STOP_VECTOR: u8 = 0xF2;
 /// IPI vector used for cross-CPU TLB invalidation.
 pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xF3;
 /// First vector reserved for PCI MSI-X/MSI delivery (`0xD0..=0xDF` NVMe, `0xE0..=0xE7` xHCI/PCI).
-pub const NVME_MSI_VECTOR_BASE: u8 = 0xD0;
+///
+/// Sourced from [`huesos_abi::msi_vectors`] so the IDT window, the
+/// `pci-manager` allocator, the interrupt planner and the
+/// `InterruptCreateForResource` syscall gate cannot drift apart again: a
+/// vector the planner hands out but the IDT does not install is a device that
+/// dies in `Interrupt::create_from_resource` on real hardware.
+pub const NVME_MSI_VECTOR_BASE: u8 = huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE as u8;
 /// Number of contiguous PCI MSI vectors installed in the IDT (`0xD0..=0xE7`).
-pub const NVME_MSI_VECTOR_COUNT: u8 = 24;
+pub const NVME_MSI_VECTOR_COUNT: u8 = huesos_abi::msi_vectors::PCI_MSI_VECTOR_COUNT as u8;
 static PANIC_STOPPED_CPUS: AtomicUsize = AtomicUsize::new(0);
 
 /// Number of peer CPUs that acknowledged the panic-stop IPI.
@@ -390,5 +396,21 @@ mod tests {
         let end = NVME_MSI_VECTOR_BASE + NVME_MSI_VECTOR_COUNT - 1;
         assert!(end < RESCHEDULE_VECTOR);
         assert!(NVME_MSI_VECTOR_BASE >= 0xD0);
+    }
+
+    #[test]
+    fn installed_window_matches_the_abi_window() {
+        // Every vector the planner is allowed to hand out must have a handler
+        // here: the handler table is generated from BASE..BASE+COUNT.
+        assert_eq!(
+            u32::from(NVME_MSI_VECTOR_BASE),
+            huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE
+        );
+        assert_eq!(
+            u32::from(NVME_MSI_VECTOR_BASE + NVME_MSI_VECTOR_COUNT - 1),
+            huesos_abi::msi_vectors::PCI_MSI_VECTOR_LAST
+        );
+        // The IDT must not install over a reserved IPI vector.
+        assert!(NVME_MSI_VECTOR_BASE + NVME_MSI_VECTOR_COUNT <= RESCHEDULE_VECTOR);
     }
 }

@@ -805,11 +805,32 @@ fn insert_new_hotplug_endpoints(
                     ConfigWidth::Dword,
                 )
                 .unwrap_or(0);
+            // A 64-bit memory BAR occupies two dwords: the low half carries
+            // the type bits and the size, the high half is address bits
+            // 63:32 and holds no type. Live sizing emits both halves as
+            // `Bar(n)` / `Bar(n+1)`, so without this skip the planner sees a
+            // second, phantom requirement for the same 64-bit window. That
+            // never shows up on QEMU (NVMe's BAR0 there is 32-bit) but every
+            // real laptop NVMe exposes a 64-bit BAR0.
+            let is_64bit = (raw & 0x6) == 0x4;
+            let is_high_half = bar_index > 0 && {
+                let prev = transport
+                    .read_width(
+                        address,
+                        0x10u16.saturating_add(u16::from(bar_index - 1) * 4),
+                        ConfigWidth::Dword,
+                    )
+                    .unwrap_or(0);
+                (prev & 0x1) == 0 && (prev & 0x6) == 0x4
+            };
+            if is_high_half {
+                continue;
+            }
             bars.push(hotplug::HotplugBarRequirement {
                 bar_index,
                 class: resource.class,
                 len: resource.len,
-                is_64bit: (raw & 0x6) == 0x4,
+                is_64bit,
             });
         }
         if malformed_bar {
@@ -3937,21 +3958,37 @@ fn run_driver_binding_and_handoff(
                     None
                 };
 
-                fn next_irq_vector_window(count: u32) -> u32 {
-                    static NEXT: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0xD0);
-                    NEXT.fetch_add(count, core::sync::atomic::Ordering::Relaxed)
-                }
-                let available_vectors: u16 = if manifest.driver_name == "driver-host-xhci" {
-                    8
-                } else {
-                    16
-                };
+                // Vector windows come from the ABI allocator, which is the
+                // only place that knows the window the IDT really installs
+                // (0xD0..=0xE7, `huesos_abi::msi_vectors`). The old code here
+                // was an unconditional `fetch_add` over a `0xD0` atomic with
+                // an `available_vectors` of 8/16 per device: the second
+                // device was handed 0xE8.. and died in
+                // `Interrupt::create_from_resource` on real hardware, before
+                // it ever reached the polling fallback. Whether that hits
+                // NVMe, xHCI or the NIC depended purely on BDF order.
+                let want_vectors: u32 = 8;
+                let (next_base_vector, available_vectors) =
+                    match IRQ_VECTOR_WINDOW.allocate(want_vectors) {
+                        Some((base, count)) => (base, count as u16),
+                        None => {
+                            // Exhausted: plan with zero vectors so the planner
+                            // lands on INTx/polling instead of minting a vector
+                            // the kernel cannot deliver.
+                            println!(
+                                "[pci-manager] obs i1-irq bdf={:02x}:{:02x}.{} status=vector-window-exhausted fallback=polling",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function()
+                            );
+                            (u32::from(huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE), 0)
+                        }
+                    };
                 let irq_ctx = InterruptAllocatorContext {
                     destination_apic_id: 0,
                     interrupt_remapping_active: false,
                     available_vectors,
-                    next_base_vector: next_irq_vector_window(u32::from(available_vectors)),
+                    next_base_vector,
                 };
                 let irq_plan = match driver_binding::plan_interrupt_transaction(
                     lease.address,
@@ -4049,9 +4086,21 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: u32::from(current_command) | 0x0406,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // Bus master + memory/IO decode must be
+                                // live; INTx_DISABLE must be *clear* so the
+                                // MSI/MSI-X transaction below (or the INTx
+                                // fallback) can actually deliver. The old
+                                // `| 0x0406` set INTx_DISABLE on every handoff,
+                                // so real devices completed commands into the
+                                // CQ but never raised an interrupt.
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -4144,9 +4193,21 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: u32::from(current_command) | 0x0406,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // Bus master + memory/IO decode must be
+                                // live; INTx_DISABLE must be *clear* so the
+                                // MSI/MSI-X transaction below (or the INTx
+                                // fallback) can actually deliver. The old
+                                // `| 0x0406` set INTx_DISABLE on every handoff,
+                                // so real devices completed commands into the
+                                // CQ but never raised an interrupt.
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -4160,9 +4221,18 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: (u32::from(current_command) | 0x0006) & !0x0400,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // INTx delivery needs decode live and
+                                // INTx_DISABLE cleared; the readback mask must
+                                // not include bit 10 or the transaction rolls
+                                // itself back (it used to).
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -4176,9 +4246,21 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: u32::from(current_command) | 0x0406,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // Bus master + memory/IO decode must be
+                                // live; INTx_DISABLE must be *clear* so the
+                                // MSI/MSI-X transaction below (or the INTx
+                                // fallback) can actually deliver. The old
+                                // `| 0x0406` set INTx_DISABLE on every handoff,
+                                // so real devices completed commands into the
+                                // CQ but never raised an interrupt.
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -4373,8 +4455,11 @@ fn run_driver_binding_and_handoff(
                         .filter(|r| r.class == ResourceClass::Io && r.len >= 0x20);
 
                     if modern_caps.is_some() || bar0_io.is_some() {
-                        let cmd_bits: u32 = if bar0_io.is_some() { 0x0407 } else { 0x0406 };
-                        let expect_bits: u32 = if bar0_io.is_some() { 0x0407 } else { 0x0406 };
+                        let cmd_bits: u32 = if bar0_io.is_some() {
+                            u32::from(pci_inventory::COMMAND_DECODE_BITS) | 0x1
+                        } else {
+                            u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                        };
                         let cmd_req = WriteRequest {
                             address: lease.address,
                             header_kind: HeaderKind::Type0Endpoint,
@@ -4382,9 +4467,14 @@ fn run_driver_binding_and_handoff(
                             offset: OFFSET_COMMAND,
                             width: ConfigWidth::Word,
                             max_config_bytes,
-                            value: u32::from(current_command) | cmd_bits,
-                            write_mask: cmd_bits,
-                            expected_readback_mask: expect_bits,
+                            // Decode live, INTx_DISABLE clear: VirtIO modern
+                            // devices deliver their ISR over INTx/MSI, and the
+                            // previous `| 0x0406` masked every interrupt.
+                            value: (u32::from(current_command) | cmd_bits)
+                                & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            write_mask: cmd_bits
+                                | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            expected_readback_mask: cmd_bits,
                             allowlist_entry: None,
                         };
                         let cmd_ok =
@@ -4562,7 +4652,7 @@ fn run_driver_binding_and_handoff(
                     );
                     let modern_caps = parse_virtio_modern_caps(&cfg, &caps);
                     if let Some((common, notify, isr, dev_cfg)) = modern_caps {
-                        let cmd_bits: u32 = 0x0406;
+                        let cmd_bits: u32 = u32::from(pci_inventory::COMMAND_DECODE_BITS);
                         let cmd_req = WriteRequest {
                             address: lease.address,
                             header_kind: HeaderKind::Type0Endpoint,
@@ -4570,8 +4660,10 @@ fn run_driver_binding_and_handoff(
                             offset: OFFSET_COMMAND,
                             width: ConfigWidth::Word,
                             max_config_bytes,
-                            value: u32::from(current_command) | cmd_bits,
-                            write_mask: cmd_bits,
+                            value: (u32::from(current_command) | cmd_bits)
+                                & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            write_mask: cmd_bits
+                                | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
                             expected_readback_mask: cmd_bits,
                             allowlist_entry: None,
                         };
@@ -4713,9 +4805,14 @@ fn run_driver_binding_and_handoff(
                             offset: OFFSET_COMMAND,
                             width: ConfigWidth::Word,
                             max_config_bytes,
-                            value: u32::from(current_command) | 0x0406,
-                            write_mask: 0x0406,
-                            expected_readback_mask: 0x0406,
+                            value: (u32::from(current_command)
+                                | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            expected_readback_mask: u32::from(
+                                pci_inventory::COMMAND_DECODE_BITS,
+                            ),
                             allowlist_entry: None,
                         };
                         let cmd_ok =
@@ -4824,9 +4921,14 @@ fn run_driver_binding_and_handoff(
                             offset: OFFSET_COMMAND,
                             width: ConfigWidth::Word,
                             max_config_bytes,
-                            value: u32::from(current_command) | 0x0406,
-                            write_mask: 0x0406,
-                            expected_readback_mask: 0x0406,
+                            value: (u32::from(current_command)
+                                | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            expected_readback_mask: u32::from(
+                                pci_inventory::COMMAND_DECODE_BITS,
+                            ),
                             allowlist_entry: None,
                         };
                         let cmd_ok =
@@ -4968,9 +5070,21 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: u32::from(current_command) | 0x0406,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // Bus master + memory/IO decode must be
+                                // live; INTx_DISABLE must be *clear* so the
+                                // MSI/MSI-X transaction below (or the INTx
+                                // fallback) can actually deliver. The old
+                                // `| 0x0406` set INTx_DISABLE on every handoff,
+                                // so real devices completed commands into the
+                                // CQ but never raised an interrupt.
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -5064,9 +5178,21 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: u32::from(current_command) | 0x0406,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // Bus master + memory/IO decode must be
+                                // live; INTx_DISABLE must be *clear* so the
+                                // MSI/MSI-X transaction below (or the INTx
+                                // fallback) can actually deliver. The old
+                                // `| 0x0406` set INTx_DISABLE on every handoff,
+                                // so real devices completed commands into the
+                                // CQ but never raised an interrupt.
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -5086,9 +5212,18 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: (u32::from(current_command) | 0x0006) & !0x0400,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // INTx delivery needs decode live and
+                                // INTx_DISABLE cleared; the readback mask must
+                                // not include bit 10 or the transaction rolls
+                                // itself back (it used to).
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -5108,9 +5243,21 @@ fn run_driver_binding_and_handoff(
                                 offset: OFFSET_COMMAND,
                                 width: ConfigWidth::Word,
                                 max_config_bytes,
-                                value: u32::from(current_command) | 0x0406,
-                                write_mask: 0x0406,
-                                expected_readback_mask: 0x0406,
+                                // Bus master + memory/IO decode must be
+                                // live; INTx_DISABLE must be *clear* so the
+                                // MSI/MSI-X transaction below (or the INTx
+                                // fallback) can actually deliver. The old
+                                // `| 0x0406` set INTx_DISABLE on every handoff,
+                                // so real devices completed commands into the
+                                // CQ but never raised an interrupt.
+                                value: (u32::from(current_command)
+                                    | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                    & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                    | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                                expected_readback_mask: u32::from(
+                                    pci_inventory::COMMAND_DECODE_BITS,
+                                ),
                                 allowlist_entry: None,
                             };
                             let _ = write_policy::execute_checked_write(&mut transport, &cmd_req);
@@ -5510,6 +5657,16 @@ const fn hmcf_error_name(error: hmcf::HmcfError) -> &'static str {
 const MEDIATION_DRAIN_BUDGET: u32 = 8;
 #[cfg(not(feature = "force-legacy"))]
 const SPAN_PER_BUS: u64 = 1024 * 1024;
+
+/// Process-wide pre-routed MSI/MSI-X vector window (AP-25).
+///
+/// One cursor for the whole manager, bounded by the window the kernel's IDT
+/// actually installs (`huesos_abi::msi_vectors`). Devices are bound in
+/// topology order, so without a shared, bounded allocator the second device
+/// used to be handed vectors above the IDT window and died in
+/// `Interrupt::create_from_resource` instead of falling back to polling.
+static IRQ_VECTOR_WINDOW: huesos_abi::msi_vectors::PciMsiVectorWindow =
+    huesos_abi::msi_vectors::PciMsiVectorWindow::new();
 
 /// Drain a bounded number of queued mediation requests.
 fn serve_mediation(authority: &mut ConfigAuthority, manager_generation: u64) {

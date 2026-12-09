@@ -426,9 +426,18 @@ pub fn plan_interrupt_transaction(
         return Err(InterruptPlanError::X2ApicDestinationRequiresRemapping);
     }
 
-    // A vector window running past 0x100 would wrap in the MSI data field, so
-    // MSI/MSI-X are unusable then (INTx/polling do not consume vectors).
-    let vector_space_ok = ctx.next_base_vector + u32::from(ctx.available_vectors) <= 0x100;
+    // A vector window is only usable if the kernel can actually deliver it.
+    // The old check here was `next_base_vector + available_vectors <= 0x100`,
+    // which accepts `0xE8..=0xFF`: the MSI data field would carry those fine,
+    // but the IDT installs handlers only for `0xD0..=0xE7`, so the DriverHost
+    // failed in `Interrupt::create_from_resource` on real hardware before it
+    // ever reached the polling fallback. The window now comes from
+    // `huesos_abi::msi_vectors`, the same constants the IDT and the syscall
+    // gate use, and a window that does not fit is planned as INTx/polling.
+    let vector_space_ok = huesos_abi::msi_vectors::pci_msi_window_fits(
+        ctx.next_base_vector,
+        u32::from(ctx.available_vectors),
+    );
 
     // 1. Validate MSI-X if present and preferred.
     if manifest.irq_preference == IrqPreference::MsixThenMsiThenIntx {
@@ -718,6 +727,14 @@ fn build_msi_enable_writes(
         });
     }
     // Enable MSI in Message Control (cap + 2, bit 0 = Enable, bits [6:4] = MME).
+    //
+    // The readback mask covers MME as well as Enable: a controller that
+    // implements fewer vectors than requested silently keeps a smaller MME,
+    // and verifying only bit 0 accepted that as success while the driver went
+    // on to wait for completions on a vector the device was never allowed to
+    // use. MME is only meaningful together with Enable, so both are verified
+    // (the spec also allows hardware to drop MME writes while Enable is still
+    // clear, which is why the field is written in the same transaction).
     writes.push(WriteRequest {
         address,
         header_kind: HeaderKind::Type0Endpoint,
@@ -727,7 +744,7 @@ fn build_msi_enable_writes(
         max_config_bytes: CONVENTIONAL_CONFIG_BYTES,
         value: 0x0001 | mme_bits,
         write_mask: 0x0071,
-        expected_readback_mask: 0x0001,
+        expected_readback_mask: 0x0071,
         allowlist_entry: None,
     });
     writes

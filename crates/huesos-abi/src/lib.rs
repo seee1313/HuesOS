@@ -151,6 +151,13 @@ pub mod broker_policy;
 /// (SystemIO vs SystemMemory vs PCI config) without firmware tables present.
 pub mod gas;
 
+/// Pre-routed PCI MSI/MSI-X vector window (AP-25).
+///
+/// Single source of truth for the `0xD0..=0xE7` window shared by the IDT
+/// installer, the `pci-manager` allocator, the interrupt planner and the
+/// `InterruptCreateForResource` syscall gate.
+pub mod msi_vectors;
+
 /// Namespace for keys emitted through the kernel IRQ-to-port bridge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]

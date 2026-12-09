@@ -41,6 +41,18 @@ pub const INVENTORY_OBS_STAGE_MASK: u32 = 0x00FF_0000;
 /// Bits `24..32`: detail code for the recorded stage (for example the
 /// `BarSizingError` variant when the stage is the `e1-bar` error).
 pub const INVENTORY_OBS_DETAIL_MASK: u32 = 0xFF00_0000;
+/// Command-register bits a driver handoff must have live before the device is
+/// allowed to run: I/O decode, memory decode, and bus master.
+///
+/// Interrupt delivery is deliberately *not* part of this: `INTx_DISABLE`
+/// (bit 10, `0x0400`) is set or cleared by the interrupt transaction in
+/// `huesos_pci::driver_binding`, never by the handoff, because a handoff that
+/// left `INTx_DISABLE` set produced devices that received no interrupts at all
+/// while the trace looked healthy.
+pub const COMMAND_DECODE_BITS: u16 = 0x0006;
+/// `INTx_DISABLE` in the Command register (bit 10).
+pub const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+
 /// Known snapshot flags in v1.
 pub const INVENTORY_FLAGS_V1: u32 = INVENTORY_FLAG_LIVE_SIZED
     | INVENTORY_FLAG_BINDING_COMPLETE
