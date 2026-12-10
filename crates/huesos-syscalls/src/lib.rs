@@ -56,17 +56,18 @@ use huesos_abi::{
 };
 
 pub use callbacks::{
-    set_clock_fn, set_clock_ns_fn, set_cpu_count_fn, set_cpu_mask_fn, set_cpu_online_fn,
-    set_cpu_thermal_fn, set_current_cpu_fn, set_debug_write_fn, set_exit_fn, set_heap_extend_fn,
-    set_iommu_status_fn, set_process_create_fn, set_process_create_in_job_fn,
+    debug_on_error_only, set_clock_fn, set_clock_ns_fn, set_cpu_count_fn, set_cpu_mask_fn,
+    set_cpu_online_fn, set_cpu_thermal_fn, set_current_cpu_fn, set_debug_on_error_only,
+    set_debug_write_fn, set_exit_fn, set_heap_extend_fn, set_iommu_status_fn,
+    set_kernel_log_read_fn, set_process_create_fn, set_process_create_in_job_fn,
     set_process_terminate_fn, set_resource_map_fn, set_resource_unmap_fn, set_sched_set_policy_fn,
     set_sched_stats_fns, set_shutdown_fn, set_task_count_fn, set_task_record_fn,
     set_thread_exit_fn, set_thread_get_gs_base_fn, set_thread_set_fs_base_fn,
     set_thread_set_gs_base_fn, set_thread_start_ex_fn, set_thread_start_fn, set_vmar_map_fn,
     set_vmar_protect_fn, set_vmar_unmap_fn, set_yield_fn, CpuThermalFn, HeapExtendFn,
-    IommuStatusFn, ProcessCreateFn, ProcessCreateInJobFn, ProcessTerminateFn, ResourceMapFn,
-    ResourceUnmapFn, SchedSetPolicyFn, ThreadGetGsBaseFn, ThreadSetGsBaseFn, ThreadStartExFn,
-    ThreadStartFn, VmarMapFn, VmarOpFn,
+    IommuStatusFn, KernelLogReadFn, ProcessCreateFn, ProcessCreateInJobFn, ProcessTerminateFn,
+    ResourceMapFn, ResourceUnmapFn, SchedSetPolicyFn, ThreadGetGsBaseFn, ThreadSetGsBaseFn,
+    ThreadStartExFn, ThreadStartFn, VmarMapFn, VmarOpFn,
 };
 
 /// Result type for syscalls: `Ok(value)` or a negative error code.

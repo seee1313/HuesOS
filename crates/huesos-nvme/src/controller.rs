@@ -360,7 +360,7 @@ impl<T: NvmeTransport> Controller<T> {
                 return false;
             }
             // Sample the clock only every stride: it is a syscall in ring 3.
-            if iterations % POLL_CLOCK_STRIDE == 0 {
+            if iterations.is_multiple_of(POLL_CLOCK_STRIDE) {
                 if let (Some(start), Some(now)) = (start, self.now_ns()) {
                     if deadline_passed(start, now, timeout_ns) {
                         return false;
@@ -572,7 +572,7 @@ impl<T: NvmeTransport> Controller<T> {
         // `cc::enable(0, ...)` never enabled on such a device.
         let min_page_size = cap::min_page_size(capv);
         self.page_size = u32::try_from(min_page_size).map_err(|_| NvmeError::InvalidArgs)?;
-        let mps = (min_page_size.trailing_zeros().saturating_sub(12) & 0xF) as u32;
+        let mps = min_page_size.trailing_zeros().saturating_sub(12) & 0xF;
         self.doorbell_stride = cap::doorbell_stride_bytes(capv);
         let mqes_entries = cap::mqes(capv).max(2);
         self.max_queue_size = mqes_entries;
@@ -779,10 +779,10 @@ impl<T: NvmeTransport> Controller<T> {
 
     /// CC entry-size bits matching the page size in use.
     fn cc_size_bits(&self) -> u32 {
-        let mps = (u64::from(self.page_size)
+        let mps = u64::from(self.page_size)
             .trailing_zeros()
             .saturating_sub(12)
-            & 0xF) as u32;
+            & 0xF;
         cc::enable(mps, 6, 4, cc::CSS_NVM) & !cc::EN
     }
 

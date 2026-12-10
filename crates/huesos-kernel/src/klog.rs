@@ -24,11 +24,9 @@
 
 use core::fmt;
 
+use huesos_klog::LogRing;
 pub use huesos_klog::{LogLevel, LogSource};
-use huesos_klog::{LogRing, MAX_TEXT_BYTES};
-use huesos_syscalls::callbacks::{
-    read_kernel_log_into, set_debug_on_error_only, set_kernel_log_read_fn,
-};
+use huesos_syscalls::{set_debug_on_error_only, set_kernel_log_read_fn};
 
 /// Bytes of `.bss` the ring occupies.
 ///
