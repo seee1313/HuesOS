@@ -3909,9 +3909,9 @@ fn run_driver_binding_and_handoff(
         // on its BAR, which the rest of this path can only describe as a dead
         // controller. Move it back to D0 before anything reads a BAR.
         let max_config_bytes = if cfg!(feature = "force-legacy") {
-            CONVENTIONAL_CONFIG_BYTES as u16
+            CONVENTIONAL_CONFIG_BYTES
         } else {
-            ENHANCED_CONFIG_BYTES as u16
+            ENHANCED_CONFIG_BYTES
         };
         let _ = ensure_device_in_d0(
             lease.address,
@@ -4078,7 +4078,7 @@ fn run_driver_binding_and_handoff(
                                 lease.address.device(),
                                 lease.address.function()
                             );
-                        (u32::from(huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE), 0)
+                        (huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE, 0)
                     }
                 };
                 let irq_ctx = InterruptAllocatorContext {
