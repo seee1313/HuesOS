@@ -570,7 +570,7 @@ mod tests {
         };
         // Sequence numbers are strictly increasing and end at the last write.
         assert!(records.windows(2).all(|w| w[1] == w[0] + 1));
-        assert_eq!(*records.last().unwrap(), 8);
+        assert_eq!(records.last(), Some(&8));
         assert!(records.len() < 8, "the ring is smaller than the log");
     }
 
