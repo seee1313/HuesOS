@@ -256,7 +256,7 @@ impl<const N: usize> LogRing<N> {
         if self.records == 0 {
             return 0;
         }
-        self.next_sequence.saturating_sub(self.records as u64)
+        self.next_sequence.saturating_sub(self.records)
     }
 
     /// Sequence number the next [`Self::write`] will use.
