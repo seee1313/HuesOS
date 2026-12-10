@@ -23,10 +23,7 @@ const POLL_BUDGET: u32 = 200_000;
 #[derive(Clone, Copy)]
 enum WaitTarget {
     /// `wait_ready` for one stage's `name:ready`.
-    Ready {
-        index: usize,
-        timeout_secs: u32,
-    },
+    Ready { index: usize, timeout_secs: u32 },
     /// `drain`: every stage still unsettled.
     Drain,
 }
