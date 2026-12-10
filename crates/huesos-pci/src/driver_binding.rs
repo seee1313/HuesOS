@@ -1377,7 +1377,7 @@ const PM_CSR_BODY_OFFSET: u16 = 4;
 
 /// The PM capability body must fit in conventional config space.
 fn pm_csr_fits(offset: u8) -> bool {
-    u16::from(offset) + PM_CSR_BODY_OFFSET + 2 <= CONVENTIONAL_CONFIG_BYTES as u16
+    u16::from(offset) + PM_CSR_BODY_OFFSET + 2 <= CONVENTIONAL_CONFIG_BYTES
 }
 
 /// Plan the writes that take a function to D0 before its driver sees it.
