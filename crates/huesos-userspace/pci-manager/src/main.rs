@@ -3097,13 +3097,21 @@ fn run_live_bar_inventory_and_planner(
         legacy_ioport: authority.legacy_ioport.as_ref(),
     };
 
-    let collect = bar_sizing::collect_live_bar_inventory(
+    let mut partial = false;
+    let collect = bar_sizing::collect_with_firmware_fallback(
         &mut transport,
         &snapshot,
         &apertures,
         &NoActiveLeases,
+        firmware_validation.as_ref(),
+        |error| {
+            partial = true;
+            authority.obs_stage = 1;
+            authority.obs_detail = sizing_error_code(&error);
+            println!("[pci-manager] obs e1-bar status=function-fallback detail={error:?}");
+        },
     );
-    let live_probe_ok = collect.is_ok();
+    let live_probe_ok = collect.is_ok() && !partial;
     let live = match collect {
         Ok(live) => live,
         Err(err) => {
@@ -3251,8 +3259,10 @@ fn run_live_bar_inventory_and_planner(
         writes_len,
         live.rom_bars.len()
     );
-    authority.obs_stage = 6;
-    authority.obs_detail = 0;
+    if live_probe_ok && authority.obs_stage != 5 {
+        authority.obs_stage = 6;
+        authority.obs_detail = 0;
+    }
     authority.live_validation = Some(effective_validation);
     authority.resource_plan = Some(plan);
     establish_device_leases(bootstrap, authority, manager_generation);
@@ -4133,7 +4143,7 @@ fn run_driver_binding_and_handoff(
                 if manifest.driver_name == "nvme-host" {
                     let bar0 = plan
                         .find(lease.address, ResourceRegister::Bar(0))
-                        .filter(|r| r.len >= 0x1000);
+                        .filter(|r| r.class != ResourceClass::Io && r.len >= 0x2000);
                     let Some(bar0) = bar0 else {
                         println!(
                             "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=missing-bar0",
@@ -4146,22 +4156,27 @@ fn run_driver_binding_and_handoff(
                     };
                     let bar0_base = bar0.cpu_base;
                     let bar0_len = bar0.len;
-                    let Ok(mmio_handle) = libcanvas::device_lease::mint_resource(
+                    let mmio_result = libcanvas::device_lease::mint_resource(
                         &lease.handle,
                         ResourceKindAbi::Mmio,
                         lease.generation,
                         bar0_base,
                         bar0_len,
                         true,
-                    ) else {
-                        println!(
-                            "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=mmio-mint-failed",
+                    );
+                    let mmio_handle = match mmio_result {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            println!(
+                            "[pci-manager] obs j2-nvme bdf={:02x}:{:02x}.{} status=mmio-mint-failed bar0={bar0_base:#x}+{bar0_len:#x} error={}",
                             lease.address.bus(),
                             lease.address.device(),
-                            lease.address.function()
+                            lease.address.function(),
+                            error.as_str()
                         );
-                        authority.bind_code = 4;
-                        continue;
+                            authority.bind_code = 4;
+                            continue;
+                        }
                     };
 
                     let max_config_bytes = if cfg!(feature = "force-legacy") {

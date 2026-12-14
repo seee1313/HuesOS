@@ -23,7 +23,6 @@ use alloc::vec::Vec;
 use huesos_abi::log_record::{HEADER_BYTES, MAX_READ_BYTES, MAX_RECORD_BYTES};
 use huesos_abi::{LogLevelAbi, LogSourceAbi};
 use huesos_coreutils as cu;
-use libcanvas::print;
 
 cu::coreutil_entry!(run);
 
@@ -73,7 +72,10 @@ fn read_all() -> Vec<Entry> {
         let written = match libcanvas::system::log_read(after, &mut buffer) {
             Ok(0) => break,
             Ok(written) => written,
-            Err(_) => break,
+            Err(error) => {
+                cu::errln(&format!("dmesg: log read failed: {}", error.as_str()));
+                break;
+            }
         };
         let mut consumed = 0usize;
         while consumed + HEADER_BYTES <= written {
@@ -107,7 +109,7 @@ fn read_all() -> Vec<Entry> {
                     source,
                     text,
                 });
-                after = sequence + 1;
+                after = sequence;
             }
             consumed = text_end;
         }
@@ -149,12 +151,12 @@ fn run() -> i32 {
                 }
             }
             "-h" | "--help" => {
-                print!(
+                cu::out(
                     "usage: dmesg [-n COUNT] [-q] [-w] [-f FILE]\n\
                      \n\
                      Prints the kernel text log ring. Records are shown oldest first\n\
                      with their sequence number, level and origin; a gap in the\n\
-                     sequence numbers means the ring wrapped and older lines were lost.\n"
+                     sequence numbers means the ring wrapped and older lines were lost.\n",
                 );
                 return 0;
             }
@@ -165,45 +167,49 @@ fn run() -> i32 {
 
     let entries = read_all();
     if entries.is_empty() {
-        print!("dmesg: kernel log ring is empty\n");
+        cu::outln("dmesg: kernel log ring is empty");
+        if follow {
+            follow_ring(0, quiet, &mut sink);
+        }
         return 0;
     }
     let start = match newest_only {
         Some(count) => entries.len().saturating_sub(count),
         None => 0,
     };
-    let first = entries[start].sequence;
     let last = entries[entries.len() - 1].sequence;
     for entry in &entries[start..] {
         emit(entry, quiet, &mut sink);
     }
     if follow {
-        follow_ring(last + 1, quiet, &mut sink);
+        follow_ring(last, quiet, &mut sink);
         return 0;
     }
     if let Some(sink) = sink.filter(|sink| !sink.failed) {
         let _ = sink.file.fsync();
     }
-    print!(
-        "dmesg: {} record(s), sequence {}-{}\n",
-        entries.len() - start,
-        first,
-        last
-    );
+    if let Some(first) = entries.get(start) {
+        cu::outln(&format!(
+            "dmesg: {} record(s), sequence {}-{}",
+            entries.len() - start,
+            first.sequence,
+            last
+        ));
+    }
     0
 }
 
 fn emit(entry: &Entry, quiet: bool, sink: &mut Option<LogFile>) {
     if quiet {
-        print!("{}\n", entry.text);
+        cu::outln(&entry.text);
     } else {
-        print!(
-            "[{:>8}] {} {}: {}\n",
+        cu::outln(&format!(
+            "[{:>8}] {} {}: {}",
             entry.sequence,
             entry.level.marker(),
             entry.source.label(),
             entry.text
-        );
+        ));
     }
     if let Some(sink) = sink.as_mut().filter(|sink| !sink.failed) {
         let mut line = entry.text.clone();
@@ -263,7 +269,7 @@ fn follow_ring(mut after: u64, quiet: bool, sink: &mut Option<LogFile>) {
                     quiet,
                     sink,
                 );
-                after = sequence + 1;
+                after = sequence;
             }
             consumed = end;
         }

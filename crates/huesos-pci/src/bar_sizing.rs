@@ -103,8 +103,21 @@ pub fn collect_live_bar_inventory(
     apertures: &[RootAperture],
     leases: &impl LeaseStateLookup,
 ) -> Result<LiveBarInventory, BarSizingError> {
+    collect_with_firmware_fallback(transport, topology, apertures, leases, None, |_| {})
+}
+
+#[doc = "Keep assigned firmware ranges for individually unprobeable functions and revalidate the combined inventory. A fallback inhibits relocation."]
+pub fn collect_with_firmware_fallback(
+    transport: &mut impl ConfigReadWriteTransport,
+    topology: &TopologySnapshot,
+    apertures: &[RootAperture],
+    leases: &impl LeaseStateLookup,
+    firmware: Option<&ValidationReport>,
+    mut on_fallback: impl FnMut(BarSizingError),
+) -> Result<LiveBarInventory, BarSizingError> {
     let mut resources = Vec::new();
     let mut rom_bars = Vec::new();
+    let mut partial = false;
 
     for node in topology.nodes() {
         let addr = node.function.address;
@@ -116,7 +129,8 @@ pub fn collect_live_bar_inventory(
             FunctionKind::PciBridge { .. } => HeaderKind::Type1Bridge,
         };
         let root_id = root_id_of(topology, addr).ok_or(BarSizingError::ValidationFailed)?;
-        size_function_bars(
+        let checkpoint = resources.len();
+        if let Err(error) = size_function_bars(
             transport,
             addr,
             header_kind,
@@ -124,9 +138,37 @@ pub fn collect_live_bar_inventory(
             apertures,
             &mut resources,
             &mut rom_bars,
-        )?;
+        ) {
+            let Some(report) = firmware else {
+                return Err(error);
+            };
+            if !matches!(
+                error,
+                BarSizingError::MalformedBarMask { .. }
+                    | BarSizingError::WriteFailed(
+                        _,
+                        OFFSET_COMMAND,
+                        WritePolicyError::ReadbackMismatch { expected: 0, .. }
+                    )
+            ) {
+                return Err(error);
+            }
+            resources.truncate(checkpoint);
+            for entry in report
+                .resources()
+                .iter()
+                .filter(|entry| entry.resource.owner == addr)
+            {
+                push_resource(&mut resources, entry.resource)?;
+            }
+            partial = true;
+            on_fallback(error);
+        }
     }
 
+    if partial {
+        resources.retain(|resource| resource.assigned);
+    }
     let validation = validate_firmware_resources(topology, apertures, &resources)
         .map_err(|_| BarSizingError::ValidationFailed)?;
     Ok(LiveBarInventory {
@@ -734,8 +776,7 @@ mod tests {
                         true
                     } else if self.fail_restore_bar == Some(idx) {
                         false
-                    } else if idx == 2 {
-                        // Upper 32 bits of 64-bit BAR1: all 32 bits are writable address bits.
+                    } else if idx > 0 && self.bars[idx - 1] & 7 == 4 {
                         self.bars[idx] = value & self.masks[idx];
                         true
                     } else if (self.bars[idx] & 1) == 1 {
@@ -880,6 +921,87 @@ mod tests {
         let res = collect_live_bar_inventory(&mut transport, &topo, &[], &OnlineLease(addr));
         assert_eq!(res, Err(BarSizingError::DeviceOnlineLeased(addr)));
         assert_eq!(transport.writes, 0);
+    }
+
+    #[test]
+    fn read_only_command_does_not_shrink_other_endpoint_bars() {
+        let Ok(host) = PciAddress::try_new(0, 0, 0, 0) else {
+            return;
+        };
+        let Ok(disk) = PciAddress::try_new(0, 0, 1, 0) else {
+            return;
+        };
+        let endpoint = |address, class, subclass, prog_if| DiscoveredFunction {
+            address,
+            vendor_id: 0x1022,
+            device_id: 0x1234,
+            class_code: ClassCode {
+                class,
+                subclass,
+                prog_if,
+            },
+            kind: FunctionKind::Endpoint,
+        };
+        let roots = [RootBus {
+            root_id: 1,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }];
+        let functions = [endpoint(host, 6, 0, 0), endpoint(disk, 1, 8, 2)];
+        let topology = build_snapshot(1, &roots, &functions).expect("topology");
+        let apertures = [RootAperture {
+            root_id: 1,
+            class: ResourceClass::Mmio32,
+            pci_base: 0xfce0_0000,
+            cpu_base: 0xfce0_0000,
+            len: 0x100000,
+        }];
+        let firmware = validate_firmware_resources(&topology, &apertures, &[]).expect("firmware");
+        struct MixedTransport(FakeBarTransport);
+        impl ConfigReadWriteTransport for MixedTransport {
+            fn read_width(
+                &mut self,
+                addr: PciAddress,
+                offset: u16,
+                width: ConfigWidth,
+            ) -> Option<u32> {
+                if addr.device() == 0 {
+                    return Some(7);
+                }
+                self.0.read_width(addr, offset, width)
+            }
+            fn write_width(
+                &mut self,
+                addr: PciAddress,
+                offset: u16,
+                width: ConfigWidth,
+                value: u32,
+            ) -> bool {
+                addr.device() == 0 || self.0.write_width(addr, offset, width, value)
+            }
+        }
+        let mut transport = MixedTransport(FakeBarTransport::new_endpoint());
+        transport.0.bars = [0xfce0_0004, 0, 0, 0, 0, 0];
+        transport.0.masks = [0xffff_c004, u32::MAX, 0, 0, 0, 0];
+        let mut failures = Vec::new();
+        let inventory = collect_with_firmware_fallback(
+            &mut transport,
+            &topology,
+            &apertures,
+            &NoActiveLeases,
+            Some(&firmware),
+            |error| failures.push(error),
+        )
+        .expect("mixed inventory");
+        assert_eq!(failures.len(), 1);
+        let bar = inventory
+            .validation
+            .find(disk, ResourceRegister::Bar(0))
+            .expect("disk BAR");
+        assert_eq!(bar.resource.len, 0x4000);
+        assert_eq!(bar.cpu_base, Some(0xfce0_0000));
+        assert_eq!(transport.0.cmd, 7);
     }
 
     #[test]
