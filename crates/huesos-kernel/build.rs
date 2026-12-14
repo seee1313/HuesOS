@@ -622,6 +622,15 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "crates/huesos-gpt",
         "crates/huesos-rtw88",
         "crates/huesos-tls",
+        "crates/huesos-pci",
+        "crates/huesos-nvme",
+        "crates/huesos-usb",
+        "crates/huesos-fat",
+        "crates/huesos-blobfs",
+        "crates/huesos-blake2",
+        "crates/huesos-bootux",
+        "crates/huesos-hxfs-proto",
+        "crates/huesos-web",
     ] {
         println!("cargo:rerun-if-changed={crate_dir}");
         println!("cargo:rerun-if-changed={crate_dir}/src");

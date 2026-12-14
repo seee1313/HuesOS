@@ -490,18 +490,18 @@ pub fn parse_ivrs(bytes: &[u8]) -> IommuDiscoveryReport {
                         }
                         4 => {
                             if let Some(start_bdf) = range_start.take() {
-                                if start_bdf == 0 && bdf >= 0x00FF {
+                                let span = usize::from(bdf.wrapping_sub(start_bdf)) + 1;
+                                if (start_bdf == 0 && bdf >= 0x00FF)
+                                    || (bdf >= start_bdf
+                                        && span > MAX_UNIT_SCOPE_BDFS - scope_count)
+                                {
                                     include_all = true;
                                 } else if bdf >= start_bdf {
                                     let mut cur = start_bdf;
                                     loop {
-                                        if scope_count < MAX_UNIT_SCOPE_BDFS
-                                            && !scope_bdfs[..scope_count].contains(&cur)
-                                        {
+                                        if !scope_bdfs[..scope_count].contains(&cur) {
                                             scope_bdfs[scope_count] = cur;
                                             scope_count += 1;
-                                        } else if scope_count >= MAX_UNIT_SCOPE_BDFS {
-                                            break;
                                         }
                                         if cur == bdf {
                                             break;
@@ -527,10 +527,13 @@ pub fn parse_ivrs(bytes: &[u8]) -> IommuDiscoveryReport {
                     while s < scope_count {
                         let cand = scope_bdfs[s];
                         let cur_n = usize::from(unit.scope_bdf_count);
-                        if cur_n < MAX_UNIT_SCOPE_BDFS && !unit.scope_bdfs[..cur_n].contains(&cand)
-                        {
-                            unit.scope_bdfs[cur_n] = cand;
-                            unit.scope_bdf_count += 1;
+                        if !unit.scope_bdfs[..cur_n].contains(&cand) {
+                            if cur_n < MAX_UNIT_SCOPE_BDFS {
+                                unit.scope_bdfs[cur_n] = cand;
+                                unit.scope_bdf_count += 1;
+                            } else {
+                                unit.include_pci_all = true;
+                            }
                         }
                         s += 1;
                     }
@@ -783,5 +786,35 @@ mod tests {
         assert_eq!(report.units[0].register_base, 0xFED8_0000);
         assert_eq!(report.units[0].scope_bdf_count, 1);
         assert_eq!(report.units[0].scope_bdfs[0], 0x0018);
+    }
+
+    #[test]
+    fn ivrs_client_range_wider_than_scope_list_covers_whole_segment() {
+        // 48B IVRS hdr + 52B IVHD 0x40 (Select 00:00.0, Start 00:01.0,
+        // End ff:1f.6) as AGESA publishes on Ryzen laptops.
+        let mut ivrs = [0u8; 100];
+        ivrs[0..4].copy_from_slice(b"IVRS");
+        ivrs[4..8].copy_from_slice(&(100u32).to_le_bytes());
+        ivrs[8] = 2;
+        ivrs[36..40].copy_from_slice(&(48u32 << 8).to_le_bytes());
+
+        ivrs[48] = 0x40;
+        ivrs[50..52].copy_from_slice(&52u16.to_le_bytes());
+        ivrs[56..64].copy_from_slice(&0xFD20_0000u64.to_le_bytes());
+        ivrs[88] = 0x02;
+        ivrs[92] = 0x03;
+        ivrs[93..95].copy_from_slice(&0x0008u16.to_le_bytes());
+        ivrs[96] = 0x04;
+        ivrs[97..99].copy_from_slice(&0xFFFEu16.to_le_bytes());
+
+        seal_acpi_checksum(&mut ivrs);
+        let report = discover_from_acpi_tables(None, Some(&ivrs));
+        assert_eq!(report.status, FirmwareIommuStatus::Valid);
+        assert_eq!(report.unit_count, 1);
+        assert!(report.units[0].include_pci_all);
+        let Ok(nvme) = PciAddress::try_new(0, 2, 0, 0) else {
+            return;
+        };
+        assert!(report.unit_for_requester(nvme).is_some());
     }
 }

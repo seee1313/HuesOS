@@ -291,7 +291,9 @@ pub fn ram_safe_prefix_for_window(
     let end = base.checked_add(span)?;
     // First address at or after `base` that is usable RAM and not covered
     // by any declared config aperture; the prefix ends there.
-    let limit = first_unreserved_ram(base, usable_ram, reserved).unwrap_or(end);
+    let limit = first_unreserved_ram(base, usable_ram, reserved)
+        .unwrap_or(end)
+        .min(end);
     let mut prefix = limit.checked_sub(base)?;
     prefix -= prefix % crate::hmcf::BUS_BYTES;
     (prefix >= crate::hmcf::BUS_BYTES).then_some(prefix)
@@ -608,6 +610,16 @@ mod tests {
         assert_eq!(
             ram_safe_prefix_for_window(0xF800_0000, 256 << 20, &ram, &reserved),
             Some(256 << 20)
+        );
+    }
+
+    #[test]
+    fn ecam_stops_before_device_bars_in_the_gap_to_high_ram() {
+        let window = (0xf000_0000, 128 << 20);
+        let ram = [(0, 0xc000_0000), (0x1_0000_0000, 12 << 30)];
+        assert_eq!(
+            ram_safe_prefix_for_window(window.0, window.1, &ram, &[window]),
+            Some(window.1)
         );
     }
 
