@@ -370,6 +370,8 @@ static uacpi_status push_root_address(
     if (common->direction != UACPI_PRODUCER)
         return UACPI_STATUS_OK;
 
+    if (len == 0 && (common->type == UACPI_RANGE_IO || common->type == UACPI_RANGE_MEMORY))
+        return UACPI_STATUS_OK;
     if (len == 0)
         return UACPI_STATUS_INVALID_ARGUMENT;
     if (min > UINT64_MAX - len)

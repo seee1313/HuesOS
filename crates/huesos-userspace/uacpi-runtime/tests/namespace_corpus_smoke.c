@@ -888,6 +888,33 @@ int main(void)
     }
     uacpi_state_reset();
 
+    const size_t producer_io = 46 + 2 * 16;
+    const size_t producer_mmio = producer_io + 16;
+    memset(root_aml_buf + producer_io + 14, 0, 2);
+    memset(root_aml_buf + producer_mmio + 22, 0, 4);
+    setup_corpus(root_aml_buf, sizeof(root_aml_buf));
+    if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
+        hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
+        hues_uacpi_collect_pci_roots(&roots_out) != UACPI_STATUS_OK ||
+        roots_out.root_count != 1 || roots_out.roots[0].end_bus != 3 ||
+        roots_out.aperture_count != 1 || roots_out.roots[0].aperture_count != 1 ||
+        roots_out.apertures[0].cpu_base != 0x500000000ULL) {
+        fprintf(stderr, "empty IO/MMIO windows disrupted PCI root discovery\n");
+        return 1;
+    }
+    uacpi_state_reset();
+
+    const size_t bus_range = 46;
+    memset(root_aml_buf + bus_range + 14, 0, 2);
+    setup_corpus(root_aml_buf, sizeof(root_aml_buf));
+    if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
+        hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
+        hues_uacpi_collect_pci_roots(&roots_out) != UACPI_STATUS_INVALID_ARGUMENT) {
+        fprintf(stderr, "empty PCI bus range was not rejected\n");
+        return 1;
+    }
+    uacpi_state_reset();
+
     /* AP-15 Case 7: Conflicting _BBN=1 vs _CRS bus 0..=3 fails closed. */
     static const uint8_t ap15_bad_bbn_aml[] = {
         /* Scope(\_SB_) */
