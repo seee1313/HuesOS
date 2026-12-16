@@ -2052,8 +2052,7 @@ impl DriverManager {
             }
             return;
         };
-        for idx in 0..MAX_XHCI_SLOTS {
-            let drv_name = XHCI_DRIVER_NAMES[idx];
+        for (idx, &drv_name) in XHCI_DRIVER_NAMES.iter().enumerate() {
             if self.xhci_slots[idx].host.is_some()
                 || self.xhci_slots[idx].failed
                 || self.xhci_slots[idx].lease_ro.is_none()
@@ -5166,14 +5165,14 @@ impl DriverManager {
                 self.wlan_generation
             );
         }
-        for idx in 0..MAX_XHCI_SLOTS {
+        for (idx, &drv_name) in XHCI_DRIVER_NAMES.iter().enumerate() {
             let slot = &self.xhci_slots[idx];
             if let Some(h) = slot.host.as_ref() {
                 let _ = writeln!(
                     out,
                     "{:#x}\t{}\t{}\t{}\t0",
                     h.process.koid().unwrap_or(0),
-                    XHCI_DRIVER_NAMES[idx],
+                    drv_name,
                     if slot.ready {
                         "online"
                     } else if slot.failed {
@@ -5567,11 +5566,10 @@ impl DriverManager {
     fn poll_xhci_host(&mut self) {
         let mut buf = [0u8; 96];
         let mut inventory_changed = false;
-        for idx in 0..MAX_XHCI_SLOTS {
+        for (idx, &drv_name) in XHCI_DRIVER_NAMES.iter().enumerate() {
             let Some(host) = self.xhci_slots[idx].host.take() else {
                 continue;
             };
-            let drv_name = XHCI_DRIVER_NAMES[idx];
             let mut keep_alive = true;
             let mut budget = POLL_BUDGET_PER_TICK;
             loop {
