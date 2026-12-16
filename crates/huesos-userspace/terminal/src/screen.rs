@@ -314,10 +314,10 @@ impl Screen {
         let (grid_cols, grid_rows) = match canvas.as_ref() {
             Some(c) => {
                 let metrics = font_metrics(TextFont::Cozette6x13);
-                let cols = ((c.width() / metrics.advance.max(1)) as usize)
-                    .clamp(DEFAULT_COLS, MAX_COLS);
-                let rows = ((c.height() / metrics.line_height.max(1)) as usize)
-                    .clamp(DEFAULT_ROWS, MAX_ROWS);
+                let cols_raw = (c.width() / metrics.advance.max(1)) as usize;
+                let rows_raw = (c.height() / metrics.line_height.max(1)) as usize;
+                let cols = cols_raw.clamp(DEFAULT_COLS, MAX_COLS);
+                let rows = rows_raw.clamp(DEFAULT_ROWS, MAX_ROWS);
                 (cols, rows)
             }
             None => (DEFAULT_COLS, DEFAULT_ROWS),
@@ -1585,8 +1585,7 @@ impl Screen {
                 self.presented_cells[dst_start..dst_start + copy_len]
                     .copy_from_slice(&row_data[..copy_len]);
                 if copy_len < cols {
-                    self.presented_cells[dst_start + copy_len..dst_start + cols]
-                        .fill(DEFAULT_CELL);
+                    self.presented_cells[dst_start + copy_len..dst_start + cols].fill(DEFAULT_CELL);
                 }
             }
         }

@@ -1278,11 +1278,7 @@ fn publish_initial_hpwr(
     Some((vmo, seq))
 }
 
-fn write_hpwr_snapshot(
-    vmo: &Vmo,
-    seq: &mut u32,
-    snap: &huesos_abi::power::PowerSnapshot,
-) {
+fn write_hpwr_snapshot(vmo: &Vmo, seq: &mut u32, snap: &huesos_abi::power::PowerSnapshot) {
     let next_even = seq.wrapping_add(2).max(2) & !1;
     let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES];
     if huesos_abi::power::encode_snapshot(snap, next_even, &mut buf).is_none() {
