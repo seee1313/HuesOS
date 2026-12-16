@@ -150,6 +150,60 @@ fn execute_hw_transition(
     unsafe {
         if is_s5_poweroff {
             if s5_valid {
+                // Disable and clear pending GPE wake sources so an EC, USB, or
+                // PME event cannot immediately abort the S5 transition.
+                for gpe_opt in [regs.gpe0_blk, regs.gpe1_blk] {
+                    if let Some((gpe_base, gpe_len)) = gpe_opt {
+                        let half = u16::from(gpe_len / 2);
+                        match gpe_base {
+                            FadtRegTarget::Io(port) => {
+                                // Write 0 to enable registers first, then RW1C status.
+                                for i in 0..half {
+                                    x86_64::instructions::port::Port::<u8>::new(
+                                        port.wrapping_add(half + i),
+                                    )
+                                    .write(0x00);
+                                }
+                                for i in 0..half {
+                                    x86_64::instructions::port::Port::<u8>::new(
+                                        port.wrapping_add(i),
+                                    )
+                                    .write(0xFF);
+                                }
+                            }
+                            FadtRegTarget::Mmio(phys) => {
+                                let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                for i in 0..half {
+                                    core::ptr::write_volatile(
+                                        (virt + u64::from(half + i)) as *mut u8,
+                                        0x00,
+                                    );
+                                }
+                                for i in 0..half {
+                                    core::ptr::write_volatile(
+                                        (virt + u64::from(i)) as *mut u8,
+                                        0xFF,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Clear WAK_STS (bit 7, RW1C) on HW-reduced platforms before
+                // writing SLEEP_CONTROL_REG.
+                if let Some(sts_target) = regs.sleep_sts_reg {
+                    match sts_target {
+                        FadtRegTarget::Io(port) => {
+                            x86_64::instructions::port::Port::<u8>::new(port).write(1 << 7);
+                        }
+                        FadtRegTarget::Mmio(phys) => {
+                            let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                            core::ptr::write_volatile(virt as *mut u8, 1 << 7);
+                        }
+                    }
+                }
+
                 if let Some(ctrl_target) = regs.sleep_ctrl_reg {
                     let val = ((slp_typa & 0x7) << 2) | (1 << 5);
                     match ctrl_target {
@@ -162,6 +216,22 @@ fn execute_hw_transition(
                         }
                     }
                     io_spin_delay(200_000);
+                }
+
+                // Clear WAK_STS (bit 15, RW1C) in legacy PM1a_STS / PM1b_STS
+                // before asserting SLP_EN (ACPI spec §16.1.6).
+                for evt_opt in [regs.pm1a_evt, regs.pm1b_evt] {
+                    if let Some(evt_target) = evt_opt {
+                        match evt_target {
+                            FadtRegTarget::Io(port) => {
+                                x86_64::instructions::port::Port::<u16>::new(port).write(1 << 15);
+                            }
+                            FadtRegTarget::Mmio(phys) => {
+                                let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                core::ptr::write_volatile(virt as *mut u16, 1 << 15);
+                            }
+                        }
+                    }
                 }
 
                 // Ring-3 uACPI initializes with UACPI_FLAG_NO_ACPI_MODE (`SMI_CMD`
@@ -181,7 +251,7 @@ fn execute_hw_transition(
                     };
                     if (cur & SCI_EN) == 0 {
                         x86_64::instructions::port::Port::<u8>::new(smi_port).write(acpi_en);
-                        for _ in 0..200_000u32 {
+                        for _ in 0..2_000_000u32 {
                             let now_val = match pm1a {
                                 FadtRegTarget::Io(port) => {
                                     x86_64::instructions::port::Port::<u16>::new(port).read()

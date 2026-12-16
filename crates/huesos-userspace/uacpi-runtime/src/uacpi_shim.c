@@ -184,6 +184,8 @@ int hues_uacpi_load_namespace(
     return (int)st;
 }
 
+static void hues_ensure_ec_handler(void);
+
 int hues_uacpi_initialize_namespace(
     uacpi_u32 loop_timeout_secs,
     uacpi_u32 max_stack_depth,
@@ -208,7 +210,10 @@ int hues_uacpi_initialize_namespace(
      * Our mediated SystemMemory handler replaced the default handler without
      * UACPI_ADDRESS_SPACE_HANDLER_DEFAULT, so run _REG for SystemMemory
      * OpRegions explicitly before device _STA/_INI evaluation.
+     * Install the EmbeddedControl handler first so laptop _REG/_STA/_INI
+     * methods accessing EC fields succeed during namespace initialization.
      */
+    hues_ensure_ec_handler();
     reg_st = uacpi_reg_all_opregions(
         uacpi_namespace_root(), UACPI_ADDRESS_SPACE_SYSTEM_MEMORY);
     (void)reg_st;

@@ -601,6 +601,16 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "cargo:rerun-if-changed={}",
         userspace_root.join("libcanvas").join("include").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        userspace_root.join("libcanvas").join("c").display()
+    );
+    if let Some(repo_root) = userspace_root.parent().and_then(Path::parent) {
+        println!(
+            "cargo:rerun-if-changed={}",
+            repo_root.join("third_party").join("scudo").display()
+        );
+    }
     // The userspace binaries embed workspace crates (huesos-hxfs,
     // huesos-abi, huesos-scudo); a change there must re-run
     // this build script so the recompiled binaries are re-embedded.

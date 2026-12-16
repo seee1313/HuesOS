@@ -39,7 +39,8 @@ use huesos_usb::xhci::{
     SlotContextParams, Trb, XhciCapabilities, XhciEndpointType, IMAN_IE, IMAN_IP, IR_ERDP,
     IR_ERSTBA, IR_ERSTSZ, IR_IMAN, IR_IMOD, OP_CONFIG, OP_CRCR, OP_DCBAAP, OP_PAGESIZE,
     OP_PORT_BASE, OP_PORT_STRIDE, OP_USBCMD, OP_USBSTS, PORTSC_CCS, PORTSC_CHANGE_BITS, PORTSC_PED,
-    PORTSC_PP, PORTSC_PR, PORTSC_PRC, RT_IR0_BASE, USBCMD_HCRST, USBCMD_HSEE, USBCMD_INTE,
+    PORTSC_PP, PORTSC_PR, PORTSC_PRC, PORTSC_WPR, PORTSC_WRC, RT_IR0_BASE, USBCMD_HCRST,
+    USBCMD_HSEE, USBCMD_INTE,
     USBCMD_RS, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR, USBSTS_EINT, USBSTS_HCH,
     USBSTS_HSE, USBSTS_PCD, XECP_ID_LEGACY, XECP_ID_PROTOCOL,
 };
@@ -275,6 +276,10 @@ struct DeviceSlot {
     intr1: IntrPipe,
     intr0_halted: bool,
     intr1_halted: bool,
+    bt_evt_halted: bool,
+    bt_acl_halted: bool,
+    bt_evt_errs: u8,
+    bt_acl_errs: u8,
     kbd_state: HidBootKeyboard,
     mouse_decoder: HidMouseDecoder,
     is_hub: bool,
@@ -304,6 +309,10 @@ impl DeviceSlot {
         intr1: IntrPipe::EMPTY,
         intr0_halted: false,
         intr1_halted: false,
+        bt_evt_halted: false,
+        bt_acl_halted: false,
+        bt_evt_errs: 0,
+        bt_acl_errs: 0,
         kbd_state: HidBootKeyboard::new(),
         mouse_decoder: HidMouseDecoder::boot_only(),
         is_hub: false,
@@ -326,6 +335,7 @@ struct HwState {
     root_dirty_mask: u64,
     hub_dirty_mask: u32,
     intr_halt_mask: u32,
+    bt_halt_mask: u32,
     completed_trbs: u64,
     hid_events: u64,
     bot_blocks_io: u64,
@@ -503,6 +513,7 @@ impl XhciController {
                 root_dirty_mask: all_ports_mask,
                 hub_dirty_mask: 0,
                 intr_halt_mask: 0,
+                bt_halt_mask: 0,
                 completed_trbs: 0,
                 hid_events: 0,
                 bot_blocks_io: 0,
@@ -538,7 +549,10 @@ impl XhciController {
 
     pub fn has_pending_topology_work(&self) -> bool {
         let hw = self.hw.borrow();
-        hw.root_dirty_mask != 0 || hw.hub_dirty_mask != 0 || hw.intr_halt_mask != 0
+        hw.root_dirty_mask != 0
+            || hw.hub_dirty_mask != 0
+            || hw.intr_halt_mask != 0
+            || hw.bt_halt_mask != 0
     }
 
     pub fn first_bot_geometry(&self) -> Option<(u8, u32, u64)> {
@@ -1025,6 +1039,15 @@ impl XhciController {
         }
 
         if code.is_ok() {
+            {
+                let mut hw = self.hw.borrow_mut();
+                let dev = &mut hw.devices[usize::from(slot_id - 1)];
+                if is_evt {
+                    dev.bt_evt_errs = 0;
+                } else {
+                    dev.bt_acl_errs = 0;
+                }
+            }
             let actual = usize::from(xfer_len)
                 .saturating_sub(residual as usize)
                 .min(BT_RX_SLOT_STRIDE - 1);
@@ -1057,10 +1080,44 @@ impl XhciController {
             }
             self.arm_bt_rx_pipe(slot_id, dci, ring_idx, src_off, xfer_len);
         } else {
-            println!(
-                "[driver-host:xhci] BT RX transfer error slot={} dci={} code={:?} (not re-arming)",
-                slot_id, dci, code
-            );
+            const BT_RX_MAX_RETRIES: u8 = 8;
+            let (attempt, schedule) = {
+                let mut hw = self.hw.borrow_mut();
+                let d_idx = usize::from(slot_id - 1);
+                let errs = if is_evt {
+                    let c = hw.devices[d_idx].bt_evt_errs.saturating_add(1);
+                    hw.devices[d_idx].bt_evt_errs = c;
+                    if c <= BT_RX_MAX_RETRIES {
+                        hw.devices[d_idx].bt_evt_halted = true;
+                        hw.bt_halt_mask |= 1u32 << d_idx;
+                        (c, true)
+                    } else {
+                        (c, false)
+                    }
+                } else {
+                    let c = hw.devices[d_idx].bt_acl_errs.saturating_add(1);
+                    hw.devices[d_idx].bt_acl_errs = c;
+                    if c <= BT_RX_MAX_RETRIES {
+                        hw.devices[d_idx].bt_acl_halted = true;
+                        hw.bt_halt_mask |= 1u32 << d_idx;
+                        (c, true)
+                    } else {
+                        (c, false)
+                    }
+                };
+                errs
+            };
+            if schedule {
+                println!(
+                    "[driver-host:xhci] BT RX transfer error slot={} dci={} code={:?} (scheduling recovery {}/{})",
+                    slot_id, dci, code, attempt, BT_RX_MAX_RETRIES
+                );
+            } else {
+                println!(
+                    "[driver-host:xhci] BT RX transfer error slot={} dci={} code={:?} (retry budget {} exhausted)",
+                    slot_id, dci, code, BT_RX_MAX_RETRIES
+                );
+            }
         }
         true
     }
@@ -1158,6 +1215,95 @@ impl XhciController {
                 d_idx += 1;
             }
         }
+
+        let bt_halt_mask = {
+            let mut hw = self.hw.borrow_mut();
+            let m = hw.bt_halt_mask;
+            hw.bt_halt_mask = 0;
+            m
+        };
+        if bt_halt_mask != 0 {
+            let mut d_idx = 0usize;
+            while d_idx < MAX_SLOTS {
+                if (bt_halt_mask & (1u32 << d_idx)) != 0 {
+                    let (evt_rec, acl_rec) = {
+                        let mut hw = self.hw.borrow_mut();
+                        let dev = &mut hw.devices[d_idx];
+                        if !dev.active || !dev.bt.active {
+                            (None, None)
+                        } else {
+                            let e = if dev.bt_evt_halted {
+                                dev.bt_evt_halted = false;
+                                Some((dev.bt.evt_in_dci, dev.bt.evt_in_ring))
+                            } else {
+                                None
+                            };
+                            let a = if dev.bt_acl_halted {
+                                dev.bt_acl_halted = false;
+                                Some((dev.bt.acl_in_dci, dev.bt.acl_in_ring))
+                            } else {
+                                None
+                            };
+                            (e, a)
+                        }
+                    };
+                    let slot_id = (d_idx + 1) as u8;
+                    if let Some((dci, ring_idx)) = evt_rec {
+                        self.recover_halted_bt_pipe(
+                            slot_id,
+                            dci,
+                            ring_idx,
+                            BT_EVT_IN_OFF,
+                            BT_EVT_IN_STRIDE,
+                            BT_EVT_XFER_LEN,
+                        )
+                        .await;
+                    }
+                    if let Some((dci, ring_idx)) = acl_rec {
+                        self.recover_halted_bt_pipe(
+                            slot_id,
+                            dci,
+                            ring_idx,
+                            BT_ACL_IN_OFF,
+                            BT_ACL_IN_STRIDE,
+                            BT_ACL_XFER_LEN,
+                        )
+                        .await;
+                    }
+                }
+                d_idx += 1;
+            }
+        }
+    }
+
+    async fn recover_halted_bt_pipe(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        ring_idx: u8,
+        base_off: usize,
+        stride: usize,
+        xfer_len: u16,
+    ) {
+        let _ = self
+            .submit_command(Trb::cmd_reset_endpoint(slot_id, dci))
+            .await;
+        let deq_with_dcs = self.hw.borrow().xfer_rings[usize::from(ring_idx)]
+            .ring
+            .current_iova_with_cycle();
+        let _ = self
+            .submit_command(Trb::cmd_set_tr_dequeue(
+                deq_with_dcs & !0xF,
+                (deq_with_dcs & 1) != 0,
+                slot_id,
+                dci,
+            ))
+            .await;
+        let mut q = 0usize;
+        while q < BT_IN_QUEUE_DEPTH {
+            self.arm_bt_rx_pipe(slot_id, dci, ring_idx, base_off + q * stride, xfer_len);
+            q += 1;
+        }
     }
 
     async fn recover_halted_intr_pipe(&self, slot_id: u8, pipe: IntrPipe) {
@@ -1205,6 +1351,7 @@ impl XhciController {
         }
 
         let mut raw = self.mmio.read32(poff);
+        let is_usb3 = (self.hw.borrow().usb3_port_mask & (1u64 << port)) != 0;
         if (raw & PORTSC_PED) == 0 {
             self.mmio.write32(poff, portsc_preserve_rw(raw) | PORTSC_PR);
             let mut tries = 0u32;
@@ -1220,15 +1367,43 @@ impl XhciController {
                 self.mmio
                     .write32(poff, portsc_preserve_rw(raw) | PORTSC_PRC);
             }
+            raw = self.mmio.read32(poff);
+            // SuperSpeed ports in inactive/recovery link states may ignore `PORTSC_PR`
+            // until a warm reset (`PORTSC_WPR`) is asserted (xHCI 1.2 §4.19.5.1).
+            if is_usb3 && (raw & PORTSC_CCS) != 0 && (raw & PORTSC_PED) == 0 {
+                println!(
+                    "[driver-host:xhci] root port {} USB3 PR did not enable (portsc={:#x}); trying warm reset WPR",
+                    port, raw
+                );
+                self.mmio.write32(poff, portsc_preserve_rw(raw) | PORTSC_WPR);
+                let mut wtries = 0u32;
+                while wtries < 50 {
+                    libcanvas::system::sleep_ms(10);
+                    raw = self.mmio.read32(poff);
+                    if (raw & (PORTSC_PR | PORTSC_WPR)) == 0 && (raw & PORTSC_PED) != 0 {
+                        break;
+                    }
+                    wtries += 1;
+                }
+                let clr = raw & (PORTSC_PRC | PORTSC_WRC);
+                if clr != 0 {
+                    self.mmio.write32(poff, portsc_preserve_rw(raw) | clr);
+                }
+            }
         }
 
         raw = self.mmio.read32(poff);
         if (raw & (PORTSC_CCS | PORTSC_PED)) != (PORTSC_CCS | PORTSC_PED) {
+            if (raw & PORTSC_CCS) != 0 {
+                println!(
+                    "[driver-host:xhci] root port {} connected but not enabled (usb3={} portsc={:#x})",
+                    port, is_usb3, raw
+                );
+            }
             return;
         }
         let mut speed = portsc_speed(raw);
         if speed == UsbSpeedAbi::Unknown {
-            let is_usb3 = (self.hw.borrow().usb3_port_mask & (1u64 << port)) != 0;
             speed = if is_usb3 {
                 UsbSpeedAbi::Super
             } else {

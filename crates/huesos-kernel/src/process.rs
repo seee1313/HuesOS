@@ -193,7 +193,7 @@ fn finish_process_creation(
         // Commit only the bootstrap prefix; the rest of the window is
         // reserved address space the process grows through
         // `VmarHeapExtend` as its allocator needs it. Committing all
-        // 18 MiB here burned 4608 frames per process even for the
+        // 64 MiB here would burn 16384 frames per process even for the
         // processes that never allocate a byte.
         let heap_end = USER_HEAP_BASE + USER_HEAP_EAGER_PAGES * PAGE_SIZE;
         let mut addr = USER_HEAP_BASE;

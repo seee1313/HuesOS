@@ -31,7 +31,7 @@ toolchain automatically inside the project directory.)
 
 **Debian/Ubuntu:**
 ```bash
-sudo apt install qemu-system-x86 xorriso mtools gcc
+sudo apt install qemu-system-x86 xorriso mtools gcc g++
 ```
 
 **Arch Linux:**

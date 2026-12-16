@@ -241,8 +241,36 @@ macro_rules! coreutil_entry {
         }
 
         #[panic_handler]
-        fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-            $crate::errln("coreutil panic");
+        fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+            struct Buf {
+                data: [u8; 320],
+                len: usize,
+            }
+            impl core::fmt::Write for Buf {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let avail = self.data.len().saturating_sub(self.len);
+                    let n = s.len().min(avail);
+                    self.data[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                    self.len += n;
+                    Ok(())
+                }
+            }
+            let mut buf = Buf {
+                data: [0; 320],
+                len: 0,
+            };
+            let _ = core::fmt::Write::write_str(&mut buf, "coreutil panic: ");
+            if let Some(loc) = info.location() {
+                let _ = core::write!(buf, "{}:{}:{}: ", loc.file(), loc.line(), loc.column());
+            }
+            let _ = core::write!(buf, "{}", info.message());
+            if let Ok(text) = core::str::from_utf8(&buf.data[..buf.len]) {
+                $crate::errln(text);
+                libcanvas::debug::write_str(text);
+                libcanvas::debug::write_str("\n");
+            } else {
+                $crate::errln("coreutil panic");
+            }
             $crate::finish(1)
         }
     };

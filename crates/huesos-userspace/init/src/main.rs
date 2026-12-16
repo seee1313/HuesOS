@@ -1031,6 +1031,49 @@ fn send_boot_dma_pool_grant(
         }
     }
 
+    for extra_idx in 0..storage_boot::XHCI_EXTRA_DMA_COUNT {
+        let offset = storage_boot::XHCI_EXTRA_DMA_OFFSET
+            + storage_boot::XHCI_EXTRA_DMA_LEN * extra_idx as u64;
+        if info.dma_pool.len < offset + storage_boot::XHCI_EXTRA_DMA_LEN {
+            break;
+        }
+        let xhci_extra_grant = ResourceGrant {
+            kind: kind::DMA_POOL,
+            base: info.dma_pool.base + offset,
+            len: storage_boot::XHCI_EXTRA_DMA_LEN,
+            exclusive: true,
+        };
+        let drv_name = match extra_idx {
+            0 => "driver-host-xhci-1",
+            1 => "driver-host-xhci-2",
+            _ => "driver-host-xhci-3",
+        };
+        if let Ok(res) = Resource::create(
+            xhci_extra_grant.kind,
+            xhci_extra_grant.base,
+            xhci_extra_grant.len,
+            xhci_extra_grant.exclusive,
+        ) {
+            let mut label = [0u8; 96];
+            let n = format_grant_label(&mut label, drv_name, &xhci_extra_grant);
+            if dm_bootstrap
+                .write_handle(&label[..n.min(label.len())], res.into_handle())
+                .is_ok()
+            {
+                let mut done = [0u8; 64];
+                let dn = format_grants_complete_label(&mut done, drv_name);
+                let _ = dm_bootstrap.write(&done[..dn.min(done.len())]);
+                init_logln!(
+                    logger,
+                    "[init] {} DMA pool transferred: dma={:#x}+{:#x}",
+                    drv_name,
+                    xhci_extra_grant.base,
+                    xhci_extra_grant.len
+                );
+            }
+        }
+    }
+
     if info.storage_off() {
         return false;
     }

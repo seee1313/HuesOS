@@ -362,8 +362,8 @@ fn usb_bt_rpc(ch: &Channel, op: UsbBtOp, payload: &[u8], out: &mut [u8]) -> Opti
         Signals::READABLE | Signals::PEER_CLOSED,
         0,
     )];
-    let deadline = monotonic_ms().saturating_add(400);
-    for _budget in 0..256u32 {
+    let deadline = monotonic_ms().saturating_add(3_500);
+    for _budget in 0..4096u32 {
         match ch.read_into(out) {
             Ok(n) if n >= 8 => {
                 let magic = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
@@ -1301,23 +1301,27 @@ impl BtlRuntime {
 
                 // Warm-boot case (`btrtl.c:942`): controller already has RAM firmware loaded from
                 // host OS; send `0xFC66` (`drop_fw`) without waiting for CommandComplete, sleep
-                // `250 ms`, re-verify USB presence, and retry `check_version`.
+                // `500 ms` so the USB controller finishes resetting/re-enumerating, re-verify
+                // USB presence, and retry `check_version`.
                 if attempt == 0 {
                     println!(
                         "[btl-service] RTL8821CE running warm firmware (lmp_subver=0x{:04x}), issuing 0xFC66 drop_fw",
                         self.local_lmp_subver
                     );
                     if let Some(dn) = cmd_drop_firmware(&mut cmd) {
-                        let _ = self.send_hci_cmd(&cmd[..dn]);
+                        if !self.send_hci_cmd(&cmd[..dn]) {
+                            println!("[btl-service] RTL8821CE 0xFC66 drop_fw write failed");
+                        }
                     }
-                    libcanvas::system::sleep_ms(250);
-                    if self.wait_usb_bt_present(2_500).is_none() {
+                    libcanvas::system::sleep_ms(500);
+                    if self.wait_usb_bt_present(3_500).is_none() {
                         println!(
-                            "[btl-service] RTL8821CE did not reappear within 2500 ms after 0xFC66"
+                            "[btl-service] RTL8821CE did not reappear within 3500 ms after 0xFC66"
                         );
                         return Err(BtlStatus::HardwareAbsent);
                     }
                     self.drain_usb_rx();
+                    libcanvas::system::sleep_ms(100);
                 }
             }
 
@@ -1661,7 +1665,9 @@ impl BtlRuntime {
             return;
         }
         self.last_auto_probe_ms = now.max(1);
-        let _ = self.bring_up_usb_controller();
+        if let Err(st) = self.bring_up_usb_controller() {
+            println!("[btl-service] USB BT auto bring-up failed: {:?}", st);
+        }
     }
 
     fn ensure_acl_connected(&mut self, addr: BdAddr) -> Result<(u16, bool), BtlStatus> {

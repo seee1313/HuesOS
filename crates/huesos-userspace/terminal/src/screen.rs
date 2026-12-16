@@ -11,6 +11,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use libcanvas::framebuffer::{Canvas, TextFont};
 use libcanvas::HandleValue;
 
+const MIN_ROWS: usize = 24;
+const MIN_COLS: usize = 80;
 const DEFAULT_ROWS: usize = 54;
 const DEFAULT_COLS: usize = 168;
 const MAX_ROWS: usize = 160;
@@ -24,9 +26,11 @@ const HEADER_HEIGHT: u32 = 22;
 const TOP_MARGIN: u32 = HEADER_HEIGHT + 5;
 const FOOTER_HEIGHT: u32 = 20;
 
-/// Covers framebuffers up to 2560x1600 at 32 bits per pixel without heap
-/// allocation.
-const SHADOW_CAPACITY: usize = 16 * 1024 * 1024;
+/// Maximum dynamic heap-backed shadow buffer (48 MiB covers up to 4K+ /
+/// ultrawide 32-bpp framebuffers without static `.bss` bloat, while leaving
+/// headroom inside the 64 MiB userspace heap window).
+const MAX_SHADOW_BYTES: usize = 48 * 1024 * 1024;
+const FALLBACK_SHADOW_BYTES: usize = 8 * 1024 * 1024;
 
 pub type Color = (u8, u8, u8);
 
@@ -92,10 +96,11 @@ static SHADOW_GENERATION: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ShadowError {
     AlreadyBorrowed,
+    AllocationFailed,
 }
 
 struct TerminalShadow {
-    pixels: UnsafeCell<[u8; SHADOW_CAPACITY]>,
+    pixels: UnsafeCell<Vec<u8>>,
     borrowed: AtomicBool,
 }
 
@@ -107,15 +112,19 @@ unsafe impl Sync for TerminalShadow {}
 impl TerminalShadow {
     const fn new() -> Self {
         Self {
-            pixels: UnsafeCell::new([0; SHADOW_CAPACITY]),
+            pixels: UnsafeCell::new(Vec::new()),
             borrowed: AtomicBool::new(false),
         }
     }
 
     fn with<R>(
         &self,
-        operation: impl FnOnce(&mut [u8; SHADOW_CAPACITY]) -> R,
+        required_bytes: usize,
+        operation: impl FnOnce(&mut [u8]) -> R,
     ) -> Result<(R, usize), ShadowError> {
+        if required_bytes > MAX_SHADOW_BYTES {
+            return Err(ShadowError::AllocationFailed);
+        }
         if self
             .borrowed
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -128,13 +137,23 @@ impl TerminalShadow {
             borrowed: &self.borrowed,
         };
 
+        // SAFETY: the atomic guard above guarantees exclusive access for the
+        // complete lifetime of the closure.
+        let pixels = unsafe { &mut *self.pixels.get() };
+        let target = required_bytes.max(1);
+        if pixels.len() < target {
+            let grow = target - pixels.len();
+            if pixels.try_reserve_exact(grow).is_err() {
+                return Err(ShadowError::AllocationFailed);
+            }
+            pixels.resize(target, 0);
+        }
+
         let generation = SHADOW_GENERATION
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
 
-        // SAFETY: the atomic guard above guarantees exclusive access for the
-        // complete lifetime of the closure.
-        let result = unsafe { operation(&mut *self.pixels.get()) };
+        let result = operation(pixels.as_mut_slice());
 
         Ok((result, generation))
     }
@@ -152,16 +171,27 @@ impl Drop for ShadowBorrowGuard<'_> {
 
 static TERMINAL_SHADOW: TerminalShadow = TerminalShadow::new();
 
-pub(crate) fn with_render_shadow<R>(
-    operation: impl FnOnce(&mut [u8; SHADOW_CAPACITY]) -> R,
+pub(crate) fn with_render_shadow_sized<R>(
+    required_bytes: usize,
+    operation: impl FnOnce(&mut [u8]) -> R,
 ) -> Result<R, ShadowError> {
-    TERMINAL_SHADOW.with(operation).map(|(r, _)| r)
+    TERMINAL_SHADOW
+        .with(required_bytes, operation)
+        .map(|(r, _)| r)
+}
+
+#[allow(dead_code)]
+pub(crate) fn with_render_shadow<R>(
+    operation: impl FnOnce(&mut [u8]) -> R,
+) -> Result<R, ShadowError> {
+    with_render_shadow_sized(FALLBACK_SHADOW_BYTES, operation)
 }
 
 fn with_render_shadow_tracked<R>(
-    operation: impl FnOnce(&mut [u8; SHADOW_CAPACITY]) -> R,
+    required_bytes: usize,
+    operation: impl FnOnce(&mut [u8]) -> R,
 ) -> Result<(R, usize), ShadowError> {
-    TERMINAL_SHADOW.with(operation)
+    TERMINAL_SHADOW.with(required_bytes, operation)
 }
 
 fn render_shadow_generation() -> usize {
@@ -316,8 +346,8 @@ impl Screen {
                 let metrics = font_metrics(TextFont::Cozette6x13);
                 let cols_raw = (c.width() / metrics.advance.max(1)) as usize;
                 let rows_raw = (c.height() / metrics.line_height.max(1)) as usize;
-                let cols = cols_raw.clamp(DEFAULT_COLS, MAX_COLS);
-                let rows = rows_raw.clamp(DEFAULT_ROWS, MAX_ROWS);
+                let cols = cols_raw.clamp(MIN_COLS, MAX_COLS);
+                let rows = rows_raw.clamp(MIN_ROWS, MAX_ROWS);
                 (cols, rows)
             }
             None => (DEFAULT_COLS, DEFAULT_ROWS),
@@ -679,7 +709,12 @@ impl Screen {
                 }
                 (1049, b'h') | (47, b'h') => {
                     if !self.in_alt_screen {
-                        self.main_cells = Some(self.cells.clone());
+                        let mut saved = self.main_cells.take().unwrap_or_default();
+                        saved.clear();
+                        if saved.try_reserve_exact(self.cells.len()).is_ok() {
+                            saved.extend_from_slice(&self.cells);
+                            self.main_cells = Some(saved);
+                        }
                         self.main_cursor = (self.row, self.col);
                     }
                     self.in_alt_screen = true;
@@ -967,11 +1002,11 @@ impl Screen {
         };
         let mut new_drawn = self.drawn_mouse;
         let mut updated_gen = None;
-        if canvas.supports_buffered_raster() && canvas.byte_len() <= SHADOW_CAPACITY {
+        if canvas.supports_buffered_raster() && canvas.byte_len() <= MAX_SHADOW_BYTES {
             let prev = self.drawn_mouse;
             let mx = self.mouse_x;
             let my = self.mouse_y;
-            if let Ok((saved, generation)) = with_render_shadow_tracked(|shadow| {
+            if let Ok((saved, generation)) = with_render_shadow_tracked(canvas.byte_len(), |shadow| {
                 if let Some(old) = prev {
                     restore_mouse_backing(&canvas, shadow, &old);
                     let _ = flush_shadow_rect(
@@ -1176,7 +1211,7 @@ impl Screen {
         let mut committed_generation = None;
         let mut next_drawn_mouse = self.drawn_mouse;
         let rendered = if let Some(canvas) = self.canvas.take() {
-            let ok = if canvas.supports_buffered_raster() && canvas.byte_len() <= SHADOW_CAPACITY {
+            let ok = if canvas.supports_buffered_raster() && canvas.byte_len() <= MAX_SHADOW_BYTES {
                 let dirty_rows = self.dirty_rows;
                 let any_dirty = self.any_dirty();
                 let force_full = self.force_full_render;
@@ -1187,7 +1222,7 @@ impl Screen {
                 let mx = self.mouse_x;
                 let my = self.mouse_y;
 
-                match with_render_shadow_tracked(|shadow| {
+                match with_render_shadow_tracked(canvas.byte_len(), |shadow| {
                     if !force_full {
                         if let Some(old) = prev_mouse {
                             restore_mouse_backing(&canvas, shadow, &old);
@@ -1613,7 +1648,7 @@ impl Screen {
             };
     }
 
-    fn render_chrome_to_shadow(&self, canvas: &Canvas, shadow: &mut [u8; SHADOW_CAPACITY]) -> bool {
+    fn render_chrome_to_shadow(&self, canvas: &Canvas, shadow: &mut [u8]) -> bool {
         if self.in_alt_screen {
             return true;
         }
@@ -1757,7 +1792,7 @@ impl Screen {
         true
     }
 
-    fn render_chrome_buffered(&self, canvas: &Canvas, shadow: &mut [u8; SHADOW_CAPACITY]) -> bool {
+    fn render_chrome_buffered(&self, canvas: &Canvas, shadow: &mut [u8]) -> bool {
         if self.in_alt_screen {
             return true;
         }
@@ -1793,7 +1828,7 @@ impl Screen {
     fn render_full_buffered(
         &self,
         canvas: &Canvas,
-        shadow: &mut [u8; SHADOW_CAPACITY],
+        shadow: &mut [u8],
         view_top: usize,
     ) -> bool {
         if canvas
@@ -1822,7 +1857,7 @@ impl Screen {
     fn render_scroll_shifted_buffered(
         &self,
         canvas: &Canvas,
-        shadow: &mut [u8; SHADOW_CAPACITY],
+        shadow: &mut [u8],
         shift_rows: usize,
         view_top: usize,
     ) -> bool {
@@ -1917,7 +1952,7 @@ impl Screen {
     fn render_dirty_buffered(
         &self,
         canvas: &Canvas,
-        shadow: &mut [u8; SHADOW_CAPACITY],
+        shadow: &mut [u8],
         dirty_rows: &[u64; DIRTY_WORDS],
         view_top: usize,
     ) -> bool {
@@ -1965,7 +2000,7 @@ impl Screen {
     fn draw_complete_row_to_shadow(
         &self,
         canvas: &Canvas,
-        shadow: &mut [u8; SHADOW_CAPACITY],
+        shadow: &mut [u8],
         view_top: usize,
         display_row: usize,
     ) -> bool {
@@ -2028,7 +2063,7 @@ impl Screen {
     fn render_row_region_to_shadow(
         &self,
         canvas: &Canvas,
-        shadow: &mut [u8; SHADOW_CAPACITY],
+        shadow: &mut [u8],
         view_top: usize,
         model_row: usize,
         display_row: usize,
@@ -2158,7 +2193,7 @@ impl Screen {
     fn redraw_single_cell_in_shadow(
         &self,
         canvas: &Canvas,
-        shadow: &mut [u8; SHADOW_CAPACITY],
+        shadow: &mut [u8],
         cell: &Cell,
         display_row: usize,
         col: usize,
@@ -2191,7 +2226,7 @@ impl Screen {
     fn draw_cursor_at_to_shadow(
         &self,
         canvas: &Canvas,
-        shadow: &mut [u8; SHADOW_CAPACITY],
+        shadow: &mut [u8],
         display_row: usize,
         column: usize,
     ) -> bool {
@@ -2226,6 +2261,88 @@ impl Screen {
             .is_err()
         {
             return false;
+        }
+        if !self.in_alt_screen {
+            let w = canvas.width();
+            let h = canvas.height();
+            let footer_y = h.saturating_sub(FOOTER_HEIGHT);
+            let _ = canvas.fill_rect(
+                0,
+                0,
+                w,
+                HEADER_HEIGHT,
+                COLOR_CHROME_BG.0,
+                COLOR_CHROME_BG.1,
+                COLOR_CHROME_BG.2,
+            );
+            let _ = canvas.fill_rect(
+                0,
+                HEADER_HEIGHT,
+                w,
+                1,
+                COLOR_DIVIDER.0,
+                COLOR_DIVIDER.1,
+                COLOR_DIVIDER.2,
+            );
+            let left_hdr = format!("HuesOS  |  {}", self.status_proc);
+            let right_hdr = format!("cwd: {}  |  CAPS: {}", self.status_pwd, self.status_caps);
+            let _ = canvas.draw_text_with_font(
+                LEFT_MARGIN,
+                5,
+                &left_hdr,
+                COLOR_ACCENT.0,
+                COLOR_ACCENT.1,
+                COLOR_ACCENT.2,
+                TextFont::Cozette6x13,
+            );
+            let right_w = right_hdr.len() as u32 * 6;
+            let rx = w.saturating_sub(right_w + LEFT_MARGIN);
+            if rx > LEFT_MARGIN + left_hdr.len() as u32 * 6 + 12 {
+                let _ = canvas.draw_text_with_font(
+                    rx,
+                    5,
+                    &right_hdr,
+                    COLOR_TEXT.0,
+                    COLOR_TEXT.1,
+                    COLOR_TEXT.2,
+                    TextFont::Cozette6x13,
+                );
+            }
+            if footer_y > HEADER_HEIGHT + 2 {
+                let _ = canvas.fill_rect(
+                    0,
+                    footer_y - 1,
+                    w,
+                    1,
+                    COLOR_DIVIDER.0,
+                    COLOR_DIVIDER.1,
+                    COLOR_DIVIDER.2,
+                );
+                let _ = canvas.fill_rect(
+                    0,
+                    footer_y,
+                    w,
+                    FOOTER_HEIGHT,
+                    COLOR_CHROME_BG.0,
+                    COLOR_CHROME_BG.1,
+                    COLOR_CHROME_BG.2,
+                );
+                let left_ftr = format!(
+                    "Ln {}, Col {}  |  {}",
+                    self.row + 1,
+                    self.col + 1,
+                    self.font_name()
+                );
+                let _ = canvas.draw_text_with_font(
+                    LEFT_MARGIN,
+                    footer_y + 4,
+                    &left_ftr,
+                    COLOR_MUTED.0,
+                    COLOR_MUTED.1,
+                    COLOR_MUTED.2,
+                    TextFont::Cozette6x13,
+                );
+            }
         }
         let visible_rows = self.visible_rows_for(canvas);
         let visible_columns = self.visible_columns_for(canvas);
@@ -2274,6 +2391,20 @@ impl Screen {
                 col = run_end;
             }
         }
+        if self.cursor_visible && !self.app_cursor_hidden && self.scroll_offset == 0 {
+            let disp_row = self.row.saturating_sub(view_top);
+            if let Some(rect) = self.cursor_rect(canvas, disp_row, self.col) {
+                let _ = canvas.fill_rect(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    COLOR_CURSOR.0,
+                    COLOR_CURSOR.1,
+                    COLOR_CURSOR.2,
+                );
+            }
+        }
         canvas.present().is_ok()
     }
 
@@ -2320,7 +2451,7 @@ impl Default for Screen {
     }
 }
 
-fn flush_shadow_rect(canvas: &Canvas, shadow: &[u8; SHADOW_CAPACITY], rect: PixelRect) -> bool {
+fn flush_shadow_rect(canvas: &Canvas, shadow: &[u8], rect: PixelRect) -> bool {
     if rect.width == 0 || rect.height == 0 || rect.x >= canvas.width() || rect.y >= canvas.height()
     {
         return true;
@@ -2338,7 +2469,7 @@ fn flush_shadow_rect(canvas: &Canvas, shadow: &[u8; SHADOW_CAPACITY], rect: Pixe
 
 fn restore_mouse_backing(
     canvas: &Canvas,
-    shadow: &mut [u8; SHADOW_CAPACITY],
+    shadow: &mut [u8],
     backing: &MouseBacking,
 ) {
     let pitch = canvas.byte_len() / (canvas.height().max(1) as usize);
@@ -2358,7 +2489,7 @@ fn restore_mouse_backing(
 
 fn stamp_mouse_arrow(
     canvas: &Canvas,
-    shadow: &mut [u8; SHADOW_CAPACITY],
+    shadow: &mut [u8],
     mx: u32,
     my: u32,
 ) -> Option<MouseBacking> {
