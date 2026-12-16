@@ -432,6 +432,11 @@ void hues_scudo_stats(HuesosScudoStats *out) {
       scudo::atomic_load(&g_stat_live_bytes, scudo::memory_order_relaxed);
 }
 
+// Strong empty definition so shared builds (`libcanvas.so`) do not emit an
+// unresolved weak `R_X86_64_GLOB_DAT` relocation for `__scudo_default_options`,
+// which `ld-huesos` rejects with "unresolved dynamic symbol".
+const char *__scudo_default_options(void) { return ""; }
+
 } // extern "C"
 
 // Stub for non-SSE4.2 builds when compiling `crc32_hw.cpp` is omitted.

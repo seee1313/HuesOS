@@ -1371,7 +1371,8 @@ impl XhciController {
             // until a warm reset (`PORTSC_WPR`) is asserted (xHCI 1.2 §4.19.5.1).
             if is_usb3 && (raw & PORTSC_CCS) != 0 && (raw & PORTSC_PED) == 0 {
                 println!("[driver-host:xhci] port {} WPR {:#x}", port, raw);
-                self.mmio.write32(poff, portsc_preserve_rw(raw) | PORTSC_WPR);
+                let wpr = portsc_preserve_rw(raw) | PORTSC_WPR;
+                self.mmio.write32(poff, wpr);
                 let mut wtries = 0u32;
                 while wtries < 50 {
                     libcanvas::system::sleep_ms(10);
