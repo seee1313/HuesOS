@@ -1572,21 +1572,37 @@ impl Screen {
     fn sync_presented_grid(&mut self, view_top: usize) {
         let visible_rows = self.active_rows().min(self.grid_rows);
         let cols = self.grid_cols;
+        let scroll_total = self.scrollback_len + visible_rows;
+        let scroll_end = scroll_total.saturating_sub(self.scroll_offset);
+        let scroll_start = scroll_end.saturating_sub(visible_rows);
+        let oldest = if self.scroll_offset > 0 && self.scrollback_len == SCROLLBACK_CAP {
+            self.scrollback_head
+        } else {
+            0
+        };
         for display_row in 0..visible_rows {
             let dst_start = display_row * cols;
-            if self.scroll_offset == 0 {
+            let row_data: &[Cell] = if self.scroll_offset == 0 {
                 let mr = (view_top + display_row).min(self.grid_rows.saturating_sub(1));
                 let src_start = mr * cols;
-                self.presented_cells[dst_start..dst_start + cols]
-                    .copy_from_slice(&self.cells[src_start..src_start + cols]);
+                &self.cells[src_start..src_start + cols]
             } else {
-                let row_data = self.row_for_display(view_top, display_row);
-                let copy_len = row_data.len().min(cols);
-                self.presented_cells[dst_start..dst_start + copy_len]
-                    .copy_from_slice(&row_data[..copy_len]);
-                if copy_len < cols {
-                    self.presented_cells[dst_start + copy_len..dst_start + cols].fill(DEFAULT_CELL);
+                let idx = scroll_start + display_row;
+                if idx < self.scrollback_len {
+                    let ring_idx = (oldest + idx) % SCROLLBACK_CAP;
+                    self.scrollback[ring_idx].as_slice()
+                } else {
+                    let raw_live = idx - self.scrollback_len;
+                    let live_idx = raw_live.min(self.grid_rows.saturating_sub(1));
+                    let src_start = live_idx * cols;
+                    &self.cells[src_start..src_start + cols]
                 }
+            };
+            let copy_len = row_data.len().min(cols);
+            self.presented_cells[dst_start..dst_start + copy_len]
+                .copy_from_slice(&row_data[..copy_len]);
+            if copy_len < cols {
+                self.presented_cells[dst_start + copy_len..dst_start + cols].fill(DEFAULT_CELL);
             }
         }
         self.presented_cursor =
