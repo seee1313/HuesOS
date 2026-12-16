@@ -1370,10 +1370,7 @@ impl XhciController {
             // SuperSpeed ports in inactive/recovery link states may ignore `PORTSC_PR`
             // until a warm reset (`PORTSC_WPR`) is asserted (xHCI 1.2 §4.19.5.1).
             if is_usb3 && (raw & PORTSC_CCS) != 0 && (raw & PORTSC_PED) == 0 {
-                println!(
-                    "[driver-host:xhci] root port {} USB3 PR failed (portsc={:#x}); trying WPR",
-                    port, raw
-                );
+                println!("[driver-host:xhci] port {} USB3 WPR (portsc={:#x})", port, raw);
                 self.mmio.write32(poff, portsc_preserve_rw(raw) | PORTSC_WPR);
                 let mut wtries = 0u32;
                 while wtries < 50 {

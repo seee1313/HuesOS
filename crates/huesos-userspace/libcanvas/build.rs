@@ -66,7 +66,12 @@ fn main() {
     }
 
     if target_os == "none" {
-        build.flag("-mno-red-zone");
+        build
+            .flag("-mno-red-zone")
+            .flag("-mno-mmx")
+            .flag("-mno-sse")
+            .flag("-mno-sse2")
+            .flag("-mgeneral-regs-only");
     }
 
     for src in [
