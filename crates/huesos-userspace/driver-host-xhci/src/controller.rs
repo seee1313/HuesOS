@@ -1083,7 +1083,7 @@ impl XhciController {
             let (attempt, schedule) = {
                 let mut hw = self.hw.borrow_mut();
                 let d_idx = usize::from(slot_id - 1);
-                let errs = if is_evt {
+                if is_evt {
                     let c = hw.devices[d_idx].bt_evt_errs.saturating_add(1);
                     hw.devices[d_idx].bt_evt_errs = c;
                     if c <= BT_RX_MAX_RETRIES {
@@ -1103,8 +1103,7 @@ impl XhciController {
                     } else {
                         (c, false)
                     }
-                };
-                errs
+                }
             };
             if schedule {
                 println!(
