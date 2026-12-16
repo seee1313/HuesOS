@@ -2034,25 +2034,24 @@ impl DriverManager {
         if !self.bootfs_loaded || !self.pci_bindings_settled {
             return;
         }
-        let Some(bootfs) = self.fs.bootfs() else {
-            return;
-        };
-        let Some(bootfs_vmo) = self.fs.vmo() else {
-            return;
-        };
-        let (entry_offset, entry_len) =
-            match bootfs.get_entry("/drivers/driver-host-xhci.elf") {
-                Ok(Some(entry)) => (entry.offset, entry.len),
-                _ => {
-                    for slot in &mut self.xhci_slots {
-                        if slot.lease_ro.is_some() && !slot.failed {
-                            println!("[driver-manager] driver-host-xhci ELF missing from BOOTFS");
-                            slot.failed = true;
-                        }
-                    }
-                    return;
-                }
+        let entry_span = {
+            let Some(bootfs) = self.fs.bootfs() else {
+                return;
             };
+            match bootfs.get_entry("/drivers/driver-host-xhci.elf") {
+                Ok(Some(entry)) => Some((entry.offset, entry.len)),
+                _ => None,
+            }
+        };
+        let Some((entry_offset, entry_len)) = entry_span else {
+            for slot in &mut self.xhci_slots {
+                if slot.lease_ro.is_some() && !slot.failed {
+                    println!("[driver-manager] driver-host-xhci ELF missing from BOOTFS");
+                    slot.failed = true;
+                }
+            }
+            return;
+        };
         for idx in 0..MAX_XHCI_SLOTS {
             let drv_name = XHCI_DRIVER_NAMES[idx];
             if self.xhci_slots[idx].host.is_some()
@@ -2062,13 +2061,19 @@ impl DriverManager {
             {
                 continue;
             }
-            let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
-                drv_name,
-                bootfs_vmo,
-                entry_offset,
-                entry_len,
-                huesos_abi::USER_STACK_HXFS_SIZE,
-            ) else {
+            let spawn_res = {
+                let Some(bootfs_vmo) = self.fs.vmo() else {
+                    return;
+                };
+                libcanvas::process::spawn_elf_from_vmo_with_stack(
+                    drv_name,
+                    bootfs_vmo,
+                    entry_offset,
+                    entry_len,
+                    huesos_abi::USER_STACK_HXFS_SIZE,
+                )
+            };
+            let Ok((process, bootstrap)) = spawn_res else {
                 println!("[driver-manager] failed to launch {}", drv_name);
                 self.xhci_slots[idx].failed = true;
                 continue;
@@ -5500,8 +5505,7 @@ impl DriverManager {
             total_slots = total_slots.saturating_add(hdr.max_slots);
             total_ports = total_ports.saturating_add(hdr.max_ports);
             all_flags &= hdr.flags;
-            any_flags |= hdr.flags
-                & (usb::USB_FLAG_BOT_ONLINE | usb::USB_FLAG_BT_HCI_ONLINE);
+            any_flags |= hdr.flags & (usb::USB_FLAG_BOT_ONLINE | usb::USB_FLAG_BT_HCI_ONLINE);
             total_trbs = total_trbs.saturating_add(hdr.completed_trbs);
             total_hid = total_hid.saturating_add(hdr.hid_events);
             total_blocks = total_blocks.saturating_add(hdr.bot_blocks_io);

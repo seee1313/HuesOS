@@ -1006,7 +1006,8 @@ impl Screen {
             let prev = self.drawn_mouse;
             let mx = self.mouse_x;
             let my = self.mouse_y;
-            if let Ok((saved, generation)) = with_render_shadow_tracked(canvas.byte_len(), |shadow| {
+            let byte_len = canvas.byte_len();
+            if let Ok((saved, generation)) = with_render_shadow_tracked(byte_len, |shadow| {
                 if let Some(old) = prev {
                     restore_mouse_backing(&canvas, shadow, &old);
                     let _ = flush_shadow_rect(
@@ -1825,12 +1826,7 @@ impl Screen {
         true
     }
 
-    fn render_full_buffered(
-        &self,
-        canvas: &Canvas,
-        shadow: &mut [u8],
-        view_top: usize,
-    ) -> bool {
+    fn render_full_buffered(&self, canvas: &Canvas, shadow: &mut [u8], view_top: usize) -> bool {
         if canvas
             .clear_shadow(
                 shadow,
@@ -2467,11 +2463,7 @@ fn flush_shadow_rect(canvas: &Canvas, shadow: &[u8], rect: PixelRect) -> bool {
         && canvas.present_region(rect.x, rect.y, width, height).is_ok()
 }
 
-fn restore_mouse_backing(
-    canvas: &Canvas,
-    shadow: &mut [u8],
-    backing: &MouseBacking,
-) {
+fn restore_mouse_backing(canvas: &Canvas, shadow: &mut [u8], backing: &MouseBacking) {
     let pitch = canvas.byte_len() / (canvas.height().max(1) as usize);
     let w = backing.w as usize;
     let h = backing.h as usize;
@@ -2487,12 +2479,7 @@ fn restore_mouse_backing(
     }
 }
 
-fn stamp_mouse_arrow(
-    canvas: &Canvas,
-    shadow: &mut [u8],
-    mx: u32,
-    my: u32,
-) -> Option<MouseBacking> {
+fn stamp_mouse_arrow(canvas: &Canvas, shadow: &mut [u8], mx: u32, my: u32) -> Option<MouseBacking> {
     if mx >= canvas.width() || my >= canvas.height() {
         return None;
     }
