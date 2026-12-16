@@ -328,7 +328,7 @@ pub extern "C" fn _start() -> ! {
                 libcanvas::process::exit(-9);
             }
             if namespace_initialized {
-                if let Some((ref vmo, ref mut seq)) = power_vmo {
+                if let Some((vmo, seq)) = power_vmo.as_mut() {
                     refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
                 }
             }
@@ -518,7 +518,7 @@ fn run_namespace_initialize(
             if !send_control(bootstrap, msg) {
                 libcanvas::process::exit(-10);
             }
-            if let Some((ref vmo, ref mut seq)) = power_vmo {
+            if let Some((vmo, seq)) = power_vmo.as_mut() {
                 refresh_hpwr_vmo(vmo, seq, firmware_snapshot_id, now_ticks);
             } else {
                 *power_vmo =

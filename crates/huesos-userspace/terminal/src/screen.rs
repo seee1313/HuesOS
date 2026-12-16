@@ -1577,8 +1577,8 @@ impl Screen {
             if self.scroll_offset == 0 {
                 let mr = (view_top + display_row).min(self.grid_rows.saturating_sub(1));
                 let src_start = mr * cols;
-                self.presented_cells
-                    .copy_within(src_start..src_start + cols, dst_start);
+                self.presented_cells[dst_start..dst_start + cols]
+                    .copy_from_slice(&self.cells[src_start..src_start + cols]);
             } else {
                 let row_data = self.row_for_display(view_top, display_row);
                 let copy_len = row_data.len().min(cols);

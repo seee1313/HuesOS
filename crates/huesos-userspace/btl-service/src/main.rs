@@ -937,7 +937,8 @@ impl BtlRuntime {
             }
             DecodedHciEvent::CommandStatus { opcode, status, .. } => {
                 if status != 0
-                    && (self.awaited_cmd_opcode.is_none() || self.awaited_cmd_opcode == Some(opcode))
+                    && (self.awaited_cmd_opcode.is_none()
+                        || self.awaited_cmd_opcode == Some(opcode))
                 {
                     self.last_cmd_complete = Some((opcode, status));
                 }
