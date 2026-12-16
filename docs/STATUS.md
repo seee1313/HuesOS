@@ -1,8 +1,7 @@
 # HuesOS status and evidence map
 
-Status reviewed against `main` at `f471a0b` (2026-12-09; through PR #311), plus
-the bare-metal PCIe/NVMe fix branch `fix/baremetal-pci-nvme` at `8559b85`. This is a
-versioned snapshot, not a live dashboard and not a claim that every current CI
+Status reviewed against `main` at `63177c1` (2026-12-16; through PR #315). This is
+a versioned snapshot, not a live dashboard and not a claim that every current CI
 job passed. Docs-only follow-ups do not change implementation status.
 
 ## Read this first
@@ -17,7 +16,7 @@ A checked box in a roadmap is not a release approval.
 
 | Area | Implemented boundary | Host coverage / QEMU gate | Physical evidence / remaining boundary |
 | --- | --- | --- | --- |
-| Boot and ring3 | Limine UEFI base-rev-3, independent PML4s, W^X ELF/PE launch, capability syscalls, Scudo userspace heap (`huesos-scudo` with 64-slot FIFO/best-fit secondary cache) | Host ELF/PMM/Scudo/object suites; `scripts/ci-qemu-smoke.sh` checks ring3, VMO, IPC, `std-smoke`, and `hsh` startup smokes | One MSI Modern 15 B5M smoke report (`STORAGE_OFF=1`); standalone UEFI/NVMe installer and ACPI `S5` power-off / `reboot` remain open |
+| Boot and ring3 | Limine UEFI base-rev-3, independent PML4s, W^X ELF/PE launch, capability syscalls, Scudo userspace heap (`huesos-scudo` with 64-slot FIFO/best-fit secondary cache) | Host ELF/PMM/Scudo/object suites; `scripts/ci-qemu-smoke.sh` checks ring3, VMO, IPC, `std-smoke`, and `hsh` startup smokes | One MSI Modern 15 B5M boot smoke report (`STORAGE_OFF=1`); ACPI S5 power-off and hardware reboot are implemented/QEMU-gated but still need bare-metal qualification; standalone UEFI/NVMe installer remains open |
 | Signed boot image | HBI v2.2 Ed25519 verification, KeyBroker one-shot volume key handoff, TPM unseal path | `scripts/ci-qemu-hbi-signature-smoke.sh`, `ci-qemu-secure-boot-smoke.sh`, `ci-qemu-tpm-sealed-key-smoke.sh`, `ci-qemu-key-broker-fail-smoke.sh` | Optional Encrypted-Volume Hardware Profile requires physical Secure Boot/TPM PCR verification where hardware-sealed encryption is claimed |
 | User-copy & CPU hardening | Bounds/page-table validation, process memory lock, `.ex_table` recoverable copies, sealed `UserRecord` allowlist, SMEP/SMAP/UMIP enablement | Syscall/extable host suites; `scripts/ci-qemu-extable-smoke.sh` and `scripts/ci-qemu-smep-smap-smoke.sh` | Real-CPU feature evidence must distinguish enabled hardware controls from degraded mode |
 | Objects, processes & quotas | `RefAccount` registry, `ProcessLifecycle`, exit ports, foreign `ProcessTerminate`, deferred teardown, bounded graveyard, hierarchical `Job` VMO/CPU/IPC quotas | Policy/object host suites (`huesos-lifecycle`, `huesos-proclife`, `huesos-quota`, `huesos-handlemove`, `huesos-waitset`), 4096-exit graveyard tests, 32-exit init probe | Per-handle hard caps, page-table metadata charging, and long-haul cancellation storms remain open |

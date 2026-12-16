@@ -314,11 +314,16 @@ The Snake visual test injects `snake` through QEMU's PS/2 keyboard and captures
 two PPM frames 500 ms apart. It checks a fullscreen board, cyan border, visible
 head, movement between frames, and substantial framebuffer change.
 
-Init first verifies that an unprivileged child receives `AccessDenied`. The
-shutdown test then injects `shutdown` and Enter. It checks terminal → init IPC,
-privileged syscall authorization, PS/2 quiescing, SMP halt messages, absence of
-Kernel Panic, and the final dark/cyan/white framebuffer. See
-[SHUTDOWN.md](SHUTDOWN.md) and [SNAKE.md](SNAKE.md).
+Init's boot self-test verifies that an unprivileged child receives
+`AccessDenied` for the legacy `SystemShutdown` syscall. The end-to-end hardware
+transition gate exercises the actual interactive power commands:
+`scripts/ci-qemu-power-transition-smoke.sh release 2 240`. It runs QEMU without
+`-no-reboot` / `-no-shutdown`, uses an NVMe-backed HxFS volume, verifies a
+checkpoint before reboot and a second OVMF boot, then verifies checkpointing
+and natural QEMU exit after ACPI S5 power-off. The gate is also configured in
+the `qemu-power-transition` job in `.github/workflows/hardening.yml`. See
+[SHUTDOWN.md](SHUTDOWN.md) and [SNAKE.md](SNAKE.md). QEMU coverage does not
+replace per-platform bare-metal power-transition qualification.
 
 ## TTY Font and Doom Tests
 
