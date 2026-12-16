@@ -47,6 +47,7 @@ unsafe extern "C" {
     safe fn hues_scudo_is_initialized() -> u8;
     fn hues_scudo_alloc(size: usize, align: usize) -> *mut u8;
     fn hues_scudo_dealloc(ptr: *mut u8);
+    #[cfg(feature = "c-abi")]
     fn hues_scudo_usable_size(ptr: *mut u8) -> usize;
     fn hues_scudo_stats(out: *mut RawScudoStats);
 }
@@ -74,12 +75,8 @@ extern "C" fn __huesos_scudo_futex_wait(word: *const u32, expected: u32) {
     if word.is_null() {
         return;
     }
-    let _ = crate::raw::syscall3(
-        huesos_abi::Syscall::FutexWait,
-        word as u64,
-        expected as u64,
-        0,
-    );
+    use huesos_abi::Syscall;
+    let _ = crate::raw::syscall3(Syscall::FutexWait, word as u64, expected as u64, 0);
 }
 
 #[cfg(feature = "local-heap")]
@@ -88,11 +85,8 @@ extern "C" fn __huesos_scudo_futex_wake(word: *const u32, max_wake: u32) {
     if word.is_null() {
         return;
     }
-    let _ = crate::raw::syscall2(
-        huesos_abi::Syscall::FutexWake,
-        word as u64,
-        max_wake as u64,
-    );
+    use huesos_abi::Syscall;
+    let _ = crate::raw::syscall2(Syscall::FutexWake, word as u64, max_wake as u64);
 }
 
 #[cfg(feature = "local-heap")]
@@ -129,11 +123,8 @@ extern "C" fn __huesos_scudo_log(msg: *const u8, len: usize) {
     if msg.is_null() || len == 0 {
         return;
     }
-    let _ = crate::raw::syscall2(
-        huesos_abi::Syscall::DebugWrite,
-        msg as u64,
-        len.min(4096) as u64,
-    );
+    use huesos_abi::Syscall;
+    let _ = crate::raw::syscall2(Syscall::DebugWrite, msg as u64, len.min(4096) as u64);
 }
 
 #[cfg(feature = "local-heap")]
