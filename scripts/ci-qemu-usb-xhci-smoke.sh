@@ -497,10 +497,12 @@ else:
     )
 
 # End-to-end interactive Surf TUI + USB HID mouse navigation, toolbar download, and exit:
+# Alternate-screen (`\x1b[?1049h`) runs edge-to-edge (left_margin=0, top_margin=0) with
+# Cozette6x13 cell size 6x14 px, so 1-based cell (col, row) centers at ((col-1)*6+3, (row-1)*14+7).
 # 1. Launch `/bin/surf.elf` on `/mnt/usb0/mstart.html`
-# 2. Pin USB mouse pointer to (0, 0), move to link at cell (col=10, row=4 -> px 69, 76), click
-# 3. Move to toolbar `[Скач]` button at cell (col=42, row=2 -> px 258, 48), click (saves `/var/downloads/mtarget.html`)
-# 4. Move to window `[× Вых]` button at cell (col=28, row=1 -> px 177, 34), click (cleanly quits `surf`)
+# 2. Pin USB mouse pointer to (0, 0), move to link at cell (col=10, row=4 -> px 57, 49), click
+# 3. Move to toolbar `[Скач]` button at cell (col=42, row=2 -> px 249, 21), click (saves `/var/downloads/mtarget.html`)
+# 4. Move to window `[× Вых]` button at cell (col=28, row=1 -> px 165, 7), click (cleanly quits `surf`)
 # 5. Copy `/var/downloads/mtarget.html` onto `/mnt/usb0/sub/mousedl.html` and verify contents on host
 time.sleep(0.3)
 send_line("surf /mnt/usb0/mstart.html\n")
@@ -508,7 +510,7 @@ time.sleep(0.9)
 
 mouse_move_rel(-1600, -1600)
 time.sleep(0.1)
-mouse_move_rel(69, 76)
+mouse_move_rel(57, 49)
 time.sleep(0.1)
 mouse_click("left")
 time.sleep(0.55)
@@ -519,12 +521,12 @@ for toggle_key in ("r", "r", "v", "v", "j", "k"):
     send_line(toggle_key)
     time.sleep(0.25)
 
-mouse_move_rel(258 - 69, 48 - 76)
+mouse_move_rel(249 - 57, 21 - 49)
 time.sleep(0.1)
 mouse_click("left")
 time.sleep(0.55)
 
-mouse_move_rel(177 - 258, 34 - 48)
+mouse_move_rel(165 - 249, 7 - 21)
 time.sleep(0.1)
 mouse_click("left")
 time.sleep(0.85)
