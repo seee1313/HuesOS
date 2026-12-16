@@ -1,70 +1,84 @@
-# Orderly Software Shutdown
+# Orderly Shutdown and Hardware Power Transitions
 
-## Hardware semantics
+HuesOS implements three related paths: graceful ACPI S5 power-off (`shutdown`
+/ `poweroff`), graceful hardware reboot (`reboot`), and a capability-gated
+software halt used as a conservative fallback. The ordinary interactive HuesOS
+shell (`hsh`) owns these commands; running the standalone `/bin/poweroff.elf` or
+`/bin/reboot.elf` from a subprocess is intentionally not an alternate authority
+path.
 
-The classic 8042 PS/2 controller has no command that removes system power.
-Command `0xFE`, sometimes incorrectly described as shutdown, pulses the reset
-line and reboots the computer. HuesOS deliberately does not use it for the
-`shutdown` command.
+## Command behavior
 
-The approved non-ACPI shutdown performs a safe software halt:
-
-1. Terminal sends `system:shutdown` to its init bootstrap Channel.
-2. Init, the root userspace supervisor, invokes `SystemShutdown`.
-3. The kernel verifies that the caller KOID is the registered init process.
-4. The framebuffer displays a final dark shutdown screen.
-5. 8042 commands `0xAD` and `0xA7` disable the first and second PS/2 ports.
-6. The local LAPIC timer is stopped.
-7. A shutdown-stop IPI (`0xF2`) halts every peer CPU.
-8. The requesting CPU enters a permanent `cli`/`hlt` loop.
-
-No ACPI tables, ACPI PM registers, QEMU debug-exit ports, or reset commands are
-used. Physical power remains on, and the screen explicitly says that it is now
-safe to switch the computer off.
-
-## Authorization
-
-`SystemShutdown` is not an unrestricted syscall. At boot, the kernel records
-the KOID of the init process. Calls from any other process return
-`AccessDenied`. Init launches a negative boot probe and requires:
-
-```text
-[init] shutdown authorization OK (unprivileged caller denied)
-```
-
-Terminal therefore cannot directly halt the machine. Its built-in `shutdown`
-command sends an IPC request to init; init owns the shutdown policy and calls
-the syscall. This preserves the capability-oriented architecture and leaves a
-natural place for future confirmation, policy, or session management.
-
-## Controller quiescing
-
-Before writing each 8042 command, the kernel waits for status bit 1 (input
-buffer full) to clear. Polling is bounded so absent or broken PS/2 hardware
-cannot hang the shutdown path. Failure to observe readiness does not prevent
-CPU halt.
-
-The commands are:
-
-| Command | Meaning |
+| `hsh` command | Result |
 |---|---|
-| `0xAD` to port `0x64` | Disable first PS/2 interface (keyboard) |
-| `0xA7` to port `0x64` | Disable second PS/2 interface (mouse) |
+| `shutdown`, `poweroff` | Request ACPI S5 power-off after device/storage quiescing. If S5 data or the broker path is unavailable, fall back to an orderly software halt; physical power may remain on. |
+| `reboot` | Flush storage and request a hardware reset. |
+| `shutdown -r` | Alias for `reboot`. |
 
-These are quiesce commands, not power-control commands.
+The 8042 command `0xFE` is a reset pulse, not a power-off command. HuesOS only
+uses it as the last-resort hardware reboot fallback, never to implement
+`shutdown`/`poweroff`.
 
-## QEMU integration test
+## Power-off flow
 
-The test boots a release SMP image, injects the keys `shutdown` and Enter
-through QEMU's virtual PS/2 keyboard, and verifies serial output:
+1. `hsh` delegates the command through `terminal` to the init supervisor.
+2. Init asks `driver-manager` to quiesce the system. The manager requests an
+   HxFS checkpoint/flush and, for power-off, asks the isolated Ring-3
+   `acpi-manager` to prepare ACPI S5 using uACPI. The S5 preparation evaluates
+   `_PTS(5)` and `_SST(0)` and obtains the firmware's `\_S5_` sleep types.
+   The quiesce operation is bounded; if storage or ACPI preparation cannot
+   complete, the path proceeds with the available information rather than
+   waiting forever.
+3. Init forwards the S5 parameters to `shutdown-broker`, which owns a
+   `PowerControl` resource and the narrowly scoped 8042 `IoPort` resource. The
+   broker disables the PS/2 keyboard and mouse interfaces and invokes the
+   capability-checked kernel power-transition syscall.
+4. The kernel stops local timers, sends the shutdown-stop IPI to peer CPUs,
+   and then programs the FADT sleep control / PM1 control registers for S5.
+   On virtual machines only, standard hypervisor soft-off ports are a fallback
+   when firmware S5 information is unavailable.
 
-```text
-[init] terminal requested orderly shutdown
-[shutdown] orderly non-ACPI shutdown requested by init
-[shutdown] all CPUs halted; power remains on
-```
+If firmware does not provide usable S5 information on bare metal, HuesOS
+finishes the CPU halt but cannot remove power; use the physical power button.
+The kernel does not guess sleep types or use emulator ports on bare metal.
 
-A QEMU screendump is checked for the dark `(5, 10, 20)` background and visible
-cyan/white text. QEMU remains alive until the test harness explicitly quits,
-which proves HuesOS halted rather than rebooted or using a hypervisor-specific
-power-off mechanism.
+## Reboot flow
+
+`reboot` goes through the same `terminal` → init → driver-manager →
+`shutdown-broker` chain. `driver-manager` requests an HxFS checkpoint/flush
+before the transition. After PS/2 quiescing and the SMP stop sequence, the
+kernel tries the firmware-advertised FADT `RESET_REG`, then the standard x86
+PCH reset-control port `0xCF9`, then the legacy 8042 reset pulse `0xFE`. A
+triple-fault reset is the final fallback if those writes return. These are
+kernel hardware operations reachable only through the broker's `PowerControl`
+capability.
+
+## Authority and fallback
+
+The interactive shell does not receive raw power-control authority. Init
+forwards requests to the critical `shutdown-broker`; the broker receives a
+`PowerControl` resource for transitions and an `IoPort` resource limited to
+8042 quiescing. The kernel validates that capability at the syscall boundary.
+
+If the broker is missing or cannot be reached, init retains the legacy
+`SystemShutdown` fallback, restricted to the registered init process. That path
+stops the CPUs and halts safely but does not promise ACPI S5 power-off. A
+software halt is not evidence that the machine has physically powered down.
+
+The normal transition sequence quiesces HxFS and stops other CPUs before the
+final register writes. As with any OS shutdown, a failed device or filesystem
+flush is logged and must not be mistaken for verified storage persistence.
+
+## Verification
+
+`scripts/ci-qemu-power-transition-smoke.sh` boots a release SMP image with an
+NVMe-backed HxFS volume and without QEMU's `-no-reboot` or `-no-shutdown`
+options. It types `reboot`, verifies that HuesOS flushes the volume and OVMF
+starts a second boot, then types `poweroff` and requires QEMU to exit naturally
+with status 0 after ACPI S5. The gate checks the transition and flush log
+markers. The test is wired into `.github/workflows/hardening.yml`; a configured
+workflow is not itself evidence that a particular commit's run passed.
+
+The physical-hardware smoke reported elsewhere in the status map covers boot
+with `STORAGE_OFF=1`, not ACPI power-off or hardware reboot. Bare-metal
+qualification of the power transitions across firmware/platforms remains open.

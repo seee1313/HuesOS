@@ -94,17 +94,21 @@ implemented and verified under host crash matrices and QEMU `powerfail` /
 
 ### 3. Hardware Power State Control (`ACPI S5` Power-Off & `Reboot`)
 
-`shutdown` currently performs a software CPU halt (`SHUTDOWN.md`), requiring manual
-physical power-button intervention on bare metal, and hardware `reboot` is not
-wired to userspace.
+**Implemented and QEMU-gated; physical-platform qualification remains open.**
+The interactive `hsh` commands `shutdown` / `poweroff` perform a graceful ACPI
+S5 request, and `reboot` performs an orderly hardware reset. Init coordinates
+HxFS checkpointing and driver quiesce, Ring-3 `acpi-manager`/uACPI evaluates
+`_PTS(5)` and obtains the firmware `\_S5_` sleep types, and capability-gated
+`shutdown-broker` authority passes the transition to the kernel. The kernel
+uses FADT PM registers for S5 and FADT `RESET_REG` → x86 `0xCF9` → 8042 reset
+fallbacks for reboot. Missing S5 support falls back to a software halt on bare
+metal rather than guessing firmware values.
 
-- **Ring-3 ACPI `S5` soft-off:** execute `_PTS(5)` via `acpi-manager` (`uACPI`)
-  and program `PM1a_CNT` / `PM1b_CNT` (`SLP_TYP` + `SLP_EN`) through capability-
-  mediated `shutdown-broker` authority after flushing `HxFS` and NVMe volatile
-  write caches.
-- **Deterministic hardware `reboot`:** expose a `reboot` path in `shutdown-broker`
-  + `/bin/reboot.elf` using `FADT ResetReg` (`ACPI` reset register), PCI `0xCF9`
-  reset control, and `8042` fallback only after storage flush completion.
+The end-to-end gate `scripts/ci-qemu-power-transition-smoke.sh` verifies HxFS
+flush, a reboot into a second OVMF boot, and natural QEMU exit after S5. It does
+not establish that every physical firmware implementation works. Record
+physical ACPI S5 and reboot qualification per platform before claiming that
+hardware profile is verified.
 
 ### 4. Kernel Resource Quotas, Lifecycle Hardening & Service Fault Recovery
 
