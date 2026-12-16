@@ -11,13 +11,13 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use libcanvas::framebuffer::{Canvas, TextFont};
 use libcanvas::HandleValue;
 
-const ROWS: usize = 54;
-const COLS: usize = 168;
+const DEFAULT_ROWS: usize = 54;
+const DEFAULT_COLS: usize = 168;
+const MAX_ROWS: usize = 160;
+const MAX_COLS: usize = 640;
+const DIRTY_WORDS: usize = 3; // 3 * 64 = 192 >= MAX_ROWS
 const TAB_WIDTH: usize = 4;
 const SCROLLBACK_CAP: usize = 512;
-
-const ALL_ROWS_DIRTY: u64 = (1u64 << ROWS) - 1;
-const CLEAN_COLUMN: u16 = COLS as u16;
 
 const LEFT_MARGIN: u32 = 12;
 const HEADER_HEIGHT: u32 = 22;
@@ -240,12 +240,17 @@ enum AnsiState {
 
 const MAX_CSI_PARAMS: usize = 8;
 
-/// Fixed-capacity text screen backed by a framebuffer `Canvas`.
+/// Dynamic-grid text screen backed by a framebuffer `Canvas` (scales up to 4K `640×154`).
 pub struct Screen {
     canvas: Option<Canvas>,
-    cells: Vec<[Cell; COLS]>,
-    presented_cells: Vec<[Cell; COLS]>,
-    scrollback: Vec<[Cell; COLS]>,
+    grid_cols: usize,
+    grid_rows: usize,
+    cells: Vec<Cell>,
+    presented_cells: Vec<Cell>,
+    main_cells: Option<Vec<Cell>>,
+    main_cursor: (usize, usize),
+    in_alt_screen: bool,
+    scrollback: Vec<Vec<Cell>>,
     scrollback_head: usize,
     scrollback_len: usize,
     scroll_offset: usize,
@@ -279,9 +284,9 @@ pub struct Screen {
     drawn_mouse: Option<MouseBacking>,
     presented_cursor: Option<(usize, usize)>,
 
-    dirty_rows: u64,
-    dirty_from: [u16; ROWS],
-    dirty_to: [u16; ROWS],
+    dirty_rows: [u64; DIRTY_WORDS],
+    dirty_from: Vec<u16>,
+    dirty_to: Vec<u16>,
     pending_scroll_lines: usize,
     force_full_render: bool,
     chrome_dirty: bool,
@@ -306,11 +311,30 @@ impl Screen {
             Some(cap) => Canvas::new_fullscreen_with_cap(cap).ok(),
             None => Canvas::new_fullscreen().ok(),
         };
+        let (grid_cols, grid_rows) = match canvas.as_ref() {
+            Some(c) => {
+                let metrics = font_metrics(TextFont::Cozette6x13);
+                let cols_raw = (c.width() / metrics.advance.max(1)) as usize;
+                let rows_raw = (c.height() / metrics.line_height.max(1)) as usize;
+                let cols = cols_raw.clamp(DEFAULT_COLS, MAX_COLS);
+                let rows = rows_raw.clamp(DEFAULT_ROWS, MAX_ROWS);
+                (cols, rows)
+            }
+            None => (DEFAULT_COLS, DEFAULT_ROWS),
+        };
+        let total_cells = grid_cols * grid_rows;
+        let mut dirty_rows = [0u64; DIRTY_WORDS];
+        Self::fill_dirty_bits(&mut dirty_rows, grid_rows);
         Self {
             canvas,
-            cells: vec![[DEFAULT_CELL; COLS]; ROWS],
-            presented_cells: vec![[DEFAULT_CELL; COLS]; ROWS],
-            scrollback: vec![[DEFAULT_CELL; COLS]; SCROLLBACK_CAP],
+            grid_cols,
+            grid_rows,
+            cells: vec![DEFAULT_CELL; total_cells],
+            presented_cells: vec![DEFAULT_CELL; total_cells],
+            main_cells: None,
+            main_cursor: (0, 0),
+            in_alt_screen: false,
+            scrollback: vec![Vec::new(); SCROLLBACK_CAP],
             scrollback_head: 0,
             scrollback_len: 0,
             scroll_offset: 0,
@@ -339,9 +363,9 @@ impl Screen {
             mouse_y: TOP_MARGIN,
             drawn_mouse: None,
             presented_cursor: None,
-            dirty_rows: ALL_ROWS_DIRTY,
-            dirty_from: [0; ROWS],
-            dirty_to: [COLS as u16; ROWS],
+            dirty_rows,
+            dirty_from: vec![0; grid_rows],
+            dirty_to: vec![grid_cols as u16; grid_rows],
             pending_scroll_lines: 0,
             force_full_render: true,
             chrome_dirty: true,
@@ -414,9 +438,7 @@ impl Screen {
     }
 
     pub fn clear(&mut self) {
-        for r in self.cells.iter_mut() {
-            *r = [DEFAULT_CELL; COLS];
-        }
+        self.cells.fill(DEFAULT_CELL);
         self.scroll_offset = 0;
         self.reset_sgr();
         self.row = 0;
@@ -641,7 +663,7 @@ impl Screen {
                         self.mark_dirty_span(
                             self.row,
                             self.col,
-                            self.col.saturating_add(1).min(COLS),
+                            self.col.saturating_add(1).min(self.grid_cols),
                         );
                     }
                 }
@@ -651,18 +673,33 @@ impl Screen {
                         self.mark_dirty_span(
                             self.row,
                             self.col,
-                            self.col.saturating_add(1).min(COLS),
+                            self.col.saturating_add(1).min(self.grid_cols),
                         );
                     }
                 }
                 (1049, b'h') | (47, b'h') => {
+                    if !self.in_alt_screen {
+                        self.main_cells = Some(self.cells.clone());
+                        self.main_cursor = (self.row, self.col);
+                    }
+                    self.in_alt_screen = true;
+                    self.scroll_offset = 0;
                     self.erase_display(2);
                     self.set_cursor(0, 0);
+                    self.mark_all_dirty();
                 }
                 (1049, b'l') | (47, b'l') => {
                     self.mouse_tracking = false;
-                    self.erase_display(2);
-                    self.set_cursor(0, 0);
+                    self.in_alt_screen = false;
+                    if let Some(saved) = self.main_cells.take() {
+                        self.cells = saved;
+                        self.row = self.main_cursor.0.min(self.grid_rows.saturating_sub(1));
+                        self.col = self.main_cursor.1.min(self.grid_cols.saturating_sub(1));
+                    } else {
+                        self.erase_display(2);
+                        self.set_cursor(0, 0);
+                    }
+                    self.mark_all_dirty();
                 }
                 (1000, b'h') | (1002, b'h') | (1003, b'h') | (1006, b'h') => {
                     for idx in 0..self.csi_len.max(1) {
@@ -727,29 +764,26 @@ impl Screen {
 
     fn erase_display(&mut self, mode: u16) {
         let vis_rows = self.active_rows();
+        let cols = self.grid_cols;
         match mode {
             0 => {
                 let r0 = self.row.min(vis_rows.saturating_sub(1));
-                let c0 = self.col.min(COLS);
+                let c0 = self.col.min(cols);
                 for r in r0..vis_rows {
                     let from_c = if r == r0 { c0 } else { 0 };
-                    for c in from_c..COLS {
-                        self.cells[r][c] = DEFAULT_CELL;
-                    }
-                    self.mark_dirty_span(r, from_c, COLS);
+                    self.row_slice_mut(r)[from_c..cols].fill(DEFAULT_CELL);
+                    self.mark_dirty_span(r, from_c, cols);
                 }
             }
             1 => {
                 let r_end = self.row.min(vis_rows.saturating_sub(1));
                 for r in 0..=r_end {
                     let to_c = if r == r_end {
-                        self.col.saturating_add(1).min(COLS)
+                        self.col.saturating_add(1).min(cols)
                     } else {
-                        COLS
+                        cols
                     };
-                    for c in 0..to_c {
-                        self.cells[r][c] = DEFAULT_CELL;
-                    }
+                    self.row_slice_mut(r)[..to_c].fill(DEFAULT_CELL);
                     self.mark_dirty_span(r, 0, to_c);
                 }
             }
@@ -757,8 +791,8 @@ impl Screen {
                 // Erase all visible rows via `mark_dirty_span` (not `force_full_render`)
                 // so `presented_cells` diffing only redraws cells that actually changed!
                 for r in 0..vis_rows {
-                    self.cells[r] = [DEFAULT_CELL; COLS];
-                    self.mark_dirty_span(r, 0, COLS);
+                    self.clear_row(r);
+                    self.mark_dirty_span(r, 0, cols);
                 }
                 self.scroll_offset = 0;
             }
@@ -767,25 +801,22 @@ impl Screen {
     }
 
     fn erase_line(&mut self, mode: u16) {
-        let r = self.row.min(ROWS - 1);
+        let r = self.row.min(self.grid_rows.saturating_sub(1));
+        let cols = self.grid_cols;
         match mode {
             0 => {
-                let from_c = self.col.min(COLS);
-                for c in from_c..COLS {
-                    self.cells[r][c] = DEFAULT_CELL;
-                }
-                self.mark_dirty_span(r, from_c, COLS);
+                let from_c = self.col.min(cols);
+                self.row_slice_mut(r)[from_c..cols].fill(DEFAULT_CELL);
+                self.mark_dirty_span(r, from_c, cols);
             }
             1 => {
-                let to_c = self.col.saturating_add(1).min(COLS);
-                for c in 0..to_c {
-                    self.cells[r][c] = DEFAULT_CELL;
-                }
+                let to_c = self.col.saturating_add(1).min(cols);
+                self.row_slice_mut(r)[..to_c].fill(DEFAULT_CELL);
                 self.mark_dirty_span(r, 0, to_c);
             }
             2 => {
-                self.cells[r] = [DEFAULT_CELL; COLS];
-                self.mark_dirty_span(r, 0, COLS);
+                self.clear_row(r);
+                self.mark_dirty_span(r, 0, cols);
             }
             _ => {}
         }
@@ -914,8 +945,10 @@ impl Screen {
         let metrics = font_metrics(self.font);
         let max_cols = self.active_columns().max(1);
         let max_rows = self.active_rows().max(1);
-        let col0 = (self.mouse_x.saturating_sub(LEFT_MARGIN) / metrics.advance.max(1)) as usize;
-        let row0 = (self.mouse_y.saturating_sub(TOP_MARGIN) / metrics.line_height.max(1)) as usize;
+        let col0 =
+            (self.mouse_x.saturating_sub(self.left_margin()) / metrics.advance.max(1)) as usize;
+        let row0 =
+            (self.mouse_y.saturating_sub(self.top_margin()) / metrics.line_height.max(1)) as usize;
         (col0.min(max_cols - 1) + 1, row0.min(max_rows - 1) + 1)
     }
 
@@ -984,9 +1017,13 @@ impl Screen {
         }
         let old_col = self.col;
         self.col -= 1;
-        self.cells[self.row][self.col] = DEFAULT_CELL;
+        *self.cell_at_mut(self.row, self.col) = DEFAULT_CELL;
         self.chrome_dirty = true;
-        self.mark_dirty_span(self.row, self.col, old_col.saturating_add(1).min(COLS));
+        self.mark_dirty_span(
+            self.row,
+            self.col,
+            old_col.saturating_add(1).min(self.grid_cols),
+        );
     }
 
     pub fn carriage_return(&mut self) {
@@ -996,7 +1033,7 @@ impl Screen {
         let old_col = self.col;
         self.col = 0;
         self.chrome_dirty = true;
-        self.mark_dirty_span(self.row, 0, old_col.saturating_add(1).min(COLS));
+        self.mark_dirty_span(self.row, 0, old_col.saturating_add(1).min(self.grid_cols));
     }
 
     pub fn newline(&mut self) {
@@ -1011,7 +1048,11 @@ impl Screen {
         }
 
         self.row += 1;
-        self.mark_dirty_span(old_row, old_col, old_col.saturating_add(1).min(COLS));
+        self.mark_dirty_span(
+            old_row,
+            old_col,
+            old_col.saturating_add(1).min(self.grid_cols),
+        );
         self.mark_dirty_span(self.row, 0, 1);
     }
 
@@ -1038,29 +1079,36 @@ impl Screen {
         let old_row = self.row;
         let old_col = self.col;
         let next_row = row.min(self.active_rows().saturating_sub(1));
-        let next_col = col.min(COLS - 1);
+        let next_col = col.min(self.grid_cols.saturating_sub(1));
         if next_row != old_row || next_col != old_col {
             self.chrome_dirty = true;
         }
         self.row = next_row;
         self.col = next_col;
-        self.mark_dirty_span(old_row, old_col, old_col.saturating_add(1).min(COLS));
-        self.mark_dirty_span(self.row, self.col, self.col.saturating_add(1).min(COLS));
+        self.mark_dirty_span(
+            old_row,
+            old_col,
+            old_col.saturating_add(1).min(self.grid_cols),
+        );
+        self.mark_dirty_span(
+            self.row,
+            self.col,
+            self.col.saturating_add(1).min(self.grid_cols),
+        );
     }
 
     pub fn clear_from(&mut self, start_row: usize, start_col: usize) {
         let vis_rows = self.active_rows();
+        let cols = self.grid_cols;
         let r0 = start_row.min(vis_rows.saturating_sub(1));
-        let c0 = start_col.min(COLS);
+        let c0 = start_col.min(cols);
         for r in r0..vis_rows {
             let from_c = if r == r0 { c0 } else { 0 };
-            for c in from_c..COLS {
-                self.cells[r][c] = DEFAULT_CELL;
-            }
-            self.mark_dirty_span(r, from_c, COLS);
+            self.row_slice_mut(r)[from_c..cols].fill(DEFAULT_CELL);
+            self.mark_dirty_span(r, from_c, cols);
         }
         self.row = r0;
-        self.col = c0.min(COLS - 1);
+        self.col = c0.min(cols.saturating_sub(1));
         self.chrome_dirty = true;
     }
 
@@ -1072,7 +1120,11 @@ impl Screen {
         }
         self.cursor_visible = visible;
         if self.scroll_offset == 0 {
-            self.mark_dirty_span(self.row, self.col, self.col.saturating_add(1).min(COLS));
+            self.mark_dirty_span(
+                self.row,
+                self.col,
+                self.col.saturating_add(1).min(self.grid_cols),
+            );
         }
     }
 
@@ -1113,7 +1165,7 @@ impl Screen {
             self.mark_all_dirty();
         }
 
-        if self.dirty_rows == 0
+        if !self.any_dirty()
             && !self.force_full_render
             && !self.chrome_dirty
             && self.pending_scroll_lines == 0
@@ -1126,6 +1178,7 @@ impl Screen {
         let rendered = if let Some(canvas) = self.canvas.take() {
             let ok = if canvas.supports_buffered_raster() && canvas.byte_len() <= SHADOW_CAPACITY {
                 let dirty_rows = self.dirty_rows;
+                let any_dirty = self.any_dirty();
                 let force_full = self.force_full_render;
                 let chrome_dirty = self.chrome_dirty;
                 let scroll_shift = self.pending_scroll_lines;
@@ -1161,8 +1214,8 @@ impl Screen {
                                 scroll_shift,
                                 view_top,
                             );
-                        } else if dirty_rows != 0 {
-                            ok = self.render_dirty_buffered(&canvas, shadow, dirty_rows, view_top);
+                        } else if any_dirty {
+                            ok = self.render_dirty_buffered(&canvas, shadow, &dirty_rows, view_top);
                         }
                         if ok && chrome_dirty {
                             ok = self.render_chrome_buffered(&canvas, shadow);
@@ -1218,15 +1271,122 @@ impl Screen {
         }
     }
 
+    #[inline]
+    fn left_margin(&self) -> u32 {
+        if self.in_alt_screen {
+            0
+        } else {
+            LEFT_MARGIN
+        }
+    }
+
+    #[inline]
+    fn top_margin(&self) -> u32 {
+        if self.in_alt_screen {
+            0
+        } else {
+            TOP_MARGIN
+        }
+    }
+
+    #[inline]
+    fn footer_height(&self) -> u32 {
+        if self.in_alt_screen {
+            0
+        } else {
+            FOOTER_HEIGHT
+        }
+    }
+
+    #[inline]
+    fn vertical_pad(&self) -> u32 {
+        if self.in_alt_screen {
+            0
+        } else {
+            4
+        }
+    }
+
+    #[inline]
+    fn cell_at(&self, row: usize, col: usize) -> &Cell {
+        &self.cells[row * self.grid_cols + col]
+    }
+
+    #[inline]
+    fn cell_at_mut(&mut self, row: usize, col: usize) -> &mut Cell {
+        let cols = self.grid_cols;
+        &mut self.cells[row * cols + col]
+    }
+
+    #[inline]
+    fn row_slice(&self, row: usize) -> &[Cell] {
+        let start = row * self.grid_cols;
+        &self.cells[start..start + self.grid_cols]
+    }
+
+    #[inline]
+    fn row_slice_mut(&mut self, row: usize) -> &mut [Cell] {
+        let start = row * self.grid_cols;
+        &mut self.cells[start..start + self.grid_cols]
+    }
+
+    #[inline]
+    fn presented_row_slice(&self, row: usize) -> &[Cell] {
+        let start = row * self.grid_cols;
+        &self.presented_cells[start..start + self.grid_cols]
+    }
+
+    #[inline]
+    fn clear_row(&mut self, row: usize) {
+        self.row_slice_mut(row).fill(DEFAULT_CELL);
+    }
+
+    #[inline]
+    fn fill_dirty_bits(dirty: &mut [u64; DIRTY_WORDS], rows: usize) {
+        *dirty = [0u64; DIRTY_WORDS];
+        let limit = rows.min(MAX_ROWS);
+        for r in 0..limit {
+            dirty[r / 64] |= 1u64 << (r % 64);
+        }
+    }
+
+    #[inline]
+    fn is_row_dirty(dirty: &[u64; DIRTY_WORDS], row: usize) -> bool {
+        let w = row / 64;
+        w < DIRTY_WORDS && (dirty[w] & (1u64 << (row % 64))) != 0
+    }
+
+    #[inline]
+    fn any_dirty(&self) -> bool {
+        (self.dirty_rows[0] | self.dirty_rows[1] | self.dirty_rows[2]) != 0
+    }
+
+    #[inline]
+    fn set_row_dirty(&mut self, row: usize) {
+        let w = row / 64;
+        if w < DIRTY_WORDS {
+            self.dirty_rows[w] |= 1u64 << (row % 64);
+        }
+    }
+
+    #[inline]
+    fn shift_dirty_up(&mut self) {
+        let c1 = self.dirty_rows[1] & 1;
+        let c2 = self.dirty_rows[2] & 1;
+        self.dirty_rows[0] = (self.dirty_rows[0] >> 1) | (c1 << 63);
+        self.dirty_rows[1] = (self.dirty_rows[1] >> 1) | (c2 << 63);
+        self.dirty_rows[2] >>= 1;
+    }
+
     fn write_printable(&mut self, ch: char) {
         let wrap_columns = self.active_columns();
-        if self.col >= wrap_columns || self.col >= COLS {
+        if self.col >= wrap_columns || self.col >= self.grid_cols {
             self.newline();
         }
         let row = self.row;
         let column = self.col;
         let (fg, bg) = self.effective_colors();
-        self.cells[row][column] = Cell {
+        *self.cell_at_mut(row, column) = Cell {
             ch,
             fg,
             bg,
@@ -1234,7 +1394,7 @@ impl Screen {
         };
         self.col += 1;
         self.chrome_dirty = true;
-        let end = self.col.saturating_add(1).min(COLS);
+        let end = self.col.saturating_add(1).min(self.grid_cols);
         self.mark_dirty_span(row, column, end);
     }
 
@@ -1251,8 +1411,12 @@ impl Screen {
         }
     }
 
-    fn push_scrollback_row(&mut self, row: [Cell; COLS]) {
-        self.scrollback[self.scrollback_head] = row;
+    fn push_scrollback_row_from_live(&mut self, row: usize) {
+        let start = row * self.grid_cols;
+        let end = start + self.grid_cols;
+        let dst = &mut self.scrollback[self.scrollback_head];
+        dst.clear();
+        dst.extend_from_slice(&self.cells[start..end]);
         self.scrollback_head = (self.scrollback_head + 1) % SCROLLBACK_CAP;
         if self.scrollback_len < SCROLLBACK_CAP {
             self.scrollback_len += 1;
@@ -1260,13 +1424,17 @@ impl Screen {
     }
 
     fn scroll(&mut self) {
-        let vis_rows = self.active_rows().min(ROWS);
-        self.push_scrollback_row(self.cells[0]);
-        for dst in 0..vis_rows.saturating_sub(1) {
-            self.cells[dst] = self.cells[dst + 1];
+        let cols = self.grid_cols;
+        let vis_rows = self.active_rows().min(self.grid_rows);
+        if vis_rows == 0 {
+            return;
         }
-        self.cells[vis_rows.saturating_sub(1)] = [DEFAULT_CELL; COLS];
-        self.row = vis_rows.saturating_sub(1);
+        self.push_scrollback_row_from_live(0);
+        if vis_rows > 1 {
+            self.cells.copy_within(cols..vis_rows * cols, 0);
+        }
+        self.clear_row(vis_rows - 1);
+        self.row = vis_rows - 1;
         self.col = 0;
         self.chrome_dirty = true;
 
@@ -1276,15 +1444,15 @@ impl Screen {
                 self.mark_all_dirty();
             } else {
                 // Shift dirty flags upward and mark the new bottom row dirty.
-                self.dirty_rows >>= 1;
-                for r in 0..vis_rows.saturating_sub(1) {
+                self.shift_dirty_up();
+                for r in 0..vis_rows - 1 {
                     self.dirty_from[r] = self.dirty_from[r + 1];
                     self.dirty_to[r] = self.dirty_to[r + 1];
                 }
-                let last = vis_rows.saturating_sub(1);
-                self.dirty_from[last] = CLEAN_COLUMN;
+                let last = vis_rows - 1;
+                self.dirty_from[last] = cols as u16;
                 self.dirty_to[last] = 0;
-                self.mark_dirty_span(last, 0, COLS);
+                self.mark_dirty_span(last, 0, cols);
             }
         }
     }
@@ -1293,27 +1461,34 @@ impl Screen {
         self.canvas
             .as_ref()
             .map(|c| self.visible_columns_for(c))
-            .unwrap_or(COLS)
+            .unwrap_or(self.grid_cols)
     }
 
     fn active_rows(&self) -> usize {
         self.canvas
             .as_ref()
             .map(|c| self.visible_rows_for(c))
-            .unwrap_or(ROWS)
+            .unwrap_or(self.grid_rows)
     }
 
     fn visible_columns_for(&self, canvas: &Canvas) -> usize {
         let metrics = font_metrics(self.font);
-        let available = canvas.width().saturating_sub(LEFT_MARGIN * 2);
-        (available / metrics.advance).max(1).min(COLS as u32) as usize
+        let available = canvas.width().saturating_sub(self.left_margin() * 2);
+        (available / metrics.advance.max(1))
+            .max(1)
+            .min(self.grid_cols as u32) as usize
     }
 
     fn visible_rows_for(&self, canvas: &Canvas) -> usize {
         let metrics = font_metrics(self.font);
-        let reserved = TOP_MARGIN.saturating_add(FOOTER_HEIGHT + 4);
+        let reserved = self
+            .top_margin()
+            .saturating_add(self.footer_height())
+            .saturating_add(self.vertical_pad());
         let available = canvas.height().saturating_sub(reserved);
-        (available / metrics.line_height).max(1).min(ROWS as u32) as usize
+        (available / metrics.line_height.max(1))
+            .max(1)
+            .min(self.grid_rows as u32) as usize
     }
 
     fn viewport_top(&self) -> usize {
@@ -1325,11 +1500,11 @@ impl Screen {
         }
     }
 
-    fn row_for_display(&self, view_top: usize, display_row: usize) -> &[Cell; COLS] {
+    fn row_for_display(&self, view_top: usize, display_row: usize) -> &[Cell] {
         let visible_rows = self.active_rows();
         if self.scroll_offset == 0 {
-            let mr = (view_top + display_row).min(ROWS - 1);
-            return &self.cells[mr];
+            let mr = (view_top + display_row).min(self.grid_rows.saturating_sub(1));
+            return self.row_slice(mr);
         }
         // Chronological order: [oldest scrollback .. newest scrollback, live[0..visible_rows]]
         // Total lines = scrollback_len + visible_rows.
@@ -1347,55 +1522,88 @@ impl Screen {
             let ring_idx = (oldest + idx) % SCROLLBACK_CAP;
             &self.scrollback[ring_idx]
         } else {
-            let live_idx = (idx - self.scrollback_len).min(ROWS - 1);
-            &self.cells[live_idx]
+            let live_idx = (idx - self.scrollback_len).min(self.grid_rows.saturating_sub(1));
+            self.row_slice(live_idx)
         }
     }
 
     fn mark_dirty_span(&mut self, row: usize, start_column: usize, end_column: usize) {
-        if row >= ROWS {
+        if row >= self.grid_rows {
             return;
         }
-        let start = start_column.min(COLS);
-        let end = end_column.min(COLS);
+        let start = start_column.min(self.grid_cols);
+        let end = end_column.min(self.grid_cols);
         if start >= end {
             return;
         }
-        self.dirty_rows |= 1u64 << row;
+        self.set_row_dirty(row);
         self.dirty_from[row] = self.dirty_from[row].min(start as u16);
         self.dirty_to[row] = self.dirty_to[row].max(end as u16);
     }
 
     fn mark_all_rows_dirty_no_clear(&mut self) {
-        let vis = self.active_rows().min(ROWS);
+        let vis = self.active_rows().min(self.grid_rows);
+        let cols = self.grid_cols as u16;
         for r in 0..vis {
-            self.dirty_rows |= 1u64 << r;
+            self.set_row_dirty(r);
             self.dirty_from[r] = 0;
-            self.dirty_to[r] = COLS as u16;
+            self.dirty_to[r] = cols;
         }
         self.pending_scroll_lines = 0;
     }
 
     fn mark_all_dirty(&mut self) {
-        self.dirty_rows = ALL_ROWS_DIRTY;
-        self.dirty_from = [0; ROWS];
-        self.dirty_to = [COLS as u16; ROWS];
+        let rows = self.grid_rows;
+        let cols = self.grid_cols as u16;
+        Self::fill_dirty_bits(&mut self.dirty_rows, rows);
+        self.dirty_from.fill(0);
+        self.dirty_to.fill(cols);
         self.pending_scroll_lines = 0;
         self.force_full_render = true;
         self.chrome_dirty = true;
     }
 
     fn clear_dirty_tracking(&mut self) {
-        self.dirty_rows = 0;
-        self.dirty_from = [CLEAN_COLUMN; ROWS];
-        self.dirty_to = [0; ROWS];
+        self.dirty_rows = [0u64; DIRTY_WORDS];
+        self.dirty_from.fill(self.grid_cols as u16);
+        self.dirty_to.fill(0);
     }
 
     fn sync_presented_grid(&mut self, view_top: usize) {
-        let visible_rows = self.active_rows().min(ROWS);
+        let visible_rows = self.active_rows().min(self.grid_rows);
+        let cols = self.grid_cols;
+        let scroll_total = self.scrollback_len + visible_rows;
+        let scroll_end = scroll_total.saturating_sub(self.scroll_offset);
+        let scroll_start = scroll_end.saturating_sub(visible_rows);
+        let oldest = if self.scroll_offset > 0 && self.scrollback_len == SCROLLBACK_CAP {
+            self.scrollback_head
+        } else {
+            0
+        };
         for display_row in 0..visible_rows {
-            let row_data = *self.row_for_display(view_top, display_row);
-            self.presented_cells[display_row] = row_data;
+            let dst_start = display_row * cols;
+            let row_data: &[Cell] = if self.scroll_offset == 0 {
+                let mr = (view_top + display_row).min(self.grid_rows.saturating_sub(1));
+                let src_start = mr * cols;
+                &self.cells[src_start..src_start + cols]
+            } else {
+                let idx = scroll_start + display_row;
+                if idx < self.scrollback_len {
+                    let ring_idx = (oldest + idx) % SCROLLBACK_CAP;
+                    self.scrollback[ring_idx].as_slice()
+                } else {
+                    let raw_live = idx - self.scrollback_len;
+                    let live_idx = raw_live.min(self.grid_rows.saturating_sub(1));
+                    let src_start = live_idx * cols;
+                    &self.cells[src_start..src_start + cols]
+                }
+            };
+            let copy_len = row_data.len().min(cols);
+            self.presented_cells[dst_start..dst_start + copy_len]
+                .copy_from_slice(&row_data[..copy_len]);
+            if copy_len < cols {
+                self.presented_cells[dst_start + copy_len..dst_start + cols].fill(DEFAULT_CELL);
+            }
         }
         self.presented_cursor =
             if self.cursor_visible && !self.app_cursor_hidden && self.scroll_offset == 0 {
@@ -1406,6 +1614,9 @@ impl Screen {
     }
 
     fn render_chrome_to_shadow(&self, canvas: &Canvas, shadow: &mut [u8; SHADOW_CAPACITY]) -> bool {
+        if self.in_alt_screen {
+            return true;
+        }
         let w = canvas.width();
         let h = canvas.height();
         let footer_y = h.saturating_sub(FOOTER_HEIGHT);
@@ -1547,6 +1758,9 @@ impl Screen {
     }
 
     fn render_chrome_buffered(&self, canvas: &Canvas, shadow: &mut [u8; SHADOW_CAPACITY]) -> bool {
+        if self.in_alt_screen {
+            return true;
+        }
         if !self.render_chrome_to_shadow(canvas, shadow) {
             return false;
         }
@@ -1624,11 +1838,11 @@ impl Screen {
 
         // Erase the previous cursor glyph/bar before shifting pixels if it was visible.
         if let Some((old_dr, old_c)) = self.presented_cursor {
-            if old_dr < visible_rows {
+            if old_dr < visible_rows && old_c < self.grid_cols {
                 let _ = self.redraw_single_cell_in_shadow(
                     canvas,
                     shadow,
-                    &self.presented_cells[old_dr][old_c],
+                    &self.presented_row_slice(old_dr)[old_c],
                     old_dr,
                     old_c,
                 );
@@ -1636,9 +1850,10 @@ impl Screen {
         }
 
         // Fast block shift upward inside `shadow`.
+        let top_margin = self.top_margin();
         let copy_h = viewport_h - shift_px;
-        let src_start = (TOP_MARGIN + shift_px) as usize * pitch;
-        let dst_start = TOP_MARGIN as usize * pitch;
+        let src_start = (top_margin + shift_px) as usize * pitch;
+        let dst_start = top_margin as usize * pitch;
         let byte_count = copy_h as usize * pitch;
         if dst_start + byte_count <= shadow.len() && src_start + byte_count <= shadow.len() {
             shadow.copy_within(src_start..src_start + byte_count, dst_start);
@@ -1646,7 +1861,7 @@ impl Screen {
 
         // Clear newly revealed bottom lines and draw them + any dirty rows in the shifted band.
         let new_start_row = visible_rows.saturating_sub(shift_rows);
-        let clear_y = TOP_MARGIN + new_start_row as u32 * metrics.line_height;
+        let clear_y = top_margin + new_start_row as u32 * metrics.line_height;
         if canvas
             .fill_rect_to_shadow(
                 shadow,
@@ -1670,8 +1885,8 @@ impl Screen {
                 }
             } else {
                 let mr = view_top + dr;
-                if mr < ROWS
-                    && (self.dirty_rows & (1u64 << mr)) != 0
+                if mr < self.grid_rows
+                    && Self::is_row_dirty(&self.dirty_rows, mr)
                     && self
                         .render_row_region_to_shadow(canvas, shadow, view_top, mr, dr)
                         .is_err()
@@ -1692,9 +1907,9 @@ impl Screen {
 
         let rect = PixelRect {
             x: 0,
-            y: TOP_MARGIN,
+            y: top_margin,
             width: canvas.width(),
-            height: viewport_h.min(canvas.height().saturating_sub(TOP_MARGIN)),
+            height: viewport_h.min(canvas.height().saturating_sub(top_margin)),
         };
         flush_shadow_rect(canvas, shadow, rect)
     }
@@ -1703,15 +1918,15 @@ impl Screen {
         &self,
         canvas: &Canvas,
         shadow: &mut [u8; SHADOW_CAPACITY],
-        dirty_rows: u64,
+        dirty_rows: &[u64; DIRTY_WORDS],
         view_top: usize,
     ) -> bool {
         let visible_rows = self.visible_rows_for(canvas);
-        let view_end = view_top.saturating_add(visible_rows).min(ROWS);
+        let view_end = view_top.saturating_add(visible_rows).min(self.grid_rows);
         let mut pending_rect: Option<PixelRect> = None;
 
         for model_row in view_top..view_end {
-            if dirty_rows & (1u64 << model_row) == 0 {
+            if !Self::is_row_dirty(dirty_rows, model_row) {
                 continue;
             }
             let display_row = model_row - view_top;
@@ -1759,6 +1974,7 @@ impl Screen {
         let len = cell_line_len(row_cells).min(visible_columns);
         let metrics = font_metrics(self.font);
         let y = self.display_row_y(display_row);
+        let left_margin = self.left_margin();
 
         let mut col = 0usize;
         while col < len {
@@ -1768,7 +1984,7 @@ impl Screen {
             while end < len && row_cells[end].fg == color && row_cells[end].bg == bg {
                 end += 1;
             }
-            let rx = LEFT_MARGIN.saturating_add(col as u32 * metrics.advance);
+            let rx = left_margin.saturating_add(col as u32 * metrics.advance);
             if bg != COLOR_BACKGROUND {
                 let bg_w =
                     ((end - col) as u32 * metrics.advance).min(canvas.width().saturating_sub(rx));
@@ -1780,7 +1996,7 @@ impl Screen {
                     return false;
                 }
             }
-            let mut buf = [0u8; COLS * 4];
+            let mut buf = [0u8; MAX_COLS * 4];
             let mut used = 0;
             for cell in &row_cells[col..end] {
                 used += cell.ch.encode_utf8(&mut buf[used..]).len();
@@ -1825,6 +2041,7 @@ impl Screen {
         let mut end_column = (self.dirty_to[model_row] as usize).min(visible_columns);
 
         // Trim unchanged cells against `presented_cells` (except cursor cell).
+        let pres_row = self.presented_row_slice(display_row);
         let is_cur_row = self.scroll_offset == 0 && model_row == self.row;
         let old_cur_here = self
             .presented_cursor
@@ -1835,9 +2052,7 @@ impl Screen {
                     && self
                         .presented_cursor
                         .is_some_and(|(_, c)| c == start_column));
-            if !cur_touch
-                && row_cells[start_column] == self.presented_cells[display_row][start_column]
-            {
+            if !cur_touch && row_cells[start_column] == pres_row[start_column] {
                 start_column += 1;
             } else {
                 break;
@@ -1847,7 +2062,7 @@ impl Screen {
             let c = end_column - 1;
             let cur_touch = (is_cur_row && c == self.col)
                 || (old_cur_here && self.presented_cursor.is_some_and(|(_, oc)| oc == c));
-            if !cur_touch && row_cells[c] == self.presented_cells[display_row][c] {
+            if !cur_touch && row_cells[c] == pres_row[c] {
                 end_column -= 1;
             } else {
                 break;
@@ -1858,7 +2073,8 @@ impl Screen {
             return Ok(None);
         }
 
-        let x = LEFT_MARGIN.saturating_add(start_column as u32 * metrics.advance);
+        let left_margin = self.left_margin();
+        let x = left_margin.saturating_add(start_column as u32 * metrics.advance);
         let y = self.display_row_y(display_row);
         if x >= canvas.width() || y >= canvas.height() {
             return Ok(None);
@@ -1896,7 +2112,7 @@ impl Screen {
             {
                 run_end += 1;
             }
-            let rx = LEFT_MARGIN.saturating_add(col as u32 * metrics.advance);
+            let rx = left_margin.saturating_add(col as u32 * metrics.advance);
             if bg != COLOR_BACKGROUND {
                 let bg_w = ((run_end - col) as u32 * metrics.advance)
                     .min(canvas.width().saturating_sub(rx));
@@ -1904,7 +2120,7 @@ impl Screen {
                     .fill_rect_to_shadow(shadow, rx, y, bg_w, height, bg.0, bg.1, bg.2)
                     .map_err(|_| ())?;
             }
-            let mut buf = [0u8; COLS * 4];
+            let mut buf = [0u8; MAX_COLS * 4];
             let mut used = 0;
             for cell in &row_cells[col..run_end] {
                 used += cell.ch.encode_utf8(&mut buf[used..]).len();
@@ -1948,7 +2164,9 @@ impl Screen {
         col: usize,
     ) -> bool {
         let metrics = font_metrics(self.font);
-        let x = LEFT_MARGIN.saturating_add(col as u32 * metrics.advance);
+        let x = self
+            .left_margin()
+            .saturating_add(col as u32 * metrics.advance);
         let y = self.display_row_y(display_row);
         if x >= canvas.width() || y >= canvas.height() {
             return true;
@@ -2025,7 +2243,9 @@ impl Screen {
                 {
                     run_end += 1;
                 }
-                let rx = LEFT_MARGIN.saturating_add(col as u32 * metrics.advance);
+                let rx = self
+                    .left_margin()
+                    .saturating_add(col as u32 * metrics.advance);
                 if bg != COLOR_BACKGROUND {
                     let bg_w = ((run_end - col) as u32 * metrics.advance)
                         .min(canvas.width().saturating_sub(rx));
@@ -2037,7 +2257,7 @@ impl Screen {
                         return false;
                     }
                 }
-                let mut buf = [0u8; COLS * 4];
+                let mut buf = [0u8; MAX_COLS * 4];
                 let mut used = 0;
                 for cell in &row_cells[col..run_end] {
                     used += cell.ch.encode_utf8(&mut buf[used..]).len();
@@ -2059,12 +2279,15 @@ impl Screen {
 
     fn display_row_y(&self, display_row: usize) -> u32 {
         let metrics = font_metrics(self.font);
-        TOP_MARGIN.saturating_add(display_row as u32 * metrics.line_height)
+        self.top_margin()
+            .saturating_add(display_row as u32 * metrics.line_height)
     }
 
     fn cursor_rect(&self, canvas: &Canvas, display_row: usize, column: usize) -> Option<PixelRect> {
         let metrics = font_metrics(self.font);
-        let x = LEFT_MARGIN.saturating_add(column as u32 * metrics.advance);
+        let x = self
+            .left_margin()
+            .saturating_add(column as u32 * metrics.advance);
         let row_y = self.display_row_y(display_row);
         let cursor_height = if metrics.line_height >= 4 { 2 } else { 1 };
         let maximum_offset = metrics.line_height.saturating_sub(cursor_height);
@@ -2201,8 +2424,8 @@ fn stamp_mouse_arrow(
     })
 }
 
-fn cell_line_len(line: &[Cell; COLS]) -> usize {
-    let mut len = COLS;
+fn cell_line_len(line: &[Cell]) -> usize {
+    let mut len = line.len();
     while len > 0 && line[len - 1].ch == ' ' && line[len - 1].bg == COLOR_BACKGROUND {
         len -= 1;
     }

@@ -36,6 +36,130 @@ pub const FLAG_S5_AVAILABLE: u32 = 1 << 2;
 pub const FLAG_RESET_REG_AVAILABLE: u32 = 1 << 3;
 /// Snapshot flag: Embedded Controller (`PNP0C09` / `ECDT`) OpRegion active.
 pub const FLAG_EC_ACTIVE: u32 = 1 << 4;
+/// Snapshot flag: `acpi-manager` published an `HPWR` snapshot (even if diagnostic-only).
+pub const FLAG_HPWR_PUBLISHED: u32 = 1 << 5;
+/// Snapshot flag: PCI mediation or AML namespace initialization is still pending.
+pub const FLAG_S5_NS_INIT_PENDING: u32 = 1 << 6;
+/// Snapshot flag: `initialize_namespace()` failed or `acpi-manager` exited before init.
+pub const FLAG_S5_NS_INIT_FAILED: u32 = 1 << 7;
+
+/// Bit shift for 4-bit [`S5DiagReason`] stored in `PowerSnapshot::flags`.
+pub const S5_DIAG_SHIFT: u32 = 8;
+/// Bitmask covering the 4-bit [`S5DiagReason`] field inside `PowerSnapshot::flags`.
+pub const S5_DIAG_MASK: u32 = 0x0F << S5_DIAG_SHIFT;
+
+/// Bit shift for compact 8-bit `uacpi_status` stored in `PowerSnapshot::flags`.
+pub const S5_STATUS_SHIFT: u32 = 12;
+/// Bitmask covering the compact 8-bit `uacpi_status` field inside `PowerSnapshot::flags`.
+pub const S5_STATUS_MASK: u32 = 0xFF << S5_STATUS_SHIFT;
+
+/// Compact diagnostic reason explaining why `\_S5_` is available or unavailable.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum S5DiagReason {
+    /// Legacy publisher without S5 diagnostic bits.
+    #[default]
+    Unknown = 0,
+    /// `\_S5_` evaluated cleanly and produced valid `SLP_TYPa`/`SLP_TYPb`.
+    Ok = 1,
+    /// `\_S5_` namespace node was not found in the loaded DSDT/SSDT tables.
+    NotFound = 2,
+    /// `\_S5_` node exists, but `uacpi_eval_simple_package` failed.
+    EvalError = 3,
+    /// `\_S5_` evaluated to an empty, non-package, or non-integer object.
+    BadPackage = 4,
+    /// Namespace initialization is still waiting on PCI mediation / `_STA`/`_INI`/`_REG`.
+    NsInitPending = 5,
+    /// Namespace initialization failed with a uACPI error status.
+    NsInitFailed = 6,
+    /// `acpi-manager` has not published an `HPWR` snapshot yet.
+    NotPublished = 7,
+}
+
+impl S5DiagReason {
+    /// Decode a 4-bit wire value into [`S5DiagReason`].
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Ok,
+            2 => Self::NotFound,
+            3 => Self::EvalError,
+            4 => Self::BadPackage,
+            5 => Self::NsInitPending,
+            6 => Self::NsInitFailed,
+            7 => Self::NotPublished,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Short human-readable diagnostic label for CLI output (`acpi -V`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ok => "ok",
+            Self::NotFound => "_S5_ not found",
+            Self::EvalError => "_S5_ eval error",
+            Self::BadPackage => "invalid _S5_ package",
+            Self::NsInitPending => "namespace init pending",
+            Self::NsInitFailed => "namespace init failed",
+            Self::NotPublished => "HPWR not published",
+        }
+    }
+}
+
+/// Losslessly pack a `uacpi_status` value into 8 bits for `HPWR` v1 `flags[12..20]`.
+///
+/// Values `0..=0x7F` (including `UACPI_STATUS_OK..=DENIED = 0..=20`) fit verbatim;
+/// `UACPI_STATUS_AML_*` (`0x0EFF0000..=0x0EFF000F`) map to `0x80..=0x8F`; any other
+/// non-zero status maps to `0xFF`.
+pub const fn encode_uacpi_status_u8(raw: u32) -> u8 {
+    if raw <= 0x7F {
+        raw as u8
+    } else if (raw & 0xFFFF_FFF0) == 0x0EFF_0000 {
+        0x80 | ((raw & 0x0F) as u8)
+    } else {
+        0xFF
+    }
+}
+
+/// Convert a compact `uacpi_status` code from [`encode_uacpi_status_u8`] to its name.
+pub const fn uacpi_status_name(code: u8) -> &'static str {
+    match code {
+        0 => "OK",
+        1 => "MAPPING_FAILED",
+        2 => "OUT_OF_MEMORY",
+        3 => "BAD_CHECKSUM",
+        4 => "INVALID_SIGNATURE",
+        5 => "INVALID_TABLE_LENGTH",
+        6 => "NOT_FOUND",
+        7 => "INVALID_ARGUMENT",
+        8 => "UNIMPLEMENTED",
+        9 => "ALREADY_EXISTS",
+        10 => "INTERNAL_ERROR",
+        11 => "TYPE_MISMATCH",
+        12 => "INIT_LEVEL_MISMATCH",
+        13 => "NAMESPACE_NODE_DANGLING",
+        14 => "NO_HANDLER",
+        15 => "NO_RESOURCE_END_TAG",
+        16 => "COMPILED_OUT",
+        17 => "HARDWARE_TIMEOUT",
+        18 => "TIMEOUT",
+        19 => "OVERRIDDEN",
+        20 => "DENIED",
+        0x80 => "AML_UNDEFINED_REFERENCE",
+        0x81 => "AML_INVALID_NAMESTRING",
+        0x82 => "AML_OBJECT_ALREADY_EXISTS",
+        0x83 => "AML_INVALID_OPCODE",
+        0x84 => "AML_INCOMPATIBLE_OBJECT_TYPE",
+        0x85 => "AML_BAD_ENCODING",
+        0x86 => "AML_OUT_OF_BOUNDS_INDEX",
+        0x87 => "AML_SYNC_LEVEL_TOO_HIGH",
+        0x88 => "AML_INVALID_RESOURCE",
+        0x89 => "AML_LOOP_TIMEOUT",
+        0x8A => "AML_CALL_STACK_DEPTH_LIMIT",
+        0x8B => "AML_REFERENCE_CYCLE",
+        _ => "OTHER_ERROR",
+    }
+}
 
 /// Unknown battery percentage sentinel.
 pub const BATTERY_PCT_UNKNOWN: u8 = 0xFF;
@@ -293,6 +417,45 @@ impl PowerSnapshot {
     /// True when the ACPI Embedded Controller (`PNP0C09` / `ECDT`) OpRegion is active.
     pub const fn ec_active(&self) -> bool {
         (self.flags & FLAG_EC_ACTIVE) != 0
+    }
+
+    /// True when `acpi-manager` published this `HPWR` snapshot.
+    pub const fn hpwr_published(&self) -> bool {
+        (self.flags & FLAG_HPWR_PUBLISHED) != 0
+    }
+
+    /// Decoded diagnostic reason for `\_S5_` availability.
+    pub const fn s5_diag(&self) -> S5DiagReason {
+        if self.s5_available() {
+            return S5DiagReason::Ok;
+        }
+        let raw = ((self.flags & S5_DIAG_MASK) >> S5_DIAG_SHIFT) as u8;
+        let reason = S5DiagReason::from_u8(raw);
+        if matches!(reason, S5DiagReason::Unknown) {
+            if (self.flags & FLAG_S5_NS_INIT_FAILED) != 0 {
+                S5DiagReason::NsInitFailed
+            } else if (self.flags & FLAG_S5_NS_INIT_PENDING) != 0 {
+                S5DiagReason::NsInitPending
+            } else if !self.hpwr_published() {
+                S5DiagReason::NotPublished
+            } else {
+                S5DiagReason::Unknown
+            }
+        } else {
+            reason
+        }
+    }
+
+    /// Compact `uacpi_status` code associated with [`Self::s5_diag`].
+    pub const fn s5_status_code(&self) -> u8 {
+        ((self.flags & S5_STATUS_MASK) >> S5_STATUS_SHIFT) as u8
+    }
+
+    /// Set the S5 diagnostic reason and compact `uacpi_status` code inside `self.flags`.
+    pub fn set_s5_diag(&mut self, reason: S5DiagReason, status_code: u8) {
+        self.flags &= !(S5_DIAG_MASK | S5_STATUS_MASK);
+        self.flags |= ((reason as u32) << S5_DIAG_SHIFT) & S5_DIAG_MASK;
+        self.flags |= (u32::from(status_code) << S5_STATUS_SHIFT) & S5_STATUS_MASK;
     }
 }
 

@@ -4735,7 +4735,14 @@ impl DriverManager {
                 libcanvas::process::yield_now();
             }
         }
-        huesos_abi::power::PowerSnapshot::default()
+        let mut fallback = huesos_abi::power::PowerSnapshot::default();
+        if !self.acpi_namespace_initialized {
+            fallback.flags |= huesos_abi::power::FLAG_S5_NS_INIT_PENDING;
+            fallback.set_s5_diag(huesos_abi::power::S5DiagReason::NsInitPending, 0);
+        } else {
+            fallback.set_s5_diag(huesos_abi::power::S5DiagReason::NotPublished, 0);
+        }
+        fallback
     }
 
     fn reply_query_power_on(&self, channel: &Channel) {

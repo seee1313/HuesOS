@@ -56,14 +56,18 @@ pub const USB_CLASS_VENDOR_SPEC: u8 = 0xFF;
 pub const REALTEK_USB_VENDOR_ID: u16 = 0x0BDA;
 
 /// Known Realtek `RTL8821CE` M.2 combo card USB Bluetooth Product IDs.
-pub const REALTEK_RTL8821CE_BT_PIDS: [u16; 5] = [0xC821, 0xB00A, 0xC820, 0x8821, 0xB00C];
+pub const REALTEK_RTL8821CE_BT_PIDS: [u16; 7] =
+    [0xC821, 0xB00A, 0xB00C, 0xC820, 0xC822, 0xC81D, 0x8821];
 
 /// True if `(vendor_id, product_id)` matches any Realtek `RTL8821CE` Bluetooth USB function.
 pub const fn is_realtek_rtl8821c_bt(vendor_id: u16, product_id: u16) -> bool {
     if vendor_id != REALTEK_USB_VENDOR_ID {
         return false;
     }
-    matches!(product_id, 0xC821 | 0xB00A | 0xC820 | 0x8821 | 0xB00C)
+    matches!(
+        product_id,
+        0xC821 | 0xB00A | 0xB00C | 0xC820 | 0xC822 | 0xC81D | 0x8821
+    )
 }
 
 /// True if a USB interface (on a device with `vendor_id:product_id`) is a Primary

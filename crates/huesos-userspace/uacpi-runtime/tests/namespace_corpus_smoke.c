@@ -66,7 +66,9 @@ struct HuesPowerOut {
     uacpi_u8 ec_active;
     uacpi_u8 battery_count;
     uacpi_u8 thermal_count;
-    uacpi_u8 _pad[7];
+    uacpi_u8 s5_diag;
+    uacpi_u8 s5_status_code;
+    uacpi_u8 _pad[5];
     struct HuesBatteryRaw batteries[4];
     struct HuesThermalRaw thermals[8];
 };
@@ -1149,6 +1151,7 @@ int main(void)
         }
         if (pwr.ac_present != 1 || pwr.ac_online != 1 ||
             pwr.s5_available != 1 || pwr.s5_slp_typa != 5 || pwr.s5_slp_typb != 5 ||
+            pwr.s5_diag != 1 || pwr.s5_status_code != 0 ||
             pwr.battery_count != 1 || pwr.batteries[0].present != 1 ||
             pwr.batteries[0].state != 2 || pwr.batteries[0].full_charge_capacity != 48000 ||
             pwr.batteries[0].remaining_capacity != 40800 || pwr.batteries[0].present_rate != 15000 ||
@@ -1167,6 +1170,50 @@ int main(void)
         uacpi_i64 s5_prep = hues_uacpi_namespace_phase(4, 5, 64);
         if (s5_prep != ((1 << 16) | (5 << 8) | 5)) {
             fprintf(stderr, "Phase 4 S5 prepare failed: 0x%llx\n", (unsigned long long)s5_prep);
+            return 1;
+        }
+        uacpi_state_reset();
+    }
+
+    /* Case 11: missing \_S5_ reports HUES_S5_DIAG_NOT_FOUND (2) + NOT_FOUND (6). */
+    {
+        static const uint8_t no_s5_aml[] = {
+            0x08, 'D', 'U', 'M', 'Y', 0x0A, 0x01,
+        };
+        struct HuesPowerOut pwr;
+        setup_corpus(no_s5_aml, sizeof(no_s5_aml));
+        if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
+            hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
+            hues_uacpi_collect_power(5, 64, &pwr) != UACPI_STATUS_OK) {
+            fprintf(stderr, "No-S5 corpus collection failed\n");
+            return 1;
+        }
+        if (pwr.s5_available != 0 || pwr.s5_diag != 2 || pwr.s5_status_code != UACPI_STATUS_NOT_FOUND) {
+            fprintf(stderr, "Expected NOT_FOUND for missing _S5_, got avail=%u diag=%u st=%u\n",
+                    pwr.s5_available, pwr.s5_diag, pwr.s5_status_code);
+            return 1;
+        }
+        uacpi_state_reset();
+    }
+
+    /* Case 12: malformed \_S5_ (non-integer second element) reports BAD_PACKAGE (4), not fallback. */
+    {
+        static const uint8_t bad_s5_aml[] = {
+            /* Name (_S5_, Package (0x02) { 0x05, "X" }) */
+            0x08, '_', 'S', '5', '_',
+            0x12, 0x07, 0x02, 0x0A, 0x05, 0x0D, 'X', 0x00,
+        };
+        struct HuesPowerOut pwr;
+        setup_corpus(bad_s5_aml, sizeof(bad_s5_aml));
+        if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
+            hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
+            hues_uacpi_collect_power(5, 64, &pwr) != UACPI_STATUS_OK) {
+            fprintf(stderr, "Bad-S5 corpus collection failed\n");
+            return 1;
+        }
+        if (pwr.s5_available != 0 || pwr.s5_diag != 4) {
+            fprintf(stderr, "Expected BAD_PACKAGE for malformed _S5_, got avail=%u diag=%u st=%u\n",
+                    pwr.s5_available, pwr.s5_diag, pwr.s5_status_code);
             return 1;
         }
         uacpi_state_reset();

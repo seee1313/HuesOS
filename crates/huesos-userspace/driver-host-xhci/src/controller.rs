@@ -70,7 +70,7 @@ const BT_IN_QUEUE_DEPTH: usize = 4;
 const BT_RX_FIFO_OFF: usize = 0x0021_0000; // 64 * 1056 B H4 RX ring in DMA pool
 const BT_RX_FIFO_SLOTS: usize = 64;
 const BT_RX_SLOT_STRIDE: usize = 1056;
-const BT_EVT_XFER_LEN: u16 = 260;
+const BT_EVT_XFER_LEN: u16 = 272;
 const BT_ACL_XFER_LEN: u16 = 1028;
 
 const SLOT_CTRL_BUF_OFF: usize = 0x000; // 2048 B Control / Descriptor / CBW+CSW
@@ -1048,11 +1048,20 @@ impl XhciController {
                     let h4_tag = [if is_evt { 0x04u8 } else { 0x02u8 }];
                     self.dma.copy_in(dst_off, &h4_tag);
                     self.dma.copy_in(dst_off + 1, &raw[..actual]);
+                } else {
+                    println!(
+                        "[driver-host:xhci] BT RX FIFO full, dropped {} B (slot={} dci={})",
+                        actual, slot_id, dci
+                    );
                 }
             }
+            self.arm_bt_rx_pipe(slot_id, dci, ring_idx, src_off, xfer_len);
+        } else {
+            println!(
+                "[driver-host:xhci] BT RX transfer error slot={} dci={} code={:?} (not re-arming)",
+                slot_id, dci, code
+            );
         }
-
-        self.arm_bt_rx_pipe(slot_id, dci, ring_idx, src_off, xfer_len);
         true
     }
 
@@ -2174,6 +2183,17 @@ impl XhciController {
             self.arm_interrupt_pipe(slot_id, intr1_pipe);
         }
         if bt_state.active {
+            println!(
+                "[driver-host:xhci] bound BT HCI slot={} {:04x}:{:04x} speed={} realtek={} evt_dci={} acl_in_dci={} acl_out_dci={}",
+                slot_id,
+                bt_state.vendor_id,
+                bt_state.product_id,
+                speed.rate_label(),
+                bt_state.is_realtek,
+                bt_state.evt_in_dci,
+                bt_state.acl_in_dci,
+                bt_state.acl_out_dci
+            );
             let mut q = 0usize;
             while q < BT_IN_QUEUE_DEPTH {
                 self.arm_bt_rx_pipe(
@@ -2254,7 +2274,7 @@ impl XhciController {
             ep_type,
             XhciEndpointType::InterruptIn | XhciEndpointType::InterruptOut
         );
-        let mps = ep.base_packet_size().max(if is_intr { 1 } else { 64 });
+        let mps = ep.base_packet_size().max(1);
         let params = EndpointContextParams {
             dci,
             ep_type,
@@ -3022,10 +3042,27 @@ impl XhciController {
                 .ok_or(UsbError::NoWaiters)?
         };
         self.ring_doorbell(slot_id, 1);
-        let out = self.await_ticket(ticket, XFER_TIMEOUT_TICKS).await?;
+        let out = match self.await_ticket(ticket, XFER_TIMEOUT_TICKS).await {
+            Ok(out) => out,
+            Err(err) => {
+                println!(
+                    "[driver-host:xhci] BT HCI cmd EP0 wait failed slot={} len={} err={:?}",
+                    slot_id,
+                    cmd.len(),
+                    err
+                );
+                return Err(err);
+            }
+        };
         if out.is_transfer_ok() {
             Ok(())
         } else {
+            println!(
+                "[driver-host:xhci] BT HCI cmd EP0 TRB failed slot={} len={} code={:?}",
+                slot_id,
+                cmd.len(),
+                out.code
+            );
             self.recover_ep0_stall(slot_id).await;
             Err(UsbError::TrbFailed(out.code))
         }

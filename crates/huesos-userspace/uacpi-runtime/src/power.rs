@@ -3,8 +3,9 @@
 
 use crate::namespace::{AML_LOOP_TIMEOUT_SECS, AML_MAX_STACK_DEPTH};
 use huesos_abi::power::{
-    BatteryRecord, BatteryState, PowerSnapshot, ThermalRecord, ThermalSource, BATTERY_ETA_UNKNOWN,
-    BATTERY_PCT_UNKNOWN, FLAG_AC_ONLINE, FLAG_AC_PRESENT, FLAG_EC_ACTIVE, FLAG_RESET_REG_AVAILABLE,
+    encode_uacpi_status_u8, BatteryRecord, BatteryState, PowerSnapshot, S5DiagReason,
+    ThermalRecord, ThermalSource, BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN, FLAG_AC_ONLINE,
+    FLAG_AC_PRESENT, FLAG_EC_ACTIVE, FLAG_HPWR_PUBLISHED, FLAG_RESET_REG_AVAILABLE,
     FLAG_S5_AVAILABLE, MAX_BATTERIES, MAX_THERMAL_ZONES,
 };
 
@@ -79,7 +80,9 @@ struct RawPowerOut {
     ec_active: u8,
     battery_count: u8,
     thermal_count: u8,
-    _pad: [u8; 7],
+    s5_diag: u8,
+    s5_status_code: u8,
+    _pad: [u8; 5],
     batteries: [RawBattery; MAX_BATTERIES],
     thermals: [RawThermal; MAX_THERMAL_ZONES],
 }
@@ -96,7 +99,9 @@ impl RawPowerOut {
             ec_active: 0,
             battery_count: 0,
             thermal_count: 0,
-            _pad: [0; 7],
+            s5_diag: 0,
+            s5_status_code: 0,
+            _pad: [0; 5],
             batteries: [RawBattery::zero(); MAX_BATTERIES],
             thermals: [RawThermal::zero(); MAX_THERMAL_ZONES],
         }
@@ -135,7 +140,7 @@ pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<Po
         return None;
     }
 
-    let mut flags = 0u32;
+    let mut flags = FLAG_HPWR_PUBLISHED;
     if raw.ac_present != 0 {
         flags |= FLAG_AC_PRESENT;
     }
@@ -166,6 +171,17 @@ pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<Po
         batteries: [BatteryRecord::default(); MAX_BATTERIES],
         thermals: [ThermalRecord::default(); MAX_THERMAL_ZONES],
     };
+    let s5_reason = if raw.s5_available != 0 {
+        S5DiagReason::Ok
+    } else {
+        S5DiagReason::from_u8(raw.s5_diag)
+    };
+    let s5_code = if raw.s5_available != 0 {
+        0
+    } else {
+        encode_uacpi_status_u8(u32::from(raw.s5_status_code))
+    };
+    snap.set_s5_diag(s5_reason, s5_code);
 
     for (idx, rbat) in raw.batteries.iter().take(bat_count).enumerate() {
         let present = rbat.present != 0;
