@@ -259,7 +259,8 @@ macro_rules! coreutil_entry {
                 data: [0; 320],
                 len: 0,
             };
-            let _ = core::fmt::Write::write_str(&mut buf, "coreutil panic: ");
+            use core::fmt::Write as _;
+            let _ = buf.write_str("coreutil panic: ");
             if let Some(loc) = info.location() {
                 let _ = core::write!(buf, "{}:{}:{}: ", loc.file(), loc.line(), loc.column());
             }
