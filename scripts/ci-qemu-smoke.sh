@@ -58,6 +58,9 @@ annotate_verdict() {
     # after the last one shown here.
     while IFS= read -r line; do
         annotate error "serial| ${line}"
+    done < <(grep -E 'FAILED|PANIC|\[std\] FAIL|\[scudo\]|user-fault' "$log" 2>/dev/null | tail -n 6 || true)
+    while IFS= read -r line; do
+        annotate error "serial| ${line}"
     done < <(tail -n 8 "$log" 2>/dev/null || true)
 }
 

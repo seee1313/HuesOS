@@ -1654,11 +1654,23 @@ int hues_uacpi_collect_power(
                     out->s5_status_code = 0u;
                 }
                 if (out->s5_available) {
-                    uacpi_info(
-                        "hues: _S5_ resolved slp_typa=%u slp_typb=%u (count=%zu)\n",
-                        (unsigned)out->s5_slp_typa,
-                        (unsigned)out->s5_slp_typb,
-                        s5_arr.count);
+                    static uacpi_u8 last_logged = 0u;
+                    static uacpi_u8 last_typa = 0u;
+                    static uacpi_u8 last_typb = 0u;
+                    static uacpi_size last_count = 0u;
+                    if (!last_logged || last_typa != out->s5_slp_typa ||
+                        last_typb != out->s5_slp_typb ||
+                        last_count != s5_arr.count) {
+                        last_logged = 1u;
+                        last_typa = out->s5_slp_typa;
+                        last_typb = out->s5_slp_typb;
+                        last_count = s5_arr.count;
+                        uacpi_info(
+                            "hues: _S5_ resolved slp_typa=%u slp_typb=%u (count=%zu)\n",
+                            (unsigned)out->s5_slp_typa,
+                            (unsigned)out->s5_slp_typb,
+                            s5_arr.count);
+                    }
                 }
             }
         }

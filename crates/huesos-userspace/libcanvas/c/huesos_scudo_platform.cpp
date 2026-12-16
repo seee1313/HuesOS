@@ -24,6 +24,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 extern "C" {
 // Rust-provided platform callbacks (implemented in `libcanvas/src/heap.rs`).
@@ -269,6 +270,12 @@ void setMemoryPermission(UNUSED uptr Addr, UNUSED uptr Size, UNUSED uptr Flags,
 
 void releasePagesToOS(uptr BaseAddress, uptr Offset, uptr Size,
                       UNUSED MapPlatformData *Data) {
+  // HuesOS has no demand paging: `kHeapOpDecommit` unmaps virtual pages rather
+  // than lazily refilling them with zeroed frames on access. Per
+  // `mem_map_base.h`, `releasePagesToOS` / `releaseAndZeroPagesToOS` must keep
+  // virtual mappings present and zero-filled (`Primary32` free-list reuse and
+  // `Secondary::Cache` `CachedBlock::Zeroed` both assume this). Physical frame
+  // reclamation still occurs in `unmap()`, whose callers re-commit via `map()`.
   if (!g_initialized || Size == 0)
     return;
   const uint64_t raw_start =
@@ -282,8 +289,7 @@ void releasePagesToOS(uptr BaseAddress, uptr Offset, uptr Size,
     return;
   if (start < g_heap_base || end > (g_heap_base + g_heap_size))
     return;
-  (void)__huesos_scudo_heap_extend(start - g_heap_base, end - start,
-                                   kHeapOpDecommit);
+  memset(reinterpret_cast<void *>(start), 0, static_cast<size_t>(end - start));
 }
 
 const char *getEnv(const char *UNUSED Name) { return nullptr; }
