@@ -305,7 +305,16 @@ pub extern "C" fn _start() -> ! {
     let mut pending_mediation: Option<Channel> = None;
     let mut last_pci_generation: Option<u64> = None;
     let mut namespace_initialized = false;
-    let mut power_vmo: Option<(Vmo, u32)> = None;
+    let mut power_vmo: Option<(Vmo, u32)> = publish_diag_hpwr(
+        &bootstrap,
+        generation,
+        summary.firmware_snapshot_id,
+        last_heartbeat,
+        None,
+        huesos_abi::power::FLAG_S5_NS_INIT_PENDING,
+        huesos_abi::power::S5DiagReason::NsInitPending,
+        0,
+    );
     loop {
         let now = monotonic_or(&mut fallback_ticks);
         if now.saturating_sub(last_heartbeat) >= 100 {
@@ -318,8 +327,10 @@ pub extern "C" fn _start() -> ! {
             if !send_control(&bootstrap, heartbeat) {
                 libcanvas::process::exit(-9);
             }
-            if let Some((ref vmo, ref mut seq)) = power_vmo {
-                refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
+            if namespace_initialized {
+                if let Some((ref vmo, ref mut seq)) = power_vmo {
+                    refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
+                }
             }
             last_heartbeat = now;
         }
@@ -507,11 +518,34 @@ fn run_namespace_initialize(
             if !send_control(bootstrap, msg) {
                 libcanvas::process::exit(-10);
             }
-            *power_vmo =
-                publish_initial_hpwr(bootstrap, generation, firmware_snapshot_id, now_ticks);
+            if let Some((ref vmo, ref mut seq)) = power_vmo {
+                refresh_hpwr_vmo(vmo, seq, firmware_snapshot_id, now_ticks);
+            } else {
+                *power_vmo =
+                    publish_initial_hpwr(bootstrap, generation, firmware_snapshot_id, now_ticks);
+            }
         }
         Err(err) => {
             println!("[acpi-manager] AML namespace initialize failed: {:?}", err);
+            let status_code = match err {
+                huesos_uacpi_runtime::namespace::NamespaceLoadError::UacpiStatus(raw) => {
+                    huesos_abi::power::encode_uacpi_status_u8(raw as u32)
+                }
+                huesos_uacpi_runtime::namespace::NamespaceLoadError::NotReady => {
+                    huesos_abi::power::encode_uacpi_status_u8(12)
+                }
+            };
+            let existing = power_vmo.take();
+            *power_vmo = publish_diag_hpwr(
+                bootstrap,
+                generation,
+                firmware_snapshot_id,
+                now_ticks,
+                existing,
+                huesos_abi::power::FLAG_S5_NS_INIT_FAILED,
+                huesos_abi::power::S5DiagReason::NsInitFailed,
+                status_code,
+            );
             let msg = acpi_manager::Message {
                 opcode: acpi_manager::Opcode::NamespaceInitialized,
                 manager_generation: generation,
@@ -1244,15 +1278,14 @@ fn publish_initial_hpwr(
     Some((vmo, seq))
 }
 
-fn refresh_hpwr_vmo(vmo: &Vmo, seq: &mut u32, firmware_snapshot_id: u64, now_ticks: u64) {
-    let Some(snap) =
-        huesos_uacpi_runtime::power::collect_power_snapshot(firmware_snapshot_id, now_ticks)
-    else {
-        return;
-    };
+fn write_hpwr_snapshot(
+    vmo: &Vmo,
+    seq: &mut u32,
+    snap: &huesos_abi::power::PowerSnapshot,
+) {
     let next_even = seq.wrapping_add(2).max(2) & !1;
     let mut buf = [0u8; huesos_abi::power::PAYLOAD_BYTES];
-    if huesos_abi::power::encode_snapshot(&snap, next_even, &mut buf).is_none() {
+    if huesos_abi::power::encode_snapshot(snap, next_even, &mut buf).is_none() {
         return;
     }
     let odd = (next_even - 1).to_le_bytes();
@@ -1260,6 +1293,65 @@ fn refresh_hpwr_vmo(vmo: &Vmo, seq: &mut u32, firmware_snapshot_id: u64, now_tic
     let _ = vmo.write(12, &buf[12..]);
     let _ = vmo.write(0, &buf[..12]);
     *seq = next_even;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_diag_hpwr(
+    bootstrap: &Channel,
+    generation: u64,
+    firmware_snapshot_id: u64,
+    now_ticks: u64,
+    existing: Option<(Vmo, u32)>,
+    extra_flags: u32,
+    reason: huesos_abi::power::S5DiagReason,
+    status_code: u8,
+) -> Option<(Vmo, u32)> {
+    let mut snap = huesos_abi::power::PowerSnapshot {
+        flags: huesos_abi::power::FLAG_HPWR_PUBLISHED | extra_flags,
+        snapshot_id: firmware_snapshot_id,
+        updated_ticks: now_ticks,
+        ..huesos_abi::power::PowerSnapshot::default()
+    };
+    snap.set_s5_diag(reason, status_code);
+    if let Some((vmo, mut seq)) = existing {
+        write_hpwr_snapshot(&vmo, &mut seq, &snap);
+        return Some((vmo, seq));
+    }
+    let Ok(vmo) = Vmo::create(huesos_abi::power::VMO_BYTES as u64) else {
+        println!("[acpi-manager] failed to create diagnostic HPWR VMO");
+        return None;
+    };
+    let mut seq = 0u32;
+    write_hpwr_snapshot(&vmo, &mut seq, &snap);
+    let rights =
+        huesos_abi::rights::READ | huesos_abi::rights::DUPLICATE | huesos_abi::rights::TRANSFER;
+    let Ok(duplicate) = vmo.duplicate(rights) else {
+        println!("[acpi-manager] failed to narrow diagnostic HPWR VMO rights");
+        return None;
+    };
+    if bootstrap
+        .write_handle(acpi_manager::POWER_VMO_LABEL, duplicate.into_handle())
+        .is_err()
+    {
+        println!("[acpi-manager] failed to publish diagnostic HPWR VMO");
+        return None;
+    }
+    println!(
+        "[acpi-manager] published diagnostic HPWR (gen {}, reason={}, status={})",
+        generation,
+        reason.label(),
+        huesos_abi::power::uacpi_status_name(status_code)
+    );
+    Some((vmo, seq))
+}
+
+fn refresh_hpwr_vmo(vmo: &Vmo, seq: &mut u32, firmware_snapshot_id: u64, now_ticks: u64) {
+    let Some(snap) =
+        huesos_uacpi_runtime::power::collect_power_snapshot(firmware_snapshot_id, now_ticks)
+    else {
+        return;
+    };
+    write_hpwr_snapshot(vmo, seq, &snap);
 }
 
 #[panic_handler]

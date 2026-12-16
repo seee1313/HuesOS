@@ -989,7 +989,22 @@ impl SurfApp {
     }
 
     fn layout_width(&self) -> usize {
-        self.cols.saturating_sub(4).max(36)
+        let full = self.cols.saturating_sub(4).max(36);
+        if self.reader_mode {
+            full.min(104)
+        } else {
+            full
+        }
+    }
+
+    fn doc_left_margin(&self) -> usize {
+        if self.reader_mode {
+            let content_cols = self.cols.saturating_sub(2).max(20);
+            let lw = self.layout_width().min(content_cols.saturating_sub(1));
+            1 + content_cols.saturating_sub(lw + 1) / 2
+        } else {
+            1
+        }
     }
 
     fn relayout_active_tab(&mut self) {
@@ -1504,8 +1519,8 @@ impl SurfApp {
     }
 
     fn install_standalone_image(&mut self, res: FetchedResource) {
-        let max_w = self.layout_width().saturating_sub(4).clamp(20, 120);
-        let max_h = self.viewport_height().saturating_sub(4).clamp(10, 40);
+        let max_w = self.layout_width().saturating_sub(4).max(20);
+        let max_h = self.viewport_height().saturating_sub(4).max(10);
         let key = res.final_url.as_string();
         let mut info = String::new();
         if let Ok(decoded) = decode_image(&res.body) {
@@ -2323,8 +2338,9 @@ impl SurfApp {
         scroll_glyph: char,
     ) -> String {
         let content_cols = self.cols.saturating_sub(2).max(20);
-        let mut out = String::from(" ");
-        let mut used = 1usize;
+        let left_margin = self.doc_left_margin();
+        let mut out: String = core::iter::repeat_n(' ', left_margin).collect();
+        let mut used = left_margin;
 
         match rline {
             RenderedLine::ImageRow {
@@ -2754,7 +2770,7 @@ impl SurfApp {
         }
         let tab = self.tabs.get(self.active_tab)?;
         let doc_line = tab.scroll + (row - 3);
-        let col0 = col.saturating_sub(2);
+        let col0 = col.saturating_sub(1 + self.doc_left_margin());
         tab.rendered.hit_test_line_col(doc_line, col0)
     }
 

@@ -669,16 +669,14 @@ impl<W: Write> Screen<W> {
 /// Active terminal viewport `(cols, rows)` in character cells.
 ///
 /// Queries the UEFI GOP framebuffer geometry via `libcanvas::framebuffer::info()`
-/// and applies the exact cell metrics of `terminal/src/screen.rs` (`Cozette6x13`:
-/// `advance = 6`, `line_height = 14`, `LEFT_MARGIN = 12`, `TOP_MARGIN = 27`,
-/// `FOOTER_HEIGHT = 20`, yielding `166 × 50` on `1024×768`). Falls back to
-/// `100 × 30` on serial-only consoles without a framebuffer.
+/// and computes the true edge-to-edge cell grid for `Cozette6x13` (`advance = 6`,
+/// `line_height = 14`), matching alternate-screen fullscreen (`\x1b[?1049h`) in
+/// `terminal/src/screen.rs` up to 4K (`3840×2160` -> `640×154` cells). Falls back
+/// to `100 × 30` on serial-only consoles without a framebuffer.
 pub fn viewport_size() -> (usize, usize) {
     if let Ok(info) = libcanvas::framebuffer::info() {
-        let avail_w = info.width.saturating_sub(24);
-        let avail_h = info.height.saturating_sub(51);
-        let cols = ((avail_w / 6) as usize).clamp(80, 168);
-        let rows = ((avail_h / 14) as usize).clamp(24, 54);
+        let cols = ((info.width / 6) as usize).clamp(80, 640);
+        let rows = ((info.height / 14) as usize).clamp(24, 160);
         (cols, rows)
     } else {
         (100, 30)

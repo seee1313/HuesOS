@@ -251,7 +251,17 @@ fn run() -> i32 {
         let s5 = if snap.s5_available() {
             format!("S5 (slp_typ={}/{})", snap.s5_slp_typa, snap.s5_slp_typb)
         } else {
-            alloc::string::String::from("S5 unavailable")
+            let diag = snap.s5_diag();
+            let code = snap.s5_status_code();
+            if code != 0 {
+                format!(
+                    "S5 unavailable ({}: {})",
+                    diag.label(),
+                    huesos_abi::power::uacpi_status_name(code)
+                )
+            } else {
+                format!("S5 unavailable ({})", diag.label())
+            }
         };
         let reset = if snap.reset_reg_available() {
             "FADT RESET_REG"

@@ -256,6 +256,14 @@ uacpi_i64 hues_uacpi_namespace_phase(
                 : typa;
             return (uacpi_i64)((1u << 16) | ((uacpi_u32)typb << 8) | (uacpi_u32)typa);
         }
+        if (st != UACPI_STATUS_OK) {
+            uacpi_warn(
+                "hues: prepare_for_sleep_state(S5) failed: %s (0x%x)\n",
+                uacpi_status_to_string(st),
+                (unsigned)st);
+        } else {
+            uacpi_warn("hues: prepare_for_sleep_state(S5) returned OK but SLP_TYPa is invalid\n");
+        }
         return 0;
     }
     return (uacpi_i64)(uacpi_i32)UACPI_STATUS_INVALID_ARGUMENT;
@@ -1134,6 +1142,22 @@ struct HuesThermalRaw {
     uacpi_u8 label[12];
 };
 
+#define HUES_S5_DIAG_UNKNOWN      0u
+#define HUES_S5_DIAG_OK           1u
+#define HUES_S5_DIAG_NOT_FOUND    2u
+#define HUES_S5_DIAG_EVAL_ERROR   3u
+#define HUES_S5_DIAG_BAD_PACKAGE  4u
+
+static uacpi_u8 hues_encode_status_u8(uacpi_status st)
+{
+    uacpi_u32 raw = (uacpi_u32)st;
+    if (raw <= 0x7Fu)
+        return (uacpi_u8)raw;
+    if ((raw & 0xFFFFFFF0u) == 0x0EFF0000u)
+        return (uacpi_u8)(0x80u | (raw & 0x0Fu));
+    return 0xFFu;
+}
+
 struct HuesPowerOut {
     uacpi_u8 ac_present;
     uacpi_u8 ac_online;
@@ -1144,7 +1168,9 @@ struct HuesPowerOut {
     uacpi_u8 ec_active;
     uacpi_u8 battery_count;
     uacpi_u8 thermal_count;
-    uacpi_u8 _pad[7];
+    uacpi_u8 s5_diag;
+    uacpi_u8 s5_status_code;
+    uacpi_u8 _pad[5];
     struct HuesBatteryRaw batteries[HUES_MAX_BATTERIES];
     struct HuesThermalRaw thermals[HUES_MAX_THERMALS];
 };
@@ -1560,31 +1586,83 @@ int hues_uacpi_collect_power(
     uacpi_context_set_loop_timeout(loop_timeout_secs);
     uacpi_context_set_max_call_stack_depth(max_stack_depth);
 
-    hues_ensure_ec_handler();
-    out->ec_active = g_hues_ec_hw_present ? 1u : 0u;
-
     if (g_uacpi_rt_ctx.fadt.reset_reg.address != 0)
         out->reset_reg_available = 1u;
 
-    if (uacpi_eval_simple_package(uacpi_namespace_root(), "_S5_", &s5_obj) == UACPI_STATUS_OK
-        && s5_obj != UACPI_NULL
-        && uacpi_object_get_package(s5_obj, &s5_arr) == UACPI_STATUS_OK
-        && s5_arr.count >= 1) {
-        uacpi_u64 a = 0, b = 0;
-        if (uacpi_object_get_integer(s5_arr.objects[0], &a) == UACPI_STATUS_OK) {
-            if (s5_arr.count >= 2
-                && uacpi_object_get_integer(s5_arr.objects[1], &b) == UACPI_STATUS_OK) {
-                out->s5_slp_typa = (uacpi_u8)(a & 0x7u);
-                out->s5_slp_typb = (uacpi_u8)(b & 0x7u);
+    /* Evaluate \_S5_ before EC initialization so a slow/broken EC cannot hide or stall S5. */
+    {
+        uacpi_namespace_node *s5_node = UACPI_NULL;
+        uacpi_status find_st = uacpi_namespace_node_find(uacpi_namespace_root(), "_S5_", &s5_node);
+        if (find_st != UACPI_STATUS_OK || s5_node == UACPI_NULL) {
+            out->s5_diag = HUES_S5_DIAG_NOT_FOUND;
+            out->s5_status_code = hues_encode_status_u8(find_st);
+            uacpi_warn(
+                "hues: _S5_ lookup failed: %s (0x%x)\n",
+                uacpi_status_to_string(find_st),
+                (unsigned)find_st);
+        } else {
+            uacpi_status eval_st = uacpi_eval_simple_package(uacpi_namespace_root(), "_S5_", &s5_obj);
+            if (eval_st != UACPI_STATUS_OK || s5_obj == UACPI_NULL) {
+                out->s5_diag = HUES_S5_DIAG_EVAL_ERROR;
+                out->s5_status_code = hues_encode_status_u8(eval_st);
+                uacpi_warn(
+                    "hues: _S5_ eval failed: %s (0x%x)\n",
+                    uacpi_status_to_string(eval_st),
+                    (unsigned)eval_st);
+            } else if (uacpi_object_get_package(s5_obj, &s5_arr) != UACPI_STATUS_OK
+                       || s5_arr.count == 0) {
+                out->s5_diag = HUES_S5_DIAG_BAD_PACKAGE;
+                out->s5_status_code = hues_encode_status_u8(UACPI_STATUS_TYPE_MISMATCH);
+                uacpi_warn("hues: _S5_ package empty or invalid (count=%zu)\n", s5_arr.count);
             } else {
-                out->s5_slp_typa = (uacpi_u8)(a & 0x7u);
-                out->s5_slp_typb = (uacpi_u8)((a >> 8u) & 0x7u);
+                uacpi_u64 a = 0, b = 0;
+                uacpi_status st_a = uacpi_object_get_integer(s5_arr.objects[0], &a);
+                if (st_a != UACPI_STATUS_OK) {
+                    out->s5_diag = HUES_S5_DIAG_BAD_PACKAGE;
+                    out->s5_status_code = hues_encode_status_u8(st_a);
+                    uacpi_warn(
+                        "hues: _S5_[0] is not an integer: %s (0x%x)\n",
+                        uacpi_status_to_string(st_a),
+                        (unsigned)st_a);
+                } else if (s5_arr.count >= 2) {
+                    uacpi_status st_b = uacpi_object_get_integer(s5_arr.objects[1], &b);
+                    if (st_b != UACPI_STATUS_OK) {
+                        out->s5_diag = HUES_S5_DIAG_BAD_PACKAGE;
+                        out->s5_status_code = hues_encode_status_u8(st_b);
+                        uacpi_warn(
+                            "hues: _S5_[1] is not an integer: %s (0x%x)\n",
+                            uacpi_status_to_string(st_b),
+                            (unsigned)st_b);
+                    } else {
+                        out->s5_slp_typa = (uacpi_u8)(a & 0x7u);
+                        out->s5_slp_typb = (uacpi_u8)(b & 0x7u);
+                        out->s5_available = 1u;
+                        out->s5_diag = HUES_S5_DIAG_OK;
+                        out->s5_status_code = 0u;
+                    }
+                } else {
+                    /* Single-element _S5_ package: ACPI §7.4.2.5 packs SLP_TYPb in bits 10:8. */
+                    out->s5_slp_typa = (uacpi_u8)(a & 0x7u);
+                    out->s5_slp_typb = (uacpi_u8)((a >> 8u) & 0x7u);
+                    out->s5_available = 1u;
+                    out->s5_diag = HUES_S5_DIAG_OK;
+                    out->s5_status_code = 0u;
+                }
+                if (out->s5_available) {
+                    uacpi_info(
+                        "hues: _S5_ resolved slp_typa=%u slp_typb=%u (count=%zu)\n",
+                        (unsigned)out->s5_slp_typa,
+                        (unsigned)out->s5_slp_typb,
+                        s5_arr.count);
+                }
             }
-            out->s5_available = 1u;
         }
     }
     if (s5_obj != UACPI_NULL)
         uacpi_object_unref(s5_obj);
+
+    hues_ensure_ec_handler();
+    out->ec_active = g_hues_ec_hw_present ? 1u : 0u;
 
     (void)uacpi_find_devices("ACPI0003", hues_ac_cb, out);
     (void)uacpi_find_devices("PNP0C0A", hues_bat_cb, out);

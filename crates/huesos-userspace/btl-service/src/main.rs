@@ -578,6 +578,7 @@ struct BtlRuntime {
     streaming_hint_active: bool,
     next_sdp_tid: u16,
 
+    awaited_cmd_opcode: Option<u16>,
     last_cmd_complete: Option<(u16, u8)>,
     last_cmd_return: [u8; 32],
     last_cmd_return_len: usize,
@@ -624,6 +625,7 @@ impl BtlRuntime {
             pairing_in_progress: false,
             streaming_hint_active: false,
             next_sdp_tid: 1,
+            awaited_cmd_opcode: None,
             last_cmd_complete: None,
             last_cmd_return: [0u8; 32],
             last_cmd_return_len: 0,
@@ -787,9 +789,16 @@ impl BtlRuntime {
     }
 
     fn send_cmd_wait(&mut self, opcode: u16, cmd: &[u8], timeout_ms: u64) -> Option<u8> {
+        self.awaited_cmd_opcode = Some(opcode);
         self.last_cmd_complete = None;
         self.last_cmd_return_len = 0;
         if !self.send_hci_cmd(cmd) {
+            self.awaited_cmd_opcode = None;
+            println!(
+                "[btl-service] HCI cmd 0x{:04x} (len={}) transport write failed",
+                opcode,
+                cmd.len()
+            );
             return None;
         }
         let deadline = monotonic_ms().saturating_add(timeout_ms);
@@ -799,6 +808,7 @@ impl BtlRuntime {
             if let Some((done_op, status)) = self.last_cmd_complete {
                 if done_op == opcode {
                     self.last_cmd_complete = None;
+                    self.awaited_cmd_opcode = None;
                     return Some(status);
                 }
             }
@@ -812,6 +822,7 @@ impl BtlRuntime {
                 libcanvas::system::sleep_ms(1);
             }
         }
+        self.awaited_cmd_opcode = None;
         None
     }
 
@@ -891,10 +902,12 @@ impl BtlRuntime {
                 return_params,
                 ..
             } => {
-                self.last_cmd_complete = Some((opcode, status));
-                let copy_len = return_params.len().min(self.last_cmd_return.len());
-                self.last_cmd_return[..copy_len].copy_from_slice(&return_params[..copy_len]);
-                self.last_cmd_return_len = copy_len;
+                if self.awaited_cmd_opcode.is_none() || self.awaited_cmd_opcode == Some(opcode) {
+                    self.last_cmd_complete = Some((opcode, status));
+                    let copy_len = return_params.len().min(self.last_cmd_return.len());
+                    self.last_cmd_return[..copy_len].copy_from_slice(&return_params[..copy_len]);
+                    self.last_cmd_return_len = copy_len;
+                }
                 if status == 0 {
                     match opcode {
                         OP_READ_LOCAL_VERSION => {
@@ -923,7 +936,9 @@ impl BtlRuntime {
                 }
             }
             DecodedHciEvent::CommandStatus { opcode, status, .. } => {
-                if status != 0 {
+                if status != 0
+                    && (self.awaited_cmd_opcode.is_none() || self.awaited_cmd_opcode == Some(opcode))
+                {
                     self.last_cmd_complete = Some((opcode, status));
                 }
             }
@@ -1207,7 +1222,9 @@ impl BtlRuntime {
     }
 
     fn bring_up_usb_controller(&mut self) -> Result<(), BtlStatus> {
-        let Some(info) = self.wait_usb_bt_present(300) else {
+        self.last_auto_probe_ms = monotonic_ms().max(1);
+        let Some(info) = self.wait_usb_bt_present(2_000) else {
+            println!("[btl-service] USB-BT controller not present after 2000 ms wait");
             return Err(BtlStatus::HardwareAbsent);
         };
 
@@ -1227,17 +1244,41 @@ impl BtlRuntime {
 
         if is_rtk {
             // Exact Linux `btrtl_initialize` + `btrtl_setup_realtek` (`drivers/bluetooth/btrtl.c`).
+            // Query standard `HCI_Read_Local_Version` (0x1001) BEFORE vendor `0xFC61` so cold-boot
+            // silicon is not stalled by an early vendor register probe.
             let mut in_rom = false;
             for attempt in 0..2u8 {
-                if let Some(n) = cmd_vendor_read_reg16(&RTL_REG_CHIP_SUBVER, &mut cmd) {
-                    let _ = self.send_cmd_wait(OP_RTL_READ_REG16, &cmd[..n], 400);
-                }
                 let Some(n) = cmd_read_local_version(&mut cmd) else {
                     return Err(BtlStatus::HardwareAbsent);
                 };
-                if self.send_cmd_wait(OP_READ_LOCAL_VERSION, &cmd[..n], 1_000) != Some(0) {
-                    println!("[btl-service] RTL8821CE Read_Local_Version (0x1001) timed out");
+                let mut ver_status: Option<u8> = None;
+                for retry in 0..3u8 {
+                    ver_status = self.send_cmd_wait(OP_READ_LOCAL_VERSION, &cmd[..n], 1_000);
+                    if ver_status == Some(0) {
+                        break;
+                    }
+                    println!(
+                        "[btl-service] RTL8821CE Read_Local_Version (0x1001) attempt={} retry={} failed: {:?}",
+                        attempt, retry, ver_status
+                    );
+                    libcanvas::system::sleep_ms(50);
+                    self.drain_usb_rx();
+                }
+                if ver_status != Some(0) {
+                    println!(
+                        "[btl-service] RTL8821CE Read_Local_Version (0x1001) failed after retries: {:?}",
+                        ver_status
+                    );
                     return Err(BtlStatus::HardwareAbsent);
+                }
+                if let Some(sub_n) = cmd_vendor_read_reg16(&RTL_REG_CHIP_SUBVER, &mut cmd) {
+                    let sub_st = self.send_cmd_wait(OP_RTL_READ_REG16, &cmd[..sub_n], 400);
+                    if sub_st != Some(0) {
+                        println!(
+                            "[btl-service] RTL8821CE 0xFC61 chip_subver optional read status={:?}",
+                            sub_st
+                        );
+                    }
                 }
                 println!(
                     "[btl-service] RTL8821CE local version (attempt {}): hci_ver=0x{:02x} hci_rev=0x{:04x} lmp_subver=0x{:04x} mfg=0x{:04x}",
@@ -1259,7 +1300,7 @@ impl BtlRuntime {
 
                 // Warm-boot case (`btrtl.c:942`): controller already has RAM firmware loaded from
                 // host OS; send `0xFC66` (`drop_fw`) without waiting for CommandComplete, sleep
-                // `200 ms`, re-verify USB presence, and retry `check_version`.
+                // `250 ms`, re-verify USB presence, and retry `check_version`.
                 if attempt == 0 {
                     println!(
                         "[btl-service] RTL8821CE running warm firmware (lmp_subver=0x{:04x}), issuing 0xFC66 drop_fw",
@@ -1268,8 +1309,13 @@ impl BtlRuntime {
                     if let Some(dn) = cmd_drop_firmware(&mut cmd) {
                         let _ = self.send_hci_cmd(&cmd[..dn]);
                     }
-                    libcanvas::system::sleep_ms(200);
-                    let _ = self.wait_usb_bt_present(1_500);
+                    libcanvas::system::sleep_ms(250);
+                    if self.wait_usb_bt_present(2_500).is_none() {
+                        println!(
+                            "[btl-service] RTL8821CE did not reappear within 2500 ms after 0xFC66"
+                        );
+                        return Err(BtlStatus::HardwareAbsent);
+                    }
                     self.drain_usb_rx();
                 }
             }
@@ -1280,10 +1326,14 @@ impl BtlRuntime {
             {
                 self.rom_version = None;
                 let rom_ver = if let Some(n) = cmd_read_rom_version(&mut cmd) {
-                    if self.send_cmd_wait(OP_RTL_READ_ROM_VERSION, &cmd[..n], 500) == Some(0) {
+                    let rom_st = self.send_cmd_wait(OP_RTL_READ_ROM_VERSION, &cmd[..n], 500);
+                    if rom_st == Some(0) {
                         self.rom_version.unwrap_or(0)
                     } else {
-                        println!("[btl-service] 0xFC6D Read_ROM_Version failed, defaulting to 0");
+                        println!(
+                            "[btl-service] 0xFC6D Read_ROM_Version status={:?}, defaulting to 0",
+                            rom_st
+                        );
                         0
                     }
                 } else {
@@ -1292,12 +1342,18 @@ impl BtlRuntime {
 
                 let mut key_id = 0u8;
                 if let Some(n) = cmd_vendor_read_reg16(&RTL_REG_SEC_PROJ, &mut cmd) {
-                    if self.send_cmd_wait(OP_RTL_READ_REG16, &cmd[..n], 400) == Some(0) {
+                    let key_st = self.send_cmd_wait(OP_RTL_READ_REG16, &cmd[..n], 400);
+                    if key_st == Some(0) {
                         if let Some(reg) =
                             parse_reg16_return(&self.last_cmd_return[..self.last_cmd_return_len])
                         {
                             key_id = reg[0];
                         }
+                    } else {
+                        println!(
+                            "[btl-service] 0xFC61 sec_proj status={:?}, assuming key_id=0",
+                            key_st
+                        );
                     }
                 }
                 println!(
@@ -1338,10 +1394,11 @@ impl BtlRuntime {
                         return Err(BtlStatus::FirmwareFailed);
                     };
                     let expected_idx = cmd[3];
-                    if self.send_cmd_wait(OP_RTL_DOWNLOAD, &cmd[..clen], 1_000) != Some(0) {
+                    let dl_st = self.send_cmd_wait(OP_RTL_DOWNLOAD, &cmd[..clen], 1_500);
+                    if dl_st != Some(0) {
                         println!(
-                            "[btl-service] RTL8821CE 0xFC20 upload failed at frag {}/{}",
-                            frag_idx, total_frags
+                            "[btl-service] RTL8821CE 0xFC20 upload failed at frag {}/{} status={:?}",
+                            frag_idx, total_frags, dl_st
                         );
                         return Err(BtlStatus::FirmwareFailed);
                     }
@@ -1359,7 +1416,13 @@ impl BtlRuntime {
                 // Post-upload `rtl_read_local_version` verification (`btrtl.c:630`) + settle.
                 libcanvas::system::sleep_ms(30);
                 if let Some(n) = cmd_read_local_version(&mut cmd) {
-                    let _ = self.send_cmd_wait(OP_READ_LOCAL_VERSION, &cmd[..n], 1_000);
+                    let post_st = self.send_cmd_wait(OP_READ_LOCAL_VERSION, &cmd[..n], 1_000);
+                    if post_st != Some(0) {
+                        println!(
+                            "[btl-service] RTL8821CE post-upload 0x1001 status={:?}",
+                            post_st
+                        );
+                    }
                 }
                 self.fw_version = assembled.fw_version;
                 self.firmware_loaded = true;
@@ -1371,15 +1434,30 @@ impl BtlRuntime {
                     self.local_hci_rev,
                     self.local_lmp_subver
                 );
+            } else if in_rom {
+                println!(
+                    "[btl-service] RTL8821CE ROM detected with unexpected manufacturer=0x{:04x}; skipping patch",
+                    self.local_manufacturer
+                );
+                return Err(BtlStatus::FirmwareFailed);
             } else {
                 // Controller remained in functional warm-patched mode
+                println!(
+                    "[btl-service] RTL8821CE remained in warm-patched mode (hci_rev=0x{:04x} lmp_subver=0x{:04x} mfg=0x{:04x})",
+                    self.local_hci_rev, self.local_lmp_subver, self.local_manufacturer
+                );
                 self.firmware_loaded = true;
                 self.fw_version =
                     (u32::from(self.local_hci_rev) << 16) | u32::from(self.local_lmp_subver);
             }
         } else {
             if let Some(n) = cmd_read_local_version(&mut cmd) {
-                if self.send_cmd_wait(OP_READ_LOCAL_VERSION, &cmd[..n], 1_000) != Some(0) {
+                let st = self.send_cmd_wait(OP_READ_LOCAL_VERSION, &cmd[..n], 1_000);
+                if st != Some(0) {
+                    println!(
+                        "[btl-service] generic USB-BT Read_Local_Version (0x1001) failed: {:?}",
+                        st
+                    );
                     return Err(BtlStatus::HardwareAbsent);
                 }
             }
@@ -1388,7 +1466,14 @@ impl BtlRuntime {
                 (u32::from(self.local_hci_rev) << 16) | u32::from(self.local_lmp_subver);
         }
 
-        self.run_standard_hci_init()
+        let res = self.run_standard_hci_init();
+        if let Err(st) = res {
+            println!(
+                "[btl-service] standard HCI init failed after firmware step: {:?}",
+                st
+            );
+        }
+        res
     }
 
     fn bring_up_virtual_controller(&mut self) -> Result<(), BtlStatus> {
@@ -2343,6 +2428,7 @@ fn run_service() -> ! {
 
     loop {
         let mut did_work = rt.pump_transport(16);
+        rt.maybe_auto_bring_up_usb();
 
         // 1. Accept runtime handles from DriverManager (`usb-bt-hci`, `hxfs:client`, `coex:wlan`, clients)
         for _budget in 0..8u32 {
@@ -2454,11 +2540,15 @@ fn accept_bootstrap_handle(
     if tag == b"bootfs-vmo" || tag == b"bootfs:vmo" {
         rt.bootfs_vmo = Some(Vmo::from_handle(handle));
         if rt.usb_bt_ch.is_some() && !rt.powered && !rt.user_forced_off {
-            if rt.bring_up_usb_controller().is_ok() {
-                println!(
+            match rt.bring_up_usb_controller() {
+                Ok(()) => println!(
                     "[btl-service] attached USB Bluetooth HCI ({:04x}:{:04x})",
                     rt.usb_vid, rt.usb_pid
-                );
+                ),
+                Err(st) => println!(
+                    "[btl-service] USB Bluetooth bring-up on bootfs attach failed: {:?}",
+                    st
+                ),
             }
         }
     } else if tag == b"usb-bt-hci" {
@@ -2468,11 +2558,15 @@ fn accept_bootstrap_handle(
             || !rt.powered)
             && !rt.user_forced_off
         {
-            if rt.bring_up_usb_controller().is_ok() {
-                println!(
+            match rt.bring_up_usb_controller() {
+                Ok(()) => println!(
                     "[btl-service] attached USB Bluetooth HCI ({:04x}:{:04x})",
                     rt.usb_vid, rt.usb_pid
-                );
+                ),
+                Err(st) => println!(
+                    "[btl-service] USB Bluetooth bring-up on usb-bt-hci attach failed: {:?}",
+                    st
+                ),
             }
         }
     } else if tag == b"hxfs:client" {

@@ -53,8 +53,8 @@ cu::coreutil_entry!(run);
 /// Fastest and slowest sampling windows, in milliseconds.
 const MIN_INTERVAL: u64 = 250;
 const MAX_INTERVAL: u64 = 5_000;
-/// Number of samples retained in Braille history rings (up to 320 samples = 160 cells).
-const MAX_HISTORY: usize = 320;
+/// Number of samples retained in Braille history rings (up to 1200 samples = 600 cells for 4K).
+const MAX_HISTORY: usize = 1200;
 
 // Truecolor palette tuned to HuesOS `#0B0E14` obsidian chrome.
 const BG_HEADER: (u8, u8, u8) = (19, 26, 40);
@@ -752,7 +752,7 @@ fn render_dashboard(
     cur_row += 1;
 
     // Sparkline 1: Core Activity / Admitted Load %
-    let graph_w = cols.saturating_sub(44).clamp(16, 120);
+    let graph_w = cols.saturating_sub(44).clamp(16, 596);
     let load_tail = pad_history_left(&app.load_hist, graph_w * 2);
     let load_braille = tui::braille_history(&load_tail, 100);
     let latest_load = app.load_hist.last().copied().unwrap_or(0);
