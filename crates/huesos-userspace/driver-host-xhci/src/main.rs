@@ -388,7 +388,10 @@ pub extern "C" fn _start() -> ! {
         }
         if let Some(rt) = runtime.as_mut() {
             rt.poll_step(&bootstrap);
-            let has_topo = rt.ctrl.as_ref().is_some_and(|c| c.has_pending_topology_work());
+            let mut has_topo = false;
+            if let Some(ctrl) = rt.ctrl.as_ref() {
+                has_topo = ctrl.has_pending_topology_work();
+            }
             let wait_ticks = if rt.irq.count > 0 && !has_topo {
                 10
             } else {
