@@ -230,11 +230,10 @@ pub fn parse_epatch_project_id(fw: &[u8]) -> Option<u8> {
         if opcode == 0x00 && length == 1 {
             return Some(data);
         }
-        let extra = length.saturating_sub(1);
-        if fwptr < extra {
+        if fwptr < length {
             return None;
         }
-        fwptr -= extra;
+        fwptr -= length;
     }
     None
 }

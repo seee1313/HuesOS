@@ -20,9 +20,11 @@ mod tests {
         CBW_SIGNATURE, CSW_SIGNATURE,
     };
     use super::ch9::{
-        decode_usb_string_ascii, ConfigurationDescriptor, DescriptorIter, DeviceDescriptor,
-        ParsedDescriptor, SetupPacket, DESC_CONFIGURATION, DESC_DEVICE, DESC_ENDPOINT,
-        DESC_INTERFACE, DESC_SS_EP_COMPANION, DESC_STRING, USB_CLASS_HID, USB_CLASS_MASS_STORAGE,
+        decode_usb_string_ascii, is_bluetooth_hci_interface, ConfigurationDescriptor,
+        DescriptorIter, DeviceDescriptor, ParsedDescriptor, SetupPacket, DESC_CONFIGURATION,
+        DESC_DEVICE, DESC_ENDPOINT, DESC_INTERFACE, DESC_SS_EP_COMPANION, DESC_STRING,
+        USB_CLASS_HID, USB_CLASS_MASS_STORAGE, USB_CLASS_WIRELESS_CONTROLLER,
+        WL_PROTO_BLUETOOTH_HCI, WL_SUBCLASS_RF,
     };
     use super::hid::{
         HidBootKeyboard, HidKeyEvent, HidMouseEvent, KEY_ARROW_UP, MAX_HID_KEY_EVENTS,
@@ -32,7 +34,8 @@ mod tests {
         init_input_context, portsc_preserve_rw, set_input_endpoint_context, usb_interval_to_xhci,
         CompletionCode, DecodedEvent, EndpointContextParams, EventRingConsumer, ProducerRing,
         SlotContextParams, Trb, XhciCapabilities, XhciEndpointType, PORTSC_PED, PORTSC_PP,
-        PORTSC_PR, TRB_TYPE_CMD_COMPLETION, TRB_TYPE_PORT_STATUS_CHANGE,
+        PORTSC_PR, TRB_TYPE_CMD_COMPLETION, TRB_TYPE_PORT_STATUS_CHANGE, TRB_TYPE_RESET_DEVICE,
+        TRB_TYPE_STOP_ENDPOINT,
     };
     use core::cell::Cell;
     use hues_async::{block_on, Executor, TaskId};
@@ -149,6 +152,8 @@ mod tests {
             context_entries: 3,
             root_hub_port: 1,
             is_hub: false,
+            multi_tt: false,
+            tt_think_time: 0,
             num_ports: 0,
             tt_hub_slot_id: 0,
             tt_port_number: 0,
@@ -328,6 +333,92 @@ mod tests {
         };
         assert_eq!(cap.total_blocks, 4096);
         assert_eq!(cap.block_size, 512);
+
+        let Some(rd16) = CommandBlockWrapper::scsi_read16(7, 0, 0x1_0000_0005, 8, 512) else {
+            assert!(false);
+            return;
+        };
+        assert_eq!(rd16.cb[0], 0x88);
+        assert_eq!(rd16.cb_len, 16);
+        assert_eq!(
+            u64::from_be_bytes([
+                rd16.cb[2], rd16.cb[3], rd16.cb[4], rd16.cb[5], rd16.cb[6], rd16.cb[7], rd16.cb[8],
+                rd16.cb[9],
+            ]),
+            0x1_0000_0005
+        );
+        let Some(wr16) = CommandBlockWrapper::scsi_write16(8, 0, 0x2_0000_0000, 4, 512) else {
+            assert!(false);
+            return;
+        };
+        assert_eq!(wr16.cb[0], 0x8A);
+        let sync16 = CommandBlockWrapper::scsi_sync_cache16(9, 0);
+        assert_eq!(sync16.cb[0], 0x91);
+        assert_eq!(sync16.cb_len, 16);
+
+        let set_if = SetupPacket::set_interface(2, 1);
+        assert_eq!(set_if.b_request, 0x0B);
+        assert_eq!(set_if.w_value, 1);
+        assert_eq!(set_if.w_index, 2);
+
+        assert!(is_bluetooth_hci_interface(
+            0x0BDA,
+            0xC821,
+            0,
+            USB_CLASS_WIRELESS_CONTROLLER,
+            WL_SUBCLASS_RF,
+            WL_PROTO_BLUETOOTH_HCI
+        ));
+        assert!(is_bluetooth_hci_interface(
+            0x0BDA,
+            0xC821,
+            2,
+            USB_CLASS_WIRELESS_CONTROLLER,
+            WL_SUBCLASS_RF,
+            WL_PROTO_BLUETOOTH_HCI
+        ));
+        assert!(!is_bluetooth_hci_interface(
+            0x0BDA,
+            0xC821,
+            1,
+            USB_CLASS_WIRELESS_CONTROLLER,
+            WL_SUBCLASS_RF,
+            WL_PROTO_BLUETOOTH_HCI
+        ));
+
+        let mtt_raw = [9, 0x29, 4, 0x49, 0x00, 50, 0, 0, 0xFF];
+        let Some(mtt_hub) = HubDescriptor::parse(&mtt_raw) else {
+            assert!(false);
+            return;
+        };
+        assert_eq!(mtt_hub.tt_think_time_xhci(), 2);
+        let mut hub_ctx = [0u8; 33 * 64];
+        let hub_slot = SlotContextParams {
+            route_string: 0,
+            speed: UsbSpeedAbi::High,
+            context_entries: 3,
+            root_hub_port: 2,
+            is_hub: true,
+            multi_tt: true,
+            tt_think_time: mtt_hub.tt_think_time_xhci(),
+            num_ports: 4,
+            tt_hub_slot_id: 0,
+            tt_port_number: 0,
+        };
+        assert!(init_input_context(&mut hub_ctx, 64, 0, 0x9, &hub_slot));
+        let hd0 = u32::from_le_bytes([hub_ctx[64], hub_ctx[65], hub_ctx[66], hub_ctx[67]]);
+        let hd2 = u32::from_le_bytes([hub_ctx[72], hub_ctx[73], hub_ctx[74], hub_ctx[75]]);
+        assert_ne!(hd0 & (1 << 25), 0);
+        assert_ne!(hd0 & (1 << 26), 0);
+        assert_eq!((hd2 >> 16) & 0x3, 2);
+
+        let stop_trb = Trb::cmd_stop_endpoint(3, 5);
+        assert_eq!(((stop_trb.d3 >> 10) & 0x3F) as u8, TRB_TYPE_STOP_ENDPOINT);
+        assert_eq!(((stop_trb.d3 >> 16) & 0x1F) as u8, 5);
+        assert_eq!((stop_trb.d3 >> 24) as u8, 3);
+        let rdev_trb = Trb::cmd_reset_device(4);
+        assert_eq!(((rdev_trb.d3 >> 10) & 0x3F) as u8, TRB_TYPE_RESET_DEVICE);
+        assert_eq!((rdev_trb.d3 >> 24) as u8, 4);
     }
 
     #[test]

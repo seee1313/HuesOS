@@ -39,11 +39,6 @@ const TELEMETRY_REPORT_INTERVAL: u64 = 512;
 const LABEL_CAP: usize = 96;
 const MMIO_MAP_ADDR: u64 = 0x0000_7000_0000_0000;
 const DMA_MAP_ADDR: u64 = 0x0000_7100_0000_0000;
-/// Base of the MSI/MSI-X vector window. Single source of truth is the ABI
-/// (`huesos_abi::msi_vectors`), which the IDT installer and `pci-manager`
-/// also read; a local copy is how the driver ended up binding vectors
-/// outside the window (0xE8+) and failing with `irq-create`.
-const MSI_VECTOR_BASE: u64 = huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE as u64;
 /// One slot per vector the ABI window can ever hand this device. It used to be
 /// 16, which silently truncated a 24-vector device and left the driver
 /// waiting on vectors it had never bound.
@@ -604,7 +599,11 @@ fn bind_interrupts(irq: &ResourceSlot) -> Result<InterruptState, &'static str> {
         slots: [const { InterruptSlot::empty() }; MAX_BOUND_INTERRUPTS],
         count: 0,
     };
-    if irq.base < MSI_VECTOR_BASE {
+    let base = u32::try_from(irq.base).unwrap_or(u32::MAX);
+    let len = u32::try_from(irq.len).unwrap_or(0);
+    if !huesos_abi::msi_vectors::is_pci_msi_vector(base)
+        || !huesos_abi::msi_vectors::pci_msi_window_fits(base, len)
+    {
         println!(
             "[driver-host:nvme] no MSI/MSI-X vectors programmed; polling fallback irq={:#x}+{:#x}",
             irq.base, irq.len
