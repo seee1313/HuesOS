@@ -527,6 +527,7 @@ fn drain_mediation_bootstrap(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_namespace_initialize(
     bootstrap: &Channel,
     power_vmo: &mut Option<(Vmo, u32)>,
