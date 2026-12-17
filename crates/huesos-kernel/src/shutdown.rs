@@ -107,16 +107,30 @@ pub fn power_transition(
         huesos_arch::interrupts::disable();
         huesos_arch::lapic::timer_stop();
         huesos_arch::lapic::broadcast_excluding_self(huesos_arch::idt::SHUTDOWN_STOP_VECTOR);
+        let mut sci_before = 2u8;
+        let mut sci_after = 2u8;
         if can_acpi_s5 || hypervisor {
             let _ = writeln!(
                 serial,
                 "[shutdown] all CPUs halted; entering ACPI S5 power-off"
             );
-            execute_hw_transition(true, regs, eff_s5_valid, eff_typa, eff_typb, hypervisor);
+            let (sb, sa) =
+                execute_hw_transition(true, regs, eff_s5_valid, eff_typa, eff_typb, hypervisor);
+            sci_before = sb;
+            sci_after = sa;
         } else {
             let _ = writeln!(serial, "[shutdown] all CPUs halted; power remains on");
         }
-        render_s5_fallback_diag(s5_src, regs, eff_s5_valid, eff_typa, eff_typb, can_acpi_s5);
+        render_s5_fallback_diag(
+            s5_src,
+            regs,
+            eff_s5_valid,
+            eff_typa,
+            eff_typb,
+            can_acpi_s5,
+            sci_before,
+            sci_after,
+        );
         loop {
             huesos_arch::hlt();
         }
@@ -133,10 +147,11 @@ pub fn power_transition(
         serial,
         "[shutdown] all CPUs halted; triggering hardware reset"
     );
-    execute_hw_transition(false, regs, false, 0, 0, false);
+    let _ = execute_hw_transition(false, regs, false, 0, 0, false);
     huesos_arch::cpu::trigger_triple_fault_reset();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_s5_fallback_diag(
     s5_src: &str,
     regs: crate::boot::acpi_policy::FadtPowerRegs,
@@ -144,7 +159,10 @@ fn render_s5_fallback_diag(
     typa: u8,
     typb: u8,
     attempted: bool,
+    sci_before: u8,
+    sci_after: u8,
 ) {
+    use crate::boot::acpi_policy::FadtRegTarget;
     struct Buf {
         bytes: [u8; 96],
         len: usize,
@@ -158,6 +176,17 @@ fn render_s5_fallback_diag(
             Ok(())
         }
     }
+    let pm1a_val = match regs.pm1a_cnt {
+        Some(FadtRegTarget::Io(p)) => u64::from(p),
+        Some(FadtRegTarget::Mmio(a)) => a,
+        None => 0,
+    };
+    let evt_val = match regs.pm1a_evt {
+        Some(FadtRegTarget::Io(p)) => u64::from(p),
+        Some(FadtRegTarget::Mmio(a)) => a,
+        None => 0,
+    };
+    let (smi_p, smi_v) = regs.smi_acpi_enable.unwrap_or((0, 0));
     let mut buf = Buf {
         bytes: [0u8; 96],
         len: 0,
@@ -165,11 +194,15 @@ fn render_s5_fallback_diag(
     let _ = core::fmt::write(
         &mut buf,
         format_args!(
-            "S5 diag: src={} valid={} pm1a={} hwr={} typ={}/{} tried={}",
+            "S5: {} v={} pm={:#x} ev={:#x} smi={:#x}/{:#x} sci={}>{} t={}/{} tr={}",
             s5_src,
             u8::from(s5_valid),
-            u8::from(regs.pm1a_cnt.is_some()),
-            u8::from(regs.sleep_ctrl_reg.is_some()),
+            pm1a_val,
+            evt_val,
+            smi_p,
+            smi_v,
+            sci_before,
+            sci_after,
             typa & 0x7,
             typb & 0x7,
             u8::from(attempted),
@@ -187,12 +220,14 @@ fn execute_hw_transition(
     slp_typa: u8,
     slp_typb: u8,
     hypervisor: bool,
-) {
+) -> (u8, u8) {
     use crate::boot::acpi_policy::FadtRegTarget;
     const SLP_MASK: u16 = (0x7 << 10) | (1 << 13);
     const SLP_EN: u16 = 1 << 13;
     const GBL_RLS: u16 = 1 << 2;
     const SCI_EN: u16 = 1 << 0;
+    let mut sci_before = 2u8;
+    let mut sci_after = 2u8;
 
     // SAFETY: Caller proved possession of `PowerControl`, masked interrupts, and
     // halted peer CPUs. `regs` was latched from the boot-validated FADT before
@@ -200,6 +235,43 @@ fn execute_hw_transition(
     unsafe {
         if is_s5_poweroff {
             if s5_valid {
+                // Switch into ACPI mode BEFORE disabling/clearing wake registers so
+                // an SMM ACPI_ENABLE handler cannot re-arm PM1_EN/GPE0_EN afterwards.
+                if let Some(pm1a) = regs.pm1a_cnt {
+                    let cur = match pm1a {
+                        FadtRegTarget::Io(port) => {
+                            x86_64::instructions::port::Port::<u16>::new(port).read()
+                        }
+                        FadtRegTarget::Mmio(phys) => {
+                            let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                            core::ptr::read_volatile(virt as *const u16)
+                        }
+                    };
+                    sci_before = u8::from((cur & SCI_EN) != 0);
+                    sci_after = sci_before;
+                    if (cur & SCI_EN) == 0 {
+                        if let Some((smi_port, acpi_en)) = regs.smi_acpi_enable {
+                            x86_64::instructions::port::Port::<u8>::new(smi_port).write(acpi_en);
+                            for _ in 0..20_000u32 {
+                                let now_val = match pm1a {
+                                    FadtRegTarget::Io(port) => {
+                                        x86_64::instructions::port::Port::<u16>::new(port).read()
+                                    }
+                                    FadtRegTarget::Mmio(phys) => {
+                                        let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                        core::ptr::read_volatile(virt as *const u16)
+                                    }
+                                };
+                                if (now_val & SCI_EN) != 0 {
+                                    sci_after = 1;
+                                    break;
+                                }
+                                io_spin_delay(50);
+                            }
+                        }
+                    }
+                }
+
                 // Disable and clear pending GPE wake sources so an EC, USB, or
                 // PME event cannot immediately abort the S5 transition.
                 for (gpe_base, gpe_len) in [regs.gpe0_blk, regs.gpe1_blk].into_iter().flatten() {
@@ -287,44 +359,9 @@ fn execute_hw_transition(
                     }
                 }
 
-                // Ring-3 uACPI initializes with UACPI_FLAG_NO_ACPI_MODE (`SMI_CMD`
-                // is withheld from userspace). If firmware left PM1a_CNT.SCI_EN == 0,
-                // transition into ACPI mode now so PM1_CNT honors SLP_TYP | SLP_EN.
-                if let (Some(pm1a), Some((smi_port, acpi_en))) =
-                    (regs.pm1a_cnt, regs.smi_acpi_enable)
-                {
-                    let cur = match pm1a {
-                        FadtRegTarget::Io(port) => {
-                            x86_64::instructions::port::Port::<u16>::new(port).read()
-                        }
-                        FadtRegTarget::Mmio(phys) => {
-                            let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
-                            core::ptr::read_volatile(virt as *const u16)
-                        }
-                    };
-                    if (cur & SCI_EN) == 0 {
-                        x86_64::instructions::port::Port::<u8>::new(smi_port).write(acpi_en);
-                        for _ in 0..20_000u32 {
-                            let now_val = match pm1a {
-                                FadtRegTarget::Io(port) => {
-                                    x86_64::instructions::port::Port::<u16>::new(port).read()
-                                }
-                                FadtRegTarget::Mmio(phys) => {
-                                    let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
-                                    core::ptr::read_volatile(virt as *const u16)
-                                }
-                            };
-                            if (now_val & SCI_EN) != 0 {
-                                break;
-                            }
-                            io_spin_delay(50);
-                        }
-                    }
-                }
-
                 // Follow uACPI enter_sleep_state_hw_full: read PM1a_CNT once, clear
                 // SLP_MASK | GBL_RLS, write SLP_TYP to both blocks, then assert SLP_EN
-                // in both blocks (with one retry after a short pause).
+                // in both blocks (clearing PM1_STS again before the single retry).
                 if let Some(pm1a) = regs.pm1a_cnt {
                     use huesos_arch::paging::phys_to_virt;
                     use x86_64::instructions::port::Port;
@@ -337,7 +374,20 @@ fn execute_hw_transition(
                     } & !(SLP_MASK | GBL_RLS);
                     let typa_bits = (u16::from(slp_typa) & 0x7) << 10;
                     let typb_bits = (u16::from(slp_typb) & 0x7) << 10;
-                    for _attempt in 0..2u8 {
+                    for attempt in 0..2u8 {
+                        if attempt > 0 {
+                            for evt_target in [regs.pm1a_evt, regs.pm1b_evt].into_iter().flatten() {
+                                match evt_target {
+                                    FadtRegTarget::Io(port) => {
+                                        Port::<u16>::new(port).write(0xFFFF);
+                                    }
+                                    FadtRegTarget::Mmio(phys) => {
+                                        let virt = phys_to_virt(phys).as_u64();
+                                        core::ptr::write_volatile(virt as *mut u16, 0xFFFF);
+                                    }
+                                }
+                            }
+                        }
                         for (target_opt, typ_bits) in
                             [(Some(pm1a), typa_bits), (regs.pm1b_cnt, typb_bits)]
                         {
@@ -387,7 +437,7 @@ fn execute_hw_transition(
                 x86_64::instructions::port::Port::<u16>::new(0x4004).write(0x3400);
                 io_spin_delay(50_000);
             }
-            return;
+            return (sci_before, sci_after);
         }
 
         // 1. ACPI FADT RESET_REG when advertised by firmware (`RESET_REG_SUP`).
@@ -419,6 +469,7 @@ fn execute_hw_transition(
         x86_64::instructions::port::Port::<u8>::new(0x64).write(0xfe);
         io_spin_delay(200_000);
     }
+    (sci_before, sci_after)
 }
 
 #[inline(never)]

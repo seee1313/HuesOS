@@ -242,6 +242,9 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
             }
         }
     });
+    if uacpi_tables_ready {
+        boot::acpi_policy::latch_fadt_power_regs();
+    }
     let acpi_archive = if uacpi_tables_ready {
         match boot_info
             .rsdp_addr

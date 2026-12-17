@@ -80,6 +80,27 @@ pub enum PolicyError {
     OutOfMemory,
 }
 
+/// Latch FADT power/reset registers and the bounded DSDT/SSDT `\_S5_` fallback
+/// into kernel-static storage as soon as uACPI tables are online, even if
+/// Ring-3 archive construction or broker policy derivation fails.
+pub fn latch_fadt_power_regs() {
+    if FADT_POWER_REGS.get().is_some() {
+        return;
+    }
+    let Ok(table) = huesos_uacpi::Table::find(b"FACP") else {
+        return;
+    };
+    let Ok(bytes) = table.bytes() else {
+        return;
+    };
+    if bytes.len() < 94 {
+        return;
+    }
+    let mut power_regs = extract_fadt_power_regs(bytes);
+    power_regs.s5_slp_typs = find_s5_in_loaded_tables();
+    FADT_POWER_REGS.call_once(|| power_regs);
+}
+
 /// Derive snapshot-bound SystemIO and SystemMemory grants from FADT (legacy +
 /// `X_*` GAS) and boot `ACPI_NVS` regions, rejecting any candidate that
 /// intersects the sacred deny set.
@@ -96,6 +117,7 @@ pub fn derive_broker_policy(
     if bytes.len() < 94 {
         return Err(PolicyError::InvalidFadt);
     }
+    latch_fadt_power_regs();
 
     let mut deny = build_sacred_deny_set(bytes, memmap)?;
     // Sort/keep bounded; deny_set_complete is true only because memmap is
@@ -309,10 +331,6 @@ pub fn derive_broker_policy(
         }
     }
 
-    let mut power_regs = extract_fadt_power_regs(bytes);
-    power_regs.s5_slp_typs = find_s5_in_loaded_tables();
-    FADT_POWER_REGS.call_once(|| power_regs);
-
     let _ = &mut deny;
     Ok((io_grants, mmio_grants))
 }
@@ -423,7 +441,8 @@ fn find_s5_in_loaded_tables() -> Option<(u8, u8)> {
         let Ok(tbl) = huesos_uacpi::Table::get(idx) else {
             continue;
         };
-        if tbl.signature().ok().as_ref() != Some(b"SSDT") {
+        let sig = tbl.signature().ok();
+        if sig.as_ref() != Some(b"DSDT") && sig.as_ref() != Some(b"SSDT") {
             continue;
         }
         if let Ok(bytes) = tbl.bytes() {
