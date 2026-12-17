@@ -3,10 +3,10 @@
 
 use crate::namespace::{AML_LOOP_TIMEOUT_SECS, AML_MAX_STACK_DEPTH};
 use huesos_abi::power::{
-    encode_uacpi_status_u8, BatteryRecord, BatteryState, PowerSnapshot, S5DiagReason,
-    ThermalRecord, ThermalSource, BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN, FLAG_AC_ONLINE,
-    FLAG_AC_PRESENT, FLAG_EC_ACTIVE, FLAG_HPWR_PUBLISHED, FLAG_RESET_REG_AVAILABLE,
-    FLAG_S5_AVAILABLE, MAX_BATTERIES, MAX_THERMAL_ZONES,
+    BatteryRecord, BatteryState, PowerSnapshot, S5DiagReason, ThermalRecord, ThermalSource,
+    BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN, FLAG_AC_ONLINE, FLAG_AC_PRESENT, FLAG_EC_ACTIVE,
+    FLAG_HPWR_PUBLISHED, FLAG_RESET_REG_AVAILABLE, FLAG_S5_AVAILABLE, MAX_BATTERIES,
+    MAX_THERMAL_ZONES,
 };
 
 #[repr(C)]
@@ -128,17 +128,67 @@ fn normalize_unit_to_mw(raw: u32, power_unit: u8, ref_mv: u32) -> u32 {
     u32::try_from((u64::from(raw).saturating_mul(mv)) / 1_000).unwrap_or(u32::MAX)
 }
 
-/// Poll the initialized uACPI namespace for AC adapter, Control-Method Battery,
-/// `ThermalZone`, and `\_S5_` state, producing a normalized [`PowerSnapshot`].
-pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<PowerSnapshot> {
+/// Result of probing `\_S5_` directly after `uacpi_namespace_load()` without
+/// invoking EC initialization or AC/battery/thermal methods.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct S5ProbeResult {
+    /// True when `\_S5_` resolved to valid `SLP_TYPa`/`SLP_TYPb` values.
+    pub available: bool,
+    /// `SLP_TYPa` (`0..=7`).
+    pub slp_typa: u8,
+    /// `SLP_TYPb` (`0..=7`).
+    pub slp_typb: u8,
+    /// Diagnostic reason when `available == false`.
+    pub diag: S5DiagReason,
+    /// Compact uACPI status code encoded by `hues_encode_status_u8`.
+    pub status_code: u8,
+}
+
+const HUES_POWER_S5_ONLY_BIT: u32 = 1 << 31;
+
+fn collect_raw(s5_only: bool) -> Option<RawPowerOut> {
     let mut raw = RawPowerOut::zero();
+    let timeout = if s5_only {
+        AML_LOOP_TIMEOUT_SECS | HUES_POWER_S5_ONLY_BIT
+    } else {
+        AML_LOOP_TIMEOUT_SECS
+    };
     // SAFETY: `raw` is a stack-owned `#[repr(C)]` struct matching `struct HuesPowerOut`
-    // in `uacpi_shim.c`; caller invokes this only after `initialize_namespace` succeeded.
-    let status =
-        unsafe { hues_uacpi_collect_power(AML_LOOP_TIMEOUT_SECS, AML_MAX_STACK_DEPTH, &mut raw) };
+    // in `uacpi_shim.c`; caller invokes this only after `load_namespace` succeeded.
+    let status = unsafe { hues_uacpi_collect_power(timeout, AML_MAX_STACK_DEPTH, &mut raw) };
     if status != 0 {
         return None;
     }
+    Some(raw)
+}
+
+/// Probe `\_S5_` (and cached pre-init values) without initializing the EC or
+/// polling AC/battery/thermal objects.
+pub fn probe_loaded_s5() -> S5ProbeResult {
+    let Some(raw) = collect_raw(true) else {
+        return S5ProbeResult {
+            diag: S5DiagReason::EvalError,
+            ..S5ProbeResult::default()
+        };
+    };
+    let available = raw.s5_available != 0;
+    S5ProbeResult {
+        available,
+        slp_typa: raw.s5_slp_typa & 0x7,
+        slp_typb: raw.s5_slp_typb & 0x7,
+        diag: if available {
+            S5DiagReason::Ok
+        } else {
+            S5DiagReason::from_u8(raw.s5_diag)
+        },
+        status_code: if available { 0 } else { raw.s5_status_code },
+    }
+}
+
+/// Poll the initialized uACPI namespace for AC adapter, Control-Method Battery,
+/// `ThermalZone`, and `\_S5_` state, producing a normalized [`PowerSnapshot`].
+pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<PowerSnapshot> {
+    let raw = collect_raw(false)?;
 
     let mut flags = FLAG_HPWR_PUBLISHED;
     if raw.ac_present != 0 {
@@ -179,7 +229,7 @@ pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<Po
     let s5_code = if raw.s5_available != 0 {
         0
     } else {
-        encode_uacpi_status_u8(u32::from(raw.s5_status_code))
+        raw.s5_status_code
     };
     snap.set_s5_diag(s5_reason, s5_code);
 

@@ -32,6 +32,9 @@ pub struct FadtPowerRegs {
     pub pm1a_evt: Option<FadtRegTarget>,
     /// Optional secondary ACPI PM1 event/status block.
     pub pm1b_evt: Option<FadtRegTarget>,
+    /// Byte length of each PM1 event block (`FADT[88]`); enable half starts at
+    /// `pm1_evt + pm1_evt_len / 2` when `pm1_evt_len >= 4`.
+    pub pm1_evt_len: u8,
     /// Primary ACPI PM1 control block (`SLP_TYP` + `SLP_EN`).
     pub pm1a_cnt: Option<FadtRegTarget>,
     /// Optional secondary ACPI PM1 control block.
@@ -50,6 +53,10 @@ pub struct FadtPowerRegs {
     pub gpe1_blk: Option<(FadtRegTarget, u8)>,
     /// Optional FADT hardware reset register and `RESET_VALUE` byte.
     pub reset_reg: Option<(FadtRegTarget, u8)>,
+    /// Kernel-side `\_S5_` `(SLP_TYPa, SLP_TYPb)` fallback extracted directly
+    /// from the loaded DSDT/SSDT tables in case Ring-3 `acpi-manager` is
+    /// unavailable or failed namespace init during power-off.
+    pub s5_slp_typs: Option<(u8, u8)>,
 }
 
 static FADT_POWER_REGS: spin::Once<FadtPowerRegs> = spin::Once::new();
@@ -302,7 +309,8 @@ pub fn derive_broker_policy(
         }
     }
 
-    let power_regs = extract_fadt_power_regs(bytes);
+    let mut power_regs = extract_fadt_power_regs(bytes);
+    power_regs.s5_slp_typs = find_s5_in_loaded_tables();
     FADT_POWER_REGS.call_once(|| power_regs);
 
     let _ = &mut deny;
@@ -381,9 +389,15 @@ fn extract_fadt_power_regs(bytes: &[u8]) -> FadtPowerRegs {
         None
     };
 
+    let pm1_evt_len = if hw_reduced {
+        0
+    } else {
+        bytes.get(88).copied().unwrap_or(0)
+    };
     FadtPowerRegs {
         pm1a_evt,
         pm1b_evt,
+        pm1_evt_len,
         pm1a_cnt,
         pm1b_cnt,
         smi_acpi_enable,
@@ -392,7 +406,114 @@ fn extract_fadt_power_regs(bytes: &[u8]) -> FadtPowerRegs {
         gpe0_blk,
         gpe1_blk,
         reset_reg,
+        s5_slp_typs: None,
     }
+}
+
+fn find_s5_in_loaded_tables() -> Option<(u8, u8)> {
+    if let Ok(dsdt) = huesos_uacpi::Table::find(b"DSDT") {
+        if let Ok(bytes) = dsdt.bytes() {
+            if let Some(typs) = find_s5_in_aml(bytes.get(36..).unwrap_or(&[])) {
+                return Some(typs);
+            }
+        }
+    }
+    let count = huesos_uacpi::table_count().min(64);
+    for idx in 0..count {
+        let Ok(tbl) = huesos_uacpi::Table::get(idx) else {
+            continue;
+        };
+        if tbl.signature().ok().as_ref() != Some(b"SSDT") {
+            continue;
+        }
+        if let Ok(bytes) = tbl.bytes() {
+            if let Some(typs) = find_s5_in_aml(bytes.get(36..).unwrap_or(&[])) {
+                return Some(typs);
+            }
+        }
+    }
+    None
+}
+
+fn decode_aml_pkg_length(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let lead = *bytes.get(start)?;
+    let extra = usize::from(lead >> 6);
+    if extra == 0 {
+        return Some((usize::from(lead & 0x3F), 1));
+    }
+    let mut len = usize::from(lead & 0x0F);
+    for i in 0..extra {
+        let b = *bytes.get(start + 1 + i)?;
+        len |= usize::from(b) << (4 + i * 8);
+    }
+    Some((len, 1 + extra))
+}
+
+fn decode_aml_int(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
+    match *bytes.get(pos)? {
+        0x00 => Some((0, 1)),
+        0x01 => Some((1, 1)),
+        0x0A => Some((u32::from(*bytes.get(pos + 1)?), 2)),
+        0x0B => {
+            let b0 = *bytes.get(pos + 1)?;
+            let b1 = *bytes.get(pos + 2)?;
+            Some((u32::from(u16::from_le_bytes([b0, b1])), 3))
+        }
+        0x0C => {
+            let s = bytes.get(pos + 1..pos + 5)?;
+            Some((u32::from_le_bytes([s[0], s[1], s[2], s[3]]), 5))
+        }
+        _ => None,
+    }
+}
+
+/// Bounded zero-unsafe scanner for `Name (\_S5_, Package(...) { typa, typb, ... })`
+/// or `Name (_S5_, Package(...) { ... })` inside raw AML bytecode.
+fn find_s5_in_aml(aml: &[u8]) -> Option<(u8, u8)> {
+    let mut i = 0usize;
+    while i + 7 < aml.len() {
+        if aml[i] == 0x08 {
+            let name_pos = if aml.get(i + 1) == Some(&0x5C) {
+                i + 2
+            } else {
+                i + 1
+            };
+            if aml.get(name_pos..name_pos + 4) == Some(b"_S5_")
+                && aml.get(name_pos + 4) == Some(&0x12)
+            {
+                let pkg_pos = name_pos + 5;
+                if let Some((pkg_len, hdr_len)) = decode_aml_pkg_length(aml, pkg_pos) {
+                    let pkg_end = pkg_pos.saturating_add(pkg_len);
+                    let elem_count_pos = pkg_pos.saturating_add(hdr_len);
+                    if (2..=64).contains(&pkg_len) && pkg_end <= aml.len() {
+                        if let Some(&elem_count) = aml.get(elem_count_pos) {
+                            if (1..=4).contains(&elem_count) {
+                                let p0 = elem_count_pos + 1;
+                                if let Some((a, len0)) = decode_aml_int(aml, p0) {
+                                    let p1 = p0 + len0;
+                                    if elem_count >= 2 && p1 < pkg_end {
+                                        if let Some((b, len1)) = decode_aml_int(aml, p1) {
+                                            if p1 + len1 <= pkg_end && a <= 7 && b <= 7 {
+                                                return Some((a as u8, b as u8));
+                                            }
+                                        }
+                                    } else if elem_count == 1 && p1 <= pkg_end && a <= 0x0707 {
+                                        let typa = (a & 0x7) as u8;
+                                        let typb = ((a >> 8) & 0x7) as u8;
+                                        if (a & !0x0707) == 0 {
+                                            return Some((typa, typb));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn decode_gpe_target(

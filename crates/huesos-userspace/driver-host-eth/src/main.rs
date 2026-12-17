@@ -358,8 +358,10 @@ pub extern "C" fn _start() -> ! {
             items[count] = WaitItem::new(ch.handle().raw(), awaited, 1);
             count += 1;
         }
-        let wait_ticks = if had_traffic || active_nic.as_ref().is_some_and(|(d, ..)| d.link_up()) {
+        let wait_ticks = if had_traffic {
             1
+        } else if active_nic.as_ref().is_some_and(|(d, ..)| d.link_up()) {
+            5
         } else {
             20
         };

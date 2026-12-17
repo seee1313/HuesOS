@@ -388,7 +388,15 @@ pub extern "C" fn _start() -> ! {
         }
         if let Some(rt) = runtime.as_mut() {
             rt.poll_step(&bootstrap);
-            rt.wait_until_active(&bootstrap, boot.gone_port.as_ref(), 2);
+            let mut has_topo = false;
+            if let Some(ctrl) = rt.ctrl.as_ref() {
+                has_topo = ctrl.has_pending_topology_work();
+            }
+            let mut wait_ticks = 2;
+            if rt.irq.count > 0 && !has_topo {
+                wait_ticks = 10;
+            }
+            rt.wait_until_active(&bootstrap, boot.gone_port.as_ref(), wait_ticks);
         } else {
             let items = [WaitItem::new(
                 bootstrap.handle().raw(),

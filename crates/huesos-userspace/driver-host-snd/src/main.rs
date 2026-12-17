@@ -935,8 +935,10 @@ pub extern "C" fn _start() -> ! {
             items[count] = WaitItem::new(ch.handle().raw(), awaited, 1);
             count += 1;
         }
-        let wait_ticks = if active_tx || master_ring.is_some() {
+        let wait_ticks = if active_tx {
             2
+        } else if master_ring.is_some() {
+            10
         } else {
             25
         };

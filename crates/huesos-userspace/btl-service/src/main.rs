@@ -2519,12 +2519,19 @@ fn run_service() -> ! {
                 item_count += 1;
             }
         }
-        let timeout_ticks = if rt.powered
+        let is_usb_bt = rt.powered
             && matches!(
                 rt.transport,
                 BtlTransportKind::UsbRealtek8821c | BtlTransportKind::UsbGenericHci
-            ) {
-            1
+            );
+        let timeout_ticks = if is_usb_bt {
+            if rt.streaming_hint_active || rt.scanning || rt.pairing_in_progress {
+                1
+            } else if !rt.acl_links.is_empty() {
+                2
+            } else {
+                10
+            }
         } else {
             10
         };

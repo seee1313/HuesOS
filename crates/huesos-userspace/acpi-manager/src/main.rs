@@ -242,6 +242,15 @@ pub extern "C" fn _start() -> ! {
             libcanvas::process::exit(-7);
         }
     }
+    let mut loaded_s5 = huesos_uacpi_runtime::power::probe_loaded_s5();
+    println!(
+        "[acpi-manager] pre-init _S5_ probe: avail={} typ={}/{} diag={} status={}",
+        loaded_s5.available,
+        loaded_s5.slp_typa,
+        loaded_s5.slp_typb,
+        loaded_s5.diag.label(),
+        huesos_abi::power::uacpi_status_name(loaded_s5.status_code)
+    );
 
     send_phase(&bootstrap, generation, acpi_manager::PHASE_NOTIFY);
     if let Err(err) = huesos_uacpi_runtime::namespace::install_hotplug_notify() {
@@ -305,6 +314,14 @@ pub extern "C" fn _start() -> ! {
     let mut pending_mediation: Option<Channel> = None;
     let mut last_pci_generation: Option<u64> = None;
     let mut namespace_initialized = false;
+    let initial_s5_typs = loaded_s5
+        .available
+        .then_some((loaded_s5.slp_typa, loaded_s5.slp_typb));
+    let initial_s5_reason = if loaded_s5.available {
+        huesos_abi::power::S5DiagReason::Ok
+    } else {
+        huesos_abi::power::S5DiagReason::NsInitPending
+    };
     let mut power_vmo: Option<(Vmo, u32)> = publish_diag_hpwr(
         &bootstrap,
         generation,
@@ -312,10 +329,12 @@ pub extern "C" fn _start() -> ! {
         last_heartbeat,
         None,
         huesos_abi::power::FLAG_S5_NS_INIT_PENDING,
-        huesos_abi::power::S5DiagReason::NsInitPending,
+        initial_s5_reason,
         0,
+        initial_s5_typs,
     );
     let mut ns_init_attempted = false;
+    let mut mediation_wait_logged = false;
     let mut heartbeats_waiting_mediation: u32 = 0;
     loop {
         let now = monotonic_or(&mut fallback_ticks);
@@ -334,22 +353,34 @@ pub extern "C" fn _start() -> ! {
                     refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
                 }
             } else if !ns_init_attempted {
+                if !loaded_s5.available {
+                    loaded_s5 = huesos_uacpi_runtime::power::probe_loaded_s5();
+                }
                 heartbeats_waiting_mediation = heartbeats_waiting_mediation.saturating_add(1);
                 if heartbeats_waiting_mediation >= 8 {
-                    println!(
-                        "[acpi-manager] PCI mediation stall timeout ({} heartbeats); proceeding with namespace init",
-                        heartbeats_waiting_mediation
-                    );
-                    ns_init_attempted = true;
-                    namespace_initialized = run_namespace_initialize(
-                        &bootstrap,
-                        &mut power_vmo,
-                        generation,
-                        summary.firmware_snapshot_id,
-                        now,
-                        hmcf_image.as_ref().map(|(buf, len)| &buf[..*len]),
-                        hiom_image.as_ref().map(|(buf, len)| &buf[..*len]),
-                    );
+                    if huesos_uacpi_runtime::pci_mediation_installed() {
+                        println!(
+                            "[acpi-manager] PCI mediation ready after {} hb; running ns init",
+                            heartbeats_waiting_mediation
+                        );
+                        ns_init_attempted = true;
+                        namespace_initialized = run_namespace_initialize(
+                            &bootstrap,
+                            &mut power_vmo,
+                            &mut loaded_s5,
+                            generation,
+                            summary.firmware_snapshot_id,
+                            now,
+                            hmcf_image.as_ref().map(|(buf, len)| &buf[..*len]),
+                            hiom_image.as_ref().map(|(buf, len)| &buf[..*len]),
+                        );
+                    } else if !mediation_wait_logged {
+                        mediation_wait_logged = true;
+                        println!(
+                            "[acpi-manager] waiting for PCI mediation after {} hb (s5_cached={})",
+                            heartbeats_waiting_mediation, loaded_s5.available
+                        );
+                    }
                 }
             }
             last_heartbeat = now;
@@ -361,6 +392,7 @@ pub extern "C" fn _start() -> ! {
             &mut namespace_initialized,
             &mut ns_init_attempted,
             &mut power_vmo,
+            &mut loaded_s5,
             generation,
             summary.firmware_snapshot_id,
             now,
@@ -372,8 +404,10 @@ pub extern "C" fn _start() -> ! {
                 println!("[acpi-manager] SCI dispatch failed: {:?}", err);
             }
             huesos_uacpi_runtime::work::acknowledge_sci();
-            if let Some((ref vmo, ref mut seq)) = power_vmo {
-                refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
+            if namespace_initialized {
+                if let Some((ref vmo, ref mut seq)) = power_vmo {
+                    refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
+                }
             }
         }
         let elapsed = now.saturating_sub(last_heartbeat);
@@ -410,6 +444,7 @@ fn drain_mediation_bootstrap(
     namespace_initialized: &mut bool,
     ns_init_attempted: &mut bool,
     power_vmo: &mut Option<(Vmo, u32)>,
+    loaded_s5: &mut huesos_uacpi_runtime::power::S5ProbeResult,
     generation: u64,
     firmware_snapshot_id: u64,
     now_ticks: u64,
@@ -430,11 +465,21 @@ fn drain_mediation_bootstrap(
                     if msg.manager_generation == generation
                         && msg.opcode == acpi_manager::Opcode::PreparePowerOff
                     {
-                        let (s5_valid, typa, typb) = if *namespace_initialized {
+                        let (mut s5_valid, mut typa, mut typb) = if *namespace_initialized {
                             huesos_uacpi_runtime::namespace::prepare_s5_poweroff()
                         } else {
                             (false, 0, 0)
                         };
+                        if !s5_valid {
+                            if !loaded_s5.available {
+                                *loaded_s5 = huesos_uacpi_runtime::power::probe_loaded_s5();
+                            }
+                            if loaded_s5.available {
+                                s5_valid = true;
+                                typa = loaded_s5.slp_typa;
+                                typb = loaded_s5.slp_typb;
+                            }
+                        }
                         let _ = send_control(
                             bootstrap,
                             acpi_manager::Message {
@@ -463,6 +508,7 @@ fn drain_mediation_bootstrap(
                                     *namespace_initialized = run_namespace_initialize(
                                         bootstrap,
                                         power_vmo,
+                                        loaded_s5,
                                         generation,
                                         firmware_snapshot_id,
                                         now_ticks,
@@ -481,9 +527,11 @@ fn drain_mediation_bootstrap(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_namespace_initialize(
     bootstrap: &Channel,
     power_vmo: &mut Option<(Vmo, u32)>,
+    loaded_s5: &mut huesos_uacpi_runtime::power::S5ProbeResult,
     generation: u64,
     firmware_snapshot_id: u64,
     now_ticks: u64,
@@ -558,6 +606,17 @@ fn run_namespace_initialize(
                     huesos_abi::power::encode_uacpi_status_u8(12)
                 }
             };
+            if !loaded_s5.available {
+                *loaded_s5 = huesos_uacpi_runtime::power::probe_loaded_s5();
+            }
+            let s5_typs = loaded_s5
+                .available
+                .then_some((loaded_s5.slp_typa, loaded_s5.slp_typb));
+            let s5_reason = if loaded_s5.available {
+                huesos_abi::power::S5DiagReason::Ok
+            } else {
+                huesos_abi::power::S5DiagReason::NsInitFailed
+            };
             let existing = power_vmo.take();
             *power_vmo = publish_diag_hpwr(
                 bootstrap,
@@ -566,8 +625,9 @@ fn run_namespace_initialize(
                 now_ticks,
                 existing,
                 huesos_abi::power::FLAG_S5_NS_INIT_FAILED,
-                huesos_abi::power::S5DiagReason::NsInitFailed,
+                s5_reason,
                 status_code,
+                s5_typs,
             );
             let msg = acpi_manager::Message {
                 opcode: acpi_manager::Opcode::NamespaceInitialized,
@@ -1325,9 +1385,16 @@ fn publish_diag_hpwr(
     extra_flags: u32,
     reason: huesos_abi::power::S5DiagReason,
     status_code: u8,
+    s5_typs: Option<(u8, u8)>,
 ) -> Option<(Vmo, u32)> {
+    let (s5_flags, s5_typa, s5_typb) = match s5_typs {
+        Some((a, b)) => (huesos_abi::power::FLAG_S5_AVAILABLE, a & 0x7, b & 0x7),
+        None => (0, 0, 0),
+    };
     let mut snap = huesos_abi::power::PowerSnapshot {
-        flags: huesos_abi::power::FLAG_HPWR_PUBLISHED | extra_flags,
+        flags: huesos_abi::power::FLAG_HPWR_PUBLISHED | extra_flags | s5_flags,
+        s5_slp_typa: s5_typa,
+        s5_slp_typb: s5_typb,
         snapshot_id: firmware_snapshot_id,
         updated_ticks: now_ticks,
         ..huesos_abi::power::PowerSnapshot::default()

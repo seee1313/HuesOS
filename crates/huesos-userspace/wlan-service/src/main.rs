@@ -2970,7 +2970,7 @@ pub extern "C" fn _start() -> ! {
                 | WlanStateCode::Handshaking4Way
         );
         if now_ms < active_until_ms || handshaking {
-            libcanvas::system::sleep_ms(1);
+            libcanvas::system::sleep_ms(10);
             continue;
         }
         let awaited = libcanvas::Signals::READABLE | libcanvas::Signals::PEER_CLOSED;
@@ -2989,7 +2989,7 @@ pub extern "C" fn _start() -> ! {
         }
         let timeout_ticks = if matches!(rt.state, WlanStateCode::Connected | WlanStateCode::SoftAp)
         {
-            1
+            5
         } else {
             20
         };
