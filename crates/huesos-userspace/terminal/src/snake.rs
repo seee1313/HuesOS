@@ -1185,7 +1185,7 @@ impl Renderer {
         // Result instead of a panic so the rest of the renderer can keep
         // going; we just skip this frame and let the recursive borrower
         // release the guard on return.
-        let Ok(()) = crate::screen::with_render_shadow(|shadow| {
+        let Ok(()) = crate::screen::with_render_shadow_sized(canvas.byte_len(), |shadow| {
             if !self.initialized || phase != self.previous_phase {
                 render_smooth_full(
                     canvas, shadow, layout, hard, motion, body, len, food, gold_food, phase, score,

@@ -79,7 +79,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -109,7 +109,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86
+            gcc g++ xorriso qemu-system-x86
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -141,7 +141,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86
+            gcc g++ xorriso qemu-system-x86
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -176,7 +176,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -215,7 +215,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -262,7 +262,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -313,7 +313,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -353,7 +353,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -395,7 +395,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -437,7 +437,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -475,7 +475,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools socat
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools socat
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -510,7 +510,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools socat
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools socat
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -547,7 +547,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools socat
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools socat
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -580,7 +580,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86
+            gcc g++ xorriso qemu-system-x86
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -624,7 +624,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -659,7 +659,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -695,7 +695,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86
+            gcc g++ xorriso qemu-system-x86
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -727,7 +727,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86
+            gcc g++ xorriso qemu-system-x86
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -755,7 +755,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86
+            gcc g++ xorriso qemu-system-x86
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal \
@@ -789,7 +789,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc xorriso qemu-system-x86 swtpm swtpm-tools tpm2-tools \
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools tpm2-tools \
             openssl sbsigntool socat ovmf mtools python3-virt-firmware efitools
       - name: Install Rust toolchain
         run: |

@@ -34,8 +34,17 @@ pub const AUDIO_DMA_LEN: u64 = 4 * 1024 * 1024;
 pub const ETH_DMA_OFFSET: u64 = AUDIO_DMA_OFFSET + AUDIO_DMA_LEN;
 /// Size of the fixed PCIe Gigabit Ethernet (`driver-host-eth`) DMA window.
 pub const ETH_DMA_LEN: u64 = 4 * 1024 * 1024;
+/// Number of extra isolated xHCI DMA windows beyond slot 0 (`driver-host-xhci-1..3`).
+pub const XHCI_EXTRA_DMA_COUNT: usize = 3;
+/// Total xHCI controller slots supported across multi-xHCI platforms.
+pub const MAX_XHCI_CONTROLLERS: usize = 1 + XHCI_EXTRA_DMA_COUNT;
+/// Offset of the extra xHCI DMA windows in the boot DMA pool.
+pub const XHCI_EXTRA_DMA_OFFSET: u64 = ETH_DMA_OFFSET + ETH_DMA_LEN;
+/// Size of each extra xHCI DMA window.
+pub const XHCI_EXTRA_DMA_LEN: u64 = 4 * 1024 * 1024;
 /// Length of the fixed boot-device portion before live hotplug slices.
-pub const STATIC_DMA_POOL_LEN: u64 = ETH_DMA_OFFSET + ETH_DMA_LEN;
+pub const STATIC_DMA_POOL_LEN: u64 =
+    XHCI_EXTRA_DMA_OFFSET + XHCI_EXTRA_DMA_LEN * XHCI_EXTRA_DMA_COUNT as u64;
 /// Fixed offset of the live hotplug area inside the boot DMA pool.
 pub const HOTPLUG_DMA_OFFSET: u64 = STATIC_DMA_POOL_LEN;
 /// Size of one live hotplug DMA slice.
@@ -299,9 +308,9 @@ mod tests {
         assert_eq!(XHCI_DMA_OFFSET, WLAN_DMA_OFFSET + WLAN_DMA_LEN);
         assert_eq!(AUDIO_DMA_OFFSET, XHCI_DMA_OFFSET + XHCI_DMA_LEN);
         assert_eq!(ETH_DMA_OFFSET, AUDIO_DMA_OFFSET + AUDIO_DMA_LEN);
-        assert_eq!(STATIC_DMA_POOL_LEN, 84 * 1024 * 1024);
+        assert_eq!(STATIC_DMA_POOL_LEN, 96 * 1024 * 1024);
         assert_eq!(HOTPLUG_DMA_OFFSET, STATIC_DMA_POOL_LEN);
-        assert_eq!(BOOT_DMA_POOL_LEN, 100 * 1024 * 1024);
+        assert_eq!(BOOT_DMA_POOL_LEN, 112 * 1024 * 1024);
         assert_eq!(
             BOOT_DMA_POOL_LEN,
             STATIC_DMA_POOL_LEN + HOTPLUG_DMA_SLOT_LEN * HOTPLUG_DMA_SLOT_COUNT as u64

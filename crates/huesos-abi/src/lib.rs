@@ -1646,13 +1646,13 @@ pub const fn valid_user_stack_size(size: u64) -> bool {
 /// never touch it.
 pub const USER_HEAP_BASE: u64 = 0x0000_7000_0000;
 /// Size of the userspace heap region mapped by the process launcher.
-pub const USER_HEAP_SIZE: u64 = 18 * 1024 * 1024;
-// 18 MiB: the hxfs-service bump allocator holds the runtime, the
-// package-sized blob payloads, AND the live scrub's whole-object
-// buffer (the 16 MiB probe file is buffered by scrub()). A bump
-// allocator with no free() must be sized for the worst single
-// allocation chain; chunked scrub (a known follow-up) will let this
-// shrink again.
+pub const USER_HEAP_SIZE: u64 = 64 * 1024 * 1024;
+// 64 MiB reserved virtual heap window (`0x7000_0000..0x7400_0000`, strictly
+// below 4 GiB for LLVM Scudo Standalone `SizeClassAllocator32`). Only the
+// small bootstrap prefix is eagerly committed; the rest is demand-committed
+// and decommitted via `VmarHeapExtend` so heavy userspace workloads (`surf`
+// 8 MiB HTTP + 16 MiB 4 MP RGBA, fullscreen 4K `terminal` shadow) run without
+// exhausting virtual address space.
 
 /// Scheduler flags for [`Syscall::ProcessSetSchedulerFlags`].
 pub mod scheduler_flags {

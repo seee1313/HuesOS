@@ -679,7 +679,7 @@ struct InstallInputs {
 
 /// The HBI as a *streamed* source: the VMO handle plus the image size and
 /// the kernel module's payload range inside it. The userspace heap is capped
-/// (`USER_HEAP_SIZE` = 18 MiB) while an HBI is tens of MiB, so payloads are
+/// (`USER_HEAP_SIZE` = 64 MiB) while an HBI is tens of MiB, so payloads are
 /// never materialised whole — they stream from the VMO to the ESP in
 /// [`STREAM_CHUNK`] pieces with incremental BLAKE2b hashing.
 struct HbiImage {

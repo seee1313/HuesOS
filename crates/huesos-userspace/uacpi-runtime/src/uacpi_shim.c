@@ -184,6 +184,8 @@ int hues_uacpi_load_namespace(
     return (int)st;
 }
 
+static void hues_ensure_ec_handler(void);
+
 int hues_uacpi_initialize_namespace(
     uacpi_u32 loop_timeout_secs,
     uacpi_u32 max_stack_depth,
@@ -208,7 +210,10 @@ int hues_uacpi_initialize_namespace(
      * Our mediated SystemMemory handler replaced the default handler without
      * UACPI_ADDRESS_SPACE_HANDLER_DEFAULT, so run _REG for SystemMemory
      * OpRegions explicitly before device _STA/_INI evaluation.
+     * Install the EmbeddedControl handler first so laptop _REG/_STA/_INI
+     * methods accessing EC fields succeed during namespace initialization.
      */
+    hues_ensure_ec_handler();
     reg_st = uacpi_reg_all_opregions(
         uacpi_namespace_root(), UACPI_ADDRESS_SPACE_SYSTEM_MEMORY);
     (void)reg_st;
@@ -1649,11 +1654,23 @@ int hues_uacpi_collect_power(
                     out->s5_status_code = 0u;
                 }
                 if (out->s5_available) {
-                    uacpi_info(
-                        "hues: _S5_ resolved slp_typa=%u slp_typb=%u (count=%zu)\n",
-                        (unsigned)out->s5_slp_typa,
-                        (unsigned)out->s5_slp_typb,
-                        s5_arr.count);
+                    static uacpi_u8 last_logged = 0u;
+                    static uacpi_u8 last_typa = 0u;
+                    static uacpi_u8 last_typb = 0u;
+                    static uacpi_size last_count = 0u;
+                    if (!last_logged || last_typa != out->s5_slp_typa ||
+                        last_typb != out->s5_slp_typb ||
+                        last_count != s5_arr.count) {
+                        last_logged = 1u;
+                        last_typa = out->s5_slp_typa;
+                        last_typb = out->s5_slp_typb;
+                        last_count = s5_arr.count;
+                        uacpi_info(
+                            "hues: _S5_ resolved slp_typa=%u slp_typb=%u (count=%zu)\n",
+                            (unsigned)out->s5_slp_typa,
+                            (unsigned)out->s5_slp_typb,
+                            s5_arr.count);
+                    }
                 }
             }
         }

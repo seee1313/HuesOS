@@ -17,8 +17,9 @@ const MEMMAP_ACPI_TABLES_OR_MAPPED_RESERVED: u64 = 8;
 /// Stage-A storage + network/WLAN/USB/audio/eth target plus four bounded
 /// live-hotplug slices: the ABI-defined physically contiguous `< 4 GiB` DMA pool
 /// (`[0..64 MiB)` NVMe, `[64..68 MiB)` virtio-net, `[68..72 MiB)` rtw88,
-/// `[72..76 MiB)` xHCI USB 3.x, `[76..80 MiB)` virtio-snd, `[80..84 MiB)`
-/// PCIe GbE `driver-host-eth`, `[84..100 MiB)` live PCIe hotplug).
+/// `[72..76 MiB)` xHCI USB 3.x #0, `[76..80 MiB)` virtio-snd, `[80..84 MiB)`
+/// PCIe GbE `driver-host-eth`, `[84..96 MiB)` extra xHCI #1..#3,
+/// `[96..112 MiB)` live PCIe hotplug).
 const BOOT_DMA_POOL_LEN: u64 = huesos_abi::storage_boot::BOOT_DMA_POOL_LEN;
 /// Prefer a 2 MiB-aligned base so later huge-page/IOMMU mappings can reuse the
 /// same aperture without moving the pool.

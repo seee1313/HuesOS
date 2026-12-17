@@ -147,6 +147,53 @@ struct AcpiFailure {
     cause: AcpiDeathCause,
 }
 
+/// Maximum concurrent xHCI controllers managed by `driver-manager`.
+const MAX_XHCI_SLOTS: usize = huesos_abi::storage_boot::MAX_XHCI_CONTROLLERS;
+
+/// Driver resource-bucket and process names for each xHCI controller slot.
+const XHCI_DRIVER_NAMES: [&str; MAX_XHCI_SLOTS] = [
+    "driver-host-xhci",
+    "driver-host-xhci-1",
+    "driver-host-xhci-2",
+    "driver-host-xhci-3",
+];
+
+struct XhciSlot {
+    host: Option<ManagedHost>,
+    generation: u64,
+    failed: bool,
+    ready: bool,
+    hid_online: bool,
+    block_online: bool,
+    bt_online: bool,
+    btl_bridged: bool,
+    lease_ro: Option<Handle>,
+    lease_rw: Option<Handle>,
+    inventory_vmo: Option<Vmo>,
+    kbd_rx: Option<Channel>,
+    mouse_rx: Option<Channel>,
+}
+
+impl XhciSlot {
+    const fn empty() -> Self {
+        Self {
+            host: None,
+            generation: 0,
+            failed: false,
+            ready: false,
+            hid_online: false,
+            block_online: false,
+            bt_online: false,
+            btl_bridged: false,
+            lease_ro: None,
+            lease_rw: None,
+            inventory_vmo: None,
+            kbd_rx: None,
+            mouse_rx: None,
+        }
+    }
+}
+
 /// DriverManager runtime.
 pub struct DriverManager {
     registry: ServiceRegistry,
@@ -161,10 +208,7 @@ pub struct DriverManager {
     wlan_generation: u64,
     wlan_failed: bool,
     wlan_ready: bool,
-    xhci_host: Option<ManagedHost>,
-    xhci_generation: u64,
-    xhci_failed: bool,
-    xhci_ready: bool,
+    xhci_slots: [XhciSlot; MAX_XHCI_SLOTS],
     snd_host: Option<ManagedHost>,
     snd_generation: u64,
     snd_failed: bool,
@@ -182,15 +226,13 @@ pub struct DriverManager {
     audio_failed: bool,
     audio_ready: bool,
     usb_inventory_vmo: Option<Vmo>,
+    usb_inventory_generation: u64,
     active_keyboard_tx: Option<Channel>,
     ps2_kbd_rx: Option<Channel>,
-    usb_kbd_rx: Option<Channel>,
     active_mouse_tx: Option<Channel>,
-    usb_mouse_rx: Option<Channel>,
     net_wlan_bridged: bool,
     net_eth_bridged: bool,
     wlan_hxfs_attached: bool,
-    xhci_btl_bridged: bool,
     btl_wlan_coex_bridged: bool,
     btl_hxfs_attached: bool,
     snd_audio_bridged: bool,
@@ -401,8 +443,6 @@ pub struct DriverManager {
     nvme_lease_rw: Option<Handle>,
     net_lease_rw: Option<Handle>,
     wlan_lease_rw: Option<Handle>,
-    xhci_lease_ro: Option<Handle>,
-    xhci_lease_rw: Option<Handle>,
     snd_lease_ro: Option<Handle>,
     snd_lease_rw: Option<Handle>,
     eth_lease_ro: Option<Handle>,
@@ -665,10 +705,7 @@ impl DriverManager {
             wlan_generation: 0,
             wlan_failed: false,
             wlan_ready: false,
-            xhci_host: None,
-            xhci_generation: 0,
-            xhci_failed: false,
-            xhci_ready: false,
+            xhci_slots: [const { XhciSlot::empty() }; MAX_XHCI_SLOTS],
             snd_host: None,
             snd_generation: 0,
             snd_failed: false,
@@ -686,15 +723,13 @@ impl DriverManager {
             audio_failed: false,
             audio_ready: false,
             usb_inventory_vmo: None,
+            usb_inventory_generation: 0,
             active_keyboard_tx: None,
             ps2_kbd_rx: None,
-            usb_kbd_rx: None,
             active_mouse_tx: None,
-            usb_mouse_rx: None,
             net_wlan_bridged: false,
             net_eth_bridged: false,
             wlan_hxfs_attached: false,
-            xhci_btl_bridged: false,
             btl_wlan_coex_bridged: false,
             btl_hxfs_attached: false,
             snd_audio_bridged: false,
@@ -791,8 +826,6 @@ impl DriverManager {
             nvme_lease_rw: None,
             net_lease_rw: None,
             wlan_lease_rw: None,
-            xhci_lease_ro: None,
-            xhci_lease_rw: None,
             snd_lease_ro: None,
             snd_lease_rw: None,
             eth_lease_ro: None,
@@ -1225,11 +1258,18 @@ impl DriverManager {
                 nvme_online,
             );
             let usb_block_online = self.registry.state("block:usb") == Some(ServiceState::Online);
+            let usb_block_bootstrap = self
+                .xhci_slots
+                .iter()
+                .find(|s| s.block_online && !s.failed)
+                .and_then(|s| s.host.as_ref())
+                .or_else(|| self.xhci_slots.iter().find_map(|s| s.host.as_ref()))
+                .map(|host| &host.bootstrap);
             self.devfs.poll(
                 &mut self.volume,
                 self.nvme_host.as_ref().map(|host| &host.bootstrap),
                 nvme_online,
-                self.xhci_host.as_ref().map(|host| &host.bootstrap),
+                usb_block_bootstrap,
                 usb_block_online,
             );
             self.poll_input_host();
@@ -1297,12 +1337,14 @@ impl DriverManager {
         push_ch(self.pci_hotplug_test.as_ref().map(|h| &h.bootstrap));
         push_ch(self.nvme_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.input_host.as_ref().map(|h| &h.bootstrap));
-        push_ch(self.xhci_host.as_ref().map(|h| &h.bootstrap));
+        for slot in &self.xhci_slots {
+            push_ch(slot.host.as_ref().map(|h| &h.bootstrap));
+            push_ch(slot.kbd_rx.as_ref());
+            push_ch(slot.mouse_rx.as_ref());
+        }
         push_ch(self.snd_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.eth_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.ps2_kbd_rx.as_ref());
-        push_ch(self.usb_kbd_rx.as_ref());
-        push_ch(self.usb_mouse_rx.as_ref());
         push_ch(self.hxfs_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.installer.as_ref().map(|h| &h.bootstrap));
         push_ch(self.net_service.as_ref().map(|h| &h.bootstrap));
@@ -1989,52 +2031,68 @@ impl DriverManager {
     }
 
     fn try_start_xhci_host(&mut self) {
-        if self.xhci_host.is_some()
-            || self.xhci_failed
-            || !self.bootfs_loaded
-            || !self.pci_bindings_settled
-            || self.xhci_lease_ro.is_none()
-            || !self.driver_grants_ready(b"driver-host-xhci")
-        {
+        if !self.bootfs_loaded || !self.pci_bindings_settled {
             return;
         }
-        let Some(bootfs) = self.fs.bootfs() else {
+        let entry_span = {
+            let Some(bootfs) = self.fs.bootfs() else {
+                return;
+            };
+            match bootfs.get_entry("/drivers/driver-host-xhci.elf") {
+                Ok(Some(entry)) => Some((entry.offset, entry.len)),
+                _ => None,
+            }
+        };
+        let Some((entry_offset, entry_len)) = entry_span else {
+            for slot in &mut self.xhci_slots {
+                if slot.lease_ro.is_some() && !slot.failed {
+                    println!("[driver-manager] driver-host-xhci ELF missing from BOOTFS");
+                    slot.failed = true;
+                }
+            }
             return;
         };
-        let Ok(Some(entry)) = bootfs.get_entry("/drivers/driver-host-xhci.elf") else {
-            println!("[driver-manager] driver-host-xhci ELF missing from BOOTFS");
-            self.xhci_failed = true;
-            return;
-        };
-        let Some(bootfs_vmo) = self.fs.vmo() else {
-            return;
-        };
-        let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
-            "driver-host-xhci",
-            bootfs_vmo,
-            entry.offset,
-            entry.len,
-            huesos_abi::USER_STACK_HXFS_SIZE,
-        ) else {
-            println!("[driver-manager] failed to launch driver-host-xhci");
-            self.xhci_failed = true;
-            return;
-        };
-        self.xhci_generation = self.xhci_generation.saturating_add(1);
-        if let Some(ro_lease) = self.xhci_lease_ro.take() {
-            let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_XHCI_RO_LABEL, ro_lease);
-        }
-        self.forward_pending_resources("driver-host-xhci", &bootstrap, &process);
-        println!(
-            "[driver-manager] launched driver-host-xhci gen={}",
-            self.xhci_generation
-        );
-        self.xhci_host = Some(ManagedHost { process, bootstrap });
-        if self.active_keyboard_tx.is_some() {
-            self.attach_usb_keyboard_stream();
-        }
-        if self.active_mouse_tx.is_some() {
-            self.attach_usb_mouse_stream();
+        for (idx, &drv_name) in XHCI_DRIVER_NAMES.iter().enumerate() {
+            if self.xhci_slots[idx].host.is_some()
+                || self.xhci_slots[idx].failed
+                || self.xhci_slots[idx].lease_ro.is_none()
+                || !self.driver_grants_ready(drv_name.as_bytes())
+            {
+                continue;
+            }
+            let spawn_res = {
+                let Some(bootfs_vmo) = self.fs.vmo() else {
+                    return;
+                };
+                libcanvas::process::spawn_elf_from_vmo_with_stack(
+                    drv_name,
+                    bootfs_vmo,
+                    entry_offset,
+                    entry_len,
+                    huesos_abi::USER_STACK_HXFS_SIZE,
+                )
+            };
+            let Ok((process, bootstrap)) = spawn_res else {
+                println!("[driver-manager] failed to launch {}", drv_name);
+                self.xhci_slots[idx].failed = true;
+                continue;
+            };
+            self.xhci_slots[idx].generation = self.xhci_slots[idx].generation.saturating_add(1);
+            if let Some(ro_lease) = self.xhci_slots[idx].lease_ro.take() {
+                let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_XHCI_RO_LABEL, ro_lease);
+            }
+            self.forward_pending_resources(drv_name, &bootstrap, &process);
+            println!(
+                "[driver-manager] launched {} gen={}",
+                drv_name, self.xhci_slots[idx].generation
+            );
+            self.xhci_slots[idx].host = Some(ManagedHost { process, bootstrap });
+            if self.active_keyboard_tx.is_some() {
+                self.attach_usb_keyboard_stream(idx);
+            }
+            if self.active_mouse_tx.is_some() {
+                self.attach_usb_mouse_stream(idx);
+            }
         }
         self.maybe_bridge_xhci_and_btl();
     }
@@ -2221,10 +2279,20 @@ impl DriverManager {
     }
 
     fn maybe_bridge_xhci_and_btl(&mut self) {
-        if self.xhci_btl_bridged || !self.xhci_ready {
+        if self.xhci_slots.iter().any(|s| s.btl_bridged) {
             return;
         }
-        let (Some(xhci), Some(btl)) = (self.xhci_host.as_ref(), self.btl_service.as_ref()) else {
+        let Some(btl) = self.btl_service.as_ref() else {
+            return;
+        };
+        let Some(idx) = self
+            .xhci_slots
+            .iter()
+            .position(|s| s.host.is_some() && s.ready && s.bt_online && !s.failed)
+        else {
+            return;
+        };
+        let Some(xhci) = self.xhci_slots[idx].host.as_ref() else {
             return;
         };
         let Ok((xhci_end, btl_end)) = Channel::pair() else {
@@ -2242,8 +2310,11 @@ impl DriverManager {
                 .write_handle(b"usb-bt-hci", btl_end.into_handle())
                 .is_ok()
         {
-            self.xhci_btl_bridged = true;
-            println!("[driver-manager] bridged driver-host-xhci <-> btl-service USB-HCI");
+            self.xhci_slots[idx].btl_bridged = true;
+            println!(
+                "[driver-manager] bridged {} <-> btl-service USB-HCI",
+                XHCI_DRIVER_NAMES[idx]
+            );
         }
     }
 
@@ -2355,8 +2426,8 @@ impl DriverManager {
         }
     }
 
-    fn attach_usb_keyboard_stream(&mut self) {
-        let Some(xhci) = self.xhci_host.as_ref() else {
+    fn attach_usb_keyboard_stream(&mut self, idx: usize) {
+        let Some(xhci) = self.xhci_slots[idx].host.as_ref() else {
             return;
         };
         let Ok((usb_rx, usb_tx)) = Channel::pair() else {
@@ -2370,13 +2441,16 @@ impl DriverManager {
             )
             .is_ok()
         {
-            self.usb_kbd_rx = Some(usb_rx);
-            println!("[driver-manager] attached USB HID keyboard stream to mux");
+            self.xhci_slots[idx].kbd_rx = Some(usb_rx);
+            println!(
+                "[driver-manager] attached USB HID keyboard stream from {} to mux",
+                XHCI_DRIVER_NAMES[idx]
+            );
         }
     }
 
-    fn attach_usb_mouse_stream(&mut self) {
-        let Some(xhci) = self.xhci_host.as_ref() else {
+    fn attach_usb_mouse_stream(&mut self, idx: usize) {
+        let Some(xhci) = self.xhci_slots[idx].host.as_ref() else {
             return;
         };
         let Ok((usb_rx, usb_tx)) = Channel::pair() else {
@@ -2390,8 +2464,11 @@ impl DriverManager {
             )
             .is_ok()
         {
-            self.usb_mouse_rx = Some(usb_rx);
-            println!("[driver-manager] attached USB HID mouse stream to mux");
+            self.xhci_slots[idx].mouse_rx = Some(usb_rx);
+            println!(
+                "[driver-manager] attached USB HID mouse stream from {} to mux",
+                XHCI_DRIVER_NAMES[idx]
+            );
         }
     }
 
@@ -3188,7 +3265,10 @@ impl DriverManager {
             "driver-host-nvme" => self.nvme_lease_rw.as_ref(),
             "net-service" => self.net_lease_rw.as_ref(),
             "wlan-service" => self.wlan_lease_rw.as_ref(),
-            "driver-host-xhci" => self.xhci_lease_rw.as_ref(),
+            "driver-host-xhci" => self.xhci_slots[0].lease_rw.as_ref(),
+            "driver-host-xhci-1" => self.xhci_slots[1].lease_rw.as_ref(),
+            "driver-host-xhci-2" => self.xhci_slots[2].lease_rw.as_ref(),
+            "driver-host-xhci-3" => self.xhci_slots[3].lease_rw.as_ref(),
             "driver-host-snd" => self.snd_lease_rw.as_ref(),
             "driver-host-eth" => self.eth_lease_rw.as_ref(),
             _ => None,
@@ -3220,7 +3300,10 @@ impl DriverManager {
             "driver-host-nvme" => self.nvme_lease_rw.take(),
             "net-service" => self.net_lease_rw.take(),
             "wlan-service" => self.wlan_lease_rw.take(),
-            "driver-host-xhci" => self.xhci_lease_rw.take(),
+            "driver-host-xhci" => self.xhci_slots[0].lease_rw.take(),
+            "driver-host-xhci-1" => self.xhci_slots[1].lease_rw.take(),
+            "driver-host-xhci-2" => self.xhci_slots[2].lease_rw.take(),
+            "driver-host-xhci-3" => self.xhci_slots[3].lease_rw.take(),
             "driver-host-snd" => self.snd_lease_rw.take(),
             "driver-host-eth" => self.eth_lease_rw.take(),
             _ => None,
@@ -4275,11 +4358,13 @@ impl DriverManager {
                         Ok(n) if &buf[..n] == protocol::OPEN_BLOCK_USB.as_bytes() => {
                             let usb_online =
                                 self.registry.state("block:usb") == Some(ServiceState::Online);
-                            Self::open_usb_block_service_on(
-                                self.xhci_host.as_ref(),
-                                usb_online,
-                                ch,
-                            );
+                            let block_host = self
+                                .xhci_slots
+                                .iter()
+                                .find(|s| s.block_online && !s.failed)
+                                .and_then(|s| s.host.as_ref())
+                                .or_else(|| self.xhci_slots.iter().find_map(|s| s.host.as_ref()));
+                            Self::open_usb_block_service_on(block_host, usb_online, ch);
                             served = true;
                         }
                         Ok(n) if &buf[..n] == protocol::QUERY_ACPI.as_bytes() => {
@@ -5080,20 +5165,24 @@ impl DriverManager {
                 self.wlan_generation
             );
         }
-        if let Some(h) = self.xhci_host.as_ref() {
-            let _ = writeln!(
-                out,
-                "{:#x}\tdriver-host-xhci\t{}\t{}\t0",
-                h.process.koid().unwrap_or(0),
-                if self.xhci_ready {
-                    "online"
-                } else if self.xhci_failed {
-                    "failed"
-                } else {
-                    "starting"
-                },
-                self.xhci_generation
-            );
+        for (idx, &drv_name) in XHCI_DRIVER_NAMES.iter().enumerate() {
+            let slot = &self.xhci_slots[idx];
+            if let Some(h) = slot.host.as_ref() {
+                let _ = writeln!(
+                    out,
+                    "{:#x}\t{}\t{}\t{}\t0",
+                    h.process.koid().unwrap_or(0),
+                    drv_name,
+                    if slot.ready {
+                        "online"
+                    } else if slot.failed {
+                        "failed"
+                    } else {
+                        "starting"
+                    },
+                    slot.generation
+                );
+            }
         }
         if let Some(h) = self.snd_host.as_ref() {
             let _ = writeln!(
@@ -5163,7 +5252,7 @@ impl DriverManager {
             println!("[driver-manager] keyboard service requested before ready");
             return;
         }
-        if self.input_host.is_none() && self.xhci_host.is_none() {
+        if self.input_host.is_none() && self.xhci_slots.iter().all(|s| s.host.is_none()) {
             return;
         }
         if self.registry_channel.is_none() {
@@ -5188,10 +5277,12 @@ impl DriverManager {
                 }
             }
         }
-        if self.xhci_host.is_some() {
-            self.attach_usb_keyboard_stream();
-            if self.usb_kbd_rx.is_some() {
-                any_attached = true;
+        for idx in 0..MAX_XHCI_SLOTS {
+            if self.xhci_slots[idx].host.is_some() {
+                self.attach_usb_keyboard_stream(idx);
+                if self.xhci_slots[idx].kbd_rx.is_some() {
+                    any_attached = true;
+                }
             }
         }
         if !any_attached {
@@ -5236,22 +5327,24 @@ impl DriverManager {
                 }
             }
         }
-        let mut usb_budget = POLL_BUDGET_PER_TICK;
-        loop {
-            usb_budget = match usb_budget.checked_sub(1) {
-                Some(rem) => rem,
-                None => break,
-            };
-            let Some(rx) = self.usb_kbd_rx.as_ref() else {
-                break;
-            };
-            match rx.read_into(&mut buf) {
-                Ok(n) if n >= 3 && buf[0] == b'k' => self.forward_kbd_packet(&buf[..3]),
-                Ok(_) => {}
-                Err(ErrorCode::ShouldWait) => break,
-                Err(_) => {
-                    self.usb_kbd_rx = None;
+        for idx in 0..MAX_XHCI_SLOTS {
+            let mut usb_budget = POLL_BUDGET_PER_TICK;
+            loop {
+                usb_budget = match usb_budget.checked_sub(1) {
+                    Some(rem) => rem,
+                    None => break,
+                };
+                let Some(rx) = self.xhci_slots[idx].kbd_rx.as_ref() else {
                     break;
+                };
+                match rx.read_into(&mut buf) {
+                    Ok(n) if n >= 3 && buf[0] == b'k' => self.forward_kbd_packet(&buf[..3]),
+                    Ok(_) => {}
+                    Err(ErrorCode::ShouldWait) => break,
+                    Err(_) => {
+                        self.xhci_slots[idx].kbd_rx = None;
+                        break;
+                    }
                 }
             }
         }
@@ -5273,8 +5366,10 @@ impl DriverManager {
             let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
             return;
         };
-        if self.xhci_host.is_some() && self.usb_mouse_rx.is_none() {
-            self.attach_usb_mouse_stream();
+        for idx in 0..MAX_XHCI_SLOTS {
+            if self.xhci_slots[idx].host.is_some() && self.xhci_slots[idx].mouse_rx.is_none() {
+                self.attach_usb_mouse_stream(idx);
+            }
         }
         let Some(registry) = self.registry_channel.as_ref() else {
             return;
@@ -5290,28 +5385,30 @@ impl DriverManager {
 
     fn poll_mouse_mux(&mut self) {
         let mut buf = [0u8; 32];
-        let mut budget = POLL_BUDGET_PER_TICK;
-        loop {
-            budget = match budget.checked_sub(1) {
-                Some(rem) => rem,
-                None => break,
-            };
-            let Some(rx) = self.usb_mouse_rx.as_ref() else {
-                break;
-            };
-            match rx.read_into(&mut buf) {
-                Ok(n) if n >= 5 && buf[0] == b'm' => {
-                    if let Some(tx) = self.active_mouse_tx.as_ref() {
-                        if tx.write(&buf[..5]) == Err(ErrorCode::PeerClosed) {
-                            self.active_mouse_tx = None;
+        for idx in 0..MAX_XHCI_SLOTS {
+            let mut budget = POLL_BUDGET_PER_TICK;
+            loop {
+                budget = match budget.checked_sub(1) {
+                    Some(rem) => rem,
+                    None => break,
+                };
+                let Some(rx) = self.xhci_slots[idx].mouse_rx.as_ref() else {
+                    break;
+                };
+                match rx.read_into(&mut buf) {
+                    Ok(n) if n >= 5 && buf[0] == b'm' => {
+                        if let Some(tx) = self.active_mouse_tx.as_ref() {
+                            if tx.write(&buf[..5]) == Err(ErrorCode::PeerClosed) {
+                                self.active_mouse_tx = None;
+                            }
                         }
                     }
-                }
-                Ok(_) => {}
-                Err(ErrorCode::ShouldWait) => break,
-                Err(_) => {
-                    self.usb_mouse_rx = None;
-                    break;
+                    Ok(_) => {}
+                    Err(ErrorCode::ShouldWait) => break,
+                    Err(_) => {
+                        self.xhci_slots[idx].mouse_rx = None;
+                        break;
+                    }
                 }
             }
         }
@@ -5359,84 +5456,214 @@ impl DriverManager {
             return;
         };
         let usb_online = self.registry.state("block:usb") == Some(ServiceState::Online);
-        Self::open_usb_block_service_on(self.xhci_host.as_ref(), usb_online, registry);
+        let block_host = self
+            .xhci_slots
+            .iter()
+            .find(|s| s.block_online && !s.failed)
+            .and_then(|s| s.host.as_ref())
+            .or_else(|| self.xhci_slots.iter().find_map(|s| s.host.as_ref()));
+        Self::open_usb_block_service_on(block_host, usb_online, registry);
+    }
+
+    fn rebuild_aggregated_usb_inventory(&mut self) {
+        let mut merged_devs = [usb::UsbInventoryDevice::ZERO; usb::MAX_DEVICES];
+        let mut merged_count = 0usize;
+        let mut any_hdr = false;
+        let mut first_bdf = 0u32;
+        let mut first_vid = 0u16;
+        let mut first_did = 0u16;
+        let mut first_hci = 0u16;
+        let mut total_slots = 0u8;
+        let mut total_ports = 0u8;
+        let mut all_flags = usb::USB_FLAG_IOMMU_ISOLATED
+            | usb::USB_FLAG_MSI_ACTIVE
+            | usb::USB_FLAG_BIOS_HANDOFF_DONE;
+        let mut any_flags = 0u8;
+        let mut total_trbs = 0u64;
+        let mut total_hid = 0u64;
+        let mut total_blocks = 0u64;
+        let mut raw = [0u8; usb::MAX_BYTES];
+
+        for slot in &self.xhci_slots {
+            let Some(vmo) = slot.inventory_vmo.as_ref() else {
+                continue;
+            };
+            let Ok(len) = vmo.read(0, &mut raw) else {
+                continue;
+            };
+            let Ok(hdr) = usb::validate_and_decode_header(&raw[..len]) else {
+                continue;
+            };
+            if !any_hdr {
+                any_hdr = true;
+                first_bdf = hdr.controller_bdf_packed;
+                first_vid = hdr.controller_vendor_id;
+                first_did = hdr.controller_device_id;
+                first_hci = hdr.hci_version;
+            }
+            total_slots = total_slots.saturating_add(hdr.max_slots);
+            total_ports = total_ports.saturating_add(hdr.max_ports);
+            all_flags &= hdr.flags;
+            any_flags |= hdr.flags & (usb::USB_FLAG_BOT_ONLINE | usb::USB_FLAG_BT_HCI_ONLINE);
+            total_trbs = total_trbs.saturating_add(hdr.completed_trbs);
+            total_hid = total_hid.saturating_add(hdr.hid_events);
+            total_blocks = total_blocks.saturating_add(hdr.bot_blocks_io);
+            for d_idx in 0..usize::from(hdr.device_count) {
+                if merged_count >= usb::MAX_DEVICES {
+                    break;
+                }
+                if let Ok(rec) = usb::decode_device(&raw[..len], d_idx) {
+                    merged_devs[merged_count] = rec;
+                    merged_count += 1;
+                }
+            }
+        }
+        if !any_hdr {
+            return;
+        }
+        self.usb_inventory_generation = self.usb_inventory_generation.saturating_add(1);
+        let merged_hdr = usb::UsbInventoryHeader {
+            generation: self.usb_inventory_generation,
+            controller_bdf_packed: first_bdf,
+            controller_vendor_id: first_vid,
+            controller_device_id: first_did,
+            hci_version: first_hci,
+            max_slots: total_slots,
+            max_ports: total_ports,
+            device_count: merged_count as u8,
+            flags: all_flags | any_flags,
+            completed_trbs: total_trbs,
+            hid_events: total_hid,
+            bot_blocks_io: total_blocks,
+        };
+        if let Ok(total_len) = usb::encode(&merged_hdr, &merged_devs[..merged_count], &mut raw) {
+            if let Ok(vmo) = Vmo::create(total_len as u64) {
+                if vmo.write(0, &raw[..total_len]).is_ok() {
+                    self.usb_inventory_vmo = Some(vmo);
+                }
+            }
+        }
+    }
+
+    fn sync_xhci_service_health(&mut self) {
+        if self.registry.state("usb:hid") == Some(ServiceState::Online)
+            && !self.xhci_slots.iter().any(|s| s.hid_online && !s.failed)
+        {
+            self.registry.mark_failed("usb:hid");
+        }
+        if self.registry.state("block:usb") == Some(ServiceState::Online)
+            && !self.xhci_slots.iter().any(|s| s.block_online && !s.failed)
+        {
+            self.registry.mark_failed("block:usb");
+        }
+        if self.registry.state("bt:usb") == Some(ServiceState::Online)
+            && !self.xhci_slots.iter().any(|s| s.bt_online && !s.failed)
+        {
+            self.registry.mark_failed("bt:usb");
+        }
     }
 
     fn poll_xhci_host(&mut self) {
         let mut buf = [0u8; 96];
-        let Some(host) = self.xhci_host.take() else {
-            return;
-        };
-        let _keep_process_alive = &host.process;
-        let mut budget = POLL_BUDGET_PER_TICK;
-        loop {
-            budget = match budget.checked_sub(1) {
-                Some(remaining) => remaining,
-                None => {
-                    self.xhci_host = Some(host);
-                    self.maybe_bridge_xhci_and_btl();
-                    return;
-                }
+        let mut inventory_changed = false;
+        for (idx, &drv_name) in XHCI_DRIVER_NAMES.iter().enumerate() {
+            let Some(host) = self.xhci_slots[idx].host.take() else {
+                continue;
             };
-            match host.bootstrap.read_optional_handle(&mut buf) {
-                Ok((n, Some(handle)))
-                    if &buf[..n] == protocol::USB_INVENTORY_VMO_UPDATE.as_bytes() =>
-                {
-                    let vmo = Vmo::from_handle(handle);
-                    let mut check = [0u8; usb::MAX_BYTES];
-                    if let Ok(len) = vmo.read(0, &mut check) {
-                        if usb::validate_and_decode_header(&check[..len]).is_ok() {
-                            self.usb_inventory_vmo = Some(vmo);
+            let mut keep_alive = true;
+            let mut budget = POLL_BUDGET_PER_TICK;
+            loop {
+                budget = match budget.checked_sub(1) {
+                    Some(remaining) => remaining,
+                    None => break,
+                };
+                match host.bootstrap.read_optional_handle(&mut buf) {
+                    Ok((n, Some(handle)))
+                        if &buf[..n] == protocol::USB_INVENTORY_VMO_UPDATE.as_bytes() =>
+                    {
+                        let vmo = Vmo::from_handle(handle);
+                        let mut check = [0u8; usb::MAX_BYTES];
+                        if let Ok(len) = vmo.read(0, &mut check) {
+                            if usb::validate_and_decode_header(&check[..len]).is_ok() {
+                                self.xhci_slots[idx].inventory_vmo = Some(vmo);
+                                inventory_changed = true;
+                            }
                         }
                     }
-                }
-                Ok((_n, Some(handle))) => drop(handle),
-                Ok((n, None)) => {
-                    let msg = &buf[..n];
-                    if msg == protocol::XHCI_HOST_READY.as_bytes() {
-                        self.xhci_ready = true;
-                        println!("[driver-manager] xHCI DriverHost ready");
-                    } else if msg == protocol::USB_HID_READY.as_bytes() {
-                        self.registry.mark_online("usb:hid");
-                        println!("[driver-manager] USB HID input service online");
-                    } else if msg == protocol::BLOCK_USB_READY.as_bytes() {
-                        self.registry.mark_online("block:usb");
-                        println!("[driver-manager] USB BOT BlockDevice service online");
-                    } else if msg == protocol::USB_BT_READY.as_bytes() {
-                        self.registry.mark_online("bt:usb");
-                        println!("[driver-manager] USB Wireless Bluetooth HCI bridge online");
-                    } else if msg == protocol::USB_BRINGUP_FAILED.as_bytes()
-                        || msg == protocol::USB_MISSING_RESOURCES.as_bytes()
-                        || msg == protocol::USB_DEVICE_GONE.as_bytes()
-                    {
-                        self.xhci_failed = true;
-                        self.xhci_ready = false;
-                        self.registry.mark_failed("usb:hid");
-                        self.registry.mark_failed("block:usb");
-                        self.revoke_driver_lease("driver-host-xhci");
-                        println!("[driver-manager] xHCI DriverHost halted/offline");
-                        return;
+                    Ok((_n, Some(handle))) => drop(handle),
+                    Ok((n, None)) => {
+                        let msg = &buf[..n];
+                        if msg == protocol::XHCI_HOST_READY.as_bytes() {
+                            self.xhci_slots[idx].ready = true;
+                            println!("[driver-manager] {} ready", drv_name);
+                        } else if msg == protocol::USB_HID_READY.as_bytes() {
+                            self.xhci_slots[idx].hid_online = true;
+                            self.registry.mark_online("usb:hid");
+                            println!(
+                                "[driver-manager] USB HID input service online ({})",
+                                drv_name
+                            );
+                        } else if msg == protocol::BLOCK_USB_READY.as_bytes() {
+                            self.xhci_slots[idx].block_online = true;
+                            self.registry.mark_online("block:usb");
+                            println!(
+                                "[driver-manager] USB BOT BlockDevice service online ({})",
+                                drv_name
+                            );
+                        } else if msg == protocol::USB_BT_READY.as_bytes() {
+                            self.xhci_slots[idx].bt_online = true;
+                            self.registry.mark_online("bt:usb");
+                            println!(
+                                "[driver-manager] USB Wireless Bluetooth HCI bridge online ({})",
+                                drv_name
+                            );
+                        } else if msg == protocol::USB_BRINGUP_FAILED.as_bytes()
+                            || msg == protocol::USB_MISSING_RESOURCES.as_bytes()
+                            || msg == protocol::USB_DEVICE_GONE.as_bytes()
+                        {
+                            self.xhci_slots[idx].failed = true;
+                            self.xhci_slots[idx].ready = false;
+                            self.xhci_slots[idx].hid_online = false;
+                            self.xhci_slots[idx].block_online = false;
+                            self.xhci_slots[idx].bt_online = false;
+                            self.xhci_slots[idx].inventory_vmo = None;
+                            inventory_changed = true;
+                            self.revoke_driver_lease(drv_name);
+                            self.sync_xhci_service_health();
+                            println!("[driver-manager] {} halted/offline", drv_name);
+                            keep_alive = false;
+                            break;
+                        }
+                    }
+                    Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => break,
+                    Err(error) => {
+                        println!(
+                            "[driver-manager] {} channel read failed: {}",
+                            drv_name,
+                            error.as_str()
+                        );
+                        self.xhci_slots[idx].failed = true;
+                        self.xhci_slots[idx].ready = false;
+                        self.xhci_slots[idx].hid_online = false;
+                        self.xhci_slots[idx].block_online = false;
+                        self.xhci_slots[idx].bt_online = false;
+                        self.xhci_slots[idx].inventory_vmo = None;
+                        inventory_changed = true;
+                        self.revoke_driver_lease(drv_name);
+                        self.sync_xhci_service_health();
+                        keep_alive = false;
+                        break;
                     }
                 }
-                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
-                    self.xhci_host = Some(host);
-                    self.maybe_bridge_xhci_and_btl();
-                    return;
-                }
-                Err(error) => {
-                    println!(
-                        "[driver-manager] xHCI host channel read failed: {}",
-                        error.as_str()
-                    );
-                    self.xhci_failed = true;
-                    self.xhci_ready = false;
-                    self.registry.mark_failed("usb:hid");
-                    self.registry.mark_failed("block:usb");
-                    self.revoke_driver_lease("driver-host-xhci");
-                    return;
-                }
+            }
+            if keep_alive {
+                self.xhci_slots[idx].host = Some(host);
             }
         }
+        if inventory_changed {
+            self.rebuild_aggregated_usb_inventory();
+        }
+        self.maybe_bridge_xhci_and_btl();
     }
 
     fn poll_input_host(&mut self) {
@@ -6576,13 +6803,29 @@ impl DriverManager {
                         }
                     } else if label == pci_manager::DEVICE_LEASE_XHCI_RO_LABEL {
                         if libcanvas::device_lease::query(&handle).is_ok() {
-                            self.xhci_lease_ro = Some(handle);
+                            if let Some(slot) = self
+                                .xhci_slots
+                                .iter_mut()
+                                .find(|s| s.lease_ro.is_none() && s.host.is_none())
+                            {
+                                slot.lease_ro = Some(handle);
+                            } else {
+                                drop(handle);
+                            }
                         } else {
                             drop(handle);
                         }
                     } else if label == pci_manager::DEVICE_LEASE_XHCI_RW_LABEL {
                         if libcanvas::device_lease::query(&handle).is_ok() {
-                            self.xhci_lease_rw = Some(handle);
+                            if let Some(slot) = self
+                                .xhci_slots
+                                .iter_mut()
+                                .find(|s| s.lease_rw.is_none() && s.host.is_none())
+                            {
+                                slot.lease_rw = Some(handle);
+                            } else {
+                                drop(handle);
+                            }
                         } else {
                             drop(handle);
                         }

@@ -315,6 +315,8 @@ pub extern "C" fn _start() -> ! {
         huesos_abi::power::S5DiagReason::NsInitPending,
         0,
     );
+    let mut ns_init_attempted = false;
+    let mut heartbeats_waiting_mediation: u32 = 0;
     loop {
         let now = monotonic_or(&mut fallback_ticks);
         if now.saturating_sub(last_heartbeat) >= 100 {
@@ -331,6 +333,24 @@ pub extern "C" fn _start() -> ! {
                 if let Some((vmo, seq)) = power_vmo.as_mut() {
                     refresh_hpwr_vmo(vmo, seq, summary.firmware_snapshot_id, now);
                 }
+            } else if !ns_init_attempted {
+                heartbeats_waiting_mediation = heartbeats_waiting_mediation.saturating_add(1);
+                if heartbeats_waiting_mediation >= 8 {
+                    println!(
+                        "[acpi-manager] PCI mediation stall timeout ({} heartbeats); proceeding with namespace init",
+                        heartbeats_waiting_mediation
+                    );
+                    ns_init_attempted = true;
+                    namespace_initialized = run_namespace_initialize(
+                        &bootstrap,
+                        &mut power_vmo,
+                        generation,
+                        summary.firmware_snapshot_id,
+                        now,
+                        hmcf_image.as_ref().map(|(buf, len)| &buf[..*len]),
+                        hiom_image.as_ref().map(|(buf, len)| &buf[..*len]),
+                    );
+                }
             }
             last_heartbeat = now;
         }
@@ -339,6 +359,7 @@ pub extern "C" fn _start() -> ! {
             &mut pending_mediation,
             &mut last_pci_generation,
             &mut namespace_initialized,
+            &mut ns_init_attempted,
             &mut power_vmo,
             generation,
             summary.firmware_snapshot_id,
@@ -387,6 +408,7 @@ fn drain_mediation_bootstrap(
     pending_mediation: &mut Option<Channel>,
     last_pci_generation: &mut Option<u64>,
     namespace_initialized: &mut bool,
+    ns_init_attempted: &mut bool,
     power_vmo: &mut Option<(Vmo, u32)>,
     generation: u64,
     firmware_snapshot_id: u64,
@@ -436,9 +458,9 @@ fn drain_mediation_bootstrap(
                             ) {
                                 *last_pci_generation = Some(pci_generation);
                                 huesos_uacpi_runtime::run_mediation_self_test();
-                                if !*namespace_initialized {
-                                    *namespace_initialized = true;
-                                    run_namespace_initialize(
+                                if !*ns_init_attempted && !*namespace_initialized {
+                                    *ns_init_attempted = true;
+                                    *namespace_initialized = run_namespace_initialize(
                                         bootstrap,
                                         power_vmo,
                                         generation,
@@ -467,7 +489,7 @@ fn run_namespace_initialize(
     now_ticks: u64,
     hmcf_bytes: Option<&[u8]>,
     hiom_bytes: Option<&[u8]>,
-) {
+) -> bool {
     match huesos_uacpi_runtime::namespace::initialize_namespace(firmware_snapshot_id) {
         Ok(init) => {
             println!(
@@ -524,6 +546,7 @@ fn run_namespace_initialize(
                 *power_vmo =
                     publish_initial_hpwr(bootstrap, generation, firmware_snapshot_id, now_ticks);
             }
+            true
         }
         Err(err) => {
             println!("[acpi-manager] AML namespace initialize failed: {:?}", err);
@@ -555,6 +578,7 @@ fn run_namespace_initialize(
             if !send_control(bootstrap, msg) {
                 libcanvas::process::exit(-10);
             }
+            false
         }
     }
 }

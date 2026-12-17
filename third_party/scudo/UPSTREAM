@@ -1,0 +1,4 @@
+upstream: https://github.com/llvm/llvm-project
+commit: f2a8f6d8a6de23c5cbab8d50b710ebcf63acfaa8
+subdir: compiler-rt/lib/scudo/standalone
+license: Apache-2.0 WITH LLVM-exception

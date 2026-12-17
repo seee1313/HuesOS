@@ -3871,7 +3871,7 @@ fn run_driver_binding_and_handoff(
         legacy_ioport: authority.legacy_ioport.as_ref(),
     };
     let mut bound_count = 0u32;
-    let mut xhci_handed_off = false;
+    let mut xhci_handed_off_count = 0usize;
     let mut eth_handed_off = false;
     let mut meta_updates: Vec<(
         PciAddress,
@@ -5122,9 +5122,21 @@ fn run_driver_binding_and_handoff(
                 }
 
                 if manifest.driver_name == "driver-host-xhci" {
-                    if xhci_handed_off {
+                    if xhci_handed_off_count >= huesos_abi::storage_boot::MAX_XHCI_CONTROLLERS {
+                        println!(
+                            "[pci-manager] obs xhci bdf={:02x}:{:02x}.{} status=slot-cap-reached",
+                            lease.address.bus(),
+                            lease.address.device(),
+                            lease.address.function()
+                        );
                         continue;
                     }
+                    let xhci_slot_name = match xhci_handed_off_count {
+                        0 => "driver-host-xhci",
+                        1 => "driver-host-xhci-1",
+                        2 => "driver-host-xhci-2",
+                        _ => "driver-host-xhci-3",
+                    };
                     let bar0 = plan
                         .find(lease.address, ResourceRegister::Bar(0))
                         .filter(|r| r.class != ResourceClass::Io && r.len >= 0x1000);
@@ -5427,13 +5439,14 @@ fn run_driver_binding_and_handoff(
                     let mut mmio_label = StackLabel::new();
                     let _ = write!(
                         mmio_label,
-                        "resource:driver-host-xhci:mmio:{:#x}:{:#x}:excl",
-                        bar0_base, bar0_len
+                        "resource:{}:mmio:{:#x}:{:#x}:excl",
+                        xhci_slot_name, bar0_base, bar0_len
                     );
                     let mut irq_label = StackLabel::new();
                     let _ = write!(
                         irq_label,
-                        "resource:driver-host-xhci:irq:{:#x}:{:#x}:{}",
+                        "resource:{}:irq:{:#x}:{:#x}:{}",
+                        xhci_slot_name,
                         irq_base,
                         irq_len,
                         if irq_excl { "excl" } else { "shared" }
@@ -5448,7 +5461,7 @@ fn run_driver_binding_and_handoff(
                         pci_inventory::InventoryRelocationClass::Fixed,
                     ));
                     bound_count += 1;
-                    xhci_handed_off = true;
+                    xhci_handed_off_count += 1;
 
                     println!(
                         "[pci-manager] obs i1-irq bdf={:02x}:{:02x}.{} mode={} irq={} writes={} valid_b4={} minted=2 ro_lease_mint_denied={}",

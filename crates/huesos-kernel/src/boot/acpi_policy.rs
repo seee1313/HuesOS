@@ -28,6 +28,10 @@ pub enum FadtRegTarget {
 /// boot before userspace starts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FadtPowerRegs {
+    /// Primary ACPI PM1 event/status block (`WAK_STS` at bit 15, RW1C).
+    pub pm1a_evt: Option<FadtRegTarget>,
+    /// Optional secondary ACPI PM1 event/status block.
+    pub pm1b_evt: Option<FadtRegTarget>,
     /// Primary ACPI PM1 control block (`SLP_TYP` + `SLP_EN`).
     pub pm1a_cnt: Option<FadtRegTarget>,
     /// Optional secondary ACPI PM1 control block.
@@ -37,6 +41,13 @@ pub struct FadtPowerRegs {
     pub smi_acpi_enable: Option<(u16, u8)>,
     /// Optional HW-reduced ACPI `SLEEP_CONTROL_REG` (`SLP_TYP` + `SLP_EN`).
     pub sleep_ctrl_reg: Option<FadtRegTarget>,
+    /// Optional HW-reduced ACPI `SLEEP_STATUS_REG` (`WAK_STS` at bit 7, RW1C).
+    pub sleep_sts_reg: Option<FadtRegTarget>,
+    /// Optional legacy GPE0 register block (`(base, byte_len)`). First half
+    /// is RW1C status; second half is enable mask.
+    pub gpe0_blk: Option<(FadtRegTarget, u8)>,
+    /// Optional legacy GPE1 register block (`(base, byte_len)`).
+    pub gpe1_blk: Option<(FadtRegTarget, u8)>,
     /// Optional FADT hardware reset register and `RESET_VALUE` byte.
     pub reset_reg: Option<(FadtRegTarget, u8)>,
 }
@@ -306,6 +317,16 @@ fn extract_fadt_power_regs(bytes: &[u8]) -> FadtPowerRegs {
     let hw_reduced = (fadt_flags & FADT_FLAG_HW_REDUCED_ACPI) != 0;
     let reset_reg_sup = (fadt_flags & FADT_FLAG_RESET_REG_SUP) != 0;
 
+    let pm1a_evt = if hw_reduced {
+        None
+    } else {
+        decode_pm1_target(bytes, 148, 56)
+    };
+    let pm1b_evt = if hw_reduced {
+        None
+    } else {
+        decode_pm1_target(bytes, 160, 60)
+    };
     let pm1a_cnt = if hw_reduced {
         None
     } else {
@@ -334,6 +355,24 @@ fn extract_fadt_power_regs(bytes: &[u8]) -> FadtPowerRegs {
     } else {
         None
     };
+    let sleep_sts_reg = if hw_reduced && bytes.len() >= 268 {
+        decode_gas_target(&bytes[256..268], 1)
+    } else {
+        None
+    };
+
+    let gpe0_len = bytes.get(92).copied().unwrap_or(0);
+    let gpe0_blk = if !hw_reduced && gpe0_len >= 2 && (gpe0_len & 1) == 0 {
+        decode_gpe_target(bytes, 220, 80, gpe0_len).map(|t| (t, gpe0_len))
+    } else {
+        None
+    };
+    let gpe1_len = bytes.get(93).copied().unwrap_or(0);
+    let gpe1_blk = if !hw_reduced && gpe1_len >= 2 && (gpe1_len & 1) == 0 {
+        decode_gpe_target(bytes, 232, 84, gpe1_len).map(|t| (t, gpe1_len))
+    } else {
+        None
+    };
 
     let reset_reg = if reset_reg_sup && bytes.len() >= 129 {
         let reset_val = bytes[128];
@@ -343,11 +382,35 @@ fn extract_fadt_power_regs(bytes: &[u8]) -> FadtPowerRegs {
     };
 
     FadtPowerRegs {
+        pm1a_evt,
+        pm1b_evt,
         pm1a_cnt,
         pm1b_cnt,
         smi_acpi_enable,
         sleep_ctrl_reg,
+        sleep_sts_reg,
+        gpe0_blk,
+        gpe1_blk,
         reset_reg,
+    }
+}
+
+fn decode_gpe_target(
+    bytes: &[u8],
+    x_offset: usize,
+    legacy_offset: usize,
+    len: u8,
+) -> Option<FadtRegTarget> {
+    if bytes.len() >= x_offset + 12 {
+        if let Some(target) = decode_gas_target(&bytes[x_offset..x_offset + 12], u64::from(len)) {
+            return Some(target);
+        }
+    }
+    let legacy = read_u32(bytes, legacy_offset).unwrap_or(0);
+    if legacy != 0 {
+        u16::try_from(legacy).ok().map(FadtRegTarget::Io)
+    } else {
+        None
     }
 }
 
