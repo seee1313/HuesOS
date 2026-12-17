@@ -326,12 +326,12 @@ fn execute_hw_transition(
                 // SLP_MASK | GBL_RLS, write SLP_TYP to both blocks, then assert SLP_EN
                 // in both blocks (with one retry after a short pause).
                 if let Some(pm1a) = regs.pm1a_cnt {
+                    use huesos_arch::paging::phys_to_virt;
+                    use x86_64::instructions::port::Port;
                     let base = match pm1a {
-                        FadtRegTarget::Io(port) => {
-                            x86_64::instructions::port::Port::<u16>::new(port).read()
-                        }
+                        FadtRegTarget::Io(port) => Port::<u16>::new(port).read(),
                         FadtRegTarget::Mmio(phys) => {
-                            let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                            let virt = phys_to_virt(phys).as_u64();
                             core::ptr::read_volatile(virt as *const u16)
                         }
                     } & !(SLP_MASK | GBL_RLS);
@@ -345,12 +345,10 @@ fn execute_hw_transition(
                                 let step1 = base | typ_bits;
                                 match target {
                                     FadtRegTarget::Io(port) => {
-                                        x86_64::instructions::port::Port::<u16>::new(port)
-                                            .write(step1);
+                                        Port::<u16>::new(port).write(step1);
                                     }
                                     FadtRegTarget::Mmio(phys) => {
-                                        let virt =
-                                            huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                        let virt = phys_to_virt(phys).as_u64();
                                         core::ptr::write_volatile(virt as *mut u16, step1);
                                     }
                                 }
@@ -363,12 +361,10 @@ fn execute_hw_transition(
                                 let step2 = base | typ_bits | SLP_EN;
                                 match target {
                                     FadtRegTarget::Io(port) => {
-                                        x86_64::instructions::port::Port::<u16>::new(port)
-                                            .write(step2);
+                                        Port::<u16>::new(port).write(step2);
                                     }
                                     FadtRegTarget::Mmio(phys) => {
-                                        let virt =
-                                            huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                        let virt = phys_to_virt(phys).as_u64();
                                         core::ptr::write_volatile(virt as *mut u16, step2);
                                     }
                                 }

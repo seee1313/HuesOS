@@ -2129,11 +2129,9 @@ pub extern "C" fn _start() -> ! {
             items[count] = libcanvas::WaitItem::new(u.ch.handle().raw(), awaited, count as u64);
             count += 1;
         }
-        let has_sockets = !active_tcp.is_empty()
-            || !active_listeners.is_empty()
-            || !active_udp.is_empty();
-        let has_active_net =
-            nic.is_some() || wlan_stack.cfg.link_up || pcie_eth_stack.cfg.link_up;
+        let has_sockets =
+            !active_tcp.is_empty() || !active_listeners.is_empty() || !active_udp.is_empty();
+        let has_active_net = nic.is_some() || wlan_stack.cfg.link_up || pcie_eth_stack.cfg.link_up;
         let timeout_ticks = if has_sockets {
             2
         } else if has_active_net {
