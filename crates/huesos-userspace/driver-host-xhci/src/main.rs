@@ -392,11 +392,10 @@ pub extern "C" fn _start() -> ! {
             if let Some(ctrl) = rt.ctrl.as_ref() {
                 has_topo = ctrl.has_pending_topology_work();
             }
-            let wait_ticks = if rt.irq.count > 0 && !has_topo {
-                10
-            } else {
-                2
-            };
+            let mut wait_ticks = 2;
+            if rt.irq.count > 0 && !has_topo {
+                wait_ticks = 10;
+            }
             rt.wait_until_active(&bootstrap, boot.gone_port.as_ref(), wait_ticks);
         } else {
             let items = [WaitItem::new(
