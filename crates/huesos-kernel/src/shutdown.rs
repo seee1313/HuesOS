@@ -88,15 +88,20 @@ pub fn power_transition(
     let regs = fadt_power_regs();
 
     if action == PowerTransitionAction::PowerOffS5 {
-        let can_acpi_s5 = s5_valid && (regs.pm1a_cnt.is_some() || regs.sleep_ctrl_reg.is_some());
+        let (eff_s5_valid, eff_typa, eff_typb, s5_src) = if s5_valid {
+            (true, slp_typa & 0x7, slp_typb & 0x7, "uacpi")
+        } else if let Some((ka, kb)) = regs.s5_slp_typs {
+            (true, ka & 0x7, kb & 0x7, "aml")
+        } else {
+            (false, 0, 0, "none")
+        };
+        let can_acpi_s5 =
+            eff_s5_valid && (regs.pm1a_cnt.is_some() || regs.sleep_ctrl_reg.is_some());
         let hypervisor = huesos_arch::cpu::is_hypervisor();
         let _ = writeln!(
             serial,
-            "[shutdown] power_transition: capability-gated power-off (s5_ready={}, hypervisor={}, typ={}/{})",
-            can_acpi_s5,
-            hypervisor,
-            slp_typa & 0x7,
-            slp_typb & 0x7
+            "[shutdown] power_transition: s5_ready={}, src={}, hypervisor={}, typ={}/{}",
+            can_acpi_s5, s5_src, hypervisor, eff_typa, eff_typb
         );
         huesos_fb::shutdown_render();
         huesos_arch::interrupts::disable();
@@ -107,10 +112,11 @@ pub fn power_transition(
                 serial,
                 "[shutdown] all CPUs halted; entering ACPI S5 power-off"
             );
-            execute_hw_transition(true, regs, s5_valid, slp_typa, slp_typb, hypervisor);
+            execute_hw_transition(true, regs, eff_s5_valid, eff_typa, eff_typb, hypervisor);
         } else {
             let _ = writeln!(serial, "[shutdown] all CPUs halted; power remains on");
         }
+        render_s5_fallback_diag(s5_src, regs, eff_s5_valid, eff_typa, eff_typb, can_acpi_s5);
         loop {
             huesos_arch::hlt();
         }
@@ -131,6 +137,49 @@ pub fn power_transition(
     huesos_arch::cpu::trigger_triple_fault_reset();
 }
 
+fn render_s5_fallback_diag(
+    s5_src: &str,
+    regs: crate::boot::acpi_policy::FadtPowerRegs,
+    s5_valid: bool,
+    typa: u8,
+    typb: u8,
+    attempted: bool,
+) {
+    struct Buf {
+        bytes: [u8; 96],
+        len: usize,
+    }
+    impl core::fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let avail = self.bytes.len().saturating_sub(self.len);
+            let copy = s.len().min(avail);
+            self.bytes[self.len..self.len + copy].copy_from_slice(&s.as_bytes()[..copy]);
+            self.len += copy;
+            Ok(())
+        }
+    }
+    let mut buf = Buf {
+        bytes: [0u8; 96],
+        len: 0,
+    };
+    let _ = core::fmt::write(
+        &mut buf,
+        format_args!(
+            "S5 diag: src={} valid={} pm1a={} hwr={} typ={}/{} tried={}",
+            s5_src,
+            u8::from(s5_valid),
+            u8::from(regs.pm1a_cnt.is_some()),
+            u8::from(regs.sleep_ctrl_reg.is_some()),
+            typa & 0x7,
+            typb & 0x7,
+            u8::from(attempted),
+        ),
+    );
+    if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.len]) {
+        huesos_fb::shutdown_render_diag(text);
+    }
+}
+
 fn execute_hw_transition(
     is_s5_poweroff: bool,
     regs: crate::boot::acpi_policy::FadtPowerRegs,
@@ -142,6 +191,7 @@ fn execute_hw_transition(
     use crate::boot::acpi_policy::FadtRegTarget;
     const SLP_MASK: u16 = (0x7 << 10) | (1 << 13);
     const SLP_EN: u16 = 1 << 13;
+    const GBL_RLS: u16 = 1 << 2;
     const SCI_EN: u16 = 1 << 0;
 
     // SAFETY: Caller proved possession of `PowerControl`, masked interrupts, and
@@ -196,28 +246,43 @@ fn execute_hw_transition(
 
                 if let Some(ctrl_target) = regs.sleep_ctrl_reg {
                     let val = ((slp_typa & 0x7) << 2) | (1 << 5);
-                    match ctrl_target {
-                        FadtRegTarget::Io(port) => {
-                            x86_64::instructions::port::Port::<u8>::new(port).write(val);
+                    for _attempt in 0..2u8 {
+                        match ctrl_target {
+                            FadtRegTarget::Io(port) => {
+                                x86_64::instructions::port::Port::<u8>::new(port).write(val);
+                            }
+                            FadtRegTarget::Mmio(phys) => {
+                                let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                core::ptr::write_volatile(virt as *mut u8, val);
+                            }
                         }
-                        FadtRegTarget::Mmio(phys) => {
-                            let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
-                            core::ptr::write_volatile(virt as *mut u8, val);
-                        }
+                        io_spin_delay(500_000);
                     }
-                    io_spin_delay(200_000);
                 }
 
-                // Clear WAK_STS (bit 15, RW1C) in legacy PM1a_STS / PM1b_STS
-                // before asserting SLP_EN (ACPI spec §16.1.6).
+                // Disable PM1a_EN / PM1b_EN (when pm1_evt_len >= 4) and clear
+                // all RW1C status bits in PM1a_STS / PM1b_STS per uACPI sleep.c.
+                let en_off = u16::from(regs.pm1_evt_len / 2);
                 for evt_target in [regs.pm1a_evt, regs.pm1b_evt].into_iter().flatten() {
                     match evt_target {
                         FadtRegTarget::Io(port) => {
-                            x86_64::instructions::port::Port::<u16>::new(port).write(1 << 15);
+                            if en_off >= 2 {
+                                x86_64::instructions::port::Port::<u16>::new(
+                                    port.wrapping_add(en_off),
+                                )
+                                .write(0x0000);
+                            }
+                            x86_64::instructions::port::Port::<u16>::new(port).write(0xFFFF);
                         }
                         FadtRegTarget::Mmio(phys) => {
                             let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
-                            core::ptr::write_volatile(virt as *mut u16, 1 << 15);
+                            if en_off >= 2 {
+                                core::ptr::write_volatile(
+                                    (virt + u64::from(en_off)) as *mut u16,
+                                    0x0000,
+                                );
+                            }
+                            core::ptr::write_volatile(virt as *mut u16, 0xFFFF);
                         }
                     }
                 }
@@ -239,7 +304,7 @@ fn execute_hw_transition(
                     };
                     if (cur & SCI_EN) == 0 {
                         x86_64::instructions::port::Port::<u8>::new(smi_port).write(acpi_en);
-                        for _ in 0..2_000_000u32 {
+                        for _ in 0..20_000u32 {
                             let now_val = match pm1a {
                                 FadtRegTarget::Io(port) => {
                                     x86_64::instructions::port::Port::<u16>::new(port).read()
@@ -252,42 +317,66 @@ fn execute_hw_transition(
                             if (now_val & SCI_EN) != 0 {
                                 break;
                             }
-                            core::hint::spin_loop();
+                            io_spin_delay(50);
                         }
                     }
                 }
 
-                for (target_opt, typ) in [
-                    (regs.pm1a_cnt, (u16::from(slp_typa) & 0x7) << 10),
-                    (regs.pm1b_cnt, (u16::from(slp_typb) & 0x7) << 10),
-                ] {
-                    if let Some(target) = target_opt {
-                        let base = match target {
-                            FadtRegTarget::Io(port) => {
-                                x86_64::instructions::port::Port::<u16>::new(port).read()
-                            }
-                            FadtRegTarget::Mmio(phys) => {
-                                let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
-                                core::ptr::read_volatile(virt as *const u16)
-                            }
-                        } & !SLP_MASK;
-                        let step1 = base | typ;
-                        let step2 = step1 | SLP_EN;
-                        match target {
-                            FadtRegTarget::Io(port) => {
-                                let mut p = x86_64::instructions::port::Port::<u16>::new(port);
-                                p.write(step1);
-                                p.write(step2);
-                            }
-                            FadtRegTarget::Mmio(phys) => {
-                                let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
-                                core::ptr::write_volatile(virt as *mut u16, step1);
-                                core::ptr::write_volatile(virt as *mut u16, step2);
+                // Follow uACPI enter_sleep_state_hw_full: read PM1a_CNT once, clear
+                // SLP_MASK | GBL_RLS, write SLP_TYP to both blocks, then assert SLP_EN
+                // in both blocks (with one retry after a short pause).
+                if let Some(pm1a) = regs.pm1a_cnt {
+                    let base = match pm1a {
+                        FadtRegTarget::Io(port) => {
+                            x86_64::instructions::port::Port::<u16>::new(port).read()
+                        }
+                        FadtRegTarget::Mmio(phys) => {
+                            let virt = huesos_arch::paging::phys_to_virt(phys).as_u64();
+                            core::ptr::read_volatile(virt as *const u16)
+                        }
+                    } & !(SLP_MASK | GBL_RLS);
+                    let typa_bits = (u16::from(slp_typa) & 0x7) << 10;
+                    let typb_bits = (u16::from(slp_typb) & 0x7) << 10;
+                    for _attempt in 0..2u8 {
+                        for (target_opt, typ_bits) in
+                            [(Some(pm1a), typa_bits), (regs.pm1b_cnt, typb_bits)]
+                        {
+                            if let Some(target) = target_opt {
+                                let step1 = base | typ_bits;
+                                match target {
+                                    FadtRegTarget::Io(port) => {
+                                        x86_64::instructions::port::Port::<u16>::new(port)
+                                            .write(step1);
+                                    }
+                                    FadtRegTarget::Mmio(phys) => {
+                                        let virt =
+                                            huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                        core::ptr::write_volatile(virt as *mut u16, step1);
+                                    }
+                                }
                             }
                         }
+                        for (target_opt, typ_bits) in
+                            [(Some(pm1a), typa_bits), (regs.pm1b_cnt, typb_bits)]
+                        {
+                            if let Some(target) = target_opt {
+                                let step2 = base | typ_bits | SLP_EN;
+                                match target {
+                                    FadtRegTarget::Io(port) => {
+                                        x86_64::instructions::port::Port::<u16>::new(port)
+                                            .write(step2);
+                                    }
+                                    FadtRegTarget::Mmio(phys) => {
+                                        let virt =
+                                            huesos_arch::paging::phys_to_virt(phys).as_u64();
+                                        core::ptr::write_volatile(virt as *mut u16, step2);
+                                    }
+                                }
+                            }
+                        }
+                        io_spin_delay(500_000);
                     }
                 }
-                io_spin_delay(200_000);
             }
 
             // Under virtual machines (CPUID.01H:ECX[31]), fall back to standard

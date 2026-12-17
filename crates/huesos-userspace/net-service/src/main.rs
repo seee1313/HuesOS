@@ -2129,13 +2129,18 @@ pub extern "C" fn _start() -> ! {
             items[count] = libcanvas::WaitItem::new(u.ch.handle().raw(), awaited, count as u64);
             count += 1;
         }
-        let has_active_net = nic.is_some()
-            || wlan_stack.cfg.link_up
-            || pcie_eth_stack.cfg.link_up
-            || !active_tcp.is_empty()
+        let has_sockets = !active_tcp.is_empty()
             || !active_listeners.is_empty()
             || !active_udp.is_empty();
-        let timeout_ticks = if has_active_net { 1 } else { 20 };
+        let has_active_net =
+            nic.is_some() || wlan_stack.cfg.link_up || pcie_eth_stack.cfg.link_up;
+        let timeout_ticks = if has_sockets {
+            2
+        } else if has_active_net {
+            10
+        } else {
+            20
+        };
         if let Err(err) = libcanvas::wait_any(&items[..count], timeout_ticks) {
             if err != libcanvas::ErrorCode::TimedOut {
                 libcanvas::system::sleep_ms(10);

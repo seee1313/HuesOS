@@ -1360,7 +1360,12 @@ impl DriverManager {
         for slot in &self.query_channels {
             push_ch(slot.as_ref());
         }
-        if let Err(err) = libcanvas::wait_any(&items[..count], 1) {
+        let fast_tick = self.pending_quiesce.is_some()
+            || (self.hxfs_ready && !self.esp_confirm_done)
+            || !self.acpi_namespace_initialized
+            || !self.pci_roots_handed_off;
+        let timeout_ticks = if fast_tick { 1 } else { 10 };
+        if let Err(err) = libcanvas::wait_any(&items[..count], timeout_ticks) {
             if err != ErrorCode::TimedOut {
                 libcanvas::system::sleep_ms(10);
             }

@@ -42,7 +42,7 @@ const JOB_REQUEST_NS: u64 = 4_000_000;
 const SLEEP_LAG_DECAY_NS: u64 = 32_000_000;
 const MAX_CBS_REFILLS: usize = 8;
 const MIGRATION_COOLDOWN_NS: u64 = 2_000_000;
-const IDLE_PULL_BACKOFF_NS: u64 = 250_000;
+const IDLE_PULL_BACKOFF_NS: u64 = 2_000_000;
 
 static TSC_DEADLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MONOTONIC_TICKS: AtomicU64 = AtomicU64::new(0);

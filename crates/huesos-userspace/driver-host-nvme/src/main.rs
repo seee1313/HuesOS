@@ -441,7 +441,12 @@ pub extern "C" fn _start() -> ! {
         }
         if let Some(runtime) = runtime.as_mut() {
             runtime.poll(&bootstrap);
-            runtime.wait_until_active(&bootstrap, state.gone_port.as_ref(), 2);
+            let wait_ticks = if runtime.interrupt_state.count > 0 {
+                25
+            } else {
+                2
+            };
+            runtime.wait_until_active(&bootstrap, state.gone_port.as_ref(), wait_ticks);
         } else {
             let items = [WaitItem::new(
                 bootstrap.handle().raw(),

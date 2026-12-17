@@ -1623,8 +1623,12 @@ fn run_service() -> ! {
                 item_count += 1;
             }
         }
-        let streaming_active =
-            !rt.streams.is_empty() || !rt.tone_samples.is_empty() || rt.btl_sink.is_some();
+        let streaming_active = !rt.streams.is_empty()
+            || !rt.tone_samples.is_empty()
+            || rt
+                .btl_sink
+                .as_ref()
+                .is_some_and(|s| !s.pcm_fifo.is_empty());
         let timeout_ticks = if streaming_active { 1 } else { 15 };
         let _ = wait_any(&items[..item_count], timeout_ticks);
     }

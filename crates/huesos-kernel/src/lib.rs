@@ -445,7 +445,7 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
 
     // BSP idle: timer IRQ drives the scheduler; opportunistically reap & pull.
     loop {
-        crate::scheduler::reap_finished_tasks();
+        crate::scheduler::reap_if_pending();
         crate::scheduler::idle_try_pull_work();
         huesos_arch::hlt();
     }

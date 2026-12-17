@@ -302,6 +302,16 @@ pub fn panic_render(args: core::fmt::Arguments<'_>) {
 
 /// Display the final orderly-shutdown screen without allocating.
 pub fn shutdown_render() {
+    shutdown_render_inner(None);
+}
+
+/// Display the final orderly-shutdown screen with an optional single diagnostic
+/// line at the bottom when hardware S5 power-off did not complete.
+pub fn shutdown_render_diag(diag: &str) {
+    shutdown_render_inner(Some(diag));
+}
+
+fn shutdown_render_inner(diag: Option<&str>) {
     let Some(config) = *PANIC_FRAMEBUFFER.lock() else {
         return;
     };
@@ -317,6 +327,10 @@ pub fn shutdown_render() {
     let center_y = height.saturating_sub(24) / 2;
     framebuffer.draw_text(title_x, center_y, title, 120, 210, 255);
     framebuffer.draw_text(message_x, center_y + 20, message, 255, 255, 255);
+    if let Some(text) = diag {
+        let diag_x = width.saturating_sub(text.len() as u32 * 8) / 2;
+        framebuffer.draw_text(diag_x, center_y + 52, text, 170, 185, 205);
+    }
 }
 
 /// Whether a framebuffer is available at all.

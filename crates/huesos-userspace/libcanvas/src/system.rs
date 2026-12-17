@@ -28,30 +28,15 @@ pub fn set_deadline_policy(capacity_ns: u64, period_ns: u64) -> crate::Result<()
     raw::decode(value).map(|_| ())
 }
 
-/// Block the calling thread for `ms` milliseconds using futex tick sleep for
-/// whole `10 ms` ticks and bounded cooperative yields for the sub-tick tail.
+/// Block the calling thread for at least `ms` milliseconds using futex tick
+/// sleep so short waits park the CPU instead of busy-yielding at 100% load.
 pub fn sleep_ms(ms: u64) {
     if ms == 0 {
         return;
     }
-    let start_ns = monotonic_ns()
-        .unwrap_or_else(|_| monotonic_ticks().unwrap_or(0).saturating_mul(10_000_000));
-    let deadline_ns = start_ns.saturating_add(ms.saturating_mul(1_000_000));
     let park_word = core::sync::atomic::AtomicU32::new(0);
-
-    let full_ticks = ms / 10;
-    if full_ticks > 0 {
-        let _ = crate::futex::wait(&park_word, 0, full_ticks);
-    }
-
-    for _budget in 0..4_096u32 {
-        let now_ns = monotonic_ns()
-            .unwrap_or_else(|_| monotonic_ticks().unwrap_or(0).saturating_mul(10_000_000));
-        if now_ns >= deadline_ns {
-            break;
-        }
-        crate::process::yield_now();
-    }
+    let ticks = ms.div_ceil(10).max(1);
+    let _ = crate::futex::wait(&park_word, 0, ticks);
 }
 
 /// Number of online CPUs using HuesOS dense CPU indexes.
