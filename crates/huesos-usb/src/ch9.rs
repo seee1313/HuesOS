@@ -71,7 +71,7 @@ pub const fn is_realtek_rtl8821c_bt(vendor_id: u16, product_id: u16) -> bool {
 }
 
 /// True if a USB interface (on a device with `vendor_id:product_id`) is a Primary
-/// Bluetooth HCI transport (`0xE0/0x01/0x01` or Realtek `RTL8821CE` interface `0`).
+/// Bluetooth HCI transport (`0xE0/0x01/0x01` or Realtek `RTL8821CE` interface `0` or `2`).
 pub const fn is_bluetooth_hci_interface(
     vendor_id: u16,
     product_id: u16,
@@ -80,15 +80,16 @@ pub const fn is_bluetooth_hci_interface(
     interface_subclass: u8,
     interface_protocol: u8,
 ) -> bool {
+    let is_primary_if = interface_number == 0 || interface_number == 2;
     if interface_class == USB_CLASS_WIRELESS_CONTROLLER
         && interface_subclass == WL_SUBCLASS_RF
         && interface_protocol == WL_PROTO_BLUETOOTH_HCI
-        && interface_number == 0
+        && is_primary_if
     {
         return true;
     }
     is_realtek_rtl8821c_bt(vendor_id, product_id)
-        && interface_number == 0
+        && is_primary_if
         && (interface_class == USB_CLASS_WIRELESS_CONTROLLER
             || interface_class == USB_CLASS_VENDOR_SPEC)
 }
@@ -144,6 +145,17 @@ impl SetupPacket {
             b_request: 0x09,
             w_value: config_value as u16,
             w_index: 0,
+            w_length: 0,
+        }
+    }
+
+    /// Standard `SET_INTERFACE` (`0x01`, `0x0B`).
+    pub const fn set_interface(interface_num: u8, alt_setting: u8) -> Self {
+        Self {
+            bm_request_type: 0x01,
+            b_request: 0x0B,
+            w_value: alt_setting as u16,
+            w_index: interface_num as u16,
             w_length: 0,
         }
     }

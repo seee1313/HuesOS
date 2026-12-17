@@ -1301,8 +1301,8 @@ impl BtlRuntime {
 
                 // Warm-boot case (`btrtl.c:942`): controller already has RAM firmware loaded from
                 // host OS; send `0xFC66` (`drop_fw`) without waiting for CommandComplete, sleep
-                // `500 ms` so the USB controller finishes resetting/re-enumerating, re-verify
-                // USB presence, and retry `check_version`.
+                // `200 ms` per Linux `btrtl.c` so the USB controller starts re-enumerating, then
+                // poll USB presence up to `3500 ms` and retry `check_version`.
                 if attempt == 0 {
                     println!(
                         "[btl-service] RTL8821CE running warm firmware (lmp_subver=0x{:04x}), issuing 0xFC66 drop_fw",
@@ -1313,7 +1313,7 @@ impl BtlRuntime {
                             println!("[btl-service] RTL8821CE 0xFC66 drop_fw write failed");
                         }
                     }
-                    libcanvas::system::sleep_ms(500);
+                    libcanvas::system::sleep_ms(200);
                     if self.wait_usb_bt_present(3_500).is_none() {
                         println!(
                             "[btl-service] RTL8821CE did not reappear within 3500 ms after 0xFC66"

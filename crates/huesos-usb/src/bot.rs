@@ -206,6 +206,94 @@ impl CommandBlockWrapper {
             cb,
         }
     }
+
+    /// Build `READ (16)` (`0x88`) for `lba > u32::MAX` (volumes > 2 TiB with 512 B sectors).
+    pub const fn scsi_read16(
+        tag: u32,
+        lun: u8,
+        lba: u64,
+        blocks: u32,
+        block_size: u32,
+    ) -> Option<Self> {
+        let Some(total_bytes) = blocks.checked_mul(block_size) else {
+            return None;
+        };
+        let lba_be = lba.to_be_bytes();
+        let len_be = blocks.to_be_bytes();
+        let mut cb = [0u8; 16];
+        cb[0] = 0x88;
+        cb[2] = lba_be[0];
+        cb[3] = lba_be[1];
+        cb[4] = lba_be[2];
+        cb[5] = lba_be[3];
+        cb[6] = lba_be[4];
+        cb[7] = lba_be[5];
+        cb[8] = lba_be[6];
+        cb[9] = lba_be[7];
+        cb[10] = len_be[0];
+        cb[11] = len_be[1];
+        cb[12] = len_be[2];
+        cb[13] = len_be[3];
+        Some(Self {
+            tag,
+            data_transfer_len: total_bytes,
+            flags: CBW_FLAG_DATA_IN,
+            lun,
+            cb_len: 16,
+            cb,
+        })
+    }
+
+    /// Build `WRITE (16)` (`0x8A`) for `lba > u32::MAX` (volumes > 2 TiB with 512 B sectors).
+    pub const fn scsi_write16(
+        tag: u32,
+        lun: u8,
+        lba: u64,
+        blocks: u32,
+        block_size: u32,
+    ) -> Option<Self> {
+        let Some(total_bytes) = blocks.checked_mul(block_size) else {
+            return None;
+        };
+        let lba_be = lba.to_be_bytes();
+        let len_be = blocks.to_be_bytes();
+        let mut cb = [0u8; 16];
+        cb[0] = 0x8A;
+        cb[2] = lba_be[0];
+        cb[3] = lba_be[1];
+        cb[4] = lba_be[2];
+        cb[5] = lba_be[3];
+        cb[6] = lba_be[4];
+        cb[7] = lba_be[5];
+        cb[8] = lba_be[6];
+        cb[9] = lba_be[7];
+        cb[10] = len_be[0];
+        cb[11] = len_be[1];
+        cb[12] = len_be[2];
+        cb[13] = len_be[3];
+        Some(Self {
+            tag,
+            data_transfer_len: total_bytes,
+            flags: CBW_FLAG_DATA_OUT,
+            lun,
+            cb_len: 16,
+            cb,
+        })
+    }
+
+    /// Build `SYNCHRONIZE CACHE (16)` (`0x91`) for `OP_FLUSH` on large volumes.
+    pub const fn scsi_sync_cache16(tag: u32, lun: u8) -> Self {
+        let mut cb = [0u8; 16];
+        cb[0] = 0x91;
+        Self {
+            tag,
+            data_transfer_len: 0,
+            flags: CBW_FLAG_DATA_OUT,
+            lun,
+            cb_len: 16,
+            cb,
+        }
+    }
 }
 
 /// Decoded 13-byte Command Status Wrapper (`CSW`).

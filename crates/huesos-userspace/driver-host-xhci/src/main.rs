@@ -42,7 +42,6 @@ const RESOURCE_LABEL_PREFIX: &[u8] = b"resource:";
 const RESOURCE_TRANSFER_COMPLETE: &[u8] = b"resource:transfer-complete";
 const MMIO_MAP_ADDR: u64 = 0x0000_7300_0000_0000;
 const DMA_MAP_ADDR: u64 = 0x0000_7310_0000_0000;
-const MSI_VECTOR_BASE: u64 = 0xD0;
 const MAX_BOUND_INTERRUPTS: usize = 8;
 const MAX_BLOCK_CLIENTS: usize = 8;
 const MAX_CLIENT_BUFFERS: usize = 8;
@@ -457,7 +456,11 @@ fn bind_interrupts(irq: &ResourceSlot) -> Result<InterruptState, &'static str> {
         slots: [const { InterruptSlot::empty() }; MAX_BOUND_INTERRUPTS],
         count: 0,
     };
-    if irq.base < MSI_VECTOR_BASE {
+    let base = u32::try_from(irq.base).unwrap_or(u32::MAX);
+    let len = u32::try_from(irq.len).unwrap_or(0);
+    if !huesos_abi::msi_vectors::is_pci_msi_vector(base)
+        || !huesos_abi::msi_vectors::pci_msi_window_fits(base, len)
+    {
         println!(
             "[driver-host:xhci] legacy/polling interrupt mode irq={:#x}+{:#x}",
             irq.base, irq.len

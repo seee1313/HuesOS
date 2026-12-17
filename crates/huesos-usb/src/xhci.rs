@@ -36,6 +36,28 @@ pub const USBCMD_INTE: u32 = 1 << 2;
 /// Host System Error Enable.
 pub const USBCMD_HSEE: u32 = 1 << 3;
 
+// `CRCR` bits (`OP_CRCR`).
+/// Command Ring Cycle State (`RCS`).
+pub const CRCR_RCS: u32 = 1 << 0;
+/// Command Stop (`CS`, write 1 to stop after current command completes).
+pub const CRCR_CS: u32 = 1 << 1;
+/// Command Abort (`CA`, write 1 to abort current command and stop ring).
+pub const CRCR_CA: u32 = 1 << 2;
+/// Command Ring Running (`CRR`, RO).
+pub const CRCR_CRR: u32 = 1 << 3;
+
+// Endpoint Context `DW0[2:0]` `EP State` values (xHCI 1.2 §6.2.3).
+/// Endpoint is disabled.
+pub const EP_STATE_DISABLED: u8 = 0;
+/// Endpoint is running.
+pub const EP_STATE_RUNNING: u8 = 1;
+/// Endpoint is halted (eligible for `Reset Endpoint`).
+pub const EP_STATE_HALTED: u8 = 2;
+/// Endpoint is stopped (`Stop Endpoint` completed).
+pub const EP_STATE_STOPPED: u8 = 3;
+/// Endpoint encountered a TRB error.
+pub const EP_STATE_ERROR: u8 = 4;
+
 // `USBSTS` bits.
 /// Host Controller Halted (`1` when stopped).
 pub const USBSTS_HCH: u32 = 1 << 0;
@@ -143,6 +165,8 @@ pub const TRB_TYPE_RESET_ENDPOINT: u8 = 14;
 pub const TRB_TYPE_STOP_ENDPOINT: u8 = 15;
 /// Set TR Dequeue Pointer Command TRB.
 pub const TRB_TYPE_SET_TR_DEQUEUE: u8 = 16;
+/// Reset Device Command TRB.
+pub const TRB_TYPE_RESET_DEVICE: u8 = 17;
 /// No-Op Command TRB.
 pub const TRB_TYPE_NOOP_CMD: u8 = 23;
 /// Transfer Event TRB.
@@ -504,6 +528,28 @@ impl Trb {
         }
     }
 
+    /// Construct a `Stop Endpoint` Command TRB (`SP = 0`).
+    pub const fn cmd_stop_endpoint(slot_id: u8, dci: u8) -> Self {
+        Self {
+            d0: 0,
+            d1: 0,
+            d2: 0,
+            d3: ((TRB_TYPE_STOP_ENDPOINT as u32) << 10)
+                | ((dci as u32) << 16)
+                | ((slot_id as u32) << 24),
+        }
+    }
+
+    /// Construct a `Reset Device` Command TRB.
+    pub const fn cmd_reset_device(slot_id: u8) -> Self {
+        Self {
+            d0: 0,
+            d1: 0,
+            d2: 0,
+            d3: ((TRB_TYPE_RESET_DEVICE as u32) << 10) | ((slot_id as u32) << 24),
+        }
+    }
+
     /// Construct a `Set TR Dequeue Pointer` Command TRB (`new_deq_iova | dcs`).
     pub const fn cmd_set_tr_dequeue(new_deq_iova: u64, dcs: bool, slot_id: u8, dci: u8) -> Self {
         let ptr = (new_deq_iova & !0xF) | (dcs as u64);
@@ -793,6 +839,10 @@ pub struct SlotContextParams {
     pub root_hub_port: u8,
     /// True if this device is a USB Hub (`SlotContext` `Hub` bit 26).
     pub is_hub: bool,
+    /// True if a High-Speed USB 2.0 Hub has Multi-TT enabled (`SlotContext` `MTT` bit 25).
+    pub multi_tt: bool,
+    /// TT Think Time (`0..=3` → 8/16/24/32 FS bit times) for High-Speed Hubs (`DW2[17:16]`).
+    pub tt_think_time: u8,
     /// Downstream port count when `is_hub` is `true`.
     pub num_ports: u8,
     /// Parent High-Speed Hub Slot ID when an FS/LS device sits behind an HS hub (`TT`).
@@ -847,14 +897,23 @@ pub fn init_input_context(
         UsbSpeedAbi::Unknown => 0,
     };
     let hub_bit = if slot.is_hub { 1u32 << 26 } else { 0 };
-    let mtt_bit = 0u32;
+    let mtt_bit = if slot.is_hub && slot.multi_tt {
+        1u32 << 25
+    } else {
+        0
+    };
     let dw0 = (slot.route_string & 0x000F_FFFF)
         | (speed_raw << 20)
         | mtt_bit
         | hub_bit
         | (u32::from(slot.context_entries & 0x1F) << 27);
     let dw1 = (u32::from(slot.root_hub_port) << 16) | (u32::from(slot.num_ports) << 24);
-    let dw2 = u32::from(slot.tt_hub_slot_id) | (u32::from(slot.tt_port_number) << 8);
+    let ttt = if slot.is_hub {
+        u32::from(slot.tt_think_time & 0x3) << 16
+    } else {
+        0
+    };
+    let dw2 = u32::from(slot.tt_hub_slot_id) | (u32::from(slot.tt_port_number) << 8) | ttt;
 
     let s_off = context_size;
     buf[s_off..s_off + 4].copy_from_slice(&dw0.to_le_bytes());

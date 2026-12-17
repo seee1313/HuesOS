@@ -28,29 +28,35 @@ use huesos_usb::hid::{
     MAX_HID_KEY_EVENTS,
 };
 use huesos_usb::hub::{
-    append_route_port, HubDescriptor, HubPortStatus, HUB_FEAT_C_BH_PORT_RESET,
-    HUB_FEAT_C_PORT_CONNECTION, HUB_FEAT_C_PORT_ENABLE, HUB_FEAT_C_PORT_RESET, HUB_FEAT_PORT_POWER,
-    HUB_FEAT_PORT_RESET,
+    append_route_port, HubDescriptor, HubPortStatus, HUB_CHANGE_BH_RESET,
+    HUB_CHANGE_CONFIG_ERROR, HUB_CHANGE_CONNECTION, HUB_CHANGE_ENABLE, HUB_CHANGE_LINK_STATE,
+    HUB_CHANGE_OVER_CURRENT, HUB_CHANGE_RESET, HUB_CHANGE_SUSPEND, HUB_FEAT_BH_PORT_RESET,
+    HUB_FEAT_C_BH_PORT_RESET, HUB_FEAT_C_PORT_CONFIG_ERROR, HUB_FEAT_C_PORT_CONNECTION,
+    HUB_FEAT_C_PORT_ENABLE, HUB_FEAT_C_PORT_LINK_STATE, HUB_FEAT_C_PORT_OVER_CURRENT,
+    HUB_FEAT_C_PORT_RESET, HUB_FEAT_C_PORT_SUSPEND, HUB_FEAT_PORT_POWER, HUB_FEAT_PORT_RESET,
 };
 use huesos_usb::xhci::{
     default_ep0_mps, init_input_context, portsc_preserve_rw, portsc_speed,
     set_input_endpoint_context, usb_interval_to_xhci, CompletionCode, ControlTransferType,
     DecodedEvent, EndpointContextParams, EventRingConsumer, PortProtocolRange, ProducerRing,
-    SlotContextParams, Trb, XhciCapabilities, XhciEndpointType, IMAN_IE, IMAN_IP, IR_ERDP,
-    IR_ERSTBA, IR_ERSTSZ, IR_IMAN, IR_IMOD, OP_CONFIG, OP_CRCR, OP_DCBAAP, OP_PAGESIZE,
-    OP_PORT_BASE, OP_PORT_STRIDE, OP_USBCMD, OP_USBSTS, PORTSC_CCS, PORTSC_CHANGE_BITS, PORTSC_PED,
-    PORTSC_PP, PORTSC_PR, PORTSC_PRC, PORTSC_WPR, PORTSC_WRC, RT_IR0_BASE, USBCMD_HCRST,
-    USBCMD_HSEE, USBCMD_INTE, USBCMD_RS, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR,
-    USBSTS_EINT, USBSTS_HCH, USBSTS_HSE, USBSTS_PCD, XECP_ID_LEGACY, XECP_ID_PROTOCOL,
+    SlotContextParams, Trb, XhciCapabilities, XhciEndpointType, CRCR_CA, CRCR_CRR, CRCR_CS,
+    EP_STATE_DISABLED, EP_STATE_HALTED, EP_STATE_RUNNING, IMAN_IE, IMAN_IP, IR_ERDP, IR_ERSTBA,
+    IR_ERSTSZ, IR_IMAN, IR_IMOD, OP_CONFIG, OP_CRCR, OP_DCBAAP, OP_PAGESIZE, OP_PORT_BASE,
+    OP_PORT_STRIDE, OP_USBCMD, OP_USBSTS, PORTSC_CCS, PORTSC_CHANGE_BITS, PORTSC_PED, PORTSC_PP,
+    PORTSC_PR, PORTSC_PRC, PORTSC_WPR, PORTSC_WRC, RT_IR0_BASE, USBCMD_HCRST, USBCMD_HSEE,
+    USBCMD_INTE, USBCMD_RS, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR, USBSTS_EINT,
+    USBSTS_HCH, USBSTS_HSE, USBSTS_PCD, XECP_ID_LEGACY, XECP_ID_PROTOCOL,
 };
 use libcanvas::println;
 
 // ---- Static 4 MiB DMA Pool Offsets (`[0x0000_0000 .. 0x0040_0000)`) ----
 const MIN_DMA_POOL_BYTES: usize = 0x0024_0000;
 const DCBAA_OFF: usize = 0x0000_0000; // 4 KiB
-const SCRATCHPAD_ARR_OFF: usize = 0x0000_1000; // 4 KiB
-const SCRATCHPAD_PAGES_OFF: usize = 0x0000_2000; // 32 * 4 KiB = 0x20000
-const MAX_SCRATCHPADS: usize = 32;
+const SCRATCHPAD_ARR_OFF: usize = 0x0000_1000; // 4 KiB (up to 512 u64 entries)
+const SCRATCHPAD_PAGES_OFF: usize = 0x0000_2000; // first 32 * 4 KiB = 0x20000
+const SCRATCHPAD_BASE_SLOTS: usize = 32;
+const SCRATCHPAD_EXT_PAGES_OFF: usize = 0x0024_0000; // pages 32..256 (0xE0000 B within 4 MiB pool)
+const MAX_SCRATCHPADS: usize = 256;
 const CMD_RING_OFF: usize = 0x0002_2000; // 4 KiB
 const EVT_RING_OFF: usize = 0x0002_3000; // 4 KiB
 const ERST_OFF: usize = 0x0002_4000; // 4 KiB
@@ -284,6 +290,8 @@ struct DeviceSlot {
     is_hub: bool,
     hub_ports: u8,
     hub_is_ss: bool,
+    hub_multi_tt: bool,
+    hub_tt_think_time: u8,
     hub_child_slots: [u8; 16],
     bot: BotPipeState,
     bt: BtHciPipeState,
@@ -317,6 +325,8 @@ impl DeviceSlot {
         is_hub: false,
         hub_ports: 0,
         hub_is_ss: false,
+        hub_multi_tt: false,
+        hub_tt_think_time: 0,
         hub_child_slots: [0; 16],
         bot: BotPipeState::EMPTY,
         bt: BtHciPipeState::EMPTY,
@@ -393,11 +403,46 @@ impl XhciController {
         let op_off = usize::from(caps.cap_length);
         let db_off = caps.dboff;
         let ir0_off = caps.rtsoff + RT_IR0_BASE;
-        if op_off + OP_PORT_BASE + 0x40 > mmio.len
-            || db_off + 256 > mmio.len
+        let active_max_slots = caps.max_slots.min(MAX_SLOTS as u8);
+        let active_max_ports = caps.max_ports.min(63);
+        let db_bytes = (usize::from(active_max_slots) + 1) * 4;
+        let port_bytes = usize::from(active_max_ports) * OP_PORT_STRIDE;
+        if caps.max_interrupters == 0
+            || op_off + OP_PORT_BASE + port_bytes > mmio.len
+            || db_off + db_bytes > mmio.len
             || ir0_off + 0x20 > mmio.len
         {
             return Err(UsbError::MmioInvalid);
+        }
+        if !caps.addr64 {
+            let Some(dma_end) = dma_phys.checked_add(dma.len as u64) else {
+                return Err(UsbError::MmioInvalid);
+            };
+            if dma_end > (u32::MAX as u64) + 1 {
+                println!(
+                    "[driver-host:xhci] 32-bit-only xHCI cannot address DMA pool {:#x}+{:#x}",
+                    dma_phys, dma.len
+                );
+                return Err(UsbError::MmioInvalid);
+            }
+        }
+        let scratch_cnt = usize::from(caps.max_scratchpad_bufs);
+        if scratch_cnt > MAX_SCRATCHPADS {
+            println!(
+                "[driver-host:xhci] controller requires {} scratchpad buffers (max {})",
+                scratch_cnt, MAX_SCRATCHPADS
+            );
+            return Err(UsbError::MmioInvalid);
+        }
+        if scratch_cnt > SCRATCHPAD_BASE_SLOTS {
+            let ext_bytes = (scratch_cnt - SCRATCHPAD_BASE_SLOTS) * 0x1000;
+            if dma.len < SCRATCHPAD_EXT_PAGES_OFF + ext_bytes {
+                println!(
+                    "[driver-host:xhci] DMA pool ({:#x}) too small for {} scratchpad buffers",
+                    dma.len, scratch_cnt
+                );
+                return Err(UsbError::MmioInvalid);
+            }
         }
 
         let (bios_handoff_done, usb3_port_mask) = perform_bios_handoff_and_port_scan(&mmio, &caps);
@@ -427,16 +472,21 @@ impl XhciController {
             return Err(UsbError::MmioInvalid);
         }
 
-        let active_max_slots = caps.max_slots.min(MAX_SLOTS as u8);
-        let active_max_ports = caps.max_ports.min(63);
-
         dma.zero_range(0, SLOT_BUF_BASE_OFF + MAX_SLOTS * 0x1000);
 
-        let scratch_cnt = usize::from(caps.max_scratchpad_bufs).min(MAX_SCRATCHPADS);
         if scratch_cnt > 0 {
+            if scratch_cnt > SCRATCHPAD_BASE_SLOTS {
+                let ext_bytes = (scratch_cnt - SCRATCHPAD_BASE_SLOTS) * 0x1000;
+                dma.zero_range(SCRATCHPAD_EXT_PAGES_OFF, ext_bytes);
+            }
             let mut s = 0usize;
             while s < scratch_cnt {
-                let page_phys = dma_phys + (SCRATCHPAD_PAGES_OFF + s * 0x1000) as u64;
+                let page_off = if s < SCRATCHPAD_BASE_SLOTS {
+                    SCRATCHPAD_PAGES_OFF + s * 0x1000
+                } else {
+                    SCRATCHPAD_EXT_PAGES_OFF + (s - SCRATCHPAD_BASE_SLOTS) * 0x1000
+                };
+                let page_phys = dma_phys + page_off as u64;
                 dma.write64_dma(SCRATCHPAD_ARR_OFF + s * 8, page_phys);
                 s += 1;
             }
@@ -1024,7 +1074,7 @@ impl XhciController {
         let mut src_off = base_off;
         if trb_iova >= self.dma_phys {
             let trb_off = (trb_iova - self.dma_phys) as usize;
-            if trb_off + 8 <= MIN_DMA_POOL_BYTES {
+            if trb_off + 8 <= self.dma.len {
                 let mut param_le = [0u8; 8];
                 self.dma.copy_out(trb_off, &mut param_le);
                 let buf_phys = u64::from_le_bytes(param_le);
@@ -1274,18 +1324,39 @@ impl XhciController {
         }
     }
 
-    async fn recover_halted_bt_pipe(
-        &self,
-        slot_id: u8,
-        dci: u8,
-        ring_idx: u8,
-        base_off: usize,
-        stride: usize,
-        xfer_len: u16,
-    ) {
-        let _ = self
-            .submit_command(Trb::cmd_reset_endpoint(slot_id, dci))
-            .await;
+    fn output_ep_state(&self, slot_id: u8, dci: u8) -> u8 {
+        if slot_id == 0 || usize::from(slot_id) > MAX_SLOTS || !(1..=31).contains(&dci) {
+            return EP_STATE_DISABLED;
+        }
+        let d_idx = usize::from(slot_id - 1);
+        let off = OUT_CTX_BASE_OFF + d_idx * 0x1000 + usize::from(dci) * self.caps.context_size;
+        let mut dw0 = [0u8; 4];
+        self.dma.copy_out(off, &mut dw0);
+        dw0[0] & 0x07
+    }
+
+    /// Bring an endpoint back to a clean dequeue position per xHCI 1.2 §4.6.8/§4.6.9/§4.6.10:
+    /// skip `Disabled`, `Stop Endpoint` if `Running`, `Reset Endpoint` only if `Halted`,
+    /// then `Set TR Dequeue Pointer` to `ring_idx`'s current enqueue position.
+    async fn prepare_ep_recovery(&self, slot_id: u8, dci: u8, ring_idx: u8) -> bool {
+        let mut ep_state = self.output_ep_state(slot_id, dci);
+        if ep_state == EP_STATE_DISABLED {
+            return false;
+        }
+        if ep_state == EP_STATE_RUNNING {
+            let _ = self
+                .submit_command(Trb::cmd_stop_endpoint(slot_id, dci))
+                .await;
+            ep_state = self.output_ep_state(slot_id, dci);
+        }
+        if ep_state == EP_STATE_DISABLED {
+            return false;
+        }
+        if ep_state == EP_STATE_HALTED {
+            let _ = self
+                .submit_command(Trb::cmd_reset_endpoint(slot_id, dci))
+                .await;
+        }
         let deq_with_dcs = self.hw.borrow().xfer_rings[usize::from(ring_idx)]
             .ring
             .current_iova_with_cycle();
@@ -1297,6 +1368,21 @@ impl XhciController {
                 dci,
             ))
             .await;
+        true
+    }
+
+    async fn recover_halted_bt_pipe(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        ring_idx: u8,
+        base_off: usize,
+        stride: usize,
+        xfer_len: u16,
+    ) {
+        if !self.prepare_ep_recovery(slot_id, dci, ring_idx).await {
+            return;
+        }
         let mut q = 0usize;
         while q < BT_IN_QUEUE_DEPTH {
             self.arm_bt_rx_pipe(slot_id, dci, ring_idx, base_off + q * stride, xfer_len);
@@ -1305,20 +1391,12 @@ impl XhciController {
     }
 
     async fn recover_halted_intr_pipe(&self, slot_id: u8, pipe: IntrPipe) {
-        let _ = self
-            .submit_command(Trb::cmd_reset_endpoint(slot_id, pipe.dci))
-            .await;
-        let deq_with_dcs = self.hw.borrow().xfer_rings[usize::from(pipe.ring_idx)]
-            .ring
-            .current_iova_with_cycle();
-        let _ = self
-            .submit_command(Trb::cmd_set_tr_dequeue(
-                deq_with_dcs & !0xF,
-                (deq_with_dcs & 1) != 0,
-                slot_id,
-                pipe.dci,
-            ))
-            .await;
+        if !self
+            .prepare_ep_recovery(slot_id, pipe.dci, pipe.ring_idx)
+            .await
+        {
+            return;
+        }
         self.arm_interrupt_pipe(slot_id, pipe);
     }
 
@@ -1438,6 +1516,56 @@ impl XhciController {
         tt_port_number: u8,
         speed: UsbSpeedAbi,
     ) -> Result<u8, UsbError> {
+        let first = self
+            .enumerate_device_attempt(
+                root_port,
+                parent_slot_id,
+                parent_port,
+                route_string,
+                tier_depth,
+                tt_hub_slot_id,
+                tt_port_number,
+                speed,
+                false,
+            )
+            .await;
+        if first.is_ok() || speed != UsbSpeedAbi::Full {
+            return first;
+        }
+        // Per Linux `hub.c` old/new scheme fallback: some Full-Speed devices require
+        // reading the first 8 bytes of the Device Descriptor at address 0 (`BSR=1`)
+        // before accepting `SET_ADDRESS` (`BSR=0`).
+        println!(
+            "[driver-host:xhci] root_port={} parent_port={} FS enum retry with BSR=1 scheme",
+            root_port, parent_port
+        );
+        self.enumerate_device_attempt(
+            root_port,
+            parent_slot_id,
+            parent_port,
+            route_string,
+            tier_depth,
+            tt_hub_slot_id,
+            tt_port_number,
+            speed,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enumerate_device_attempt(
+        &self,
+        root_port: u8,
+        parent_slot_id: u8,
+        parent_port: u8,
+        route_string: u32,
+        tier_depth: u8,
+        tt_hub_slot_id: u8,
+        tt_port_number: u8,
+        speed: UsbSpeedAbi,
+        use_bsr_first: bool,
+    ) -> Result<u8, UsbError> {
         let enable_out = self.submit_command(Trb::cmd_enable_slot()).await?;
         let slot_id = enable_out.slot_id;
         if slot_id == 0 || usize::from(slot_id) > usize::from(self.active_max_slots) {
@@ -1474,6 +1602,8 @@ impl XhciController {
                 context_entries: 1,
                 root_hub_port: root_port,
                 is_hub: false,
+                multi_tt: false,
+                tt_think_time: 0,
                 num_ports: 0,
                 tt_hub_slot_id,
                 tt_port_number,
@@ -1512,7 +1642,11 @@ impl XhciController {
 
         let in_ctx_phys = self.dma_phys + in_ctx_off as u64;
         if let Err(err) = self
-            .submit_command(Trb::cmd_address_device(in_ctx_phys, slot_id, false))
+            .submit_command(Trb::cmd_address_device(
+                in_ctx_phys,
+                slot_id,
+                use_bsr_first,
+            ))
             .await
         {
             self.teardown_single_slot(slot_id).await;
@@ -1540,8 +1674,56 @@ impl XhciController {
                 _ => init_mps,
             }
         };
-        if prelim_mps != init_mps {
-            let _ = self.evaluate_ep0_mps(slot_id, prelim_mps).await;
+        if use_bsr_first {
+            // Transition Default -> Addressed with the device's real EP0 MaxPacketSize
+            // and the *current* EP0 ring dequeue pointer (after `GET_DESCRIPTOR(8)`).
+            let cur_ep0_iova = self.hw.borrow().xfer_rings[usize::from(ep0_ring_idx)]
+                .ring
+                .current_iova_with_cycle();
+            self.dma.zero_range(in_ctx_off, 0x1000);
+            let mut in_buf = [0u8; 33 * 64];
+            let slot_params = SlotContextParams {
+                route_string,
+                speed,
+                context_entries: 1,
+                root_hub_port: root_port,
+                is_hub: false,
+                multi_tt: false,
+                tt_think_time: 0,
+                num_ports: 0,
+                tt_hub_slot_id,
+                tt_port_number,
+            };
+            let _ = init_input_context(&mut in_buf, csz, 0, 0x3, &slot_params);
+            let ep0_params = EndpointContextParams {
+                dci: 1,
+                ep_type: XhciEndpointType::ControlBiDir,
+                max_packet_size: prelim_mps,
+                max_burst: 0,
+                interval: 0,
+                tr_dequeue_ptr_with_dcs: cur_ep0_iova,
+                avg_trb_len: 8,
+            };
+            let _ = set_input_endpoint_context(&mut in_buf, csz, &ep0_params);
+            self.dma.copy_in(in_ctx_off, &in_buf[..csz * 3]);
+            if let Err(err) = self
+                .submit_command(Trb::cmd_address_device(in_ctx_phys, slot_id, false))
+                .await
+            {
+                self.teardown_single_slot(slot_id).await;
+                return Err(err);
+            }
+            self.hw.borrow_mut().devices[d_idx].ep0_mps = prelim_mps;
+            libcanvas::system::sleep_ms(10);
+        } else if prelim_mps != init_mps {
+            if let Err(err) = self.evaluate_ep0_mps(slot_id, prelim_mps).await {
+                println!(
+                    "[driver-host:xhci] slot={} evaluate_ep0_mps({}) failed: {}",
+                    slot_id,
+                    prelim_mps,
+                    err.as_str()
+                );
+            }
         }
 
         if let Err(err) = self
@@ -1561,7 +1743,14 @@ impl XhciController {
         };
         let actual_mps = dev_desc.ep0_max_packet_size();
         if actual_mps != self.hw.borrow().devices[d_idx].ep0_mps {
-            let _ = self.evaluate_ep0_mps(slot_id, actual_mps).await;
+            if let Err(err) = self.evaluate_ep0_mps(slot_id, actual_mps).await {
+                println!(
+                    "[driver-host:xhci] slot={} evaluate_ep0_mps({}) failed: {}",
+                    slot_id,
+                    actual_mps,
+                    err.as_str()
+                );
+            }
         }
 
         let mut manufacturer = [0u8; MAX_MANUFACTURER_LEN];
@@ -1751,6 +1940,7 @@ impl XhciController {
         let mut bt_acl_in: Option<(EndpointDescriptor, u8)> = None;
         let mut bt_acl_out: Option<(EndpointDescriptor, u8)> = None;
         let mut total_eps = 0u8;
+        let mut hub_mtt_alt: Option<u8> = None;
 
         let iter = DescriptorIter::new(cfg_blob);
         let mut last_target: u8 = 0;
@@ -1758,6 +1948,14 @@ impl XhciController {
             match item {
                 ParsedDescriptor::Interface(iface) => {
                     cur_hid_idx = None;
+                    if iface.alternate_setting == 1
+                        && iface.interface_class == USB_CLASS_HUB
+                        && iface.interface_protocol == 2
+                        && dev_desc.device_class == USB_CLASS_HUB
+                        && dev_desc.device_protocol == 2
+                    {
+                        hub_mtt_alt = Some(iface.interface_number);
+                    }
                     if iface.alternate_setting == 0 {
                         if primary_iface.is_none() {
                             primary_iface = Some(iface);
@@ -2183,6 +2381,19 @@ impl XhciController {
             }
         }
 
+        let mut hub_multi_tt = false;
+        let hub_tt_think_time = hub_desc_opt.map_or(0, |h| h.tt_think_time_xhci());
+        let hs_mtt_if = match (hub_desc_opt, hub_mtt_alt) {
+            (Some(hub_desc), Some(hub_if)) if !hub_desc.is_superspeed => Some(hub_if),
+            _ => None,
+        };
+        if let Some(hub_if) = hs_mtt_if {
+            hub_multi_tt = self
+                .control_no_data(slot_id, SetupPacket::set_interface(hub_if, 1))
+                .await
+                .is_ok();
+        }
+
         if add_flags != (1 << 0) {
             let dev_copy = self.hw.borrow().devices[d_idx];
             let slot_params = SlotContextParams {
@@ -2191,6 +2402,8 @@ impl XhciController {
                 context_entries: max_dci,
                 root_hub_port: dev_copy.root_port,
                 is_hub: hub_desc_opt.is_some(),
+                multi_tt: hub_multi_tt,
+                tt_think_time: hub_tt_think_time,
                 num_ports: hub_desc_opt.map_or(0, |h| h.num_ports),
                 tt_hub_slot_id: dev_copy.tt_hub_slot_id,
                 tt_port_number: dev_copy.tt_port_number,
@@ -2236,6 +2449,8 @@ impl XhciController {
                 hw.devices[d_idx].is_hub = true;
                 hw.devices[d_idx].hub_ports = hub_desc.num_ports;
                 hw.devices[d_idx].hub_is_ss = hub_desc.is_superspeed;
+                hw.devices[d_idx].hub_multi_tt = hub_multi_tt;
+                hw.devices[d_idx].hub_tt_think_time = hub_tt_think_time;
             }
         }
 
@@ -2493,18 +2708,40 @@ impl XhciController {
             }
             let st0 = HubPortStatus::decode(raw, dev_snap.hub_is_ss);
             if st0.change != 0 {
-                let _ = self
-                    .control_no_data(
-                        hub_slot_id,
-                        SetupPacket::hub_clear_port_feature(HUB_FEAT_C_PORT_CONNECTION, port),
-                    )
-                    .await;
-                let _ = self
-                    .control_no_data(
-                        hub_slot_id,
-                        SetupPacket::hub_clear_port_feature(HUB_FEAT_C_PORT_ENABLE, port),
-                    )
-                    .await;
+                let clear_pairs: [(u16, u16); 5] = [
+                    (HUB_CHANGE_CONNECTION, HUB_FEAT_C_PORT_CONNECTION),
+                    (HUB_CHANGE_ENABLE, HUB_FEAT_C_PORT_ENABLE),
+                    (HUB_CHANGE_SUSPEND, HUB_FEAT_C_PORT_SUSPEND),
+                    (HUB_CHANGE_OVER_CURRENT, HUB_FEAT_C_PORT_OVER_CURRENT),
+                    (HUB_CHANGE_RESET, HUB_FEAT_C_PORT_RESET),
+                ];
+                for &(mask, feat) in &clear_pairs {
+                    if (st0.change & mask) != 0 {
+                        let _ = self
+                            .control_no_data(
+                                hub_slot_id,
+                                SetupPacket::hub_clear_port_feature(feat, port),
+                            )
+                            .await;
+                    }
+                }
+                if dev_snap.hub_is_ss {
+                    let ss_pairs: [(u16, u16); 3] = [
+                        (HUB_CHANGE_BH_RESET, HUB_FEAT_C_BH_PORT_RESET),
+                        (HUB_CHANGE_LINK_STATE, HUB_FEAT_C_PORT_LINK_STATE),
+                        (HUB_CHANGE_CONFIG_ERROR, HUB_FEAT_C_PORT_CONFIG_ERROR),
+                    ];
+                    for &(mask, feat) in &ss_pairs {
+                        if (st0.change & mask) != 0 {
+                            let _ = self
+                                .control_no_data(
+                                    hub_slot_id,
+                                    SetupPacket::hub_clear_port_feature(feat, port),
+                                )
+                                .await;
+                        }
+                    }
+                }
             }
 
             let existing_child = self.hw.borrow().devices[d_idx].hub_child_slots[p_idx];
@@ -2571,6 +2808,48 @@ impl XhciController {
                         SetupPacket::hub_clear_port_feature(HUB_FEAT_C_BH_PORT_RESET, port),
                     )
                     .await;
+                if final_st.connected
+                    && !final_st.enabled
+                    && self
+                        .control_no_data(
+                            hub_slot_id,
+                            SetupPacket::hub_set_port_feature(HUB_FEAT_BH_PORT_RESET, port),
+                        )
+                        .await
+                        .is_ok()
+                {
+                    let mut wtries = 0u32;
+                    while wtries < 40 {
+                        libcanvas::system::sleep_ms(12);
+                        if self
+                            .control_in(
+                                hub_slot_id,
+                                SetupPacket::hub_get_port_status(port),
+                                &mut raw,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            final_st = HubPortStatus::decode(raw, true);
+                            if !final_st.resetting && final_st.enabled {
+                                break;
+                            }
+                        }
+                        wtries += 1;
+                    }
+                    let _ = self
+                        .control_no_data(
+                            hub_slot_id,
+                            SetupPacket::hub_clear_port_feature(HUB_FEAT_C_BH_PORT_RESET, port),
+                        )
+                        .await;
+                    let _ = self
+                        .control_no_data(
+                            hub_slot_id,
+                            SetupPacket::hub_clear_port_feature(HUB_FEAT_C_PORT_RESET, port),
+                        )
+                        .await;
+                }
             }
             if !final_st.connected || !final_st.enabled {
                 port += 1;
@@ -2643,7 +2922,7 @@ impl XhciController {
 
         let mut ready = false;
         let mut attempt = 0u8;
-        while attempt < 5 {
+        while attempt < 25 {
             let tag_tur = self.next_bot_tag(d_idx);
             if self
                 .bot_command_no_data(
@@ -2665,7 +2944,7 @@ impl XhciController {
                     &mut sense,
                 )
                 .await;
-            libcanvas::system::sleep_ms(10);
+            libcanvas::system::sleep_ms(40);
             attempt += 1;
         }
         if !ready {
@@ -2727,7 +3006,7 @@ impl XhciController {
         if d_idx >= MAX_SLOTS {
             return Err(UsbError::DeviceGone);
         }
-        let (bot, lba32) = {
+        let bot = {
             let hw = self.hw.borrow();
             let dev = &hw.devices[d_idx];
             if !dev.active || !dev.bot.active {
@@ -2736,10 +3015,7 @@ impl XhciController {
             if lba.saturating_add(u64::from(blocks)) > dev.bot.total_blocks {
                 return Err(UsbError::BotFailed);
             }
-            let Ok(l32) = u32::try_from(lba) else {
-                return Err(UsbError::BotFailed);
-            };
-            (dev.bot, l32)
+            dev.bot
         };
         let total_bytes = usize::from(blocks).saturating_mul(bot.block_size as usize);
         if total_bytes == 0 || total_bytes > BOT_DATA_MAX_BYTES {
@@ -2747,10 +3023,16 @@ impl XhciController {
         }
 
         let tag = self.next_bot_tag(d_idx);
-        let cbw = if is_write {
-            CommandBlockWrapper::scsi_write10(tag, bot.lun, lba32, blocks, bot.block_size)
+        let cbw = if let Ok(lba32) = u32::try_from(lba) {
+            if is_write {
+                CommandBlockWrapper::scsi_write10(tag, bot.lun, lba32, blocks, bot.block_size)
+            } else {
+                CommandBlockWrapper::scsi_read10(tag, bot.lun, lba32, blocks, bot.block_size)
+            }
+        } else if is_write {
+            CommandBlockWrapper::scsi_write16(tag, bot.lun, lba, u32::from(blocks), bot.block_size)
         } else {
-            CommandBlockWrapper::scsi_read10(tag, bot.lun, lba32, blocks, bot.block_size)
+            CommandBlockWrapper::scsi_read16(tag, bot.lun, lba, u32::from(blocks), bot.block_size)
         }
         .ok_or(UsbError::BotFailed)?;
 
@@ -2865,11 +3147,20 @@ impl XhciController {
         if d_idx >= MAX_SLOTS {
             return Err(UsbError::DeviceGone);
         }
-        let lun = self.hw.borrow().devices[d_idx].bot.lun;
+        let (lun, total_blocks) = {
+            let hw = self.hw.borrow();
+            (
+                hw.devices[d_idx].bot.lun,
+                hw.devices[d_idx].bot.total_blocks,
+            )
+        };
         let tag = self.next_bot_tag(d_idx);
-        let _ = self
-            .bot_command_no_data(slot_id, CommandBlockWrapper::scsi_sync_cache10(tag, lun))
-            .await;
+        let cbw = if total_blocks > u64::from(u32::MAX) {
+            CommandBlockWrapper::scsi_sync_cache16(tag, lun)
+        } else {
+            CommandBlockWrapper::scsi_sync_cache10(tag, lun)
+        };
+        let _ = self.bot_command_no_data(slot_id, cbw).await;
         Ok(())
     }
 
@@ -2973,23 +3264,11 @@ impl XhciController {
         ep_dci: u8,
         ring_idx: u8,
     ) -> Result<(), UsbError> {
-        let _ = self
-            .submit_command(Trb::cmd_reset_endpoint(slot_id, ep_dci))
-            .await;
-        let deq_with_dcs = self.hw.borrow().xfer_rings[usize::from(ring_idx)]
-            .ring
-            .current_iova_with_cycle();
-        let _ = self
-            .submit_command(Trb::cmd_set_tr_dequeue(
-                deq_with_dcs & !0xF,
-                (deq_with_dcs & 1) != 0,
-                slot_id,
-                ep_dci,
-            ))
-            .await;
-        let _ = self
-            .control_no_data(slot_id, SetupPacket::clear_endpoint_halt(ep_addr))
-            .await;
+        if self.prepare_ep_recovery(slot_id, ep_dci, ring_idx).await {
+            let _ = self
+                .control_no_data(slot_id, SetupPacket::clear_endpoint_halt(ep_addr))
+                .await;
+        }
         Ok(())
     }
 
@@ -3069,24 +3348,11 @@ impl XhciController {
         if d_idx >= MAX_SLOTS {
             return;
         }
-        let r_idx = usize::from(self.hw.borrow().devices[d_idx].ep0_ring_idx);
-        if r_idx >= MAX_XFER_RINGS {
+        let r_idx = self.hw.borrow().devices[d_idx].ep0_ring_idx;
+        if usize::from(r_idx) >= MAX_XFER_RINGS {
             return;
         }
-        let _ = self
-            .submit_command(Trb::cmd_reset_endpoint(slot_id, 1))
-            .await;
-        let deq_with_dcs = self.hw.borrow().xfer_rings[r_idx]
-            .ring
-            .current_iova_with_cycle();
-        let _ = self
-            .submit_command(Trb::cmd_set_tr_dequeue(
-                deq_with_dcs & !0xF,
-                (deq_with_dcs & 1) != 0,
-                slot_id,
-                1,
-            ))
-            .await;
+        let _ = self.prepare_ep_recovery(slot_id, 1, r_idx).await;
     }
 
     async fn control_no_data(&self, slot_id: u8, setup: SetupPacket) -> Result<(), UsbError> {
@@ -3266,6 +3532,44 @@ impl XhciController {
         .await
     }
 
+    /// Abort a timed-out Command Ring entry per xHCI 1.2 §4.6.1.2/§5.4.5 and re-sync `CRCR`
+    /// only after `CRR == 0` so future commands do not stay wedged behind a hung command.
+    fn abort_command_ring(&self) {
+        struct NullSink;
+        impl InputEventSink for NullSink {
+            fn on_key(&mut self, _wire: [u8; 3]) {}
+            fn on_mouse(&mut self, _wire: [u8; 5]) {}
+        }
+
+        let crcr_off = self.op_off + OP_CRCR;
+        if (self.mmio.read32(crcr_off) & CRCR_CRR) != 0 {
+            self.mmio.write32(crcr_off, CRCR_CA);
+            let mut sink = NullSink;
+            let mut waited = 0u32;
+            while waited < 50 && (self.mmio.read32(crcr_off) & CRCR_CRR) != 0 {
+                let _ = self.pump_events(&mut sink);
+                libcanvas::system::sleep_ms(1);
+                waited += 1;
+            }
+            if (self.mmio.read32(crcr_off) & CRCR_CRR) != 0 {
+                self.mmio.write32(crcr_off, CRCR_CS);
+                let mut swaited = 0u32;
+                while swaited < 50 && (self.mmio.read32(crcr_off) & CRCR_CRR) != 0 {
+                    let _ = self.pump_events(&mut sink);
+                    libcanvas::system::sleep_ms(1);
+                    swaited += 1;
+                }
+            }
+            let _ = self.pump_events(&mut sink);
+        }
+        if (self.mmio.read32(crcr_off) & CRCR_CRR) == 0 {
+            let next_iova = self.hw.borrow().cmd_ring.current_iova_with_cycle();
+            self.mmio.write64_split(crcr_off, next_iova);
+        } else {
+            println!("[driver-host:xhci] command ring still running after CA/CS abort");
+        }
+    }
+
     async fn submit_command(&self, cmd_trb: Trb) -> Result<TrbOutcome, UsbError> {
         let ticket = {
             let mut hw = self.hw.borrow_mut();
@@ -3276,7 +3580,14 @@ impl XhciController {
                 .ok_or(UsbError::NoWaiters)?
         };
         self.ring_doorbell(0, 0);
-        let out = self.await_ticket(ticket, CMD_TIMEOUT_TICKS).await?;
+        let out = match self.await_ticket(ticket, CMD_TIMEOUT_TICKS).await {
+            Ok(out) => out,
+            Err(UsbError::ControllerTimeout) => {
+                self.abort_command_ring();
+                return Err(UsbError::ControllerTimeout);
+            }
+            Err(err) => return Err(err),
+        };
         if out.is_cmd_ok() {
             Ok(out)
         } else {
@@ -3329,6 +3640,16 @@ impl XhciController {
         self.dma
             .write64_dma(DCBAA_OFF + usize::from(slot_id) * 8, 0);
         let mut hw = self.hw.borrow_mut();
+        let was_bt = hw.devices[d_idx].bt.active;
+        let clear_bit = !(1u32 << d_idx);
+        hw.hub_dirty_mask &= clear_bit;
+        hw.intr_halt_mask &= clear_bit;
+        hw.bt_halt_mask &= clear_bit;
+        if was_bt {
+            hw.bt_rx_head = 0;
+            hw.bt_rx_tail = 0;
+            hw.bt_rx_count = 0;
+        }
         hw.devices[d_idx] = DeviceSlot::EMPTY;
         let mut r = 0usize;
         while r < MAX_XFER_RINGS {
@@ -3339,6 +3660,8 @@ impl XhciController {
             }
             r += 1;
         }
+        drop(hw);
+        self.inventory_dirty.set(true);
     }
 
     fn alloc_xfer_ring(&self, slot_id: u8, dci: u8) -> Option<u8> {
@@ -3436,6 +3759,7 @@ fn wait_mmio_mask(
 /// port ranges (Cap ID `2`, `"USB "`).
 fn perform_bios_handoff_and_port_scan(mmio: &MappedWin, caps: &XhciCapabilities) -> (bool, u64) {
     let mut bios_done = false;
+    let mut saw_legacy_cap = false;
     let mut usb3_mask = 0u64;
     let mut ext_off = caps.xecp_offset;
     if ext_off == 0 {
@@ -3453,10 +3777,17 @@ fn perform_bios_handoff_and_port_scan(mmio: &MappedWin, caps: &XhciCapabilities)
         if cap_id == XECP_ID_LEGACY {
             let leg = mmio.read32(ext_off);
             mmio.write32(ext_off, leg | USBLEGSUP_OS_OWNED);
-            let _ = wait_mmio_mask(mmio, ext_off, USBLEGSUP_BIOS_OWNED, false, 1000);
-            let ctl = mmio.read32(ext_off + 4);
-            mmio.write32(ext_off + 4, ctl & 0xE000_0000);
-            bios_done = true;
+            let released = wait_mmio_mask(mmio, ext_off, USBLEGSUP_BIOS_OWNED, false, 1000);
+            if !released {
+                println!(
+                    "[driver-host:xhci] BIOS did not release USBLEGSUP within 1000 ms (val={:#x})",
+                    mmio.read32(ext_off)
+                );
+            }
+            // Clear all SMI enable bits (`0..=16`) and write-1-to-clear SMI status bits (`31:29`).
+            mmio.write32(ext_off + 4, 0xE000_0000);
+            bios_done = released;
+            saw_legacy_cap = true;
         } else if cap_id == XECP_ID_PROTOCOL && ext_off + 12 <= mmio.len {
             let name_dw1 = mmio.read32(ext_off + 4);
             let dw2 = mmio.read32(ext_off + 8);
@@ -3480,7 +3811,7 @@ fn perform_bios_handoff_and_port_scan(mmio: &MappedWin, caps: &XhciCapabilities)
         ext_off = ext_off.saturating_add(next_dwords * 4);
         guard += 1;
     }
-    if !bios_done {
+    if !saw_legacy_cap {
         bios_done = true;
     }
     (bios_done, usb3_mask)

@@ -4073,22 +4073,30 @@ fn run_driver_binding_and_handoff(
                 // `Interrupt::create_from_resource` on real hardware, before
                 // it ever reached the polling fallback. Whether that hits
                 // NVMe, xHCI or the NIC depended purely on BDF order.
-                let want_vectors: u32 = 8;
-                let (next_base_vector, available_vectors) = match IRQ_VECTOR_WINDOW
-                    .allocate(want_vectors)
-                {
-                    Some((base, count)) => (base, count as u16),
-                    None => {
-                        // Exhausted: plan with zero vectors so the planner
-                        // lands on INTx/polling instead of minting a vector
-                        // the kernel cannot deliver.
-                        println!(
+                let want_vectors: u32 =
+                    if matches!(manifest.irq_preference, IrqPreference::IntxOnly) {
+                        0
+                    } else {
+                        u32::from(manifest.max_vectors)
+                            .min(huesos_abi::msi_vectors::PCI_MSI_MAX_VECTORS_PER_DEVICE)
+                    };
+                let (next_base_vector, available_vectors) = if want_vectors == 0 {
+                    (huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE, 0)
+                } else {
+                    match IRQ_VECTOR_WINDOW.allocate(want_vectors) {
+                        Some((base, count)) => (base, count as u16),
+                        None => {
+                            // Exhausted: plan with zero vectors so the planner
+                            // lands on INTx/polling instead of minting a vector
+                            // the kernel cannot deliver.
+                            println!(
                                 "[pci-manager] obs i1-irq bdf={:02x}:{:02x}.{} status=vector-window-exhausted fallback=polling",
                                 lease.address.bus(),
                                 lease.address.device(),
                                 lease.address.function()
                             );
-                        (huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE, 0)
+                            (huesos_abi::msi_vectors::PCI_MSI_VECTOR_BASE, 0)
+                        }
                     }
                 };
                 let irq_ctx = InterruptAllocatorContext {
