@@ -28,12 +28,12 @@ use huesos_usb::hid::{
     MAX_HID_KEY_EVENTS,
 };
 use huesos_usb::hub::{
-    append_route_port, HubDescriptor, HubPortStatus, HUB_CHANGE_BH_RESET,
-    HUB_CHANGE_CONFIG_ERROR, HUB_CHANGE_CONNECTION, HUB_CHANGE_ENABLE, HUB_CHANGE_LINK_STATE,
-    HUB_CHANGE_OVER_CURRENT, HUB_CHANGE_RESET, HUB_CHANGE_SUSPEND, HUB_FEAT_BH_PORT_RESET,
-    HUB_FEAT_C_BH_PORT_RESET, HUB_FEAT_C_PORT_CONFIG_ERROR, HUB_FEAT_C_PORT_CONNECTION,
-    HUB_FEAT_C_PORT_ENABLE, HUB_FEAT_C_PORT_LINK_STATE, HUB_FEAT_C_PORT_OVER_CURRENT,
-    HUB_FEAT_C_PORT_RESET, HUB_FEAT_C_PORT_SUSPEND, HUB_FEAT_PORT_POWER, HUB_FEAT_PORT_RESET,
+    append_route_port, HubDescriptor, HubPortStatus, HUB_CHANGE_BH_RESET, HUB_CHANGE_CONFIG_ERROR,
+    HUB_CHANGE_CONNECTION, HUB_CHANGE_ENABLE, HUB_CHANGE_LINK_STATE, HUB_CHANGE_OVER_CURRENT,
+    HUB_CHANGE_RESET, HUB_CHANGE_SUSPEND, HUB_FEAT_BH_PORT_RESET, HUB_FEAT_C_BH_PORT_RESET,
+    HUB_FEAT_C_PORT_CONFIG_ERROR, HUB_FEAT_C_PORT_CONNECTION, HUB_FEAT_C_PORT_ENABLE,
+    HUB_FEAT_C_PORT_LINK_STATE, HUB_FEAT_C_PORT_OVER_CURRENT, HUB_FEAT_C_PORT_RESET,
+    HUB_FEAT_C_PORT_SUSPEND, HUB_FEAT_PORT_POWER, HUB_FEAT_PORT_RESET,
 };
 use huesos_usb::xhci::{
     default_ep0_mps, init_input_context, portsc_preserve_rw, portsc_speed,
@@ -1642,11 +1642,7 @@ impl XhciController {
 
         let in_ctx_phys = self.dma_phys + in_ctx_off as u64;
         if let Err(err) = self
-            .submit_command(Trb::cmd_address_device(
-                in_ctx_phys,
-                slot_id,
-                use_bsr_first,
-            ))
+            .submit_command(Trb::cmd_address_device(in_ctx_phys, slot_id, use_bsr_first))
             .await
         {
             self.teardown_single_slot(slot_id).await;
