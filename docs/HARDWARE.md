@@ -97,9 +97,12 @@ Open items on this machine:
 
 - Battery telemetry is missing (`acpi -b`) while thermal zones work (`acpi -t`,
   `btop`), which points at the unsupported `EmbeddedControl` OpRegion (battery
-  `_BIF`/`_BST` methods) rather than a whole-namespace failure. Mediated EC
-  access is tracked in [`ROADMAP.md`](ROADMAP.md) Part II; the power path
-  itself no longer depends on namespace completeness.
+  `_BIF`/`_BST` methods) rather than a whole-namespace failure. The native EC
+  work (battery, fan RPM/PWM, hotkeys) is tracked in
+  [`ROADMAP.md`](ROADMAP.md) Part II with firmware-dump research in
+  [`EC_ITE_AL325A.md`](EC_ITE_AL325A.md); the power path itself no longer
+  depends on namespace completeness.
+- The I2C(-HID) touchpad does not work yet (USB mouse used today).
 - Native AMD Ryzen HD Audio speaker driver remains open.
 
 ### MSI Modern 15 B5M
