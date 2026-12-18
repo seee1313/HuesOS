@@ -1802,10 +1802,11 @@ static void hues_probe_s5_ns(
 
 /*
  * Raw-AML recovery implemented in Rust over the sealed archive (shared
- * scanner with the kernel S5 fallback). Returns 1 and writes the decoded
- * SLP_TYPa/SLP_TYPb when a DSDT/SSDT \_S5_ package is found, else 0.
+ * scanner with the kernel S5 fallback). Returns 0 when nothing is found,
+ * otherwise a packed positive value (1 << 16) | (typb << 8) | typa — the
+ * same encoding as the phase-4 result, so no pointers cross the boundary.
  */
-extern int hues_rust_archive_s5(uacpi_u8 *out_typa, uacpi_u8 *out_typb);
+extern int hues_rust_archive_s5(void);
 
 static void hues_probe_s5(
     uacpi_u8 *out_avail,
@@ -1823,24 +1824,23 @@ static void hues_probe_s5(
      * prepare_for_sleep paths still see valid SLP_TYPs.
      */
     {
-        uacpi_u8 typa = 0u;
-        uacpi_u8 typb = 0u;
-        if (!hues_rust_archive_s5(&typa, &typb))
+        int packed = hues_rust_archive_s5();
+        if (packed <= 0)
             return;
-        *out_typa = typa;
-        *out_typb = typb;
+        *out_typa = (uacpi_u8)((unsigned)packed & 0x7u);
+        *out_typb = (uacpi_u8)(((unsigned)packed >> 8) & 0x7u);
         *out_avail = 1u;
         *out_diag = HUES_S5_DIAG_OK;
         *out_status_code = 0u;
         g_cached_s5_valid = 1u;
-        g_cached_s5_typa = typa;
-        g_cached_s5_typb = typb;
+        g_cached_s5_typa = *out_typa;
+        g_cached_s5_typb = *out_typb;
         g_cached_s5_diag = HUES_S5_DIAG_OK;
         g_cached_s5_status_code = 0u;
         uacpi_info(
             "hues: _S5_ recovered from raw archive AML: %u/%u\n",
-            (unsigned)typa,
-            (unsigned)typb);
+            (unsigned)*out_typa,
+            (unsigned)*out_typb);
     }
 }
 

@@ -288,22 +288,15 @@ fn find_s5_in_bytes(bytes: &[u8], header: &ArchiveV2Header) -> Option<(u8, u8)> 
 }
 
 /// C shim entry point: raw-AML `\_S5_` recovery for [`find_s5_in_archive`].
-/// Returns 1 and writes the decoded values when found, else 0.
+/// Returns 0 when nothing was found, otherwise a positive packed value
+/// `(1 << 16) | (typb << 8) | typa` (same encoding as shim phase 4), so the
+/// boundary stays pointer-free.
 #[unsafe(no_mangle)]
-pub extern "C" fn hues_rust_archive_s5(out_typa: *mut u8, out_typb: *mut u8) -> i32 {
-    if out_typa.is_null() || out_typb.is_null() {
-        return 0;
-    }
+pub extern "C" fn hues_rust_archive_s5() -> i32 {
     let Some((typa, typb)) = find_s5_in_archive() else {
         return 0;
     };
-    // SAFETY: both pointers are non-null foreign outputs owned by the C
-    // caller for the duration of the call.
-    unsafe {
-        *out_typa = typa;
-        *out_typb = typb;
-    }
-    1
+    (1 << 16) | (i32::from(typb) << 8) | i32::from(typa)
 }
 
 #[cfg(test)]
