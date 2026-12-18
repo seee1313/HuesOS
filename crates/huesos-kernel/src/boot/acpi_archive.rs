@@ -137,7 +137,7 @@ pub fn build(rsdp_physical: u64) -> Result<Vec<u8>, ArchiveBuildError> {
     if !have_fadt || !have_dsdt {
         use core::fmt::Write;
         let mut writer = huesos_arch::serial::SerialWriter;
-        let _ = writeln!(writer, "[uACPI] archive missing FACP/DSDT after csum filter");
+        let _ = writeln!(writer, "[uACPI] FACP/DSDT missing after csum filter");
         return Err(ArchiveBuildError::MissingCriticalTable);
     }
 
