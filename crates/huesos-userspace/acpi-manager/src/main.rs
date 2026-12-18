@@ -317,11 +317,10 @@ pub extern "C" fn _start() -> ! {
     let initial_s5_typs = loaded_s5
         .available
         .then_some((loaded_s5.slp_typa, loaded_s5.slp_typb));
-    let initial_s5_reason = if loaded_s5.available {
-        huesos_abi::power::S5DiagReason::Ok
-    } else {
-        huesos_abi::power::S5DiagReason::NsInitPending
-    };
+    // Publish the real probe verdict (e.g. `NotFound` + uACPI status) instead of
+    // masking it behind `NsInitPending`: the pending state is already carried by
+    // `FLAG_S5_NS_INIT_PENDING`, while the reason/status fields stay truthful
+    // so `acpi` can show what the namespace probe actually saw.
     let mut power_vmo: Option<(Vmo, u32)> = publish_diag_hpwr(
         &bootstrap,
         generation,
@@ -329,8 +328,8 @@ pub extern "C" fn _start() -> ! {
         last_heartbeat,
         None,
         huesos_abi::power::FLAG_S5_NS_INIT_PENDING,
-        initial_s5_reason,
-        0,
+        loaded_s5.diag,
+        loaded_s5.status_code,
         initial_s5_typs,
     );
     let mut ns_init_attempted = false;

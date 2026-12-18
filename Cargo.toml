@@ -19,6 +19,7 @@ members = [
     "crates/huesos-hxfs",
     "crates/huesos-hxfs-proto",
     "crates/huesos-uacpi",
+    "crates/huesos-amlscan",
     "crates/huesos-decoder-fuzz",
     "crates/huesos-lifecycle",
     "crates/huesos-iommu",

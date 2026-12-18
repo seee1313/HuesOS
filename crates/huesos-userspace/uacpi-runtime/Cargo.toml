@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 huesos-abi = { path = "../../huesos-abi" }
+huesos-amlscan = { path = "../../huesos-amlscan" }
 libcanvas = { path = "../libcanvas" }
 spin = "0.9"
 

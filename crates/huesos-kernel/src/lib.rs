@@ -242,9 +242,6 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
             }
         }
     });
-    if uacpi_tables_ready {
-        boot::acpi_policy::latch_fadt_power_regs();
-    }
     let acpi_archive = if uacpi_tables_ready {
         match boot_info
             .rsdp_addr
@@ -265,6 +262,13 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
     } else {
         None
     };
+    // Latch FADT power registers and the raw-AML \_S5_ fallback only after
+    // archive construction, so the latched view matches what the Ring-3
+    // archive actually retained (soft checksum policy) and the diagnostics
+    // report one coherent picture.
+    if uacpi_tables_ready {
+        boot::acpi_policy::latch_fadt_power_regs();
+    }
 
     let acpi_snapshot_id = acpi_archive
         .as_deref()

@@ -25,6 +25,7 @@ huesos-fb = { path = "../huesos-fb" }
 huesos-abi = { path = "../huesos-abi" }
 huesos-alloc = { path = "../huesos-alloc" }
 huesos-uacpi = { path = "../huesos-uacpi" }
+huesos-amlscan = { path = "../huesos-amlscan" }
 huesos-iommu = { path = "../huesos-iommu" }
 huesos-pci = { path = "../huesos-pci" }
 huesos-sched = { path = "../huesos-sched" }

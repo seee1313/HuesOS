@@ -121,6 +121,12 @@ static void hues_install_osi_logger(void)
 static void hues_cache_s5_after_load(void);
 static void hues_reset_cached_s5(void);
 static int hues_cached_s5_values(uacpi_u8 *out_typa, uacpi_u8 *out_typb);
+static void hues_probe_s5(
+    uacpi_u8 *out_avail,
+    uacpi_u8 *out_typa,
+    uacpi_u8 *out_typb,
+    uacpi_u8 *out_diag,
+    uacpi_u8 *out_status_code);
 
 int hues_uacpi_load_namespace(
     uacpi_u32 loop_timeout_secs,
@@ -233,6 +239,70 @@ int hues_uacpi_initialize_namespace(
 extern uacpi_status hues_uacpi_dispatch_sci(void);
 extern int hues_uacpi_install_hotplug_notify(void);
 
+/*
+ * Evaluate _PTS(Arg0=5) the same way uACPI's eval_sleep_helper does, but never
+ * make the failure fatal: a missing _PTS is normal and maps to OK (uACPI and
+ * ACPICA do the same), and any other error is only logged so the kernel S5
+ * fallback can still attempt power-off. Previously
+ * uacpi_prepare_for_sleep_state() returned right after a failed _S5_ lookup and
+ * skipped _PTS entirely on firmware with a degraded AML namespace load.
+ */
+static uacpi_status hues_eval_pts_s5(void)
+{
+    uacpi_object *arg;
+    uacpi_object_array args;
+    uacpi_status ret;
+
+    arg = uacpi_create_object(UACPI_OBJECT_INTEGER);
+    if (arg == UACPI_NULL)
+        return UACPI_STATUS_OUT_OF_MEMORY;
+    arg->integer = UACPI_SLEEP_STATE_S5;
+    args.objects = &arg;
+    args.count = 1;
+
+    ret = uacpi_eval(uacpi_namespace_root(), "_PTS", &args, UACPI_NULL);
+    if (ret == UACPI_STATUS_NOT_FOUND) {
+        ret = UACPI_STATUS_OK;
+    } else if (ret != UACPI_STATUS_OK) {
+        uacpi_warn(
+            "hues: _PTS(5) evaluation failed: %s (0x%x)\n",
+            uacpi_status_to_string(ret),
+            (unsigned)ret);
+    }
+
+    uacpi_object_unref(arg);
+    return ret;
+}
+
+/* _SST(0) "sleep indicator off" for S5, matching uACPI eval_sst_for_state(). */
+static void hues_eval_sst_zero(void)
+{
+    uacpi_object *arg;
+    uacpi_object_array args;
+    uacpi_status ret;
+
+    arg = uacpi_create_object(UACPI_OBJECT_INTEGER);
+    if (arg == UACPI_NULL)
+        return;
+    arg->integer = 0;
+    args.objects = &arg;
+    args.count = 1;
+
+    ret = uacpi_eval(
+        uacpi_namespace_get_predefined(UACPI_PREDEFINED_NAMESPACE_SI),
+        "_SST",
+        &args,
+        UACPI_NULL);
+    if (ret != UACPI_STATUS_OK && ret != UACPI_STATUS_NOT_FOUND) {
+        uacpi_warn(
+            "hues: _SST(0) evaluation failed: %s (0x%x)\n",
+            uacpi_status_to_string(ret),
+            (unsigned)ret);
+    }
+
+    uacpi_object_unref(arg);
+}
+
 uacpi_i64 hues_uacpi_namespace_phase(
     uacpi_u32 phase,
     uacpi_u32 loop_timeout_secs,
@@ -257,39 +327,40 @@ uacpi_i64 hues_uacpi_namespace_phase(
         return (uacpi_i64)(uacpi_i32)hues_uacpi_install_hotplug_notify();
     }
     if (phase == 4) {
-        uacpi_status st;
+        uacpi_u8 avail = 0u;
+        uacpi_u8 typa = 0u;
+        uacpi_u8 typb = 0u;
+        uacpi_u8 diag = 0u;
+        uacpi_u8 status_code = 0u;
+        uacpi_u8 cached_a = 0u;
+        uacpi_u8 cached_b = 0u;
+
         uacpi_context_set_loop_timeout(loop_timeout_secs);
         uacpi_context_set_max_call_stack_depth(max_stack_depth);
-        st = uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S5);
-        if (st == UACPI_STATUS_OK
-            && g_uacpi_rt_ctx.last_sleep_typ_a != UACPI_SLEEP_TYP_INVALID) {
-            uacpi_u8 typa = g_uacpi_rt_ctx.last_sleep_typ_a & 0x7u;
-            uacpi_u8 typb = (g_uacpi_rt_ctx.last_sleep_typ_b != UACPI_SLEEP_TYP_INVALID)
-                ? (g_uacpi_rt_ctx.last_sleep_typ_b & 0x7u)
-                : typa;
+
+        /*
+         * Resolve the sleep types first (uACPI prepare_for_sleep_state order),
+         * but never let a missing \_S5_ skip _PTS/_SST: firmware preparation is
+         * independent of the namespace sleep-type lookup, and the kernel S5
+         * fallback can still supply SLP_TYP from raw DSDT AML afterwards.
+         */
+        hues_probe_s5(&avail, &typa, &typb, &diag, &status_code);
+        if (!avail && hues_cached_s5_values(&cached_a, &cached_b)) {
+            typa = cached_a;
+            typb = cached_b;
+            avail = 1u;
+        }
+
+        (void)hues_eval_pts_s5();
+        hues_eval_sst_zero();
+
+        if (avail) {
             return (uacpi_i64)((1u << 16) | ((uacpi_u32)typb << 8) | (uacpi_u32)typa);
         }
-        {
-            uacpi_u8 cached_a = 0u;
-            uacpi_u8 cached_b = 0u;
-            if (hues_cached_s5_values(&cached_a, &cached_b)) {
-                uacpi_warn(
-                    "hues: prepare_for_sleep_state(S5) did not succeed (st=%s 0x%x); using cached _S5_ %u/%u\n",
-                    uacpi_status_to_string(st),
-                    (unsigned)st,
-                    (unsigned)cached_a,
-                    (unsigned)cached_b);
-                return (uacpi_i64)((1u << 16) | ((uacpi_u32)cached_b << 8) | (uacpi_u32)cached_a);
-            }
-        }
-        if (st != UACPI_STATUS_OK) {
-            uacpi_warn(
-                "hues: prepare_for_sleep_state(S5) failed: %s (0x%x)\n",
-                uacpi_status_to_string(st),
-                (unsigned)st);
-        } else {
-            uacpi_warn("hues: prepare_for_sleep_state(S5) returned OK but SLP_TYPa is invalid\n");
-        }
+        uacpi_warn(
+            "hues: _S5_ unavailable for S5 transition (diag=%u status=0x%x)\n",
+            (unsigned)diag,
+            (unsigned)status_code);
         return 0;
     }
     return (uacpi_i64)(uacpi_i32)UACPI_STATUS_INVALID_ARGUMENT;
@@ -1629,7 +1700,7 @@ static int hues_cached_s5_values(uacpi_u8 *out_typa, uacpi_u8 *out_typb)
     return 1;
 }
 
-static void hues_probe_s5(
+static void hues_probe_s5_ns(
     uacpi_u8 *out_avail,
     uacpi_u8 *out_typa,
     uacpi_u8 *out_typb,
@@ -1727,6 +1798,50 @@ static void hues_probe_s5(
 
     if (s5_obj != UACPI_NULL)
         uacpi_object_unref(s5_obj);
+}
+
+/*
+ * Raw-AML recovery implemented in Rust over the sealed archive (shared
+ * scanner with the kernel S5 fallback). Returns 0 when nothing is found,
+ * otherwise a packed positive value (1 << 16) | (typb << 8) | typa — the
+ * same encoding as the phase-4 result, so no pointers cross the boundary.
+ */
+extern int hues_rust_archive_s5(void);
+
+static void hues_probe_s5(
+    uacpi_u8 *out_avail,
+    uacpi_u8 *out_typa,
+    uacpi_u8 *out_typb,
+    uacpi_u8 *out_diag,
+    uacpi_u8 *out_status_code)
+{
+    hues_probe_s5_ns(out_avail, out_typa, out_typb, out_diag, out_status_code);
+    if (*out_avail)
+        return;
+    /*
+     * The namespace load may have dropped the declaration (or shipped a
+     * package the interpreter rejects). Recover the values from raw AML so
+     * prepare_for_sleep paths still see valid SLP_TYPs.
+     */
+    {
+        int packed = hues_rust_archive_s5();
+        if (packed <= 0)
+            return;
+        *out_typa = (uacpi_u8)((unsigned)packed & 0x7u);
+        *out_typb = (uacpi_u8)(((unsigned)packed >> 8) & 0x7u);
+        *out_avail = 1u;
+        *out_diag = HUES_S5_DIAG_OK;
+        *out_status_code = 0u;
+        g_cached_s5_valid = 1u;
+        g_cached_s5_typa = *out_typa;
+        g_cached_s5_typb = *out_typb;
+        g_cached_s5_diag = HUES_S5_DIAG_OK;
+        g_cached_s5_status_code = 0u;
+        uacpi_info(
+            "hues: _S5_ recovered from raw archive AML: %u/%u\n",
+            (unsigned)*out_typa,
+            (unsigned)*out_typb);
+    }
 }
 
 static void hues_cache_s5_after_load(void)

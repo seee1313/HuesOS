@@ -7970,12 +7970,22 @@ impl DriverManager {
                             self.acpi_phase = message.detail;
                         }
                         (acpi_manager::Opcode::PowerOffPrepared, _) => {
+                            // The pre-quiesce HPWR read in `start_quiesce` can be
+                            // stale by the time the manager answers. Trust the
+                            // reply when it carries valid values; otherwise
+                            // refresh from the live HPWR snapshot instead of
+                            // keeping the pre-quiesce numbers.
+                            let fresh = self.read_hpwr_snapshot();
                             if let Some(q) = self.pending_quiesce.as_mut() {
                                 let (v, a, b) = huesos_abi::power::unpack_s5_detail(message.detail);
                                 if v {
                                     q.s5_valid = true;
                                     q.typa = a;
                                     q.typb = b;
+                                } else {
+                                    q.s5_valid = fresh.s5_available();
+                                    q.typa = fresh.s5_slp_typa & 0x7;
+                                    q.typb = fresh.s5_slp_typb & 0x7;
                                 }
                                 q.acpi_done = true;
                             }
