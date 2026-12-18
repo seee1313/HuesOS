@@ -29,6 +29,7 @@ treating roadmaps as current feature claims.
 ## Firmware, PCI, storage, networking, and display
 
 - [ACPI_RING3.md](ACPI_RING3.md), [UACPI.md](UACPI.md), [IOAPIC_ROUTING.md](IOAPIC_ROUTING.md), [IOMMU_VTD.md](IOMMU_VTD.md).
+- [EC_ITE_AL325A.md](EC_ITE_AL325A.md) — ITE embedded controller (AL325A) firmware-dump notes: identity, host interfaces, and the native `driver-host-ec` plan (battery, fan RPM/PWM, hotkeys).
 - [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md), [USB_XHCI.md](USB_XHCI.md).
 - [NVME.md](NVME.md), [HXFS_DESIGN.md](HXFS_DESIGN.md), [HXFS_V6.md](HXFS_V6.md),
   [KEY_BROKER.md](KEY_BROKER.md), [VERIFIED_BOOT_TPM.md](VERIFIED_BOOT_TPM.md),

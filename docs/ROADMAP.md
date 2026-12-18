@@ -180,14 +180,18 @@ without altering core kernel invariants:
   into `driver-manager`'s unified pointer mux alongside USB HID mice, plus
   Ring-3 ACPI `PNP0C0A` battery (`_BIF`/`_BIX`, `_BST`) and thermal-zone
   (`_TMP`) telemetry. Status on Infinix YL51A5: thermal `_TMP` telemetry works
-  (`acpi -t`, `btop`), while `PNP0C0A` battery is missing (`acpi -b`). Root
-  cause suspect: the battery methods read the `EmbeddedControl` OpRegion, which
-  the Ring-3 broker deliberately degrades as unsupported (see
-  `hues_uacpi_log` "unsupported OpRegion"), so `_BIF`/`_BST` reads never reach
-  the EC — a missing EC subsystem, not a whole-namespace failure. Fix path: a
-  mediated EC driver plus a broker `EmbeddedControl` region handler (bounded EC
-  reads/writes), then battery telemetry; EC-based hotkeys and brightness
-  follow the same subsystem.
+  (`acpi -t`, `btop`); the touchpad is I2C(-HID) and **not working** (USB
+  mouse today) — needs an I2C controller + I2C-HID stack, and follows the EC
+  work below as the next hardware item.
+- **Native ITE EC driver (`driver-host-ec`, EC + battery + fan):** see the
+  dedicated firmware-dump notes in [`EC_ITE_AL325A.md`](EC_ITE_AL325A.md).
+  `PNP0C0A` battery is missing (`acpi -b`) because `_BIF`/`_BST` read the
+  `EmbeddedControl` OpRegion, which the Ring-3 broker degrades as unsupported
+  (`hues_uacpi_log` "unsupported OpRegion"); ACPI also never exports fan
+  RPM/PWM ("птичьи права" per tester). Plan: mediated EC service (ACPI EC
+  protocol on `0x62`/`0x66`, read-only probes first) + broker
+  `EmbeddedControl` region handler → battery telemetry, then native fan
+  RPM/PWM, EC hotkeys and brightness surfaces.
 - **S3 Suspend/Resume (future):** context-preserving suspend-to-RAM with SCI/
   GPE wake, reusing the `_PTS`/`_SST` and FADT PM1 `SLP_TYPa/b` plumbing proven
   by the S5 campaign. Firmware side is known-good: Linux S3 suspend/resume
