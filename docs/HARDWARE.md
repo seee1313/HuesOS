@@ -95,11 +95,11 @@ Observed HuesOS-relevant coverage from reports up through PR #322 (`7c713c1`):
 
 Open items on this machine:
 
-- AML namespace load can still abort mid-DSDT on this AMI firmware (that is how
-  `\_S5_` used to go missing). Whether battery (`acpi -b`) and thermal
-  (`acpi -t`) objects survive the degraded load is the next thing to verify and
-  repair on the namespace side; the power path itself no longer depends on
-  namespace completeness.
+- Battery telemetry is missing (`acpi -b`) while thermal zones work (`acpi -t`,
+  `btop`), which points at the unsupported `EmbeddedControl` OpRegion (battery
+  `_BIF`/`_BST` methods) rather than a whole-namespace failure. Mediated EC
+  access is tracked in [`ROADMAP.md`](ROADMAP.md) Part II; the power path
+  itself no longer depends on namespace completeness.
 - Native AMD Ryzen HD Audio speaker driver remains open.
 
 ### MSI Modern 15 B5M
