@@ -191,23 +191,20 @@ fn render_s5_fallback_diag(
         bytes: [0u8; 96],
         len: 0,
     };
-    let _ = core::fmt::write(
-        &mut buf,
-        format_args!(
-            "S5: {} v={} pm={:#x} ev={:#x} smi={:#x}/{:#x} sci={}>{} t={}/{} tr={}",
-            s5_src,
-            u8::from(s5_valid),
-            pm1a_val,
-            evt_val,
-            smi_p,
-            smi_v,
-            sci_before,
-            sci_after,
-            typa & 0x7,
-            typb & 0x7,
-            u8::from(attempted),
-        ),
-    );
+    let _ = core::fmt::write(&mut buf, format_args!("S5: {} ", s5_src));
+    let _ = core::fmt::write(&mut buf, format_args!("v={} ", u8::from(s5_valid)));
+    let _ = core::fmt::write(&mut buf, format_args!("pm={:#x} ", pm1a_val));
+    let _ = core::fmt::write(&mut buf, format_args!("ev={:#x} ", evt_val));
+    let _ = core::fmt::write(&mut buf, format_args!("smi={:#x}/{:#x} ", smi_p, smi_v));
+    // `2` is the "SCI_EN was never sampled" sentinel (S5 transition not
+    // attempted). Render it explicitly instead of the cryptic "sci=2>2".
+    if sci_before <= 1 && sci_after <= 1 {
+        let _ = core::fmt::write(&mut buf, format_args!("sci={}>{} ", sci_before, sci_after));
+    } else {
+        let _ = buf.write_str("sci=n/a ");
+    }
+    let _ = core::fmt::write(&mut buf, format_args!("t={}/{} ", typa & 0x7, typb & 0x7));
+    let _ = core::fmt::write(&mut buf, format_args!("tr={}", u8::from(attempted)));
     if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.len]) {
         huesos_fb::shutdown_render_diag(text);
     }

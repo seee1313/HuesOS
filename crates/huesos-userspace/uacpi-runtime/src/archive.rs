@@ -200,12 +200,30 @@ fn translate_archive(
             .checked_add(u64::from(index) * MAPPING_ENTRY_BYTES as u64)?;
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(MAPPING_ENTRY_BYTES)?;
-        let mapping = acpi_archive::decode_v2_mapping(bytes.get(start..end)?).ok()?;
-        let mapping_end = mapping.physical_address.checked_add(mapping.length)?;
+        // A truncated entry table ends translation; one corrupt entry only
+        // removes its own range, so keep scanning the remaining entries
+        // instead of poisoning every later translation.
+        let mapping = match bytes.get(start..end) {
+            Some(slice) => match acpi_archive::decode_v2_mapping(slice) {
+                Ok(mapping) => mapping,
+                Err(_) => continue,
+            },
+            None => break,
+        };
+        let mapping_end = match mapping.physical_address.checked_add(mapping.length) {
+            Some(end) => end,
+            None => continue,
+        };
         if physical_address >= mapping.physical_address && physical_end <= mapping_end {
             let delta = physical_address - mapping.physical_address;
-            let archive_offset = mapping.offset.checked_add(delta)?;
-            let archive_end = archive_offset.checked_add(length)?;
+            let archive_offset = match mapping.offset.checked_add(delta) {
+                Some(offset) => offset,
+                None => continue,
+            };
+            let archive_end = match archive_offset.checked_add(length) {
+                Some(end) => end,
+                None => continue,
+            };
             if archive_end > header.total_size {
                 return None;
             }

@@ -32,8 +32,9 @@ pub use pci::{
 };
 pub use primitives::dispatch_suppressed;
 
-/// Pinned vendored uACPI revision compiled by this runtime scaffold.
-pub const UPSTREAM_REVISION: &str = "9c9b26d6291a1cdd9014cc5bb6b03e596697cbfd";
+/// Pinned vendored uACPI revision compiled by this runtime scaffold
+/// (tag 7.0.0, matching `third_party/uacpi/UPSTREAM`).
+pub const UPSTREAM_REVISION: &str = "686a9a52d9ad72690406d7cada82801377d5e2fa";
 
 /// Whether any privileged host callback is active in this build stage.
 ///
@@ -59,4 +60,15 @@ pub enum RuntimeStage {
 /// Return the current immutable runtime build stage.
 pub const fn runtime_stage() -> RuntimeStage {
     RuntimeStage::PciMediationReady
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UPSTREAM_REVISION;
+
+    #[test]
+    fn upstream_revision_matches_vendored_marker() {
+        let marker = include_str!("../../../../third_party/uacpi/UPSTREAM");
+        assert!(marker.contains(UPSTREAM_REVISION), "marker mismatch");
+    }
 }

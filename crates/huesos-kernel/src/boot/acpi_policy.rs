@@ -98,6 +98,11 @@ pub fn latch_fadt_power_regs() {
     }
     let mut power_regs = extract_fadt_power_regs(bytes);
     power_regs.s5_slp_typs = find_s5_in_loaded_tables();
+    if power_regs.s5_slp_typs.is_none() {
+        use core::fmt::Write;
+        let mut serial = huesos_arch::serial::SerialWriter;
+        let _ = writeln!(serial, "[uACPI] _S5_ not in raw AML; S5 fallback off");
+    }
     FADT_POWER_REGS.call_once(|| power_regs);
 }
 
@@ -436,7 +441,7 @@ fn find_s5_in_loaded_tables() -> Option<(u8, u8)> {
             }
         }
     }
-    let count = huesos_uacpi::table_count().min(64);
+    let count = huesos_uacpi::table_count();
     for idx in 0..count {
         let Ok(tbl) = huesos_uacpi::Table::get(idx) else {
             continue;

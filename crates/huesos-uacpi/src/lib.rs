@@ -399,9 +399,10 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     ]))
 }
 
-/// Return the pinned upstream uACPI revision.
+/// Return the pinned upstream uACPI revision (tag 7.0.0, matching
+/// `third_party/uacpi/UPSTREAM`).
 pub const fn upstream_revision() -> &'static str {
-    "9c9b26d6291a1cdd9014cc5bb6b03e596697cbfd"
+    "686a9a52d9ad72690406d7cada82801377d5e2fa"
 }
 
 /// uACPI host callback returning the physical RSDP.
