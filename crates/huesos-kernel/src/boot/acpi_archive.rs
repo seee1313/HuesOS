@@ -23,6 +23,8 @@ pub enum ArchiveBuildError {
     InvalidRsdp,
     /// The FADT-referenced FACS could not be copied and validated.
     InvalidFacs,
+    /// No usable FADT or DSDT survived the checksum filter: fail closed.
+    MissingCriticalTable,
     /// Aggregate size or address arithmetic exceeded the bounded format.
     TooLarge,
     /// Kernel allocation failed.
@@ -59,6 +61,10 @@ struct MappingBuild {
 /// Copy the complete barebones-uACPI table graph into a canonical version-2
 /// archive, including the boot RSDP and FADT-selected FACS.
 ///
+/// Checksum policy is soft: one bad-checksum table skips only that table (with
+/// a serial diagnostic), and the archive is rejected only when the critical
+/// set — FADT and DSDT — does not survive the filter.
+///
 /// The function runs during single-threaded BSP bootstrap. Installed tables are
 /// reacquired by stable index for the copy pass, and the final bytes are
 /// validated by the same streaming decoder used by Ring 3 before publication.
@@ -86,7 +92,15 @@ pub fn build(rsdp_physical: u64) -> Result<Vec<u8>, ArchiveBuildError> {
         let metadata =
             huesos_uacpi::table_metadata(index).map_err(|_| ArchiveBuildError::InvalidTable)?;
         if metadata.checksum_bad {
-            return Err(ArchiveBuildError::InvalidTable);
+            // Soft policy: one corrupt table must not kill the whole Ring-3
+            // archive (SCI broker, PCI mediation, S5 runtime). Skip it loudly
+            // instead; the critical-set check below stays fail-closed.
+            use core::fmt::Write;
+            let mut writer = huesos_arch::serial::SerialWriter;
+            let sig = SigDisplay(metadata.signature);
+            let _ = writeln!(writer, "[uACPI] archive: skip checksum-bad table");
+            let _ = writeln!(writer, "[uACPI]   sig={} len={}", sig, metadata.length);
+            continue;
         }
         let table = huesos_uacpi::Table::get(index).map_err(|_| ArchiveBuildError::InvalidTable)?;
         let bytes = table.bytes().map_err(|_| ArchiveBuildError::InvalidTable)?;
@@ -116,6 +130,15 @@ pub fn build(rsdp_physical: u64) -> Result<Vec<u8>, ArchiveBuildError> {
             instance,
             mapping_index: NO_MAPPING_INDEX,
         });
+    }
+
+    if !entries.iter().any(|entry| entry.signature == *b"FACP")
+        || !entries.iter().any(|entry| entry.signature == *b"DSDT")
+    {
+        use core::fmt::Write;
+        let mut writer = huesos_arch::serial::SerialWriter;
+        let _ = writeln!(writer, "[uACPI] archive missing FACP/DSDT after csum filter");
+        return Err(ArchiveBuildError::MissingCriticalTable);
     }
 
     if !entries
@@ -182,6 +205,22 @@ fn next_instance(
         .checked_add(1)
         .ok_or(ArchiveBuildError::TooManyTables)?;
     Ok(current)
+}
+
+struct SigDisplay([u8; 4]);
+
+impl core::fmt::Display for SigDisplay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for byte in self.0 {
+            let ch = if byte.is_ascii_graphic() {
+                byte as char
+            } else {
+                '.'
+            };
+            core::fmt::Write::write_char(f, ch)?;
+        }
+        Ok(())
+    }
 }
 
 fn encode_snapshot(

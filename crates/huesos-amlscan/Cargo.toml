@@ -1,0 +1,12 @@
+[package]
+name = "huesos-amlscan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Bounded, zero-unsafe raw-AML `\_S5_` scanner shared by the kernel S5
+# fallback and the Ring-3 uACPI runtime archive fallback. Dependency-free,
+# `no_std`, host-tested: it only decodes the tiny Name/Package/integer subset
+# needed to recover SLP_TYPa/SLP_TYPb from firmware that the AML interpreter
+# could not (or did not) install.
+[dependencies]

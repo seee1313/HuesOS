@@ -162,17 +162,32 @@ fn collect_raw(s5_only: bool) -> Option<RawPowerOut> {
     Some(raw)
 }
 
+/// Raw-AML recovery used when the namespace probe cannot resolve `\_S5_`:
+/// scan the sealed archive's DSDT/SSDT blobs with the bounded scanner shared
+/// with the kernel fallback.
+fn s5_from_raw_aml() -> Option<S5ProbeResult> {
+    let (typa, typb) = crate::archive::find_s5_in_archive()?;
+    Some(S5ProbeResult {
+        available: true,
+        slp_typa: typa,
+        slp_typb: typb,
+        diag: S5DiagReason::Ok,
+        status_code: 0,
+    })
+}
+
 /// Probe `\_S5_` (and cached pre-init values) without initializing the EC or
-/// polling AC/battery/thermal objects.
+/// polling AC/battery/thermal objects. Falls back to the raw archive AML scan
+/// when the namespace probe cannot resolve `\_S5_` (or the shim call fails).
 pub fn probe_loaded_s5() -> S5ProbeResult {
     let Some(raw) = collect_raw(true) else {
-        return S5ProbeResult {
+        return s5_from_raw_aml().unwrap_or(S5ProbeResult {
             diag: S5DiagReason::EvalError,
             ..S5ProbeResult::default()
-        };
+        });
     };
     let available = raw.s5_available != 0;
-    S5ProbeResult {
+    let result = S5ProbeResult {
         available,
         slp_typa: raw.s5_slp_typa & 0x7,
         slp_typb: raw.s5_slp_typb & 0x7,
@@ -182,6 +197,11 @@ pub fn probe_loaded_s5() -> S5ProbeResult {
             S5DiagReason::from_u8(raw.s5_diag)
         },
         status_code: if available { 0 } else { raw.s5_status_code },
+    };
+    if result.available {
+        result
+    } else {
+        s5_from_raw_aml().unwrap_or(result)
     }
 }
 

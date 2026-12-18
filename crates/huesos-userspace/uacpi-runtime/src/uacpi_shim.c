@@ -1700,7 +1700,7 @@ static int hues_cached_s5_values(uacpi_u8 *out_typa, uacpi_u8 *out_typb)
     return 1;
 }
 
-static void hues_probe_s5(
+static void hues_probe_s5_ns(
     uacpi_u8 *out_avail,
     uacpi_u8 *out_typa,
     uacpi_u8 *out_typb,
@@ -1798,6 +1798,50 @@ static void hues_probe_s5(
 
     if (s5_obj != UACPI_NULL)
         uacpi_object_unref(s5_obj);
+}
+
+/*
+ * Raw-AML recovery implemented in Rust over the sealed archive (shared
+ * scanner with the kernel S5 fallback). Returns 1 and writes the decoded
+ * SLP_TYPa/SLP_TYPb when a DSDT/SSDT \_S5_ package is found, else 0.
+ */
+extern int hues_rust_archive_s5(uacpi_u8 *out_typa, uacpi_u8 *out_typb);
+
+static void hues_probe_s5(
+    uacpi_u8 *out_avail,
+    uacpi_u8 *out_typa,
+    uacpi_u8 *out_typb,
+    uacpi_u8 *out_diag,
+    uacpi_u8 *out_status_code)
+{
+    hues_probe_s5_ns(out_avail, out_typa, out_typb, out_diag, out_status_code);
+    if (*out_avail)
+        return;
+    /*
+     * The namespace load may have dropped the declaration (or shipped a
+     * package the interpreter rejects). Recover the values from raw AML so
+     * prepare_for_sleep paths still see valid SLP_TYPs.
+     */
+    {
+        uacpi_u8 typa = 0u;
+        uacpi_u8 typb = 0u;
+        if (!hues_rust_archive_s5(&typa, &typb))
+            return;
+        *out_typa = typa;
+        *out_typb = typb;
+        *out_avail = 1u;
+        *out_diag = HUES_S5_DIAG_OK;
+        *out_status_code = 0u;
+        g_cached_s5_valid = 1u;
+        g_cached_s5_typa = typa;
+        g_cached_s5_typb = typb;
+        g_cached_s5_diag = HUES_S5_DIAG_OK;
+        g_cached_s5_status_code = 0u;
+        uacpi_info(
+            "hues: _S5_ recovered from raw archive AML: %u/%u\n",
+            (unsigned)typa,
+            (unsigned)typb);
+    }
 }
 
 static void hues_cache_s5_after_load(void)

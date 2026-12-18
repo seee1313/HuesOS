@@ -3,6 +3,7 @@
 use core::ffi::c_void;
 use huesos_abi::acpi_archive::{
     self, ArchiveReadError, ArchiveReader, ArchiveSummary, ArchiveV2Header, MAPPING_ENTRY_BYTES,
+    TABLE_ENTRY_BYTES,
 };
 use huesos_abi::acpi_broker::{ArchiveError, MAX_ARCHIVE_BYTES};
 use libcanvas::{ErrorCode, Vmar, Vmo};
@@ -233,14 +234,86 @@ fn translate_archive(
     None
 }
 
+/// Locate the raw AML `\_S5_` package in the sealed archive's DSDT/SSDT blobs
+/// with the bounded scanner shared with the kernel fallback. This is the
+/// recovery path when the AML namespace load dropped the declaration (or
+/// shipped a package the interpreter could not evaluate).
+pub fn find_s5_in_archive() -> Option<(u8, u8)> {
+    let archive = ARCHIVE.lock();
+    let state = archive.as_ref()?;
+    find_s5_in_bytes(state.bytes, &state.header)
+}
+
+fn find_s5_in_bytes(bytes: &[u8], header: &ArchiveV2Header) -> Option<(u8, u8)> {
+    for want in [*b"DSDT", *b"SSDT"] {
+        for index in 0..header.table_count {
+            let offset = header
+                .table_entries_offset
+                .checked_add(u64::from(index) * TABLE_ENTRY_BYTES as u64)?;
+            let start = match usize::try_from(offset) {
+                Ok(start) => start,
+                Err(_) => break,
+            };
+            let end = match start.checked_add(TABLE_ENTRY_BYTES) {
+                Some(end) => end,
+                None => break,
+            };
+            // A corrupt entry only removes its own table from consideration;
+            // a truncated entry table ends the walk.
+            let entry = match bytes.get(start..end) {
+                Some(slice) => match acpi_archive::decode_v2_table_entry(slice) {
+                    Ok(entry) => entry,
+                    Err(_) => continue,
+                },
+                None => break,
+            };
+            if entry.signature != want {
+                continue;
+            }
+            let Some(blob_start) = usize::try_from(entry.offset).ok() else {
+                continue;
+            };
+            let Some(blob_end) = blob_start.checked_add(entry.length as usize) else {
+                continue;
+            };
+            if let Some(typs) = bytes
+                .get(blob_start..blob_end)
+                .and_then(huesos_amlscan::find_s5_in_sdt)
+            {
+                return Some(typs);
+            }
+        }
+    }
+    None
+}
+
+/// C shim entry point: raw-AML `\_S5_` recovery for [`find_s5_in_archive`].
+/// Returns 1 and writes the decoded values when found, else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn hues_rust_archive_s5(out_typa: *mut u8, out_typb: *mut u8) -> i32 {
+    if out_typa.is_null() || out_typb.is_null() {
+        return 0;
+    }
+    let Some((typa, typb)) = find_s5_in_archive() else {
+        return 0;
+    };
+    // SAFETY: both pointers are non-null foreign outputs owned by the C
+    // caller for the duration of the call.
+    unsafe {
+        *out_typa = typa;
+        *out_typb = typb;
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
 
     use super::*;
     use huesos_abi::acpi_archive::{
-        encode_v2_mapping, PhysicalMappingEntry, RsdpDescriptor, MAPPING_KIND_RSDP,
-        MAPPING_KIND_TABLE,
+        encode_v2_mapping, encode_v2_table_entry, ArchiveV2TableEntry, PhysicalMappingEntry,
+        RsdpDescriptor, MAPPING_KIND_RSDP, MAPPING_KIND_TABLE,
     };
     use std::vec;
     use std::vec::Vec;
@@ -572,5 +645,47 @@ mod tests {
                 assert!(offset as u64 + query_length <= header.total_size);
             }
         }
+    }
+
+    fn one_table_archive(signature: [u8; 4], aml: &[u8]) -> (Vec<u8>, ArchiveV2Header) {
+        let table_entries_offset = acpi_archive::HEADER_BYTES as u64;
+        let blob_offset = table_entries_offset + TABLE_ENTRY_BYTES as u64;
+        let total = blob_offset + 36 + aml.len() as u64;
+        let header = ArchiveV2Header {
+            total_size: total,
+            table_count: 1,
+            table_entries_offset,
+            ..ArchiveV2Header::default()
+        };
+        let mut bytes = vec![0u8; total as usize];
+        let entry = ArchiveV2TableEntry {
+            signature,
+            revision: 2,
+            flags: 0,
+            physical_address: 0x1000,
+            offset: blob_offset,
+            length: (36 + aml.len()) as u32,
+            instance: 0,
+            mapping_index: 0,
+        };
+        let start = table_entries_offset as usize;
+        assert_eq!(
+            encode_v2_table_entry(&entry, &mut bytes[start..start + TABLE_ENTRY_BYTES]),
+            Ok(())
+        );
+        let blob_start = blob_offset as usize + 36;
+        bytes[blob_start..blob_start + aml.len()].copy_from_slice(aml);
+        (bytes, header)
+    }
+
+    #[test]
+    fn raw_s5_scan_recovers_from_archived_tables() {
+        let dsdt_aml = b"\x08_S5_\x12\x07\x04\x0a\x05\x00\x00\x00";
+        let (bytes, header) = one_table_archive(*b"DSDT", dsdt_aml);
+        assert_eq!(find_s5_in_bytes(&bytes, &header), Some((5, 0)));
+        let (bytes, header) = one_table_archive(*b"SSDT", dsdt_aml);
+        assert_eq!(find_s5_in_bytes(&bytes, &header), Some((5, 0)));
+        let (bytes, header) = one_table_archive(*b"DSDT", &[0u8; 36]);
+        assert_eq!(find_s5_in_bytes(&bytes, &header), None);
     }
 }
