@@ -276,10 +276,8 @@ fn find_s5_in_bytes(bytes: &[u8], header: &ArchiveV2Header) -> Option<(u8, u8)> 
             let Some(blob_end) = blob_start.checked_add(entry.length as usize) else {
                 continue;
             };
-            if let Some(typs) = bytes
-                .get(blob_start..blob_end)
-                .and_then(huesos_amlscan::find_s5_in_sdt)
-            {
+            let blob = bytes.get(blob_start..blob_end);
+            if let Some(typs) = blob.and_then(huesos_amlscan::find_s5_in_sdt) {
                 return Some(typs);
             }
         }

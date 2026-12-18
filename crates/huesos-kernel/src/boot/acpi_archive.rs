@@ -132,9 +132,9 @@ pub fn build(rsdp_physical: u64) -> Result<Vec<u8>, ArchiveBuildError> {
         });
     }
 
-    if !entries.iter().any(|entry| entry.signature == *b"FACP")
-        || !entries.iter().any(|entry| entry.signature == *b"DSDT")
-    {
+    let have_fadt = entries.iter().any(|entry| entry.signature == *b"FACP");
+    let have_dsdt = entries.iter().any(|entry| entry.signature == *b"DSDT");
+    if !have_fadt || !have_dsdt {
         use core::fmt::Write;
         let mut writer = huesos_arch::serial::SerialWriter;
         let _ = writeln!(writer, "[uACPI] archive missing FACP/DSDT after csum filter");
@@ -212,10 +212,9 @@ struct SigDisplay([u8; 4]);
 impl core::fmt::Display for SigDisplay {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         for byte in self.0 {
-            let ch = if byte.is_ascii_graphic() {
-                byte as char
-            } else {
-                '.'
+            let ch = match byte {
+                0x21..=0x7E => byte as char,
+                _ => '.',
             };
             core::fmt::Write::write_char(f, ch)?;
         }
