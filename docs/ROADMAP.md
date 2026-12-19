@@ -184,8 +184,10 @@ without altering core kernel invariants:
   mouse today) — needs an I2C controller + I2C-HID stack, and follows the EC
   work below as the next hardware item.
 - **Native ITE EC driver (`driver-host-ec`, EC + battery + fan):** see the
-  dedicated firmware-dump notes in [`EC_ITE_AL325A.md`](EC_ITE_AL325A.md).
-  `PNP0C0A` battery is missing (`acpi -b`) because `_BIF`/`_BST` read the
+  dedicated machine-specific notes in
+  [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md) (the EC of the Infinix
+  YL51A5, Ryzen 5 7430U — not any Intel board; `INTEL AL325A` is only the
+  firmware's project codename). `PNP0C0A` battery is missing (`acpi -b`) because `_BIF`/`_BST` read the
   `EmbeddedControl` OpRegion, which the Ring-3 broker degrades as unsupported
   (`hues_uacpi_log` "unsupported OpRegion"); ACPI also never exports fan
   RPM/PWM ("птичьи права" per tester). Plan: mediated EC service (ACPI EC

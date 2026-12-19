@@ -99,9 +99,9 @@ Open items on this machine:
   `btop`), which points at the unsupported `EmbeddedControl` OpRegion (battery
   `_BIF`/`_BST` methods) rather than a whole-namespace failure. The native EC
   work (battery, fan RPM/PWM, hotkeys) is tracked in
-  [`ROADMAP.md`](ROADMAP.md) Part II with firmware-dump research in
-  [`EC_ITE_AL325A.md`](EC_ITE_AL325A.md); the power path itself no longer
-  depends on namespace completeness.
+  [`ROADMAP.md`](ROADMAP.md) Part II with machine-specific firmware research
+  in [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md); the power path itself no
+  longer depends on namespace completeness.
 - The I2C(-HID) touchpad does not work yet (USB mouse used today).
 - Native AMD Ryzen HD Audio speaker driver remains open.
 
