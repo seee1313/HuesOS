@@ -1,0 +1,16 @@
+[package]
+name = "huesos-ec-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Behavioral VM of the ITE-class embedded controller of the Infinix
+# YL51A5 (Ryzen 5 7430U): ACPI EC byte protocol server side, EC RAM with
+# animated battery/thermal/fan cells, ACPI query event queue, and a
+# violation ledger that makes "EC damage" (protocol races, unknown
+# commands, unauthorized cell writes, OBF overruns) immediately visible
+# to tests. Shared by the `huesos-ec-proto` host tests and the `ec-sim`
+# userspace service behind the kernel PIO loopback in QEMU test boots.
+# Dependency-free and `no_std`; all entry points take caller-supplied
+# timestamps so tests are deterministic and no new `unsafe` is needed.
+[dependencies]

@@ -58,6 +58,9 @@ jobs:
             -p huesos-net \
             -p huesos-wpa \
             -p huesos-eth \
+            -p huesos-amlscan \
+            -p huesos-ec-vm \
+            -p huesos-ec-proto \
             --target x86_64-unknown-linux-gnu -Z build-std= 2>&1 | tee "$LOG"; then
             grep -E '(^error|FAILED|panicked at|SUMMARY: AddressSanitizer)' "$LOG" | tail -n 10 | while IFS= read -r line; do
               echo "::error::asan|${line}"

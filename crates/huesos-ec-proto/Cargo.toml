@@ -1,0 +1,15 @@
+[package]
+name = "huesos-ec-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# ACPI EC byte-protocol client (the host side of the `0x62`/`0x66`
+# channel): IBF/OBF handshake, EC RAM read/write, ACPI query events.
+# Transport is a trait, so the same client drives real ports (via the
+# kernel IoPort mediation) in production and the `huesos-ec-vm` model in
+# host tests. Dependency-free and `no_std`.
+[dependencies]
+
+[dev-dependencies]
+huesos-ec-vm = { path = "../huesos-ec-vm" }

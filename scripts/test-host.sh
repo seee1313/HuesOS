@@ -82,6 +82,9 @@ run_host_tests() {
         -p huesos-audio \
         -p huesos-web \
         -p huesos-eth \
+        -p huesos-amlscan \
+        -p huesos-ec-vm \
+        -p huesos-ec-proto \
         --target x86_64-unknown-linux-gnu
 
     # PMM debug hardening: re-run the allocator's host tests with frame
