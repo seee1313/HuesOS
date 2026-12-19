@@ -30,13 +30,7 @@ pub const BAT_DESIGN: u8 = 0x48;
 pub const BAT_FULL: u8 = 0x4A;
 
 /// Fan curve (deci-Celsius breakpoint -> PWM duty), ITE-style table.
-pub const FAN_CURVE: [(u16, u8); 5] = [
-    (450, 0),
-    (550, 64),
-    (650, 128),
-    (750, 192),
-    (850, 255),
-];
+pub const FAN_CURVE: [(u16, u8); 5] = [(450, 0), (550, 64), (650, 128), (750, 192), (850, 255)];
 
 /// ACPI query event numbers the model raises (DSDT `\_Qxx` stand-ins).
 pub const EVT_AC_CHANGE: u8 = 0x20;
