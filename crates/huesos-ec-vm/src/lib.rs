@@ -257,9 +257,9 @@ impl EcVm {
         self.dynamics(now_ms);
     }
 
-    /// Update the world; flips raise their ACPI query events.
+    /// Update the world; flips raise their ACPI query events. The new
+    /// scenario applies to the dynamics step at `now_ms`.
     pub fn set_scenario(&mut self, now_ms: u64, sc: Scenario) {
-        self.advance(now_ms);
         if sc.ac_present != self.scenario.ac_present {
             self.push_query(map::EVT_AC_CHANGE);
         }
@@ -267,6 +267,7 @@ impl EcVm {
             self.push_query(map::EVT_LID);
         }
         self.scenario = sc;
+        self.advance(now_ms);
     }
 
     /// Current scenario.
@@ -369,8 +370,13 @@ impl EcVm {
         let dt = now_ms.saturating_sub(self.last_dync_ms);
         self.last_dync_ms = now_ms;
 
-        // Fan curve from the previous temperature, then smooth the
-        // tachometer toward its target (first-order lag).
+        // Thermal: heat from load, cooling from airflow (previous rpm).
+        let load = i32::from(self.scenario.load_pct.min(100));
+        let cooling = self.rpm_smooth / 25;
+        self.temp_dc = (400 + load * 4 - cooling).clamp(300, 1000);
+
+        // Fan curve from the new temperature; the lag lives in the
+        // tachometer smoothing below.
         let mut duty: u8 = 0;
         for (break_dc, d) in map::FAN_CURVE {
             if self.temp_dc >= i32::from(break_dc) {
@@ -379,11 +385,6 @@ impl EcVm {
         }
         let target_rpm = i32::from(duty) * 4;
         self.rpm_smooth += (target_rpm - self.rpm_smooth) / 4;
-
-        // Thermal: heat from load, cooling from airflow.
-        let load = i32::from(self.scenario.load_pct.min(100));
-        let cooling = self.rpm_smooth / 25;
-        self.temp_dc = (400 + load * 4 - cooling).clamp(300, 1000);
 
         // Battery: positive rate = discharge (ACPI convention).
         let full = i32::from(self.peek_u16(map::BAT_FULL));
