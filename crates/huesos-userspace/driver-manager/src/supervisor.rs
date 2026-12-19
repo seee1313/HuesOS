@@ -225,6 +225,10 @@ pub struct DriverManager {
     audio_generation: u64,
     audio_failed: bool,
     audio_ready: bool,
+    net_relaunches: u8,
+    wlan_relaunches: u8,
+    btl_relaunches: u8,
+    audio_relaunches: u8,
     usb_inventory_vmo: Option<Vmo>,
     usb_inventory_generation: u64,
     active_keyboard_tx: Option<Channel>,
@@ -516,6 +520,9 @@ const MAX_TRACKED_HOSTS: usize = 24;
 /// peer that eventually goes quiet, which the NVMe host under the
 /// high queue-depth soak is not.
 const POLL_BUDGET_PER_TICK: u32 = 64;
+/// Bounded relaunches for late userspace services after their bootstrap
+/// channel closes (crash). Launch-time failures stay permanent.
+const SERVICE_RELAUNCH_LIMIT: u8 = 3;
 
 /// How many supervision ticks an unused query channel may sit in the pool
 /// before it is reclaimed. A client that never sends a request on the channel
@@ -722,6 +729,10 @@ impl DriverManager {
             audio_generation: 0,
             audio_failed: false,
             audio_ready: false,
+            net_relaunches: 0,
+            wlan_relaunches: 0,
+            btl_relaunches: 0,
+            audio_relaunches: 0,
             usb_inventory_vmo: None,
             usb_inventory_generation: 0,
             active_keyboard_tx: None,
@@ -1296,6 +1307,10 @@ impl DriverManager {
             self.poll_wlan_service();
             self.poll_btl_service();
             self.poll_audio_service();
+            self.try_start_net_service();
+            self.try_start_wlan_service();
+            self.try_start_btl_service();
+            self.try_start_audio_service();
             self.probe_package_resolving();
             self.poll_acpi_manager();
             self.try_start_acpi_manager();
@@ -4122,7 +4137,8 @@ impl DriverManager {
         reply_ch: &Channel,
         read_only: bool,
     ) {
-        if net_failed {
+        if net_failed || net_service.is_none() {
+            println!("[driver-manager] open:net refused: service down");
             let _ = reply_ch.write(protocol::NET_UNAVAILABLE.as_bytes());
             return;
         }
@@ -5861,7 +5877,8 @@ impl DriverManager {
                         err.as_str()
                     );
                     self.revoke_driver_lease("net-service");
-                    self.net_failed = true;
+                    self.net_relaunches = self.net_relaunches.saturating_add(1);
+                    self.net_failed = self.net_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.net_ready = false;
                     return;
                 }
@@ -5898,7 +5915,8 @@ impl DriverManager {
                         err.as_str()
                     );
                     self.revoke_driver_lease("wlan-service");
-                    self.wlan_failed = true;
+                    self.wlan_relaunches = self.wlan_relaunches.saturating_add(1);
+                    self.wlan_failed = self.wlan_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.wlan_ready = false;
                     return;
                 }
@@ -6042,7 +6060,8 @@ impl DriverManager {
                         "[driver-manager] btl-service channel closed: {}",
                         err.as_str()
                     );
-                    self.btl_failed = true;
+                    self.btl_relaunches = self.btl_relaunches.saturating_add(1);
+                    self.btl_failed = self.btl_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.btl_ready = false;
                     return;
                 }
@@ -6082,7 +6101,8 @@ impl DriverManager {
                         "[driver-manager] audio-service channel closed: {}",
                         err.as_str()
                     );
-                    self.audio_failed = true;
+                    self.audio_relaunches = self.audio_relaunches.saturating_add(1);
+                    self.audio_failed = self.audio_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.audio_ready = false;
                     return;
                 }
