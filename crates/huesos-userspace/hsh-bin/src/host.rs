@@ -36,6 +36,11 @@ const HANDSHAKE_WAIT_TICKS: u64 = 150;
 /// `HANDSHAKE_WAIT_TICKS`, and stale replies to earlier requests are skipped.
 const HANDSHAKE_READS: usize = 6;
 
+/// After a *slow* failed service probe (timeouts, not a fast `err:*`
+/// refusal from DriverManager), skip this many later probes so a missing
+/// service cannot stall every spawn; a fast refusal retries next spawn.
+const SERVICE_RETRY_SKIP: u8 = 2;
+
 /// UI/supervisor action delegated by `hsh.elf` back to `terminal`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DelegatedAction {
@@ -113,10 +118,12 @@ pub struct HshHost {
     pub audio_svc: Option<Channel>,
     block_unavailable: bool,
     hxfs_unavailable: bool,
-    net_unavailable: bool,
-    wlan_unavailable: bool,
-    btl_unavailable: bool,
-    audio_unavailable: bool,
+    /// Slow-probe retry pacing for the late services (see
+    /// `SERVICE_RETRY_SKIP`).
+    net_retry_skip: u8,
+    wlan_retry_skip: u8,
+    btl_retry_skip: u8,
+    audio_retry_skip: u8,
     pub bootfs: Option<Vmo>,
     pub frame_draw: Option<Handle>,
     pub pwd: String,
@@ -401,10 +408,10 @@ impl HshHost {
             audio_svc: None,
             block_unavailable: false,
             hxfs_unavailable: false,
-            net_unavailable: false,
-            wlan_unavailable: false,
-            btl_unavailable: false,
-            audio_unavailable: false,
+            net_retry_skip: 0,
+            wlan_retry_skip: 0,
+            btl_retry_skip: 0,
+            audio_retry_skip: 0,
             bootfs,
             frame_draw,
             pwd: String::from("/"),
@@ -654,25 +661,26 @@ impl HshHost {
         } else {
             b"open:net"
         };
-        if !self.net_unavailable {
-            if let Some(reg) = self.registry.as_ref() {
-                self.drain_registry();
-                if reg.write(req).is_ok() {
-                    let mut buf = [0u8; 64];
-                    for _ in 0..HANDSHAKE_READS {
-                        match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                            Ok((n, Some(handle))) if &buf[..n] == b"service:net:channel" => {
-                                return Some(Channel::from_handle(handle));
-                            }
-                            Ok((n, None)) if buf[..n].starts_with(b"err:net") => {
-                                self.net_unavailable = true;
-                                break;
-                            }
-                            Ok((_n, Some(handle))) => drop(handle),
-                            Ok((_n, None)) => {}
-                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
-                            Err(_) => break,
+        if self.net_retry_skip > 0 {
+            self.net_retry_skip -= 1;
+        } else if let Some(reg) = self.registry.as_ref() {
+            self.drain_registry();
+            if reg.write(req).is_ok() {
+                let mut buf = [0u8; 64];
+                for _ in 0..HANDSHAKE_READS {
+                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
+                        Ok((n, Some(handle))) if &buf[..n] == b"service:net:channel" => {
+                            return Some(Channel::from_handle(handle));
                         }
+                        Ok((n, None)) if buf[..n].starts_with(b"err:net") => {
+                            break;
+                        }
+                        Ok((_n, Some(handle))) => drop(handle),
+                        Ok((_n, None)) => {}
+                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                            self.net_retry_skip = SERVICE_RETRY_SKIP;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
@@ -690,25 +698,26 @@ impl HshHost {
         } else {
             b"open:wlan"
         };
-        if !self.wlan_unavailable {
-            if let Some(reg) = self.registry.as_ref() {
-                self.drain_registry();
-                if reg.write(req).is_ok() {
-                    let mut buf = [0u8; 64];
-                    for _ in 0..HANDSHAKE_READS {
-                        match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                            Ok((n, Some(handle))) if &buf[..n] == b"service:wlan:channel" => {
-                                return Some(Channel::from_handle(handle));
-                            }
-                            Ok((n, None)) if buf[..n].starts_with(b"err:wlan") => {
-                                self.wlan_unavailable = true;
-                                break;
-                            }
-                            Ok((_n, Some(handle))) => drop(handle),
-                            Ok((_n, None)) => {}
-                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
-                            Err(_) => break,
+        if self.wlan_retry_skip > 0 {
+            self.wlan_retry_skip -= 1;
+        } else if let Some(reg) = self.registry.as_ref() {
+            self.drain_registry();
+            if reg.write(req).is_ok() {
+                let mut buf = [0u8; 64];
+                for _ in 0..HANDSHAKE_READS {
+                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
+                        Ok((n, Some(handle))) if &buf[..n] == b"service:wlan:channel" => {
+                            return Some(Channel::from_handle(handle));
                         }
+                        Ok((n, None)) if buf[..n].starts_with(b"err:wlan") => {
+                            break;
+                        }
+                        Ok((_n, Some(handle))) => drop(handle),
+                        Ok((_n, None)) => {}
+                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                            self.wlan_retry_skip = SERVICE_RETRY_SKIP;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
@@ -726,24 +735,26 @@ impl HshHost {
         } else {
             b"open:btl"
         };
-        if !self.btl_unavailable {
-            if let Some(reg) = self.registry.as_ref() {
-                self.drain_registry();
-                if reg.write(req).is_ok() {
-                    let mut buf = [0u8; 64];
-                    for _ in 0..HANDSHAKE_READS {
-                        match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                            Ok((n, Some(handle))) if &buf[..n] == b"service:btl:channel" => {
-                                return Some(Channel::from_handle(handle));
-                            }
-                            Ok((n, None)) if buf[..n].starts_with(b"err:btl") => {
-                                break;
-                            }
-                            Ok((_n, Some(handle))) => drop(handle),
-                            Ok((_n, None)) => {}
-                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
-                            Err(_) => break,
+        if self.btl_retry_skip > 0 {
+            self.btl_retry_skip -= 1;
+        } else if let Some(reg) = self.registry.as_ref() {
+            self.drain_registry();
+            if reg.write(req).is_ok() {
+                let mut buf = [0u8; 64];
+                for _ in 0..HANDSHAKE_READS {
+                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
+                        Ok((n, Some(handle))) if &buf[..n] == b"service:btl:channel" => {
+                            return Some(Channel::from_handle(handle));
                         }
+                        Ok((n, None)) if buf[..n].starts_with(b"err:btl") => {
+                            break;
+                        }
+                        Ok((_n, Some(handle))) => drop(handle),
+                        Ok((_n, None)) => {}
+                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                            self.btl_retry_skip = SERVICE_RETRY_SKIP;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
@@ -761,24 +772,26 @@ impl HshHost {
         } else {
             b"open:audio"
         };
-        if !self.audio_unavailable {
-            if let Some(reg) = self.registry.as_ref() {
-                self.drain_registry();
-                if reg.write(req).is_ok() {
-                    let mut buf = [0u8; 64];
-                    for _ in 0..HANDSHAKE_READS {
-                        match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                            Ok((n, Some(handle))) if &buf[..n] == b"service:audio:channel" => {
-                                return Some(Channel::from_handle(handle));
-                            }
-                            Ok((n, None)) if buf[..n].starts_with(b"err:audio") => {
-                                break;
-                            }
-                            Ok((_n, Some(handle))) => drop(handle),
-                            Ok((_n, None)) => {}
-                            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
-                            Err(_) => break,
+        if self.audio_retry_skip > 0 {
+            self.audio_retry_skip -= 1;
+        } else if let Some(reg) = self.registry.as_ref() {
+            self.drain_registry();
+            if reg.write(req).is_ok() {
+                let mut buf = [0u8; 64];
+                for _ in 0..HANDSHAKE_READS {
+                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
+                        Ok((n, Some(handle))) if &buf[..n] == b"service:audio:channel" => {
+                            return Some(Channel::from_handle(handle));
                         }
+                        Ok((n, None)) if buf[..n].starts_with(b"err:audio") => {
+                            break;
+                        }
+                        Ok((_n, Some(handle))) => drop(handle),
+                        Ok((_n, None)) => {}
+                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                            self.audio_retry_skip = SERVICE_RETRY_SKIP;
+                        }
+                        Err(_) => break,
                     }
                 }
             }

@@ -1,0 +1,206 @@
+# Infinix YL51A5 (Ryzen 5 7430U) — Embedded Controller (EC)
+
+> ⚠️ **This is documentation of the EC of ONE specific laptop — Infinix YL51A5,
+> AMD Ryzen 5 7430U, mainboard `EM_AL325_200B_V1.0`.** It is **not**
+> documentation of any Intel board. The string `INTEL AL325A` found in the
+> firmware is only the vendor's internal **project codename** of the shared
+> firmware codebase — it is **not** a chip model and **not** a register-map
+> license. **Never apply register maps or writes taken from any "Intel
+> AL325A" / AL325 / other-design source to this EC.** A wrong EC write can
+> brick the machine's fan, keyboard, battery charging and power control, and
+> there is no datasheet to recover with. Every claim below is confidence
+> labeled — respect the labels.
+
+**Status:** living research notes. No datasheet or vendor documentation exists
+for this EC. Everything comes from the tester-provided firmware dump and
+platform observation.
+
+Labels used below:
+
+| Label | Meaning |
+| --- | --- |
+| `FACT` | directly observed in the firmware dump or on the platform |
+| `FAMILY` | general ITE-family knowledge — plausible here, **must be verified live before use** |
+| `HYPOTHESIS` | reasoned guess — treat as a question, not an answer |
+
+Generic ACPI/AML context: [UACPI.md](UACPI.md), [ACPI_RING3.md](ACPI_RING3.md).
+Machine profile: [HARDWARE.md](HARDWARE.md). Tracked work: [ROADMAP.md](ROADMAP.md).
+
+## 1. The machine
+
+| Property | Value | Source |
+| --- | --- | --- |
+| Laptop | Infinix YL51A5 (`seee1313`) | `FACT` |
+| CPU | AMD Ryzen 5 7430U (Barcelo-R) | `FACT` |
+| Mainboard | `EM_AL325_200B_V1.0` | `FACT` |
+| BIOS | AMI UEFI `2.20.0011` (UEFI 2.7, SMBIOS 3.4, `TESTING` build) | `FACT` |
+| EC firmware | `V09.02.516.0.14`, project `INTEL AL325A`, built `2024-05-27 17:35:30` | `FACT` (dump) |
+| EC core | Intel 8051 (ITE EC firmware toolkit banner `ITE EC-V14.4`) | `FACT` (dump) |
+
+## 2. Firmware dump
+
+Provided by `seee1313` (transmitted renamed to `.png`, renamed back to `.bin`
+for analysis). The dump is proprietary firmware and is **not** committed to
+the repository — only these findings are.
+
+| Property | Value |
+| --- | --- |
+| Size | 65536 bytes (64 KiB) |
+| SHA-256 | `584d7b052c7e9b1dad24c02efc6548c9de0996bcdb022e8207595ffba0bdc39e` |
+| Reset/interrupt vectors | `0x0000` (`LJMP` entries, `RETI` (`0x22`) fill) |
+| Signature block | `A5 A5 A5 A5 A5 A5 A5 95 85 12 5A 5A AA 7F 55 55` at `0x0040` |
+| Toolkit banner | `ITE EC-V14.4` at `0x0050` |
+| Identity sector | `0x7F80..0x7FC0`: project / date / time / version, `$`-terminated |
+
+### Image layout (empirical)
+
+| Range | Content |
+| --- | --- |
+| `0x0000..0x0040` | 8051 reset + interrupt vectors |
+| `0x0040..0x0060` | signature block + `ITE EC-V14.4` banner |
+| `0x0060..0x5000` | dense 8051 code; lookup-table runs around `0x3C00..0x4600` (descending byte ramps — `HYPOTHESIS`: thermal→PWM / fan-duty curves) |
+| `0x5000..0x7F80` | sparse tail (mostly `0xFF`) |
+| `0x7F80..0x7FC0` | identity sector |
+| `0x8000..0xF000` | second code/data region (high `RETI` density at `0xD000..0xF000`) |
+| `0xF000..0x10000` | sparse tail |
+
+Both ends are dense; the image looks complete (a classic 8051 maps a 64 KiB
+flash as its full code space). The exact ITE part is **not** identified by the
+dump alone — the banner is a toolkit version, not a chip number.
+
+## 3. How this EC works (logic reconstruction)
+
+What follows is a full reconstruction of the EC's operating logic on **this**
+machine, merging dump evidence (`FACT`), ITE-family structure (`FAMILY`), and
+inference (`HYPOTHESIS`). Where the three disagree, live probing wins.
+
+### 3.1 Boot and main loop
+
+1. `FACT`: the 8051 reset vector at `0x0000` is a `LJMP` into init code;
+   interrupt vectors occupy `0x0003..0x0040`, standard 8051 layout.
+2. `FAMILY`: ITE EC firmware init sets up its GPIO matrix, SMBus/I²C masters,
+   PWM/tach timers, ADC/thermal inputs, the ACPI EC host interface, then runs
+   an event loop (timer ticks + interrupts). A watchdog is standard.
+3. `FAMILY`: the firmware exposes its state to the host through an **EC RAM**
+   window (byte-addressed scratch registers) plus ACPI/EC commands. Almost
+   everything the OS ever sees goes through that window.
+
+### 3.2 The host channel (ACPI EC protocol)
+
+`FACT` (FADT on this machine, see [HARDWARE.md](HARDWARE.md)):
+
+| Resource | Value | Role |
+| --- | --- | --- |
+| Data port | `0x62` | ACPI EC data |
+| Status/command port | `0x66` | ACPI EC status/command |
+| `SMI_CMD` | `0xB2` | mode switch (`ACPI_ENABLE=0xA0`, `ACPI_DISABLE=0xA1`) |
+| `GPE0` | `0x820`, 8 bytes | SCI/GPE event line (EC events ride a GPE bit — `HYPOTHESIS`, confirm from DSDT `\_GPE`) |
+
+`FAMILY` — the protocol handshake every EC driver must implement:
+
+```
+host -> 0x66: command (e.g. read=0x80, write=0x81, burst, ACPI query=0x84)
+        wait: status(0x66).IBF == 0        (EC accepted previous byte)
+host -> 0x62: EC RAM offset
+host <->0x62: data byte(s)
+        wait: status(0x66).OBF == 1        (EC produced output)
+EC  -> GPE: SCI pulse on events (hotkey, adapter, lid, battery change)
+```
+
+The DSDT's `OperationRegion (EmbeddedControl, ...)` is served exactly over
+this channel: each AML field read/write becomes a `0x80/0x81` transaction.
+
+### 3.3 Subsystems and data flows
+
+`FAMILY` (structure) + `FACT` (what this machine's ACPI shows):
+
+```
+                 +-----------------------------+
+   SMBus/I2C ----| battery: SmartBattery       |
+   (charger,     |  _BIF/_BIX static info      |
+    pack)        |  _BST dynamic: rate, rem, V |
+                 +-------------+---------------+
+                               | EC RAM cells
+                               v
+ +-----------+   0x62/0x66  +------------------+     GPE/SCI     +---------+
+ |   DSDT    |<------------>|   ITE EC (8051)  |---------------->|  OS     |
+ | Embedded  |   EC RAM     |                  |   query/events  | (ACPI)  |
+ | Control   |   window     |  fan: curve ->   |                 +---------+
+ +-----------+              |  PWM, tach -> RPM|
+   _TMP (temp) <------------|  thermal sensors |
+   (works today)            |  keyboard matrix |
+                            |  lid, adapter,   |
+                            |  brightness      |
+                            +------------------+
+```
+
+- **Battery & charger** (`HYPOTHESIS` + `FACT` about ACPI): the pack talks
+  SMBus to the EC; `_BIF`/`_BIX`/`_BST` in AML read EC RAM cells through the
+  `EmbeddedControl` region. On this machine `acpi -b` is empty because the
+  Ring-3 broker degrades `EmbeddedControl` regions as unsupported — the EC
+  side of the chain never gets asked.
+- **Thermal & fan** (`FACT` partial): temperature `_TMP` works (`acpi -t`,
+  `btop`) — so the AML thermal path and EC temp cells are alive. Fan RPM and
+  PWM duty are **never** exported through ACPI on this firmware ("птичьи
+  права") — `HYPOTHESIS`: tach counters and PWM duty live in EC RAM cells the
+  BIOS does not forward, serviced by the curve tables at `0x3C00..0x4600`.
+- **Keyboard & hotkeys** (`FAMILY`): matrix scan runs inside the EC; special
+  keys (Fn combos, brightness) surface as ACPI query events (EC query `0x84`
+  → `\_Qxx` methods) — HuesOS routes these to the key broker today.
+- **Brightness, lid, adapter** (`FAMILY`): brightness level, lid state and
+  AC/adapter presence are EC RAM cells + SCI events.
+
+### 3.4 Why ACPI shows so little
+
+The firmware deliberately exposes a thin slice: temps via `_TMP`, keyboard
+via query events, power-off via `_S5_`. Battery methods exist in AML but are
+dead-on-arrival in HuesOS because their `EmbeddedControl` reads are not
+mediated; fan objects were never exported. The information is all in the EC —
+it just needs a native driver, not more AML.
+
+## 4. Chip identification (open)
+
+`ITE EC-V14.4` is the firmware-toolkit banner, not a part number. 64 KiB
+internal flash + 8051 is consistent with the IT858x/IT822x class — **do not
+assume a register map from that guess** (`FAMILY` labels stay unverified until
+then). Identify the part live:
+
+- `FAMILY`: chip-ID probe via the ITE config port (`0x2E`/`0x2F` LDN
+  interface), or
+- vendor/EC command channel once the protocol driver exists.
+
+Record the result in this document before any write is attempted.
+
+## 5. Driver plan (tracked in ROADMAP.md Part II)
+
+1. **`driver-host-ec` (read-only first):** ACPI EC protocol state machine on
+   `0x62`/`0x66`, bounded EC RAM reads, identity probes. Wired under the
+   existing I/O mediation (Port grants), not raw kernel access.
+2. **Broker `EmbeddedControl` handler:** route uACPI OpRegion accesses to the
+   EC service so `_BIF`/`_BST` battery methods work (`acpi -b`).
+3. **Telemetry surfaces:** battery in HPWR, fan RPM (tach) and PWM duty via
+   `acpi`/`btop` paths.
+4. **Hotkeys & brightness** (EC query/SCI events), later.
+
+### Safety rules for all EC work on this laptop
+
+- reads first; no writes to EC RAM/registers that are not fully understood;
+- never write firmware/flash (no reflashing from HuesOS);
+- every write target must be justified by live observation and documented in
+  this file first;
+- dump–verify–dump loops whenever a write is eventually required;
+- anything taken from other designs stays out (see the warning at the top).
+
+## 6. EC RAM map (to be filled by live probing)
+
+Not derivable from the dump in any trustworthy way. The first
+`driver-host-ec` probe sweep (read-only, `0x00..0xFF`, through the ACPI region
+window and direct EC RAM reads where the chip allows) produces the raw map.
+Record deltas on battery vs AC, charging vs discharging, fans at different
+speeds — the deltas identify battery and fan registers empirically.
+
+## 7. Changelog
+
+- initial notes from the 64 KiB firmware dump (`V09.02.516.0.14`, built
+  `2024-05-27 17:35:30`, project `INTEL AL325A`); machine-specific scope and
+  full logic reconstruction added at tester request.
