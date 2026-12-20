@@ -29,6 +29,7 @@ treating roadmaps as current feature claims.
 ## Firmware, PCI, storage, networking, and display
 
 - [ACPI_RING3.md](ACPI_RING3.md), [UACPI.md](UACPI.md), [IOAPIC_ROUTING.md](IOAPIC_ROUTING.md), [IOMMU_VTD.md](IOMMU_VTD.md).
+- [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md) — the ITE embedded controller of the Infinix YL51A5 (Ryzen 5 7430U): firmware-dump notes, EC logic reconstruction, and the native `driver-host-ec` plan (battery, fan RPM/PWM, hotkeys).
 - [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md), [USB_XHCI.md](USB_XHCI.md).
 - [NVME.md](NVME.md), [HXFS_DESIGN.md](HXFS_DESIGN.md), [HXFS_V6.md](HXFS_V6.md),
   [KEY_BROKER.md](KEY_BROKER.md), [VERIFIED_BOOT_TPM.md](VERIFIED_BOOT_TPM.md),

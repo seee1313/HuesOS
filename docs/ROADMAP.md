@@ -94,7 +94,7 @@ implemented and verified under host crash matrices and QEMU `powerfail` /
 
 ### 3. Hardware Power State Control (`ACPI S5` Power-Off & `Reboot`)
 
-**Implemented and QEMU-gated; physical-platform qualification remains open.**
+**Implemented, QEMU-gated, and physically qualified on Infinix YL51A5.**
 The interactive `hsh` commands `shutdown` / `poweroff` perform a graceful ACPI
 S5 request, and `reboot` performs an orderly hardware reset. Init coordinates
 HxFS checkpointing and driver quiesce, Ring-3 `acpi-manager`/uACPI evaluates
@@ -102,13 +102,18 @@ HxFS checkpointing and driver quiesce, Ring-3 `acpi-manager`/uACPI evaluates
 `shutdown-broker` authority passes the transition to the kernel. The kernel
 uses FADT PM registers for S5 and FADT `RESET_REG` → x86 `0xCF9` → 8042 reset
 fallbacks for reboot. Missing S5 support falls back to a software halt on bare
-metal rather than guessing firmware values.
+metal rather than guessing firmware values. Since PR #322 the S5 path is
+degraded-load proof: `_PTS(5)`/`_SST(0)` are evaluated unconditionally and
+`SLP_TYPa/b` are recovered from raw DSDT/SSDT AML by the shared
+`huesos-amlscan` scanner (kernel `PM1a_CNT` fallback write) when the AML
+namespace lacks `\_S5_`.
 
 The end-to-end gate `scripts/ci-qemu-power-transition-smoke.sh` verifies HxFS
-flush, a reboot into a second OVMF boot, and natural QEMU exit after S5. It does
-not establish that every physical firmware implementation works. Record
-physical ACPI S5 and reboot qualification per platform before claiming that
-hardware profile is verified.
+flush, a reboot into a second OVMF boot, and natural QEMU exit after S5. First
+physical qualification: `seee1313`'s Infinix YL51A5 (AMI UEFI) confirms full
+S5 soft power-off on bare metal. Record physical ACPI S5 and reboot
+qualification per additional platform before claiming that hardware profile is
+verified.
 
 ### 4. Kernel Resource Quotas, Lifecycle Hardening & Service Fault Recovery
 
@@ -168,12 +173,31 @@ without altering core kernel invariants:
 - **Bare-Metal Wireless & Wired Ethernet Qualification:** `#![forbid(unsafe_code)]`
   `huesos-eth` + zero-heap Ring-3 `driver-host-eth` (`Intel e1000e`/`I219` &
   `Realtek r8169`/`RTL8168` under IOMMU `DeviceLease`) is implemented and QEMU-verified
-  (`ci-qemu-e1000e-pcid-smoke.sh`); complete physical RF soak on `Realtek RTL8821CE`
-  and physical bare-metal NIC soak on `e1000e`/`r8169` hardware.
+  (`ci-qemu-e1000e-pcid-smoke.sh`); physical RF soak on `Realtek RTL8821CE`
+  (Wi-Fi + Bluetooth confirmed in daily use on Infinix YL51A5) and physical
+  bare-metal NIC soak on `e1000e`/`r8169` hardware.
 - **Laptop Input & ACPI Power Telemetry:** I2C-HID / PS/2 touchpad reporting
   into `driver-manager`'s unified pointer mux alongside USB HID mice, plus
   Ring-3 ACPI `PNP0C0A` battery (`_BIF`/`_BIX`, `_BST`) and thermal-zone
-  (`_TMP`) telemetry.
+  (`_TMP`) telemetry. Status on Infinix YL51A5: thermal `_TMP` telemetry works
+  (`acpi -t`, `btop`); the touchpad is I2C(-HID) and **not working** (USB
+  mouse today) — needs an I2C controller + I2C-HID stack, and follows the EC
+  work below as the next hardware item.
+- **Native ITE EC driver (`driver-host-ec`, EC + battery + fan):** see the
+  dedicated machine-specific notes in
+  [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md) (the EC of the Infinix
+  YL51A5, Ryzen 5 7430U — not any Intel board; `INTEL AL325A` is only the
+  firmware's project codename). `PNP0C0A` battery is missing (`acpi -b`) because `_BIF`/`_BST` read the
+  `EmbeddedControl` OpRegion, which the Ring-3 broker degrades as unsupported
+  (`hues_uacpi_log` "unsupported OpRegion"); ACPI also never exports fan
+  RPM/PWM ("птичьи права" per tester). Plan: mediated EC service (ACPI EC
+  protocol on `0x62`/`0x66`, read-only probes first) + broker
+  `EmbeddedControl` region handler → battery telemetry, then native fan
+  RPM/PWM, EC hotkeys and brightness surfaces.
+- **S3 Suspend/Resume (future):** context-preserving suspend-to-RAM with SCI/
+  GPE wake, reusing the `_PTS`/`_SST` and FADT PM1 `SLP_TYPa/b` plumbing proven
+  by the S5 campaign. Firmware side is known-good: Linux S3 suspend/resume
+  works on Infinix YL51A5 with this DSDT.
 - **Optional Hardware Security Profile (Non-blocking for plain deployments):**
   physical UEFI Secure Boot custom key enrollment and hardware TPM 2.0 PCR-sealed
   `KeyBroker` volume unlock ([`VERIFIED_BOOT_TPM.md`](VERIFIED_BOOT_TPM.md)) for
@@ -183,6 +207,11 @@ without altering core kernel invariants:
 
 ## Completed Milestones Summary
 
+- **ACPI S5 Power-Off Hardening (PR #322):** shared raw-AML `\_S5_` scanner
+  (`huesos-amlscan`) with kernel `PM1a_CNT` fallback and Ring-3 recovery,
+  unconditional `_PTS(5)`/`_SST(0)` evaluation, soft archive checksum policy
+  (skip bad tables, fail closed only without FADT/DSDT), and truthful HPWR
+  diagnostics — first physical S5 qualification (Infinix YL51A5).
 - **Universal USB HID Report Mouse, `surf` Web Browser & Audio/Bluetooth Stack (PRs #294–#300):**
   - `#![forbid(unsafe_code)]` `huesos-bt` + `btl-service` (`RTL8821CE` `btrtl`
     USB-HCI firmware loader, SSP Just-Works, L2CAP, SDP, `btsnoop`, PTA coex)
