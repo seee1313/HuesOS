@@ -112,6 +112,9 @@ fn log_new_violations(vm: &EcVm) {
             continue;
         };
         let (k, d, t) = (violation.kind, violation.detail, violation.at_ms);
-        emit(format_args!("EC_VIOLATION kind={:?} detail={} at={}ms", k, d, t));
+        emit(format_args!(
+            "EC_VIOLATION kind={:?} detail={} at={}ms",
+            k, d, t
+        ));
     }
 }
