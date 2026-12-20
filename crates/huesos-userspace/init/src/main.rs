@@ -115,6 +115,11 @@ static DYN_RUST_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_RUST_SMOKE_PA
 static SHUTDOWN_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_SHUTDOWN_BROKER_PATH"));
 static KEY_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_KEY_BROKER_PATH"));
 
+/// Simulated-EC test service (PR-1 part 3); embedded only in
+/// `HUESOS_EC_SMOKE=1` builds (init `ec-sim` feature).
+#[cfg(feature = "ec-sim")]
+static EC_SIM_ELF: &[u8] = include_bytes!(env!("HUESOS_EC_SIM_PATH"));
+
 /// ROADMAP Part I.1: set when the kernel cmdline carries `install.auto=1`.
 /// Parsed once from the cmdline VMO during `load_config`; read by
 /// `send_hbi_vmo` to ask DriverManager to start the installer unprompted.
@@ -296,6 +301,12 @@ pub extern "C" fn _start() -> ! {
         },
         &mut logger,
     );
+
+    // EC simulator (test boots only; embedded when built with
+    // HUESOS_EC_SMOKE=1). Quiet launch: no boot-bar stage, because
+    // production images intentionally omit the service.
+    #[cfg(feature = "ec-sim")]
+    let _ = launch_ec_sim(&mut logger);
 
     let registry_pair = create_driver_manager_registry_channel(&mut logger, &driver_manager);
 
@@ -1628,6 +1639,76 @@ fn launch_key_broker(logger: &mut InitLogger) -> Option<(Process, Channel, Optio
 /// wait for its ready message. On any failure returns `None`; the main
 /// supervisor loop then falls back to the legacy `SystemShutdown`
 /// syscall path.
+/// Launch the ec-sim test service and transfer its `IoPort` grant
+/// (0x62..=0x66, exclusive) over the bootstrap channel. Same shape as
+/// [`launch_shutdown_broker`] minus the critical mark and go barrier:
+/// a test service may die without taking the machine with it.
+#[cfg(feature = "ec-sim")]
+fn launch_ec_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
+    use libcanvas::manifest::ResourceGrant;
+    use libcanvas::resource::{kind, Resource};
+
+    let ioport_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x62,
+        len: 5,
+        exclusive: true,
+    };
+    let ioport = match Resource::create(
+        ioport_grant.kind,
+        ioport_grant.base,
+        ioport_grant.len,
+        ioport_grant.exclusive,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] ec-sim: IoPort resource mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let (process, bootstrap) = match libcanvas::process::spawn_elf("ec-sim", EC_SIM_ELF) {
+        Ok(pair) => pair,
+        Err(e) => {
+            init_logln!(logger, "[init] ec-sim: spawn failed: {}", e.as_str());
+            drop(ioport);
+            return None;
+        }
+    };
+    let mut label = [0u8; 96];
+    let ioport_label_len = format_grant_label(&mut label, "ec-sim", &ioport_grant);
+    let ioport_label = &label[..ioport_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(ioport_label, ioport.into_handle()) {
+        init_logln!(logger, "[init] ec-sim: IoPort transfer failed: {}", e.as_str());
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let mut attempts = 0u32;
+    loop {
+        match bootstrap.read_into(&mut buf) {
+            Ok(n) if &buf[..n] == b"ec-sim:ready" => {
+                init_logln!(logger, "[init] ec-sim: ready");
+                return Some((process, bootstrap));
+            }
+            Ok(_) => {}
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+            Err(e) => {
+                init_logln!(logger, "[init] ec-sim: ready wait failed: {}", e.as_str());
+                return None;
+            }
+        }
+        attempts += 1;
+        if attempts > 100_000 {
+            init_logln!(logger, "[init] ec-sim: ready timeout");
+            return None;
+        }
+        libcanvas::process::yield_now();
+    }
+}
+
 fn launch_shutdown_broker(logger: &mut InitLogger) -> Option<(Process, Channel)> {
     use libcanvas::manifest::ResourceGrant;
     use libcanvas::resource::{kind, Resource};
