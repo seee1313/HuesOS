@@ -354,7 +354,7 @@ impl EcVm {
                 let sc = Scenario {
                     ac_present: byte & 1 != 0,
                     charging: byte & 2 != 0,
-                    load_pct: ((byte >> 4).min(10)) * 10,
+                    load_pct: (byte >> 4).min(10) * 10,
                     lid_open: byte & 4 != 0,
                 };
                 self.set_scenario(now_ms, sc);

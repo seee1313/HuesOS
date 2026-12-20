@@ -1682,7 +1682,11 @@ fn launch_ec_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
     let ioport_label_len = format_grant_label(&mut label, "ec-sim", &ioport_grant);
     let ioport_label = &label[..ioport_label_len.min(label.len())];
     if let Err((e, _handle)) = bootstrap.write_handle(ioport_label, ioport.into_handle()) {
-        init_logln!(logger, "[init] ec-sim: IoPort transfer failed: {}", e.as_str());
+        init_logln!(
+            logger,
+            "[init] ec-sim: IoPort transfer failed: {}",
+            e.as_str()
+        );
         return None;
     }
     let mut buf = [0u8; 64];
