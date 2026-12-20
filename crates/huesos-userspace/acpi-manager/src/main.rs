@@ -36,6 +36,7 @@ struct BootstrapInputs {
     sci_irq: Option<libcanvas::Handle>,
     sci_settled: bool,
     hotplug_events: Option<Channel>,
+    ec_host: Option<Channel>,
 }
 
 impl BootstrapInputs {
@@ -49,6 +50,7 @@ impl BootstrapInputs {
             sci_irq: None,
             sci_settled: false,
             hotplug_events: None,
+            ec_host: None,
         }
     }
 
@@ -173,6 +175,9 @@ pub extern "C" fn _start() -> ! {
         libcanvas::process::exit(-6);
     }
     println!("[acpi-manager] broker deny-by-default self-test OK");
+    if let Some(ec_host) = inputs.ec_host.take() {
+        huesos_uacpi_runtime::install_ec_host(ec_host);
+    }
     if !huesos_uacpi_runtime::install_broker(broker, summary.firmware_snapshot_id) {
         println!("[acpi-manager] broker runtime installation failed");
         send_failure(
@@ -791,6 +796,15 @@ fn receive_bootstrap(bootstrap: &Channel) -> Option<BootstrapInputs> {
                     }
                     inputs.sci_irq = Some(handle);
                     inputs.sci_settled = true;
+                }
+                Ok((length, Some(handle)))
+                    if &bytes[..length] == acpi_manager::EC_HOST_LABEL =>
+                {
+                    if inputs.ec_host.is_some() {
+                        drop(handle);
+                        return None;
+                    }
+                    inputs.ec_host = Some(Channel::from_handle(handle));
                 }
                 Ok((length, Some(handle)))
                     if &bytes[..length] == acpi_manager::HOTPLUG_EVENTS_LABEL =>

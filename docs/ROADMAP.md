@@ -201,10 +201,10 @@ without altering core kernel invariants:
   written — no ROM/flash commands, no ITE config-mode entry (the `0x87
   0x87` sequence on `0x2E`), nothing that can reflash, from any HuesOS
   component.* Sub-PR sequence:
-  * **PR-1** (in flight): `huesos-ec-vm` + `huesos-ec-proto`, `ec_sim=1`
-    kernel PIO loopback, `ec-sim` service + `ec_smoke` suite, QEMU boot
-    smoke (`ci-qemu-ec-sim.sh`).
-  * **PR-2** (battery): the broker `EmbeddedControl` handler serves the
+  * **PR-1** (merged, PRs #327/#328): `huesos-ec-vm` + `huesos-ec-proto`,
+    `ec_sim=1` kernel PIO loopback, `ec-sim` service + `ec_smoke` suite,
+    QEMU boot smoke (`ci-qemu-ec-sim.sh`).
+  * **PR-2** (battery, in flight): the broker `EmbeddedControl` handler serves the
     uACPI OpRegion so the **native DSDT** `_BIF`/`_BST` methods run
     unchanged (no synthesized battery data), `driver-host-ec` lives in
     userspace with kernel `IoPort` grants for `0x62`/`0x66`, acceptance =

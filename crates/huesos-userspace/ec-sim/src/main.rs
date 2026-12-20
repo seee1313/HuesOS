@@ -57,6 +57,13 @@ pub extern "C" fn _start() -> ! {
         println!("EC_SMOKE_FAIL");
     }
 
+    // Release the IoPort grants so driver-host-ec can claim 0x62/0x66;
+    // init holds its launch until this done message arrives.
+    drop(data_port);
+    drop(ctrl_port);
+    let _ = bootstrap.write(b"ec-sim:done");
+    println!("[ec-sim] ports released");
+
     loop {
         libcanvas::system::sleep_ms(10_000);
         println!("[ec-sim] heartbeat");

@@ -427,7 +427,16 @@ fn main() {
         None
     };
 
+    let driver_host_ec = build_userspace_program(
+        &userspace_root,
+        "driver-host-ec",
+        "huesos-driver-host-ec",
+        profile,
+        &[],
+        &[],
+    );
     let mut init_env: Vec<(&str, &OsStr)> = vec![
+        ("HUESOS_DRIVER_HOST_EC_PATH", driver_host_ec.as_os_str()),
         ("HUESOS_DRIVER_MANAGER_PATH", driver_manager.as_os_str()),
         ("HUESOS_TERMINAL_PATH", terminal.as_os_str()),
         (

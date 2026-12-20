@@ -82,4 +82,18 @@ if [[ "$violations" -ne 3 ]]; then
     exit 1
 fi
 
+# PR-2: the userspace EC driver claims the ports after the suite
+# releases them, probes the loopback model, and answers the uACPI
+# runtime's ec-host channel ping.
+if ! grep -q 'driver-host:ec] ready mode=sim' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing driver-host:ec mode=sim (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'ec-host: driver channel online' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing ec-host driver channel (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+
 echo "ci-qemu-ec-sim: OK (profile=$profile smp=$cpus)"
