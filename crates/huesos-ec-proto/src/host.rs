@@ -323,7 +323,11 @@ mod tests {
         let decoded = decode_request(&req[..n]);
         assert_eq!(decoded, Some(request));
         let mut out = [0u8; MAX_RESPONSE_LEN];
-        let m = dispatch(decoded.unwrap_or(Request::Ping { seq: 0 }), client, &mut out);
+        let m = dispatch(
+            decoded.unwrap_or(Request::Ping { seq: 0 }),
+            client,
+            &mut out,
+        );
         let (tag, response) = decode_response(&out[..m]).unwrap_or((0, Response::Ack { seq: 0 }));
         (tag, response)
     }
