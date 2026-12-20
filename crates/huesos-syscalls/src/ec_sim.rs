@@ -15,7 +15,7 @@
 //! `EC_VIOLATION` line, so "damage" a client would do to a real EC is
 //! immediately visible on the console.
 
-use huesos_ec_vm::{EcVm, Violation};
+use huesos_ec_vm::EcVm;
 use spin::Mutex;
 
 /// EC data port (ACPI EC byte protocol).
