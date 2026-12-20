@@ -77,11 +77,8 @@ fn exchange(request: host::Request, out: &mut [u8; host::MAX_RESPONSE_LEN]) -> O
     )];
     let mut budget = RESPONSE_TIMEOUT_TICKS;
     loop {
-        match wait_any(&items, budget) {
-            Ok(_) => {}
-            Err(_) => {
-                return None;
-            }
+        if wait_any(&items, budget).is_err() {
+            return None;
         }
         match channel.read_into(out) {
             Ok(got) => {

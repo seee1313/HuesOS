@@ -170,12 +170,9 @@ fn serve(service: &Channel, data: &IoPort, ctrl: &IoPort) {
     let mut out = [0u8; host::MAX_RESPONSE_LEN];
     let mut seq_seen = 0u32;
     loop {
-        match wait_any(&items, 0) {
-            Ok(_) => {}
-            Err(e) => {
-                println!("[driver-host:ec] service wait failed: {}", e.as_str());
-                return;
-            }
+        if let Err(e) = wait_any(&items, 0) {
+            println!("[driver-host:ec] service wait failed: {}", e.as_str());
+            return;
         }
         loop {
             match service.read_into(&mut buf) {
