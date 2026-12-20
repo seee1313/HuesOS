@@ -35,11 +35,18 @@ pub fn enable(time_fn: fn() -> u64) {
     *TIME_FN.lock() = Some(time_fn);
     *LOGGED.lock() = 0;
     *VM.lock() = Some(EcVm::new(now));
-    log::info!(
-        "[ec-sim] kernel PIO loopback active on {:#x}/{:#x}",
-        EC_DATA_PORT,
-        EC_CMD_PORT
-    );
+    emit(format_args!("kernel PIO loopback active on 0x62/0x66"));
+}
+
+/// Write one `[ec-sim]` line to the serial console. The `log` facade
+/// has no kernel logger behind it here, so diagnostics go straight to
+/// `SerialWriter` (same channel the smoke greps).
+fn emit(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    let mut w = huesos_arch::serial::SerialWriter;
+    let _ = w.write_str("[ec-sim] ");
+    let _ = w.write_fmt(args);
+    let _ = w.write_str("\n");
 }
 
 /// `true` while the loopback serves the EC ports.
@@ -104,11 +111,11 @@ fn log_new_violations(vm: &EcVm) {
         let Some(violation) = vm.violations().get(idx) else {
             continue;
         };
-        log::warn!(
-            "[ec-sim] EC_VIOLATION kind={:?} detail={} at={}ms",
+        emit(format_args!(
+            "EC_VIOLATION kind={:?} detail={} at={}ms",
             violation.kind,
             violation.detail,
             violation.at_ms
-        );
+        ));
     }
 }
