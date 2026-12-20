@@ -1634,37 +1634,50 @@ fn launch_key_broker(logger: &mut InitLogger) -> Option<(Process, Channel, Optio
     }
 }
 
-/// Launch the userspace shutdown-broker, transfer it the two Resource
-/// handles it needs (IoPort 0x64 + PowerControl), mark it critical, and
-/// wait for its ready message. On any failure returns `None`; the main
-/// supervisor loop then falls back to the legacy `SystemShutdown`
-/// syscall path.
-/// Launch the ec-sim test service and transfer its `IoPort` grant
-/// (0x62..=0x66, exclusive) over the bootstrap channel. Same shape as
-/// [`launch_shutdown_broker`] minus the critical mark and go barrier:
-/// a test service may die without taking the machine with it.
+/// Launch the ec-sim test service and transfer its two `IoPort` grants
+/// (data 0x62 + status/cmd 0x66, exclusive) over the bootstrap channel.
+/// Same shape as [`launch_shutdown_broker`] minus the critical mark and
+/// go barrier: a test service may die without taking the machine with
+/// it.
 #[cfg(feature = "ec-sim")]
 fn launch_ec_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
     use libcanvas::manifest::ResourceGrant;
     use libcanvas::resource::{kind, Resource};
 
-    let ioport_grant = ResourceGrant {
+    // Two single-port grants (data 0x62, status/cmd 0x66) so neither
+    // collides with the shutdown-broker's exclusive 0x64 claim.
+    let data_grant = ResourceGrant {
         kind: kind::IO_PORT,
         base: 0x62,
-        len: 5,
+        len: 1,
         exclusive: true,
     };
-    let ioport = match Resource::create(
-        ioport_grant.kind,
-        ioport_grant.base,
-        ioport_grant.len,
-        ioport_grant.exclusive,
-    ) {
+    let ctrl_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x66,
+        len: 1,
+        exclusive: true,
+    };
+    let mint = |grant: &ResourceGrant| {
+        Resource::create(grant.kind, grant.base, grant.len, grant.exclusive)
+    };
+    let data_port = match mint(&data_grant) {
         Ok(r) => r,
         Err(e) => {
             init_logln!(
                 logger,
-                "[init] ec-sim: IoPort resource mint failed: {}",
+                "[init] ec-sim: data IoPort mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let ctrl_port = match mint(&ctrl_grant) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] ec-sim: ctrl IoPort mint failed: {}",
                 e.as_str()
             );
             return None;
@@ -1674,17 +1687,26 @@ fn launch_ec_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
         Ok(pair) => pair,
         Err(e) => {
             init_logln!(logger, "[init] ec-sim: spawn failed: {}", e.as_str());
-            drop(ioport);
             return None;
         }
     };
     let mut label = [0u8; 96];
-    let ioport_label_len = format_grant_label(&mut label, "ec-sim", &ioport_grant);
-    let ioport_label = &label[..ioport_label_len.min(label.len())];
-    if let Err((e, _handle)) = bootstrap.write_handle(ioport_label, ioport.into_handle()) {
+    let data_label_len = format_grant_label(&mut label, "ec-sim", &data_grant);
+    let data_label = &label[..data_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(data_label, data_port.into_handle()) {
         init_logln!(
             logger,
-            "[init] ec-sim: IoPort transfer failed: {}",
+            "[init] ec-sim: data IoPort transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    let ctrl_label_len = format_grant_label(&mut label, "ec-sim", &ctrl_grant);
+    let ctrl_label = &label[..ctrl_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(ctrl_label, ctrl_port.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] ec-sim: ctrl IoPort transfer failed: {}",
             e.as_str()
         );
         return None;
@@ -1713,6 +1735,11 @@ fn launch_ec_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
     }
 }
 
+/// Launch the userspace shutdown-broker, transfer it the two Resource
+/// handles it needs (IoPort 0x64 + PowerControl), mark it critical, and
+/// wait for its ready message. On any failure returns `None`; the main
+/// supervisor loop then falls back to the legacy `SystemShutdown`
+/// syscall path.
 fn launch_shutdown_broker(logger: &mut InitLogger) -> Option<(Process, Channel)> {
     use libcanvas::manifest::ResourceGrant;
     use libcanvas::resource::{kind, Resource};

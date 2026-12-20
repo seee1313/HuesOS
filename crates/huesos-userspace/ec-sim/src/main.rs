@@ -42,15 +42,15 @@ pub extern "C" fn _start() -> ! {
     let bootstrap = libcanvas::channel::bootstrap();
     let _ = bootstrap.write(b"ec-sim:starting");
 
-    let Some(ioport) = receive_ioport(&bootstrap) else {
-        println!("[ec-sim] missing IoPort capability; exiting");
+    let Some((data_port, ctrl_port)) = receive_ioports(&bootstrap) else {
+        println!("[ec-sim] missing IoPort capabilities; exiting");
         let _ = bootstrap.write(b"ec-sim:missing-caps");
         libcanvas::process::exit(-1);
     };
     let _ = bootstrap.write(READY_MESSAGE);
     println!("[ec-sim] ready; running ec_smoke suite");
 
-    let ok = run_smoke(&ioport);
+    let ok = run_smoke(&data_port, &ctrl_port);
     if ok {
         println!("EC_SMOKE_PASS");
     } else {
@@ -63,17 +63,20 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
-/// Receive the `IoPort` capability init transferred on the bootstrap
-/// channel. Blocks on `wait_any(READABLE | PEER_CLOSED, forever)` and
-/// drains queued messages between wakes (same shape as the
-/// shutdown-broker receiver).
-fn receive_ioport(bootstrap: &Channel) -> Option<IoPort> {
+/// Receive the two `IoPort` capabilities init transferred on the
+/// bootstrap channel: data port 0x62 first, status/command port 0x66
+/// second (two single-port grants so neither collides with the
+/// shutdown-broker's exclusive 0x64 claim). Blocks on
+/// `wait_any(READABLE | PEER_CLOSED, forever)` and drains queued
+/// messages between wakes (same shape as the shutdown-broker receiver).
+fn receive_ioports(bootstrap: &Channel) -> Option<(IoPort, IoPort)> {
     let mut label = [0u8; 96];
     let items = [WaitItem::new(
         bootstrap.handle().raw(),
         Signals::READABLE | Signals::PEER_CLOSED,
         0,
     )];
+    let mut ports: [Option<IoPort>; 2] = [None, None];
     loop {
         if let Err(e) = wait_any(&items, 0) {
             println!("[ec-sim] bootstrap wait failed: {}", e.as_str());
@@ -83,10 +86,15 @@ fn receive_ioport(bootstrap: &Channel) -> Option<IoPort> {
             match bootstrap.read_optional_handle(&mut label) {
                 Ok((n, Some(handle))) => {
                     if label[..n].starts_with(RESOURCE_LABEL_PREFIX) {
-                        return Some(IoPort::from_handle(handle));
+                        let slot = if ports[0].is_some() { 1 } else { 0 };
+                        ports[slot] = Some(IoPort::from_handle(handle));
+                        if ports[0].is_some() && ports[1].is_some() {
+                            return Some((ports[0].take()?, ports[1].take()?));
+                        }
+                    } else {
+                        println!("[ec-sim] unexpected handle-transfer label");
+                        drop(handle);
                     }
-                    println!("[ec-sim] unexpected handle-transfer label");
-                    drop(handle);
                 }
                 Ok((n, None)) => {
                     println!("[ec-sim] ignoring {} plain byte(s)", n);
@@ -105,11 +113,12 @@ fn receive_ioport(bootstrap: &Channel) -> Option<IoPort> {
     }
 }
 
-/// `EcTransport` over the granted `IoPort` capability, one byte at a
+/// `EcTransport` over the granted `IoPort` capabilities, one byte at a
 /// time through the kernel's capability-checked syscalls (which the
 /// `ec_sim=1` loopback serves from the in-kernel model).
 struct IoTransport<'p> {
-    port: &'p IoPort,
+    data: &'p IoPort,
+    ctrl: &'p IoPort,
 }
 
 impl EcTransport for IoTransport<'_> {
@@ -118,19 +127,19 @@ impl EcTransport for IoTransport<'_> {
     }
 
     fn read_status(&mut self) -> u8 {
-        self.port.read_u8(EC_CMD_PORT).unwrap_or(0xFF)
+        self.ctrl.read_u8(EC_CMD_PORT).unwrap_or(0xFF)
     }
 
     fn read_data(&mut self) -> u8 {
-        self.port.read_u8(EC_DATA_PORT).unwrap_or(0xFF)
+        self.data.read_u8(EC_DATA_PORT).unwrap_or(0xFF)
     }
 
     fn write_cmd(&mut self, cmd: u8) {
-        let _ = self.port.write_u8(EC_CMD_PORT, cmd);
+        let _ = self.ctrl.write_u8(EC_CMD_PORT, cmd);
     }
 
     fn write_data(&mut self, data: u8) {
-        let _ = self.port.write_u8(EC_DATA_PORT, data);
+        let _ = self.data.write_u8(EC_DATA_PORT, data);
     }
 }
 
@@ -142,8 +151,11 @@ fn read_violation_count(c: &mut EcClient<IoTransport<'_>>) -> u16 {
 }
 
 /// The `ec_smoke` suite. Returns `true` when every check passed.
-fn run_smoke(port: &IoPort) -> bool {
-    let transport = IoTransport { port };
+fn run_smoke(data_port: &IoPort, ctrl_port: &IoPort) -> bool {
+    let transport = IoTransport {
+        data: data_port,
+        ctrl: ctrl_port,
+    };
     let mut c = EcClient::new(transport, PROTOCOL_TIMEOUT_MS);
     let mut ok = true;
 
