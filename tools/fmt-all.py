@@ -83,8 +83,25 @@ def run(command: list[str], cwd: Path) -> int:
             print(result.stderr, end="", file=sys.stderr, flush=True)
         if result.returncode != 0:
             lines = (result.stdout + "\n" + result.stderr).splitlines()
-            diff_headers = [l for l in lines if l.startswith("Diff in ")]
-            for line in (diff_headers or lines)[:10]:
+            # Prefer each "Diff in ..." header plus its diff body lines, so
+            # the ::error annotations carry the wanted formatting instead of
+            # only the location. Reporting only; the gate itself is unchanged.
+            picked: list[str] = []
+            i = 0
+            while i < len(lines) and len(picked) < 10:
+                if lines[i].startswith("Diff in "):
+                    picked.append(lines[i])
+                    j = i + 1
+                    while j < len(lines) and not lines[j].startswith("Diff in "):
+                        if len(picked) >= 10:
+                            break
+                        if lines[j].strip():
+                            picked.append(lines[j])
+                        j += 1
+                    i = j
+                else:
+                    i += 1
+            for line in (picked or lines)[:10]:
                 if line.strip():
                     print(f"::error::fmt({rel})| {line}", flush=True)
         return result.returncode
