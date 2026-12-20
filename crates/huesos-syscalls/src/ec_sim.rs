@@ -115,7 +115,7 @@ fn log_new_violations(vm: &EcVm) {
             "EC_VIOLATION kind={:?} detail={} at={}ms",
             violation.kind,
             violation.detail,
-            violation.at_ms
+            violation.at_ms,
         ));
     }
 }
