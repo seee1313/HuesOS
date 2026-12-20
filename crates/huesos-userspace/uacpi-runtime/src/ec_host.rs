@@ -112,8 +112,7 @@ pub extern "C" fn hues_ec_host_read_byte(addr: u8, out_val: *mut u8) -> i32 {
         return -1;
     }
     let mut response = [0u8; host::MAX_RESPONSE_LEN];
-    let Some(got) = exchange(host::Request::ReadCell { seq: 0, addr }, &mut response)
-    else {
+    let Some(got) = exchange(host::Request::ReadCell { seq: 0, addr }, &mut response) else {
         return -1;
     };
     match host::decode_response(&response[..got]) {
