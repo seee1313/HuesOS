@@ -1832,7 +1832,11 @@ fn launch_driver_host_ec(
     let (process, bootstrap) = match spawned {
         Ok(pair) => pair,
         Err(e) => {
-            init_logln!(logger, "[init] driver-host-ec: spawn failed: {}", e.as_str());
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: spawn failed: {}",
+                e.as_str()
+            );
             return None;
         }
     };
