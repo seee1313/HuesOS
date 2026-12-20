@@ -16,8 +16,7 @@ The vendored code is pinned to:
 
 ```text
 repository: https://github.com/uACPI/uACPI
-commit:     686a9a52d9ad72690406d7cada82801377d5e2fa
-tag:        7.0.0
+commit:     9c9b26d6291a1cdd9014cc5bb6b03e596697cbfd
 license:    MIT
 ```
 

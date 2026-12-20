@@ -77,7 +77,7 @@ project testers, not repeated long-soak certifications.
     working S3 sleep/resume (`ACPI: PM: Preparing to enter system sleep state S3`
     / `Waking up from system sleep state S3`).
 
-Observed HuesOS-relevant coverage from reports up through PR #322 (`7c713c1`):
+Observed HuesOS-relevant coverage from reports up through PR #320 (`2b1c8ca`):
 
 - Boots on bare metal to `hsh`; USB mouse and network work, and BT headphones
   connect.
@@ -86,23 +86,14 @@ Observed HuesOS-relevant coverage from reports up through PR #322 (`7c713c1`):
   primary Foresee 512GB NVMe succeeded without damaging the existing Linux
   installation (`/dev/nvme0n1p5`), and Linux booted normally afterwards from
   the same drive.
-- **`poweroff` works**: full ACPI S5 soft power-off now powers the machine off
-  on bare metal (confirmed by `seee1313`, PR #322). `SLP_TYPa/b` are recovered
-  from raw DSDT/SSDT AML by the shared `huesos-amlscan` scanner and the kernel
-  fallback writes `PM1a_CNT=0x804` directly; PR #322 also evaluates
-  `_PTS(5)`/`_SST(0)` unconditionally so the AMI SMI/EC preparation always
-  runs even when the `\_S5_` namespace lookup fails.
 
 Open items on this machine:
 
-- Battery telemetry is missing (`acpi -b`) while thermal zones work (`acpi -t`,
-  `btop`), which points at the unsupported `EmbeddedControl` OpRegion (battery
-  `_BIF`/`_BST` methods) rather than a whole-namespace failure. The native EC
-  work (battery, fan RPM/PWM, hotkeys) is tracked in
-  [`ROADMAP.md`](ROADMAP.md) Part II with machine-specific firmware research
-  in [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md); the power path itself no
-  longer depends on namespace completeness.
-- The I2C(-HID) touchpad does not work yet (USB mouse used today).
+- `poweroff` halted with S5 unavailable through PR #320; follow-up fix latches
+  kernel `FADT_POWER_REGS`/`\_S5_` unconditionally after uACPI table init,
+  scans `DSDT`/`SSDT` by index as well as signature, enables ACPI mode before
+  clearing `GPE`/`PM1`, and prints full hex `S5:` diagnostics on the halt screen
+  if power remains on.
 - Native AMD Ryzen HD Audio speaker driver remains open.
 
 ### MSI Modern 15 B5M
