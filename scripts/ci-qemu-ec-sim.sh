@@ -29,8 +29,20 @@ mkdir -p build
 echo "ec_sim=1" > build/cmdline.txt
 trap 'echo "init_args=foo" > build/cmdline.txt' EXIT
 
+# Boot the image and capture the serial log. Keep the sub-script output so a
+# build failure (make exits 2) is annotated for the Actions UI instead of
+# hiding inside a raw step log.
+set +e
 HUESOS_EC_SMOKE=1 bash "$(dirname "$0")/ci-qemu-smoke.sh" \
-    "$profile" "$cpus" "$timeout_seconds"
+    "$profile" "$cpus" "$timeout_seconds" 2>&1 | tee build/ec-smoke-output.txt
+smoke_status=${PIPESTATUS[0]}
+set -e
+if [ "$smoke_status" -ne 0 ]; then
+    echo "::error::ci-qemu-smoke.sh failed (exit $smoke_status) under HUESOS_EC_SMOKE=1"
+    grep -E 'error(\[|:| )' build/ec-smoke-output.txt | head -30 |
+        while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+    exit "$smoke_status"
+fi
 
 log="$artifact_dir/qemu-${profile}-smp${cpus}.log"
 
