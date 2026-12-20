@@ -32,6 +32,33 @@ pub const BAT_FULL: u8 = 0x4A;
 /// Fan curve (deci-Celsius breakpoint -> PWM duty), ITE-style table.
 pub const FAN_CURVE: [(u16, u8); 5] = [(450, 0), (550, 64), (650, 128), (750, 192), (850, 255)];
 
+/// Scratch cells authorized for read/write round-trips by tests.
+pub const SIM_SCRATCH: u8 = 0x20;
+/// End of the authorized scratch range (inclusive).
+pub const SIM_SCRATCH_END: u8 = 0x2F;
+
+// --- ec-sim harness block (0xF0..=0xFE) --------------------------------
+// Virtual-EC only: these cells exist solely in `ec_sim=1` boots so tests
+// can audit the violation ledger and drive the world through the ordinary
+// EC protocol. On the real ITE EC they are plain RAM; never write them.
+
+/// Start of the sim harness block.
+pub const SIM_BASE: u8 = 0xF0;
+/// Violation ledger length, u16 LE (low byte).
+pub const SIM_VIOLATION_COUNT: u8 = 0xF0;
+/// Violation ledger length, u16 LE (high byte).
+pub const SIM_VIOLATION_COUNT_HI: u8 = 0xF1;
+/// Bitmask OR of observed `ViolationKind`s.
+pub const SIM_VIOLATION_KINDS: u8 = 0xF2;
+/// Write: scenario byte (bit0 AC, bit1 charging, bit2 lid, bits7:4 load/10).
+pub const SIM_SCENARIO: u8 = 0xF4;
+/// Write: inject an ACPI query event number.
+pub const SIM_EVENT: u8 = 0xF5;
+/// Reads as [`SIM_MAGIC_VALUE`] while the simulated EC serves the ports.
+pub const SIM_MAGIC: u8 = 0xFE;
+/// Value of [`SIM_MAGIC`] while the simulated EC is active.
+pub const SIM_MAGIC_VALUE: u8 = 0xEC;
+
 /// ACPI query event numbers the model raises (DSDT `\_Qxx` stand-ins).
 pub const EVT_AC_CHANGE: u8 = 0x20;
 /// Lid open/close event.

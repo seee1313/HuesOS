@@ -185,22 +185,65 @@ Record the result in this document before any write is attempted.
 ### Safety rules for all EC work on this laptop
 
 - reads first; no writes to EC RAM/registers that are not fully understood;
-- never write firmware/flash (no reflashing from HuesOS);
+- **firmware flash is the one absolute line** (tester, 2026-12-20): EC RAM
+  may be wedged by bad writes — that has happened and recovered — but the
+  EC firmware flash must NEVER be written. No ROM/flash commands, no ITE
+  config-mode entry (`0x87 0x87` on `0x2E`), no reflashing from HuesOS;
 - every write target must be justified by live observation and documented in
   this file first;
 - dump–verify–dump loops whenever a write is eventually required;
 - anything taken from other designs stays out (see the warning at the top).
 
-## 6. EC RAM map (to be filled by live probing)
+## 6. EC RAM map (v1 — live observations, 2026-12-20)
 
-Not derivable from the dump in any trustworthy way. The first
-`driver-host-ec` probe sweep (read-only, `0x00..0xFF`, through the ACPI region
-window and direct EC RAM reads where the chip allows) produces the raw map.
-Record deltas on battery vs AC, charging vs discharging, fans at different
-speeds — the deltas identify battery and fan registers empirically.
+Window: `ec_sys` exposes **256 bytes** at EC offset `0x00` (the DSDT region
+below). Source data: one full hexdump (sha256 `2fe565e4…b5349397`), a ~40 s
+`watch` run at ~2 s cadence, and three `diff` sessions. Findings, with
+confidence:
+
+| Cell(s)         | Observed behavior                                  | Hypothesis (confidence) |
+|-----------------|----------------------------------------------------|--------------------------|
+| `0x3c`,`0x3d`   | monotonic +~9/s, `0x3d` as high byte               | free-running u16 counter, ~10 Hz (high) |
+| `0x38`          | 45–47, moves with load                             | CPU temperature, °C (high) |
+| `0x6e`,`0x72`,`0x92` | 45–46, move in lockstep with `0x38`           | copies of the CPU temp exposed to different ACPI consumers (med) |
+| `0x70`          | 51–52, ~6° above CPU cluster                       | second sensor: GPU/VRM/board, °C (med) |
+| `0x6d`          | stair-step ramp `0x40→0x60→…→0xe0` under load      | fan PWM duty (med) |
+| `0x77`          | flips between exactly `0x52`/`0x73`/`0x94`         | two/three-state register — charge current step or fan stage (low) |
+| `0x37`          | bit7 (`0x80`) and bit6 (`0x40`) toggle            | **status flags byte** — bit6 flips in the charge/AC diff session (med) |
+| `0x39`,`0x3e`   | `0x39` 0↔1; `0x3e` 0→2→3→0                        | status/event bytes, change with `0x37` bit6 (med) |
+| `0x8d`          | noisy `0x17–0x1f`                                  | low byte of a noisy quantity: current/power (low) |
+| `0x90`,`0x91`   | `0x91` swings `0xf5…0x02`, **crosses zero**        | i16 (LE) charge/discharge rate or power — sign flips on AC (med) |
+| `0x93`,`0x94`   | +1 rarely                                          | slow counters (minutes / mAh) (low) |
+| `0x00–0x0f`     | static                                             | identity/config block (low) |
+
+Battery block hypothesis from the static dump — **internally coherent**:
+`0x82` u16 = `0x1bfb` = 7163, `0x84` u16 = `0x10ea` = 4330, `0x86` u16 =
+`0x2d1e` = 11550, `0x88` u16 = `0x0c77` = 3191 → design / full-charge /
+voltage mV / remaining, all in mWh·mV, with remain = 74 % of full. Treat as
+strong guess (medium-high).
+
+Two gaps remain before this map is authoritative:
+
+1. **AML fields missing.** The field scan found only
+   `OperationRegion(ECF2, EmbeddedControl, 0x00, 255)` in the DSDT (at
+   `0x5064`) and **zero** `Field` lists — the battery/method fields are
+   either `IndexField`/`BankField` (not parsed by the probe yet) or built
+   with computed offsets inside methods. The raw DSDT+SSDT tables resolve
+   this definitively; the probe is not enough on its own.
+2. **Weak deltas.** The three `diff` sessions moved only 3–8 cells; session
+   1 (the presumed AC toggle) showed noise only. One clean diff across a
+   real AC plug/unplug (or battery↔AC transition) pins the status flags.
+
+Until (1) lands, `crates/huesos-ec-vm/src/map.rs` keeps its abstract
+placeholder map: the real cells use bit-packed flag bytes (e.g. `0x37`)
+while the model writes whole bytes, so promoting half-confirmed addresses
+would bake in wrong semantics. One wholesale replacement once the DSDT
+fields are known.
 
 ## 7. Changelog
 
 - initial notes from the 64 KiB firmware dump (`V09.02.516.0.14`, built
   `2024-05-27 17:35:30`, project `INTEL AL325A`); machine-specific scope and
   full logic reconstruction added at tester request.
+- v1 live RAM map from `ec_probe.py` sessions (dump + watch + 3 diffs);
+  battery block hypothesis `0x82–0x88`; DSDT field names still pending.

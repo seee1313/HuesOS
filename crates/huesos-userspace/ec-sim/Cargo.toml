@@ -1,0 +1,24 @@
+[package]
+name = "huesos-ec-sim"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "huesos-ec-sim"
+path = "src/main.rs"
+
+[dependencies]
+libcanvas = { path = "../libcanvas" }
+huesos-ec-proto = { path = "../../huesos-ec-proto" }
+huesos-ec-vm = { path = "../../huesos-ec-vm" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

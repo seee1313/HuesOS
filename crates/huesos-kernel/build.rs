@@ -412,6 +412,21 @@ fn main() {
         },
     );
 
+    let ec_smoke = env::var_os("HUESOS_EC_SMOKE").is_some();
+    println!("cargo:rerun-if-env-changed=HUESOS_EC_SMOKE");
+    let ec_sim = if ec_smoke {
+        Some(build_userspace_program(
+            &userspace_root,
+            "ec-sim",
+            "huesos-ec-sim",
+            profile,
+            &[],
+            &[],
+        ))
+    } else {
+        None
+    };
+
     let mut init_env: Vec<(&str, &OsStr)> = vec![
         ("HUESOS_DRIVER_MANAGER_PATH", driver_manager.as_os_str()),
         ("HUESOS_TERMINAL_PATH", terminal.as_os_str()),
@@ -423,6 +438,9 @@ fn main() {
         ("HUESOS_SHUTDOWN_BROKER_PATH", shutdown_broker.as_os_str()),
         ("HUESOS_KEY_BROKER_PATH", key_broker.as_os_str()),
     ];
+    if let Some(ref es) = ec_sim {
+        init_env.push(("HUESOS_EC_SIM_PATH", es.as_os_str()));
+    }
     if let Some(ref fp) = fault_probe {
         init_env.push(("HUESOS_FAULT_PROBE_PATH", fp.as_os_str()));
     }
@@ -432,18 +450,26 @@ fn main() {
     if let Some(ref dr) = dyn_rust_smoke {
         init_env.push(("HUESOS_DYN_RUST_SMOKE_PATH", dr.as_os_str()));
     }
-    let init_args: &[&str] = if boot_selftest {
-        &["--features", "boot-selftest"]
-    } else {
-        &[]
-    };
+    let mut init_features: Vec<String> = Vec::new();
+    if boot_selftest {
+        init_features.push("boot-selftest".to_string());
+    }
+    if ec_smoke {
+        init_features.push("ec-sim".to_string());
+    }
+    let mut init_args_owned: Vec<String> = Vec::new();
+    if !init_features.is_empty() {
+        init_args_owned.push("--features".to_string());
+        init_args_owned.push(init_features.join(","));
+    }
+    let init_args: Vec<&str> = init_args_owned.iter().map(String::as_str).collect();
     let init = build_userspace_program(
         &userspace_root,
         "init",
         "huesos-init",
         profile,
         &init_env,
-        init_args,
+        &init_args,
     );
 
     println!("cargo:rustc-env=HUESOS_INIT_PATH={}", init.display());

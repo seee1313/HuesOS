@@ -303,6 +303,9 @@ fn ioport_check(resource_handle: HandleValue, port: u32, width: u64) -> Result<u
 /// Perform one `in` instruction of the given width. The port has already
 /// passed [`ioport_check`]; rights are enforced by minting discipline.
 fn ioport_read(port: u16, width: u64) -> u64 {
+    if let Some(v) = crate::ec_sim::route_read(port, width) {
+        return v;
+    }
     // SAFETY: the port lies inside a range the caller was granted; the
     // capability gate has been performed. Each arm executes exactly one
     // `in` instruction of the requested (naturally aligned) width.
@@ -318,6 +321,9 @@ fn ioport_read(port: u16, width: u64) -> u64 {
 /// Perform one `out` instruction of the given width. Same contract as
 /// [`ioport_read`].
 fn ioport_write(port: u16, width: u64, value: u64) {
+    if crate::ec_sim::route_write(port, width, value) {
+        return;
+    }
     // SAFETY: same capability contract as `ioport_read`; each arm
     // executes exactly one `out` instruction of the requested width.
     unsafe {
