@@ -18,6 +18,7 @@ mod channel;
 pub mod config_mint;
 mod debug;
 mod device_lease;
+pub mod ec_sim;
 mod entropy;
 mod framebuffer;
 mod futex;

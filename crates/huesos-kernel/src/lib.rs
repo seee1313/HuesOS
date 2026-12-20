@@ -314,6 +314,10 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
     #[cfg(feature = "boot-selftest")]
     let iommu_test_requested = cmdline_requests_iommu_test(&verified_hbi);
     let storage_off_requested = cmdline_requests_storage_off(&verified_hbi);
+    let ec_sim_requested = cmdline_flag_present(&verified_hbi, b"ec_sim=1");
+    if ec_sim_requested {
+        huesos_syscalls::ec_sim::enable(|| scheduler::monotonic_ns() / 1_000_000);
+    }
     let sealed_key_module = verified_hbi
         .get_module(boot::hbi::ModuleType::SealedKey)
         .ok();

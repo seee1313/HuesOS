@@ -132,6 +132,7 @@ pub struct EcVm {
     hot_latched: bool,
     violations: [Violation; VIOLATION_CAP],
     violation_count: u16,
+    violation_kinds: u8,
 }
 
 impl EcVm {
@@ -163,10 +164,14 @@ impl EcVm {
             hot_latched: false,
             violations: [ZERO_VIOLATION; VIOLATION_CAP],
             violation_count: 0,
+            violation_kinds: 0,
         };
         vm.set_u16(map::BAT_DESIGN, 4200);
         vm.set_u16(map::BAT_FULL, 3800);
         vm.set_u16(map::BAT_REMAIN, 2850);
+        for a in map::SIM_SCRATCH..=map::SIM_SCRATCH_END {
+            vm.authorize_write(a, true);
+        }
         vm.dynamics(now_ms);
         vm
     }
@@ -206,12 +211,15 @@ impl EcVm {
         match self.phase {
             Phase::RdAddr => {
                 self.phase = Phase::Idle;
-                let v = self.ram[usize::from(byte)];
+                let v = self.sim_read(byte);
                 self.queue_out(now_ms, v);
             }
             Phase::WrAddr => self.phase = Phase::WrVal { addr: byte },
             Phase::WrVal { addr } => {
                 self.phase = Phase::Idle;
+                if self.sim_write(now_ms, addr, byte) {
+                    return;
+                }
                 if !self.auth_writes[usize::from(addr)] {
                     self.flag(ViolationKind::UnauthorizedWrite, u16::from(addr));
                 }
@@ -311,6 +319,54 @@ impl EcVm {
         self.violation_count
     }
 
+    /// Bitmask OR of every `ViolationKind` observed so far
+    /// (bit `kind as u8` per kind).
+    pub fn violation_kind_mask(&self) -> u8 {
+        self.violation_kinds
+    }
+
+    /// Reads of the sim block (`map::SIM_BASE`..=`map::SIM_MAGIC`) return
+    /// live harness state instead of RAM. Ordinary cells pass through.
+    fn sim_read(&self, addr: u8) -> u8 {
+        if addr < map::SIM_BASE || addr > map::SIM_MAGIC {
+            return self.ram[usize::from(addr)];
+        }
+        match addr {
+            map::SIM_VIOLATION_COUNT => self.violation_count as u8,
+            map::SIM_VIOLATION_COUNT_HI => (self.violation_count >> 8) as u8,
+            map::SIM_VIOLATION_KINDS => self.violation_kinds,
+            map::SIM_SCENARIO => self.ram[usize::from(map::SIM_SCENARIO)],
+            map::SIM_MAGIC => map::SIM_MAGIC_VALUE,
+            _ => 0,
+        }
+    }
+
+    /// Sim-block writes drive the harness world instead of RAM and are
+    /// never flagged: the block exists only in `ec_sim=1` boots, where
+    /// there is no real EC to damage. Returns `true` when consumed.
+    fn sim_write(&mut self, now_ms: u64, addr: u8, byte: u8) -> bool {
+        if addr < map::SIM_BASE || addr > map::SIM_MAGIC {
+            return false;
+        }
+        match addr {
+            map::SIM_SCENARIO => {
+                self.ram[usize::from(map::SIM_SCENARIO)] = byte;
+                let sc = Scenario {
+                    ac_present: byte & 1 != 0,
+                    charging: byte & 2 != 0,
+                    load_pct: ((byte >> 4).min(10)) * 10,
+                    lid_open: byte & 4 != 0,
+                };
+                self.set_scenario(now_ms, sc);
+            }
+            map::SIM_EVENT => {
+                self.inject_query(byte);
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn settle(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
         if now_ms >= self.out_at {
@@ -363,6 +419,7 @@ impl EcVm {
                 detail,
             };
         }
+        self.violation_kinds |= 1u8 << (kind as u8);
         self.violation_count = self.violation_count.saturating_add(1);
     }
 
@@ -569,5 +626,49 @@ mod tests {
                 assert!(disjoint, "{} overlaps {}", an, bn);
             }
         }
+    }
+
+    #[test]
+    fn sim_block_drives_world_and_reports_damage() {
+        let mut vm = EcVm::new(0);
+        // Sim magic is visible through an ordinary protocol read.
+        vm.on_write_cmd(1, CMD_RD_EC);
+        vm.on_write_data(3, map::SIM_MAGIC);
+        assert_eq!(vm.on_read_data(3 + RESP_MS), map::SIM_MAGIC_VALUE);
+
+        // An unauthorized write bumps the ledger (damage visibility).
+        vm.on_write_cmd(10, CMD_WR_EC);
+        vm.on_write_data(12, 0x00);
+        vm.on_write_data(14, 0x99);
+        assert_eq!(vm.violation_count(), 1);
+        assert_eq!(
+            vm.violation_kind_mask(),
+            1u8 << (ViolationKind::UnauthorizedWrite as u8)
+        );
+
+        // The ledger is readable through the sim block.
+        vm.on_write_cmd(20, CMD_RD_EC);
+        vm.on_write_data(22, map::SIM_VIOLATION_COUNT);
+        assert_eq!(vm.on_read_data(22 + RESP_MS), 1);
+        vm.on_write_cmd(25, CMD_RD_EC);
+        vm.on_write_data(27, map::SIM_VIOLATION_COUNT_HI);
+        assert_eq!(vm.on_read_data(27 + RESP_MS), 0);
+
+        // A scenario write raises the matching ACPI query event.
+        // Byte 0x14: lid open, AC off, load 10 -> only AC flips.
+        vm.on_write_cmd(30, CMD_WR_EC);
+        vm.on_write_data(32, map::SIM_SCENARIO);
+        vm.on_write_data(34, 0x14);
+        vm.on_write_cmd(36, CMD_QRY);
+        assert_eq!(vm.on_read_data(36 + RESP_MS), map::EVT_AC_CHANGE);
+
+        // Scratch writes round-trip and are never flagged.
+        vm.on_write_cmd(40, CMD_WR_EC);
+        vm.on_write_data(42, map::SIM_SCRATCH);
+        vm.on_write_data(44, 0xA5);
+        vm.on_write_cmd(46, CMD_RD_EC);
+        vm.on_write_data(48, map::SIM_SCRATCH);
+        assert_eq!(vm.on_read_data(48 + RESP_MS), 0xA5);
+        assert_eq!(vm.violation_count(), 1);
     }
 }

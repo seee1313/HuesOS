@@ -110,6 +110,20 @@ fn execute(request: &huesos_abi::acpi_broker::ValidRequest) -> (Status, u64) {
     match request.opcode {
         Opcode::SystemIoRead | Opcode::SystemIoWrite => {
             let port = request.address as u16;
+            let width = u64::from(request.width);
+            let routed = match request.opcode {
+                Opcode::SystemIoRead => crate::ec_sim::route_read(port, width),
+                _ => {
+                    if crate::ec_sim::route_write(port, width, request.value) {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(v) = routed {
+                return (Status::Ok, v);
+            }
             // SAFETY: the immutable broker capability authorized this exact
             // port, width, and snapshot, and REGISTRY had no conflicting IoPort.
             unsafe {
