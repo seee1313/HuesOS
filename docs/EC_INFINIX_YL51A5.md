@@ -185,7 +185,10 @@ Record the result in this document before any write is attempted.
 ### Safety rules for all EC work on this laptop
 
 - reads first; no writes to EC RAM/registers that are not fully understood;
-- never write firmware/flash (no reflashing from HuesOS);
+- **firmware flash is the one absolute line** (tester, 2026-12-20): EC RAM
+  may be wedged by bad writes — that has happened and recovered — but the
+  EC firmware flash must NEVER be written. No ROM/flash commands, no ITE
+  config-mode entry (`0x87 0x87` on `0x2E`), no reflashing from HuesOS;
 - every write target must be justified by live observation and documented in
   this file first;
 - dump–verify–dump loops whenever a write is eventually required;

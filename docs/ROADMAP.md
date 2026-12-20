@@ -194,6 +194,28 @@ without altering core kernel invariants:
   protocol on `0x62`/`0x66`, read-only probes first) + broker
   `EmbeddedControl` region handler → battery telemetry, then native fan
   RPM/PWM, EC hotkeys and brightness surfaces.
+
+  **Design decisions (2026-12-20, tester-confirmed).** *Hard limit, from
+  the tester: EC RAM may be "damaged" by bad client behavior (it has been
+  wedged before and recovered), but the EC firmware flash must NEVER be
+  written — no ROM/flash commands, no ITE config-mode entry (the `0x87
+  0x87` sequence on `0x2E`), nothing that can reflash, from any HuesOS
+  component.* Sub-PR sequence:
+  * **PR-1** (in flight): `huesos-ec-vm` + `huesos-ec-proto`, `ec_sim=1`
+    kernel PIO loopback, `ec-sim` service + `ec_smoke` suite, QEMU boot
+    smoke (`ci-qemu-ec-sim.sh`).
+  * **PR-2** (battery): the broker `EmbeddedControl` handler serves the
+    uACPI OpRegion so the **native DSDT** `_BIF`/`_BST` methods run
+    unchanged (no synthesized battery data), `driver-host-ec` lives in
+    userspace with kernel `IoPort` grants for `0x62`/`0x66`, acceptance =
+    host tests + QEMU `ec_sim` smoke + `acpi -b` on bare metal.
+  * **PR-3** (discovery): chip-ID probe via `0x2E`/`0x2F` is approved
+    (standard read-only ITE procedure: index registers `0x20..0x2F` only,
+    never config mode), plus a read-only RAM sweep both at service start
+    and on console command, results to log/docs.
+  * **PR-4** (control): full control policy — fan PWM, brightness and
+    hotkeys may write EC RAM from day one (RAM damage acceptable), with
+    the flash prohibition above as the only absolute line.
 - **S3 Suspend/Resume (future):** context-preserving suspend-to-RAM with SCI/
   GPE wake, reusing the `_PTS`/`_SST` and FADT PM1 `SLP_TYPa/b` plumbing proven
   by the S5 campaign. Firmware side is known-good: Linux S3 suspend/resume
