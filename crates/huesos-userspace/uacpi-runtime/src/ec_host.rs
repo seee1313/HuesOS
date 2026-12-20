@@ -48,20 +48,13 @@ fn retire() {
 fn exchange(request: host::Request, out: &mut [u8; host::MAX_RESPONSE_LEN]) -> Option<usize> {
     let mut seq = SEQ.lock();
     let request = match request {
-        host::Request::ReadCell { seq: _, addr } => host::Request::ReadCell {
-            seq: *seq,
-            addr,
-        },
-        host::Request::WriteCell {
-            seq: _,
-            addr,
-            value,
-        } => host::Request::WriteCell {
+        host::Request::ReadCell { addr, .. } => host::Request::ReadCell { seq: *seq, addr },
+        host::Request::WriteCell { addr, value, .. } => host::Request::WriteCell {
             seq: *seq,
             addr,
             value,
         },
-        host::Request::Ping { seq: _ } => host::Request::Ping { seq: *seq },
+        host::Request::Ping { .. } => host::Request::Ping { seq: *seq },
     };
     *seq = seq.wrapping_add(1);
     drop(seq);
