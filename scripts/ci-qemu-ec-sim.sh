@@ -52,11 +52,12 @@ annotate() {
 
 dump_ec_lines() {
     {
-        echo "===== serial log tail ====="
-        tail -25 "$log"
-        echo "===== ec marker lines ====="
-        grep -E 'ec-smoke|EC_SMOKE|EC_VIOLATION|\[ec-sim\]|panicked|PANIC' "$log" |
-            tail -40
+        echo "markers: start=$(grep -c 'ec-smoke: starting' "$log" || true)"
+        echo "markers: ready=$(grep -c 'ec-smoke: ready' "$log" || true)"
+        echo "markers: panic=$(grep -ci 'panic' "$log" || true)"
+        echo "markers: init_launch=$(grep -c 'init. ec-sim' "$log" || true)"
+        echo "markers: spawned=$(grep -c 'entering userspace' "$log" || true)"
+        grep -E 'ec-smoke|EC_SMOKE|EC_VIOLATION|\[ec-sim\]|ec-sim:' "$log" | tail -4
     } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
 }
 
