@@ -328,7 +328,7 @@ impl EcVm {
     /// Reads of the sim block (`map::SIM_BASE`..=`map::SIM_MAGIC`) return
     /// live harness state instead of RAM. Ordinary cells pass through.
     fn sim_read(&self, addr: u8) -> u8 {
-        if addr < map::SIM_BASE || addr > map::SIM_MAGIC {
+        if !(map::SIM_BASE..=map::SIM_MAGIC).contains(&addr) {
             return self.ram[usize::from(addr)];
         }
         match addr {
@@ -345,7 +345,7 @@ impl EcVm {
     /// never flagged: the block exists only in `ec_sim=1` boots, where
     /// there is no real EC to damage. Returns `true` when consumed.
     fn sim_write(&mut self, now_ms: u64, addr: u8, byte: u8) -> bool {
-        if addr < map::SIM_BASE || addr > map::SIM_MAGIC {
+        if !(map::SIM_BASE..=map::SIM_MAGIC).contains(&addr) {
             return false;
         }
         match addr {
