@@ -51,7 +51,13 @@ annotate() {
 }
 
 dump_ec_lines() {
-    grep -E 'ec-smoke|EC_SMOKE|EC_VIOLATION|\[ec-sim\]' "$log" | tail -40 >&2 || true
+    {
+        echo "===== serial log tail ====="
+        tail -25 "$log"
+        echo "===== ec marker lines ====="
+        grep -E 'ec-smoke|EC_SMOKE|EC_VIOLATION|\[ec-sim\]|panicked|PANIC' "$log" |
+            tail -40
+    } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
 }
 
 if ! grep -q 'EC_SMOKE_PASS' "$log"; then
