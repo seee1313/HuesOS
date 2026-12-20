@@ -111,11 +111,7 @@ fn log_new_violations(vm: &EcVm) {
         let Some(violation) = vm.violations().get(idx) else {
             continue;
         };
-        emit(format_args!(
-            "EC_VIOLATION kind={:?} detail={} at={}ms",
-            violation.kind,
-            violation.detail,
-            violation.at_ms,
-        ));
+        let (k, d, t) = (violation.kind, violation.detail, violation.at_ms);
+        emit(format_args!("EC_VIOLATION kind={:?} detail={} at={}ms", k, d, t));
     }
 }
