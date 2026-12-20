@@ -1828,10 +1828,8 @@ fn launch_driver_host_ec(
             return None;
         }
     };
-    let (process, bootstrap) = match libcanvas::process::spawn_elf(
-        "driver-host-ec",
-        DRIVER_HOST_EC_ELF,
-    ) {
+    let spawned = libcanvas::process::spawn_elf("driver-host-ec", DRIVER_HOST_EC_ELF);
+    let (process, bootstrap) = match spawned {
         Ok(pair) => pair,
         Err(e) => {
             init_logln!(logger, "[init] driver-host-ec: spawn failed: {}", e.as_str());
