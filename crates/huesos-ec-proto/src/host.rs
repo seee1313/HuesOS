@@ -429,7 +429,13 @@ mod tests {
             &mut client,
         );
         assert_eq!(tag, REQ_READ_CELL);
-        assert_eq!(response, Response::Cell { seq: 3, value: 0x5A });
+        assert_eq!(
+            response,
+            Response::Cell {
+                seq: 3,
+                value: 0x5A,
+            }
+        );
     }
 
     #[test]
