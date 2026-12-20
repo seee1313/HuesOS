@@ -26,6 +26,10 @@ pub trait EcTransport {
     fn write_data(&mut self, data: u8);
 }
 
+/// Request/response framing for the userspace `ec-host` channel
+/// (uACPI runtime <-> `driver-host-ec`).
+pub mod host;
+
 /// Read one EC RAM cell: command, address byte, response byte.
 pub const CMD_RD_EC: u8 = 0x80;
 /// Write one EC RAM cell: command, address byte, value byte.
