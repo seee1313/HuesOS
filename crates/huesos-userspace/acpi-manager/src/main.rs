@@ -797,9 +797,7 @@ fn receive_bootstrap(bootstrap: &Channel) -> Option<BootstrapInputs> {
                     inputs.sci_irq = Some(handle);
                     inputs.sci_settled = true;
                 }
-                Ok((length, Some(handle)))
-                    if &bytes[..length] == acpi_manager::EC_HOST_LABEL =>
-                {
+                Ok((length, Some(handle))) if &bytes[..length] == acpi_manager::EC_HOST_LABEL => {
                     if inputs.ec_host.is_some() {
                         drop(handle);
                         return None;
