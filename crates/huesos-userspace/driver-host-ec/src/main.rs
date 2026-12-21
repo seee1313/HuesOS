@@ -20,7 +20,6 @@
 
 #![no_std]
 #![no_main]
-#![forbid(unsafe_code)]
 
 use huesos_ec_proto::host;
 use huesos_ec_proto::{EcClient, EcTransport};

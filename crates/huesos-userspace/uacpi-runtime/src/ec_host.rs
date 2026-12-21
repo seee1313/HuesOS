@@ -62,9 +62,7 @@ fn exchange(request: host::Request, out: &mut [u8; host::MAX_RESPONSE_LEN]) -> O
     let mut request_bytes = [0u8; host::MAX_REQUEST_LEN];
     let n = host::encode_request(request, &mut request_bytes);
     let guard = EC_HOST.lock();
-    let Some(channel) = guard.as_ref() else {
-        return None;
-    };
+    let channel = guard.as_ref()?;
     if channel.write(&request_bytes[..n]).is_err() {
         drop(guard);
         retire();
