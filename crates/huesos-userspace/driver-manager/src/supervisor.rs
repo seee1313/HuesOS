@@ -3420,6 +3420,33 @@ impl DriverManager {
                 }
                 Ok((n, Some(handle))) if &buf[..n] == protocol::ACPI_EC_HOST.as_bytes() => {
                     println!("[driver-manager] received EC host channel from init");
+                    // A live acpi-manager generation that launched before
+                    // this channel arrived gets it immediately; later
+                    // generations pick it up from their launch batch.
+                    if let Some(host) = self.acpi_manager.as_ref() {
+                        let ec_rights = huesos_abi::rights::READ
+                            | huesos_abi::rights::WRITE
+                            | huesos_abi::rights::TRANSFER;
+                        match handle.duplicate(ec_rights) {
+                            Ok(ec) => {
+                                if let Err((error, _ec)) = host.bootstrap.write_handle(
+                                    protocol::ACPI_MANAGER_EC_HOST.as_bytes(),
+                                    ec,
+                                ) {
+                                    println!(
+                                        "[driver-manager] late EC host forward failed: {}",
+                                        error.as_str()
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                println!(
+                                    "[driver-manager] late EC host duplicate failed: {}",
+                                    error.as_str()
+                                );
+                            }
+                        }
+                    }
                     self.acpi_ec_host = Some(handle);
                 }
                 Ok((n, Some(handle))) if &buf[..n] == protocol::ACPI_TABLES_VMO.as_bytes() => {
