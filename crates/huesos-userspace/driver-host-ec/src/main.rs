@@ -199,7 +199,11 @@ fn log_sweep(dump: &[u8; ctl::SWEEP_LEN]) {
             i += 1;
         }
         if let Ok(text) = core::str::from_utf8(&line) {
-            println!("[driver-host:ec] sweep {:02x}: {}", row * 16, text.trim_end());
+            println!(
+                "[driver-host:ec] sweep {:02x}: {}",
+                row * 16,
+                text.trim_end()
+            );
         }
         row += 1;
     }
