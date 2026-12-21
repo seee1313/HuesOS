@@ -213,9 +213,7 @@ fn log_sweep(dump: &[u8; ctl::SWEEP_LEN]) {
 /// the bootstrap channel, in transfer order: data `0x62`, status/cmd
 /// `0x66`, config index `0x2E`, config data `0x2F`, then the `ec-host`
 /// service channel and the `ec-ctl` console channel.
-fn receive_caps(
-    bootstrap: &Channel,
-) -> Option<(IoPort, IoPort, IoPort, IoPort, Channel, Channel)> {
+fn receive_caps(bootstrap: &Channel) -> Option<(IoPort, IoPort, IoPort, IoPort, Channel, Channel)> {
     let mut label = [0u8; 96];
     let items = [WaitItem::new(
         bootstrap.handle().raw(),
