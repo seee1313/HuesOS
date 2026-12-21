@@ -3429,10 +3429,13 @@ impl DriverManager {
                             | huesos_abi::rights::TRANSFER;
                         match handle.duplicate(ec_rights) {
                             Ok(ec) => {
-                                if let Err((error, _ec)) = host.bootstrap.write_handle(
-                                    protocol::ACPI_MANAGER_EC_HOST.as_bytes(),
-                                    ec,
-                                ) {
+                                if let Err((error, _ec)) = host
+                                    .bootstrap
+                                    .write_handle(
+                                        protocol::ACPI_MANAGER_EC_HOST.as_bytes(),
+                                        ec,
+                                    )
+                                {
                                     println!(
                                         "[driver-manager] late EC host forward failed: {}",
                                         error.as_str()
