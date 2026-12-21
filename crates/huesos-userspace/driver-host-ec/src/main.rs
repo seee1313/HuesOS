@@ -18,6 +18,8 @@
 //! model (safe playground), anything else is real hardware. Then serve
 //! requests until the peer closes.
 
+#![no_std]
+#![no_main]
 #![forbid(unsafe_code)]
 
 use huesos_ec_proto::host;

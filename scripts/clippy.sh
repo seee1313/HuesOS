@@ -78,7 +78,7 @@ run_clippy_suite() {
     # supplied by huesos-kernel/build.rs. Clippy only type-checks these
     # binaries, so empty, short-lived placeholders are sufficient and avoid
     # rebuilding all dependency ELFs merely to lint source.
-    for name in driver-manager terminal doom fault-probe dyn-c-smoke dyn-rust-smoke bootfs input-host nvme-host hxfs-service acpi-manager shutdown-broker key-broker; do
+    for name in driver-manager terminal doom fault-probe dyn-c-smoke dyn-rust-smoke bootfs input-host nvme-host hxfs-service acpi-manager shutdown-broker key-broker driver-host-ec; do
         : > "$TMP/$name"
     done
 
@@ -94,6 +94,7 @@ run_clippy_suite() {
             -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem -Z json-target-spec -- -D warnings
     )
 
+    local suite_rc=0
     (
         cd crates/huesos-userspace/init
         HUESOS_DRIVER_MANAGER_PATH="$TMP/driver-manager" \
@@ -101,6 +102,7 @@ run_clippy_suite() {
         HUESOS_ACPI_MANAGER_PATH="$TMP/acpi-manager" \
         HUESOS_SHUTDOWN_BROKER_PATH="$TMP/shutdown-broker" \
         HUESOS_KEY_BROKER_PATH="$TMP/key-broker" \
+        HUESOS_DRIVER_HOST_EC_PATH="$TMP/driver-host-ec" \
             cargo clippy --release -- -D warnings
         HUESOS_DRIVER_MANAGER_PATH="$TMP/driver-manager" \
         HUESOS_TERMINAL_PATH="$TMP/terminal" \
@@ -110,8 +112,9 @@ run_clippy_suite() {
         HUESOS_ACPI_MANAGER_PATH="$TMP/acpi-manager" \
         HUESOS_SHUTDOWN_BROKER_PATH="$TMP/shutdown-broker" \
         HUESOS_KEY_BROKER_PATH="$TMP/key-broker" \
+        HUESOS_DRIVER_HOST_EC_PATH="$TMP/driver-host-ec" \
             cargo clippy --release --features boot-selftest -- -D warnings
-    )
+    ) || suite_rc=1
 
     (
         cd crates/huesos-userspace/driver-manager
@@ -123,10 +126,9 @@ run_clippy_suite() {
             cargo clippy --release --features acpi-restart-budget-smoke -- -D warnings
         HUESOS_INPUT_DRIVER_HOST_PATH="$TMP/input-host" \
             cargo clippy --release --features pci-force-legacy -- -D warnings
-    )
+    ) || suite_rc=1
 
-    local suite_rc=0
-    for program in driver-host-input driver-host-nvme driver-host-xhci driver-host-snd driver-host-eth hxfs-service net-service wlan-service btl-service audio-service terminal doom fdisk install hsh-bin huesos-std coreutils fault-probe dyn-rust-smoke acpi-manager uacpi-runtime pci-manager pci-hotplug-test shutdown-broker key-broker ld-huesos ld-pe; do
+    for program in driver-host-input driver-host-nvme driver-host-xhci driver-host-snd driver-host-eth driver-host-ec ec-sim hxfs-service net-service wlan-service btl-service audio-service terminal doom fdisk install hsh-bin huesos-std coreutils fault-probe dyn-rust-smoke acpi-manager uacpi-runtime pci-manager pci-hotplug-test shutdown-broker key-broker ld-huesos ld-pe; do
         (
             cd "crates/huesos-userspace/$program"
             cargo clippy --release -- -D warnings
