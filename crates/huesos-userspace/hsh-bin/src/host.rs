@@ -278,6 +278,7 @@ fn command_uses_query_channel(resolved: &str) -> bool {
         "pci"
             | "lsusb"
             | "acpi"
+            | "ecctl"
             | "ps"
             | "btop"
             | "netctl"
@@ -1000,11 +1001,12 @@ impl HshHost {
         let base = name.rsplit('/').next().unwrap_or(name);
         let cmd = strip_exec_ext(base);
         /// Tools that take no path arguments at all.
-        const NO_PATH_ARGS: &[&str] = &[
-            "hxfs",
-            "pci",
-            "lsusb",
-            "acpi",
+    const NO_PATH_ARGS: &[&str] = &[
+        "hxfs",
+        "pci",
+        "lsusb",
+        "acpi",
+        "ecctl",
             "poweroff",
             "reboot",
             "ps",

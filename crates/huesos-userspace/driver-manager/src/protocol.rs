@@ -52,6 +52,15 @@ pub const ACPI_BROKER: &str = "acpi-broker";
 /// EC driver service channel (init -> DriverManager; forwarded to each
 /// acpi-manager generation as [`ACPI_MANAGER_EC_HOST`]).
 pub const ACPI_EC_HOST: &str = "acpi-ec-host";
+/// EC driver console channel (init -> DriverManager registry; handed
+/// out to console tools as [`EC_CTL_CHANNEL`]).
+pub const EC_CTL: &str = "ec-ctl";
+/// Client asks DriverManager to open the EC console channel.
+pub const OPEN_EC_CTL: &str = "open:ec-ctl";
+/// DriverManager responds with the EC console channel.
+pub const EC_CTL_CHANNEL: &str = "service:ec-ctl:channel";
+/// EC console channel is not available.
+pub const EC_CTL_UNAVAILABLE: &str = "err:ec-ctl";
 /// Init passes the validated FADT SCI `Irq` resource.
 pub const ACPI_SCI_IRQ: &str = "acpi-sci-irq";
 /// DriverManager passes the SCI resource to the isolated ACPI manager.

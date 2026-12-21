@@ -65,3 +65,28 @@ pub const EVT_AC_CHANGE: u8 = 0x20;
 pub const EVT_LID: u8 = 0x21;
 /// Thermal threshold crossing event.
 pub const EVT_THERMAL: u8 = 0x22;
+
+// --- config index/data ports (0x2E/0x2F) ------------------------------
+// The approved read-only identification procedure (PR-3): latch an
+// index in `CONFIG_ID_FIRST..=CONFIG_ID_LAST` on the index port and
+// read the data port back. Indexes outside that window are never
+// written and the data port is never written at all — that direction
+// is config-mode territory and stays flash-forbidden.
+
+/// Config index register (write: latch selector; read: latched value).
+pub const CONFIG_INDEX_PORT: u16 = 0x2E;
+/// Config data register (read-only in HuesOS; a write is a violation).
+pub const CONFIG_DATA_PORT: u16 = 0x2F;
+/// First identification index HuesOS may select.
+pub const CONFIG_ID_FIRST: u8 = 0x20;
+/// Last identification index HuesOS may select.
+pub const CONFIG_ID_LAST: u8 = 0x2F;
+
+/// Identification block returned for indexes
+/// [`CONFIG_ID_FIRST`]..=[`CONFIG_ID_LAST`]: ChipID bytes at `0x20`/`0x21`
+/// in ITE layout, remainder zero. These are the model's silicon: the
+/// real Infinix EC reports its own bytes from the same read-only probe.
+pub const CHIP_ID_REGS: [u8; 16] = [
+    0x85, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+];

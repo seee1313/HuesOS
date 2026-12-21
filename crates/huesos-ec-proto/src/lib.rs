@@ -30,6 +30,10 @@ pub trait EcTransport {
 /// (uACPI runtime <-> `driver-host-ec`).
 pub mod host;
 
+/// Console control framing for the `ec-ctl` channel (chip-ID probe and
+/// read-only RAM sweep; `driver-host-ec` <-> console tools).
+pub mod ctl;
+
 /// Read one EC RAM cell: command, address byte, response byte.
 pub const CMD_RD_EC: u8 = 0x80;
 /// Write one EC RAM cell: command, address byte, value byte.

@@ -60,6 +60,10 @@ name = "acpi"
 path = "src/bin/acpi.rs"
 
 [[bin]]
+name = "ecctl"
+path = "src/bin/ecctl.rs"
+
+[[bin]]
 name = "poweroff"
 path = "src/bin/poweroff.rs"
 
@@ -222,6 +226,7 @@ path = "src/bin/surf.rs"
 [dependencies]
 libcanvas = { path = "../libcanvas", default-features = false, features = ["dyn-client"] }
 huesos-abi = { path = "../../huesos-abi" }
+huesos-ec-proto = { path = "../../huesos-ec-proto" }
 huesos-std = { path = "../huesos-std" }
 huesos-fat = { path = "../../huesos-fat" }
 huesos-gpt = { path = "../../huesos-gpt" }

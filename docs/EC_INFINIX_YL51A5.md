@@ -171,6 +171,13 @@ then). Identify the part live:
 
 Record the result in this document before any write is attempted.
 
+**PR-3 ships the approved read-only probe** (`driver-host-ec`): it selects
+index registers `0x20..=0x2F` on `0x2E` and reads `0x2F` back — never config
+mode, never a data-port write. It runs at service start (serial log
+`[driver-host:ec] chip-id …`) and on console command (`ecctl id`; `ecctl
+dump` adds the read-only 256-cell RAM sweep, same shape as `ec_probe.py`).
+Paste the chip-id line from bare metal here to close the `FAMILY` question.
+
 ## 5. Driver plan (tracked in ROADMAP.md Part II)
 
 1. **`driver-host-ec` (read-only first):** ACPI EC protocol state machine on
