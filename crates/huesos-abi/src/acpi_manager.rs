@@ -12,6 +12,10 @@ pub const TABLES_VMO_LABEL: &[u8] = b"acpi-tables-vmo";
 pub const BROKER_LABEL: &[u8] = b"acpi-broker";
 /// DriverManager transfers the child process's own root VMAR with this label.
 pub const SELF_VMAR_LABEL: &[u8] = b"acpi-self-vmar";
+
+/// Driver-host EC service channel (optional; without it the uACPI
+/// runtime falls back to mediated SystemIO for EC regions).
+pub const EC_HOST_LABEL: &[u8] = b"ec-host";
 /// DriverManager transfers the kernel-minted FADT SCI resource with this label.
 pub const SCI_IRQ_LABEL: &[u8] = b"acpi-sci-irq";
 /// DriverManager sends this plain marker when the validated ACPI snapshot has

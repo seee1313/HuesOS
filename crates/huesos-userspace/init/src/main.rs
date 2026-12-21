@@ -119,6 +119,7 @@ static KEY_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_KEY_BROKER_PATH"));
 /// `HUESOS_EC_SMOKE=1` builds (init `ec-sim` feature).
 #[cfg(feature = "ec-sim")]
 static EC_SIM_ELF: &[u8] = include_bytes!(env!("HUESOS_EC_SIM_PATH"));
+static DRIVER_HOST_EC_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_EC_PATH"));
 
 /// ROADMAP Part I.1: set when the kernel cmdline carries `install.auto=1`.
 /// Parsed once from the cmdline VMO during `load_config`; read by
@@ -307,6 +308,13 @@ pub extern "C" fn _start() -> ! {
     // production images intentionally omit the service.
     #[cfg(feature = "ec-sim")]
     let _ = launch_ec_sim(&mut logger);
+
+    // Userspace EC driver (PR-2): owns IoPort 0x62/0x66 and serves the
+    // uACPI runtime's EmbeddedControl OpRegion accesses so native DSDT
+    // battery methods (_BIF/_BST) run unchanged. After launch_ec_sim
+    // returned, the test suite has released the ports, so the mint
+    // below cannot race it.
+    launch_driver_host_ec(&mut logger, &driver_manager);
 
     let registry_pair = create_driver_manager_registry_channel(&mut logger, &driver_manager);
 
@@ -1717,6 +1725,11 @@ fn launch_ec_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
         match bootstrap.read_into(&mut buf) {
             Ok(n) if &buf[..n] == b"ec-sim:ready" => {
                 init_logln!(logger, "[init] ec-sim: ready");
+            }
+            Ok(n) if &buf[..n] == b"ec-sim:done" => {
+                // The suite finished and released its IoPort grants, so
+                // launch_driver_host_ec can mint 0x62/0x66 next.
+                init_logln!(logger, "[init] ec-sim: suite done; ports released");
                 return Some((process, bootstrap));
             }
             Ok(_) => {}
@@ -1729,6 +1742,155 @@ fn launch_ec_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
         attempts += 1;
         if attempts > 100_000 {
             init_logln!(logger, "[init] ec-sim: ready timeout");
+            return None;
+        }
+        libcanvas::process::yield_now();
+    }
+}
+
+/// Launch the userspace EC driver (`driver-host-ec`), mint and transfer
+/// its two `IoPort` grants (data 0x62 + status/cmd 0x66, exclusive) and
+/// the `ec-host` service channel server end, and hand the client end to
+/// DriverManager for forwarding to the uACPI runtime. Waits for the
+/// ready message.
+fn launch_driver_host_ec(
+    logger: &mut InitLogger,
+    driver_manager: &Option<(Process, Channel)>,
+) -> Option<(Process, Channel)> {
+    use libcanvas::manifest::ResourceGrant;
+    use libcanvas::resource::{kind, Resource};
+
+    let Some((_, dm_bootstrap)) = driver_manager else {
+        init_logln!(logger, "[init] driver-host-ec: no DriverManager channel");
+        return None;
+    };
+    let (client_end, server_end) = match Channel::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: channel pair failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    if let Err((e, _handle)) = dm_bootstrap.write_handle(b"acpi-ec-host", client_end.into_handle())
+    {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: client channel transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    let data_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x62,
+        len: 1,
+        exclusive: true,
+    };
+    let ctrl_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x66,
+        len: 1,
+        exclusive: true,
+    };
+    let data_port = match Resource::create(
+        data_grant.kind,
+        data_grant.base,
+        data_grant.len,
+        data_grant.exclusive,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: data IoPort mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let ctrl_port = match Resource::create(
+        ctrl_grant.kind,
+        ctrl_grant.base,
+        ctrl_grant.len,
+        ctrl_grant.exclusive,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: ctrl IoPort mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let spawned = libcanvas::process::spawn_elf("driver-host-ec", DRIVER_HOST_EC_ELF);
+    let (process, bootstrap) = match spawned {
+        Ok(pair) => pair,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: spawn failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let mut label = [0u8; 96];
+    let data_label_len = format_grant_label(&mut label, "driver-host-ec", &data_grant);
+    let data_label = &label[..data_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(data_label, data_port.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: data IoPort transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    let ctrl_label_len = format_grant_label(&mut label, "driver-host-ec", &ctrl_grant);
+    let ctrl_label = &label[..ctrl_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(ctrl_label, ctrl_port.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: ctrl IoPort transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    if let Err((e, _handle)) = bootstrap.write_handle(b"ec-host", server_end.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: service channel transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let mut attempts = 0u32;
+    loop {
+        match bootstrap.read_into(&mut buf) {
+            Ok(n) if &buf[..n] == b"driver-host-ec:ready" => {
+                init_logln!(logger, "[init] driver-host-ec: ready");
+                return Some((process, bootstrap));
+            }
+            Ok(_) => {}
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+            Err(e) => {
+                init_logln!(
+                    logger,
+                    "[init] driver-host-ec: ready wait failed: {}",
+                    e.as_str()
+                );
+                return None;
+            }
+        }
+        attempts += 1;
+        if attempts > 100_000 {
+            init_logln!(logger, "[init] driver-host-ec: ready timeout");
             return None;
         }
         libcanvas::process::yield_now();

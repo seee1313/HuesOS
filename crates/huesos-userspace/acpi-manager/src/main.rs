@@ -36,6 +36,7 @@ struct BootstrapInputs {
     sci_irq: Option<libcanvas::Handle>,
     sci_settled: bool,
     hotplug_events: Option<Channel>,
+    ec_host: Option<Channel>,
 }
 
 impl BootstrapInputs {
@@ -49,6 +50,7 @@ impl BootstrapInputs {
             sci_irq: None,
             sci_settled: false,
             hotplug_events: None,
+            ec_host: None,
         }
     }
 
@@ -173,6 +175,11 @@ pub extern "C" fn _start() -> ! {
         libcanvas::process::exit(-6);
     }
     println!("[acpi-manager] broker deny-by-default self-test OK");
+    let mut ec_host_installed = false;
+    if let Some(ec_host) = inputs.ec_host.take() {
+        huesos_uacpi_runtime::install_ec_host(ec_host);
+        ec_host_installed = true;
+    }
     if !huesos_uacpi_runtime::install_broker(broker, summary.firmware_snapshot_id) {
         println!("[acpi-manager] broker runtime installation failed");
         send_failure(
@@ -387,6 +394,7 @@ pub extern "C" fn _start() -> ! {
         drain_mediation_bootstrap(
             &bootstrap,
             &mut pending_mediation,
+            &mut ec_host_installed,
             &mut last_pci_generation,
             &mut namespace_initialized,
             &mut ns_init_attempted,
@@ -428,7 +436,9 @@ pub extern "C" fn _start() -> ! {
 
 /// Drain any mediation-channel traffic that arrives after readiness:
 /// the one private channel end (label
-/// [`huesos_abi::pci_mediation::MEDIATION_CHANNEL_LABEL`]) and the
+/// [`huesos_abi::pci_mediation::MEDIATION_CHANNEL_LABEL`]), the
+/// optional `ec-host` driver channel (userspace EC driver may start
+/// after acpi-manager's launch batch), and the
 /// plain `pci-config-read-gen:<generation>` announcement that binds the
 /// PCI Manager generation. Once both are present, install/refresh the
 /// mediation requester in `uacpi-runtime`, run the bounded self-test, and
@@ -439,6 +449,7 @@ pub extern "C" fn _start() -> ! {
 fn drain_mediation_bootstrap(
     bootstrap: &Channel,
     pending_mediation: &mut Option<Channel>,
+    ec_host_installed: &mut bool,
     last_pci_generation: &mut Option<u64>,
     namespace_initialized: &mut bool,
     ns_init_attempted: &mut bool,
@@ -457,6 +468,14 @@ fn drain_mediation_bootstrap(
                 if &bytes[..length] == huesos_abi::pci_mediation::MEDIATION_CHANNEL_LABEL =>
             {
                 *pending_mediation = Some(Channel::from_handle(handle));
+            }
+            Ok((length, Some(handle))) if &bytes[..length] == acpi_manager::EC_HOST_LABEL => {
+                if *ec_host_installed {
+                    drop(handle);
+                } else {
+                    *ec_host_installed = true;
+                    huesos_uacpi_runtime::install_ec_host(Channel::from_handle(handle));
+                }
             }
             Ok((_length, Some(handle))) => drop(handle),
             Ok((length, None)) => {
@@ -791,6 +810,13 @@ fn receive_bootstrap(bootstrap: &Channel) -> Option<BootstrapInputs> {
                     }
                     inputs.sci_irq = Some(handle);
                     inputs.sci_settled = true;
+                }
+                Ok((length, Some(handle))) if &bytes[..length] == acpi_manager::EC_HOST_LABEL => {
+                    if inputs.ec_host.is_some() {
+                        drop(handle);
+                        return None;
+                    }
+                    inputs.ec_host = Some(Channel::from_handle(handle));
                 }
                 Ok((length, Some(handle)))
                     if &bytes[..length] == acpi_manager::HOTPLUG_EVENTS_LABEL =>

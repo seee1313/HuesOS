@@ -335,6 +335,9 @@ pub struct DriverManager {
     acpi_broker: Option<Handle>,
     /// Duplicateable FADT SCI resource retained across ACPI manager restarts.
     acpi_sci_irq: Option<Handle>,
+    /// Client end of the `driver-host-ec` service channel, duplicated
+    /// into every acpi-manager generation.
+    acpi_ec_host: Option<Handle>,
     /// Whether init has sent either the SCI resource or the explicit
     /// no-SCI marker, so ACPI startup cannot race bootstrap delivery.
     acpi_sci_settled: bool,
@@ -788,6 +791,7 @@ impl DriverManager {
             acpi_tables: None,
             acpi_broker: None,
             acpi_sci_irq: None,
+            acpi_ec_host: None,
             acpi_sci_settled: false,
             pci_hotplug_events: None,
             hmcf: None,
@@ -2989,6 +2993,31 @@ impl DriverManager {
             return;
         }
 
+        // The EC driver channel is optional: without it the uACPI
+        // runtime falls back to mediated SystemIO for EC regions.
+        if let Some(ec_source) = self.acpi_ec_host.as_ref() {
+            let ec_rights =
+                huesos_abi::rights::READ | huesos_abi::rights::WRITE | huesos_abi::rights::TRANSFER;
+            match ec_source.duplicate(ec_rights) {
+                Ok(ec) => {
+                    if let Err((error, _ec)) =
+                        bootstrap.write_handle(protocol::ACPI_MANAGER_EC_HOST.as_bytes(), ec)
+                    {
+                        println!(
+                            "[driver-manager] failed to transfer EC host channel: {}",
+                            error.as_str()
+                        );
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "[driver-manager] failed to duplicate EC host channel: {}",
+                        e.as_str()
+                    );
+                }
+            }
+        }
+
         if let Some(sci_source) = self.acpi_sci_irq.as_ref() {
             let Ok(sci) = sci_source.duplicate(huesos_abi::rights::SAME_RIGHTS) else {
                 println!("[driver-manager] failed to duplicate FADT SCI resource");
@@ -3388,6 +3417,37 @@ impl DriverManager {
                     self.try_start_pending_hosts();
                     self.try_start_acpi_manager();
                     self.try_start_pci_manager();
+                }
+                Ok((n, Some(handle))) if &buf[..n] == protocol::ACPI_EC_HOST.as_bytes() => {
+                    println!("[driver-manager] received EC host channel from init");
+                    // A live acpi-manager generation that launched before
+                    // this channel arrived gets it immediately; later
+                    // generations pick it up from their launch batch.
+                    if let Some(host) = self.acpi_manager.as_ref() {
+                        let ec_rights = huesos_abi::rights::READ
+                            | huesos_abi::rights::WRITE
+                            | huesos_abi::rights::TRANSFER;
+                        match handle.duplicate(ec_rights) {
+                            Ok(ec) => {
+                                if let Err((error, _ec)) = host
+                                    .bootstrap
+                                    .write_handle(protocol::ACPI_MANAGER_EC_HOST.as_bytes(), ec)
+                                {
+                                    println!(
+                                        "[driver-manager] late EC host forward failed: {}",
+                                        error.as_str()
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                println!(
+                                    "[driver-manager] late EC host duplicate failed: {}",
+                                    error.as_str()
+                                );
+                            }
+                        }
+                    }
+                    self.acpi_ec_host = Some(handle);
                 }
                 Ok((n, Some(handle))) if &buf[..n] == protocol::ACPI_TABLES_VMO.as_bytes() => {
                     println!("[driver-manager] received immutable ACPI table archive");

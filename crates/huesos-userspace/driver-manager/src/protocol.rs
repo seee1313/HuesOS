@@ -48,6 +48,10 @@ pub const RESOURCE_TRANSFER_COMPLETE: &str = "resource:transfer-complete";
 pub const ACPI_TABLES_VMO: &str = "acpi-tables-vmo";
 /// Init passes the unique deny-by-default ACPI broker capability.
 pub const ACPI_BROKER: &str = "acpi-broker";
+
+/// EC driver service channel (init -> DriverManager; forwarded to each
+/// acpi-manager generation as [`ACPI_MANAGER_EC_HOST`]).
+pub const ACPI_EC_HOST: &str = "acpi-ec-host";
 /// Init passes the validated FADT SCI `Irq` resource.
 pub const ACPI_SCI_IRQ: &str = "acpi-sci-irq";
 /// DriverManager passes the SCI resource to the isolated ACPI manager.
@@ -73,6 +77,9 @@ pub const ACPI_MANAGER_TABLES: &str = "acpi-tables-vmo";
 pub const ACPI_MANAGER_BROKER: &str = "acpi-broker";
 /// DriverManager passes the child process's own root VMAR capability.
 pub const ACPI_MANAGER_SELF_VMAR: &str = "acpi-self-vmar";
+
+/// EC driver service channel as handed to an acpi-manager generation.
+pub const ACPI_MANAGER_EC_HOST: &str = "ec-host";
 /// ACPI manager transfers the validated `HMCF` config-window snapshot
 /// with this label. The VMO carries `READ | DUPLICATE | TRANSFER` rights
 /// only; DriverManager validates the envelope/size/generation and

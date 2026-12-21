@@ -17,6 +17,7 @@ extern crate alloc;
 
 mod archive;
 mod broker;
+mod ec_host;
 pub mod namespace;
 mod pci;
 pub mod power;
@@ -26,6 +27,7 @@ pub mod work;
 
 pub use archive::{install_archive, ArchiveInstallError, ArchiveMappingInfo};
 pub use broker::{broker_installed, had_degraded_opregion, install_broker};
+pub use ec_host::install as install_ec_host;
 pub use pci::{
     install_or_refresh_pci_mediation, install_pci_mediation, pci_mediation_installed,
     run_mediation_self_test,

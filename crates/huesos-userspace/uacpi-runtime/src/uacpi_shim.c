@@ -1277,6 +1277,11 @@ static int g_hues_ec_hw_present = 0;
 static uacpi_handle g_hues_ec_data_io = UACPI_NULL;
 static uacpi_handle g_hues_ec_cmd_io = UACPI_NULL;
 
+/* Userspace EC driver channel (uacpi-runtime/src/ec_host.rs): 0 on
+ * success, -1 when no driver channel is installed. */
+extern int hues_ec_host_read_byte(uacpi_u8 addr, uacpi_u8 *out_val);
+extern int hues_ec_host_write_byte(uacpi_u8 addr, uacpi_u8 val);
+
 void hues_ec_reset_state(void)
 {
     if (g_hues_ec_data_io != UACPI_NULL) {
@@ -1328,6 +1333,8 @@ static int hues_ec_wait_obf_set(uacpi_u8 *out_byte)
 
 static int hues_ec_read_byte(uacpi_u8 addr, uacpi_u8 *out_val)
 {
+    if (hues_ec_host_read_byte(addr, out_val) == 0)
+        return 0;
     if (!g_hues_ec_hw_present)
         return -1;
     if (hues_ec_wait_ibf_clear() != 0)
@@ -1343,6 +1350,8 @@ static int hues_ec_read_byte(uacpi_u8 addr, uacpi_u8 *out_val)
 
 static int hues_ec_write_byte(uacpi_u8 addr, uacpi_u8 val)
 {
+    if (hues_ec_host_write_byte(addr, val) == 0)
+        return 0;
     if (!g_hues_ec_hw_present)
         return -1;
     if (hues_ec_wait_ibf_clear() != 0)
@@ -1432,7 +1441,13 @@ static void hues_ensure_ec_handler(void)
         (void)uacpi_table_unref(&ecdt_tbl);
     }
 
-    if (uacpi_kernel_io_map(data_port, 1, &g_hues_ec_data_io) == UACPI_STATUS_OK
+    {
+        uacpi_u8 probe = 0;
+        if (hues_ec_host_read_byte(0x00u, &probe) == 0)
+            g_hues_ec_hw_present = 1;
+    }
+    if (!g_hues_ec_hw_present
+        && uacpi_kernel_io_map(data_port, 1, &g_hues_ec_data_io) == UACPI_STATUS_OK
         && uacpi_kernel_io_map(cmd_port, 1, &g_hues_ec_cmd_io) == UACPI_STATUS_OK) {
         uacpi_u8 sts = 0xFFu;
         if (uacpi_kernel_io_read8(g_hues_ec_cmd_io, 0, &sts) == UACPI_STATUS_OK
