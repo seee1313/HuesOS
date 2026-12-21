@@ -3431,10 +3431,7 @@ impl DriverManager {
                             Ok(ec) => {
                                 if let Err((error, _ec)) = host
                                     .bootstrap
-                                    .write_handle(
-                                        protocol::ACPI_MANAGER_EC_HOST.as_bytes(),
-                                        ec,
-                                    )
+                                    .write_handle(protocol::ACPI_MANAGER_EC_HOST.as_bytes(), ec)
                                 {
                                     println!(
                                         "[driver-manager] late EC host forward failed: {}",
