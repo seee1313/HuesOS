@@ -4120,13 +4120,12 @@ impl DriverManager {
             let _ = reply.write(protocol::EC_CTL_UNAVAILABLE.as_bytes());
             return;
         };
-        let rights = huesos_abi::rights::READ
-            | huesos_abi::rights::WRITE
-            | huesos_abi::rights::TRANSFER;
+        let rights =
+            huesos_abi::rights::READ | huesos_abi::rights::WRITE | huesos_abi::rights::TRANSFER;
         match source.duplicate(rights) {
             Ok(dup) => {
                 if let Err((error, _handle)) =
-                    reply.write_handle(protocol::EC_CTL_CHANNEL.as_bytes(), dup.into_handle())
+                    reply.write_handle(protocol::EC_CTL_CHANNEL.as_bytes(), dup)
                 {
                     println!(
                         "[driver-manager] failed to return EC ctl channel: {}",
