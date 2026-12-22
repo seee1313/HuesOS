@@ -137,6 +137,7 @@ pub struct EcVm {
     violation_count: u16,
     violation_kinds: u8,
     cfg_index: u8,
+    fan_manual: Option<u8>,
 }
 
 impl EcVm {
@@ -170,6 +171,7 @@ impl EcVm {
             violation_count: 0,
             violation_kinds: 0,
             cfg_index: 0,
+            fan_manual: None,
         };
         vm.set_u16(map::BAT_DESIGN, 4200);
         vm.set_u16(map::BAT_FULL, 3800);
@@ -177,6 +179,9 @@ impl EcVm {
         for a in map::SIM_SCRATCH..=map::SIM_SCRATCH_END {
             vm.authorize_write(a, true);
         }
+        // Fan PWM duty is a normal control target (the EC fan controller
+        // expects the OS to write it); such writes are not damage.
+        vm.authorize_write(map::FAN_PWM, true);
         vm.dynamics(now_ms);
         vm
     }
@@ -262,6 +267,11 @@ impl EcVm {
                     self.flag(ViolationKind::UnauthorizedWrite, u16::from(addr));
                 }
                 self.ram[usize::from(addr)] = byte;
+                // A manual fan-duty write overrides the thermal curve
+                // until the model is rebuilt (full control, PR-4).
+                if addr == map::FAN_PWM {
+                    self.fan_manual = Some(byte);
+                }
             }
             Phase::Idle => {
                 self.flag(ViolationKind::PhaseDesync, u16::from(byte));
@@ -471,13 +481,15 @@ impl EcVm {
         self.temp_dc = (400 + load * 4 - cooling).clamp(300, 1000);
 
         // Fan curve from the new temperature; the lag lives in the
-        // tachometer smoothing below.
+        // tachometer smoothing below. A manual duty write (PR-4
+        // control) overrides the curve.
         let mut duty: u8 = 0;
         for (break_dc, d) in map::FAN_CURVE {
             if self.temp_dc >= i32::from(break_dc) {
                 duty = d;
             }
         }
+        let duty = self.fan_manual.unwrap_or(duty);
         let target_rpm = i32::from(duty) * 4;
         self.rpm_smooth += (target_rpm - self.rpm_smooth) / 4;
 
@@ -748,5 +760,39 @@ mod tests {
         );
         // The refused write changed nothing readable.
         assert_eq!(vm.on_read_config_data(), map::CHIP_ID_REGS[0]);
+    }
+
+    /// Drive one clean `WR_EC` write through the byte protocol.
+    fn write_cell(vm: &mut EcVm, addr: u8, value: u8) {
+        vm.on_write_cmd(10, CMD_WR_EC);
+        vm.on_write_data(20, addr);
+        vm.on_write_data(30, value);
+    }
+
+    #[test]
+    fn fan_pwm_write_is_control_not_damage() {
+        let mut vm = EcVm::new(0);
+        write_cell(&mut vm, map::FAN_PWM, 0xC0);
+        assert_eq!(vm.sim_read(map::FAN_PWM), 0xC0);
+        assert_eq!(vm.violation_count(), 0);
+    }
+
+    #[test]
+    fn fan_pwm_manual_duty_overrides_curve() {
+        let mut vm = EcVm::new(0);
+        write_cell(&mut vm, map::FAN_PWM, 0xC0);
+        vm.advance(60_000);
+        // The manual duty survives thermal dynamics and drives the
+        // tachometer (0xC0 * 4 = 768 target RPM, smoothed).
+        assert_eq!(vm.sim_read(map::FAN_PWM), 0xC0);
+        assert!(vm.peek_u16(map::FAN_RPM) > 0);
+    }
+
+    #[test]
+    fn raw_scratch_write_round_trip_is_clean() {
+        let mut vm = EcVm::new(0);
+        write_cell(&mut vm, map::SIM_SCRATCH + 5, 0x5A);
+        assert_eq!(vm.sim_read(map::SIM_SCRATCH + 5), 0x5A);
+        assert_eq!(vm.violation_count(), 0);
     }
 }

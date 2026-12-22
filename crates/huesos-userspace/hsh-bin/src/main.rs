@@ -1453,6 +1453,25 @@ impl InteractiveShell {
             Err(e) => println!("[hsh] ecctl smoke ERROR: {e}"),
         }
 
+        // PR-4 control gate. `ecctl selftest` writes two authorized
+        // cells only in `ec_sim=1` boots (the driver guards on the
+        // controller mode), so real hardware never gets boot-time
+        // writes; there the request answers "no EC driver".
+        match smoke_env.eval_script("ecctl selftest", &mut self.host) {
+            Ok(res)
+                if (res.status == 0 && res.render_text().contains("selftest ok"))
+                    || res.render_text().contains("no EC driver") =>
+            {
+                println!("[hsh] ecctl control OK");
+            }
+            Ok(res) => println!(
+                "[hsh] ecctl control FAILED status={} out={}",
+                res.status,
+                res.render_text()
+            ),
+            Err(e) => println!("[hsh] ecctl control ERROR: {e}"),
+        }
+
         match smoke_env.eval_script(
             "wlanctl -n 1 ; wlanctl tui -n 1 ; wlanctl scan ; wlanctl connect HuesOS-Lab-5G huesos-wifi-2026",
             &mut self.host,

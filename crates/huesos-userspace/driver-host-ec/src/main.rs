@@ -75,8 +75,7 @@ pub extern "C" fn _start() -> ! {
 
     let mode = probe_mode(&data_port, &ctrl_port);
     println!("[driver-host:ec] ready mode={}", mode);
-    let live = mode != "absent";
-    if live {
+    if mode != "absent" {
         discover(&data_port, &ctrl_port, &index_port, &index_data_port);
     } else {
         println!("[driver-host:ec] discovery skipped (no EC)");
@@ -90,7 +89,7 @@ pub extern "C" fn _start() -> ! {
         &ctrl_port,
         &index_port,
         &index_data_port,
-        live,
+        mode,
     );
     libcanvas::process::exit(0);
 }
@@ -298,7 +297,7 @@ fn serve(
     ctrl: &IoPort,
     index: &IoPort,
     index_data: &IoPort,
-    live: bool,
+    mode: &'static str,
 ) {
     let mut client = EcClient::new(IoTransport { data, ctrl }, PROTOCOL_TIMEOUT_MS);
     let items = [
@@ -352,22 +351,25 @@ fn serve(
                 }
             }
         }
-        serve_ctl(ctl_service, data, ctrl, index, index_data, live);
+        serve_ctl(ctl_service, data, ctrl, index, index_data, mode);
     }
 }
 
-/// Drain pending `ec-ctl` console requests (chip-ID / read-only sweep).
-/// Without a live controller every request answers `ERR_EC_ERROR`
-/// immediately: a dead port would otherwise burn the per-cell timeout
-/// across a full sweep.
+/// Drain pending `ec-ctl` console requests (PR-3 discovery + PR-4
+/// control). Without a live controller every request answers
+/// `ERR_EC_ERROR` immediately: a dead port would otherwise burn the
+/// per-cell timeout across a full sweep. Writes are EC RAM cell writes
+/// (`WR_EC`) only — there is no flash command anywhere in this driver.
 fn serve_ctl(
     ctl_service: &Channel,
     data: &IoPort,
     ctrl: &IoPort,
     index: &IoPort,
     index_data: &IoPort,
-    live: bool,
+    mode: &'static str,
 ) {
+    let live = mode != "absent";
+    let mut client = EcClient::new(IoTransport { data, ctrl }, PROTOCOL_TIMEOUT_MS);
     let mut buf = [0u8; ctl::MAX_REQUEST_LEN];
     let mut out = [0u8; ctl::MAX_RESPONSE_LEN];
     loop {
@@ -382,6 +384,38 @@ fn serve_ctl(
                         log_sweep(&dump);
                         ctl::Response::Sweep(dump)
                     }
+                    Some(ctl::Request::ReadCell { addr }) if live => {
+                        let value = client.read_cell(addr).unwrap_or(0xFF);
+                        ctl::Response::Cell { addr, value }
+                    }
+                    Some(ctl::Request::WriteCell { addr, value }) if live => {
+                        match client.write_cell(addr, value) {
+                            Ok(()) => {
+                                log_write(addr, value);
+                                ctl::Response::Written { addr, value }
+                            }
+                            Err(_) => ctl::Response::Error {
+                                code: ctl::ERR_EC_ERROR,
+                            },
+                        }
+                    }
+                    Some(ctl::Request::WriteFan { duty }) if live => {
+                        let addr = if mode == "sim" {
+                            map::FAN_PWM
+                        } else {
+                            EC_FAN_PWM_REAL
+                        };
+                        match client.write_cell(addr, duty) {
+                            Ok(()) => {
+                                log_write(addr, duty);
+                                ctl::Response::Fan { addr, duty }
+                            }
+                            Err(_) => ctl::Response::Error {
+                                code: ctl::ERR_EC_ERROR,
+                            },
+                        }
+                    }
+                    Some(ctl::Request::Selftest) if mode == "sim" => run_selftest(&mut client),
                     Some(_) => ctl::Response::Error {
                         code: ctl::ERR_EC_ERROR,
                     },
@@ -399,6 +433,37 @@ fn serve_ctl(
             }
         }
     }
+}
+
+/// Fan PWM duty cell on the real Infinix EC (v1 RAM map, medium
+/// confidence: `0x6d` ramped `0x40..=0xe0` under load). The model uses
+/// `map::FAN_PWM`; `REQ_WRITE_FAN` picks by controller mode.
+const EC_FAN_PWM_REAL: u8 = 0x6d;
+
+/// Log one executed RAM write so any "damage" is visible in the boot
+/// log (PR-4 policy: RAM writes are allowed, silence is not).
+fn log_write(addr: u8, value: u8) {
+    println!("[driver-host:ec] write {:02x}={:02x}", addr, value);
+}
+
+/// Sim-only control selftest: two authorized writes with readback.
+/// Real controllers never see these bytes (the guard is `mode == "sim"`).
+fn run_selftest(client: &mut EcClient<IoTransport<'_>>) -> ctl::Response {
+    let probe = [(map::SIM_SCRATCH + 5, 0xABu8), (map::FAN_PWM, 0x60)];
+    for (addr, value) in probe {
+        if client.write_cell(addr, value).is_err() {
+            return ctl::Response::Error {
+                code: ctl::ERR_EC_ERROR,
+            };
+        }
+        if client.read_cell(addr) != Ok(value) {
+            return ctl::Response::Error {
+                code: ctl::ERR_EC_ERROR,
+            };
+        }
+        log_write(addr, value);
+    }
+    ctl::Response::SelftestOk
 }
 
 // The panic handler keeps a wedged test boot diagnosable without the
