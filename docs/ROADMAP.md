@@ -204,12 +204,13 @@ without altering core kernel invariants:
   * **PR-1** (merged, PRs #327/#328): `huesos-ec-vm` + `huesos-ec-proto`,
     `ec_sim=1` kernel PIO loopback, `ec-sim` service + `ec_smoke` suite,
     QEMU boot smoke (`ci-qemu-ec-sim.sh`).
-  * **PR-2** (battery, in flight): the broker `EmbeddedControl` handler serves the
-    uACPI OpRegion so the **native DSDT** `_BIF`/`_BST` methods run
-    unchanged (no synthesized battery data), `driver-host-ec` lives in
-    userspace with kernel `IoPort` grants for `0x62`/`0x66`, acceptance =
-    host tests + QEMU `ec_sim` smoke + `acpi -b` on bare metal.
-  * **PR-3** (discovery): chip-ID probe via `0x2E`/`0x2F` is approved
+  * **PR-2** (battery, merged as PR #329): the broker `EmbeddedControl`
+    handler serves the uACPI OpRegion so the **native DSDT** `_BIF`/`_BST`
+    methods run unchanged (no synthesized battery data), `driver-host-ec`
+    lives in userspace with kernel `IoPort` grants for `0x62`/`0x66`,
+    acceptance = host tests + QEMU `ec_sim` smoke + `acpi -b` on bare
+    metal.
+  * **PR-3** (discovery, in flight): chip-ID probe via `0x2E`/`0x2F` is approved
     (standard read-only ITE procedure: index registers `0x20..0x2F` only,
     never config mode), plus a read-only RAM sweep both at service start
     and on console command, results to log/docs.

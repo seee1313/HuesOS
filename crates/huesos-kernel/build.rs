@@ -1500,6 +1500,10 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
             data: read_build_input(&inputs.coreutils_dir.join("acpi"), "acpi ELF"),
         },
         BootFsFile {
+            path: "/bin/ecctl.elf",
+            data: read_build_input(&inputs.coreutils_dir.join("ecctl"), "ecctl ELF"),
+        },
+        BootFsFile {
             path: "/bin/poweroff.elf",
             data: read_build_input(&inputs.coreutils_dir.join("poweroff"), "poweroff ELF"),
         },

@@ -93,6 +93,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "pci",
     "lsusb",
     "acpi",
+    "ecctl",
     "ps",
     "fdisk",
     "lsblk",
@@ -1433,6 +1434,23 @@ impl InteractiveShell {
                 res.render_text()
             ),
             Err(e) => println!("[hsh] TcpListener selftest ERROR: {e}"),
+        }
+
+        match smoke_env.eval_script("ecctl", &mut self.host) {
+            Ok(res)
+                if (res.status == 0
+                    && res.render_text().contains("chip-id")
+                    && res.render_text().contains("sweep 256 cells"))
+                    || res.render_text().contains("no EC driver") =>
+            {
+                println!("[hsh] ecctl id + sweep OK");
+            }
+            Ok(res) => println!(
+                "[hsh] ecctl smoke FAILED status={} out={}",
+                res.status,
+                res.render_text()
+            ),
+            Err(e) => println!("[hsh] ecctl smoke ERROR: {e}"),
         }
 
         match smoke_env.eval_script(

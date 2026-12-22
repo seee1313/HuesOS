@@ -278,6 +278,7 @@ fn command_uses_query_channel(resolved: &str) -> bool {
         "pci"
             | "lsusb"
             | "acpi"
+            | "ecctl"
             | "ps"
             | "btop"
             | "netctl"
@@ -1005,6 +1006,7 @@ impl HshHost {
             "pci",
             "lsusb",
             "acpi",
+            "ecctl",
             "poweroff",
             "reboot",
             "ps",

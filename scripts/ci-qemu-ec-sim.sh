@@ -96,4 +96,24 @@ if ! grep -q 'ec-host: driver channel online' "$log"; then
     exit 1
 fi
 
+# PR-3: read-only discovery. The chip-ID probe selects index registers
+# 0x20..=0x2F on 0x2E and reads 0x2F back; the RAM sweep reads every
+# cell 0x00..=0xFF; the console gate drives both through `ecctl`. None
+# of it writes anywhere — the violation count must still be exactly 3.
+if ! grep -q 'driver-host:ec] chip-id' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing chip-id discovery (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'driver-host:ec] sweep f0:' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing RAM sweep (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'hsh] ecctl id + sweep OK' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing ecctl console gate (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+
 echo "ci-qemu-ec-sim: OK (profile=$profile smp=$cpus)"

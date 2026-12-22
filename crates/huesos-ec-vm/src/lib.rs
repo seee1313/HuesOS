@@ -77,6 +77,9 @@ pub enum ViolationKind {
     ReadWithoutData,
     /// Query queue overflowed; an event was dropped.
     QueryOverflow,
+    /// Host wrote the config data port `0x2F` (flash-adjacent config
+    /// writes are forbidden from every HuesOS component).
+    ConfigDataWrite,
 }
 
 /// One recorded violation.
@@ -133,6 +136,7 @@ pub struct EcVm {
     violations: [Violation; VIOLATION_CAP],
     violation_count: u16,
     violation_kinds: u8,
+    cfg_index: u8,
 }
 
 impl EcVm {
@@ -165,6 +169,7 @@ impl EcVm {
             violations: [ZERO_VIOLATION; VIOLATION_CAP],
             violation_count: 0,
             violation_kinds: 0,
+            cfg_index: 0,
         };
         vm.set_u16(map::BAT_DESIGN, 4200);
         vm.set_u16(map::BAT_FULL, 3800);
@@ -174,6 +179,39 @@ impl EcVm {
         }
         vm.dynamics(now_ms);
         vm
+    }
+
+    /// Port `0x2E` write: latch the config index selector. HuesOS only
+    /// ever selects the identification window
+    /// ([`map::CONFIG_ID_FIRST`]..=[`map::CONFIG_ID_LAST`]); the model
+    /// latches any byte so a buggy client is visible via reads.
+    pub fn on_write_config_index(&mut self, byte: u8) {
+        self.cfg_index = byte;
+    }
+
+    /// Port `0x2E` read: the latched selector (diagnostics only).
+    pub fn on_read_config_index(&self) -> u8 {
+        self.cfg_index
+    }
+
+    /// Port `0x2F` read (read-only identification): the chip-ID block
+    /// for indexes [`map::CONFIG_ID_FIRST`]..=[`map::CONFIG_ID_LAST`],
+    /// `0xFF` for anything else (no config-mode shadow registers modelled).
+    pub fn on_read_config_data(&self) -> u8 {
+        let idx = self.cfg_index;
+        if (map::CONFIG_ID_FIRST..=map::CONFIG_ID_LAST).contains(&idx) {
+            map::CHIP_ID_REGS[usize::from(idx - map::CONFIG_ID_FIRST)]
+        } else {
+            0xFF
+        }
+    }
+
+    /// Port `0x2F` write: always refused and flagged — writing the
+    /// config data port is the config-mode family that can reflash the
+    /// EC, the one absolute line HuesOS never crosses.
+    pub fn on_write_config_data(&mut self, now_ms: u64, byte: u8) {
+        self.now_ms = now_ms;
+        self.flag(ViolationKind::ConfigDataWrite, u16::from(byte));
     }
 
     /// Port `0x66` write (command byte).
@@ -670,5 +708,45 @@ mod tests {
         vm.on_write_data(48, map::SIM_SCRATCH);
         assert_eq!(vm.on_read_data(48 + RESP_MS), 0xA5);
         assert_eq!(vm.violation_count(), 1);
+    }
+
+    #[test]
+    fn config_index_window_reads_chip_id() {
+        let mut vm = EcVm::new(0);
+        vm.on_write_config_index(map::CONFIG_ID_FIRST);
+        assert_eq!(vm.on_read_config_index(), map::CONFIG_ID_FIRST);
+        assert_eq!(vm.on_read_config_data(), map::CHIP_ID_REGS[0]);
+        vm.on_write_config_index(0x21);
+        assert_eq!(vm.on_read_config_data(), map::CHIP_ID_REGS[1]);
+        vm.on_write_config_index(map::CONFIG_ID_LAST);
+        assert_eq!(
+            vm.on_read_config_data(),
+            map::CHIP_ID_REGS[map::CHIP_ID_REGS.len() - 1]
+        );
+    }
+
+    #[test]
+    fn config_index_outside_window_reads_ff() {
+        let mut vm = EcVm::new(0);
+        vm.on_write_config_index(0x1F);
+        assert_eq!(vm.on_read_config_data(), 0xFF);
+        vm.on_write_config_index(0x30);
+        assert_eq!(vm.on_read_config_data(), 0xFF);
+        vm.on_write_config_index(0x87);
+        assert_eq!(vm.on_read_config_data(), 0xFF);
+    }
+
+    #[test]
+    fn config_data_write_is_flagged_and_refused() {
+        let mut vm = EcVm::new(0);
+        vm.on_write_config_index(map::CONFIG_ID_FIRST);
+        vm.on_write_config_data(5, 0xAA);
+        assert_eq!(vm.violation_count(), 1);
+        assert_ne!(
+            vm.violation_kind_mask() & (1u8 << (ViolationKind::ConfigDataWrite as u8)),
+            0
+        );
+        // The refused write changed nothing readable.
+        assert_eq!(vm.on_read_config_data(), map::CHIP_ID_REGS[0]);
     }
 }

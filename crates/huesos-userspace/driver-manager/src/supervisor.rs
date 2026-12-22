@@ -338,6 +338,10 @@ pub struct DriverManager {
     /// Client end of the `driver-host-ec` service channel, duplicated
     /// into every acpi-manager generation.
     acpi_ec_host: Option<Handle>,
+    /// Console control channel to `driver-host-ec` (PR-3 discovery:
+    /// chip-ID probe + read-only RAM sweep), handed to tools through
+    /// the registry (`open:ec-ctl`).
+    ec_ctl: Option<Handle>,
     /// Whether init has sent either the SCI resource or the explicit
     /// no-SCI marker, so ACPI startup cannot race bootstrap delivery.
     acpi_sci_settled: bool,
@@ -792,6 +796,7 @@ impl DriverManager {
             acpi_broker: None,
             acpi_sci_irq: None,
             acpi_ec_host: None,
+            ec_ctl: None,
             acpi_sci_settled: false,
             pci_hotplug_events: None,
             hmcf: None,
@@ -3449,6 +3454,10 @@ impl DriverManager {
                     }
                     self.acpi_ec_host = Some(handle);
                 }
+                Ok((n, Some(handle))) if &buf[..n] == protocol::EC_CTL.as_bytes() => {
+                    println!("[driver-manager] received EC ctl channel from init");
+                    self.ec_ctl = Some(handle);
+                }
                 Ok((n, Some(handle))) if &buf[..n] == protocol::ACPI_TABLES_VMO.as_bytes() => {
                     println!("[driver-manager] received immutable ACPI table archive");
                     self.acpi_tables = Some(Vmo::from_handle(handle));
@@ -3643,6 +3652,9 @@ impl DriverManager {
                 }
                 Ok(n) if &buf[..n] == protocol::OPEN_AUDIO_RO.as_bytes() => {
                     self.open_audio_service(protocol::ATTACH_AUDIO_CLIENT_RO.as_bytes());
+                }
+                Ok(n) if &buf[..n] == protocol::OPEN_EC_CTL.as_bytes() => {
+                    self.open_ec_ctl_service()
                 }
                 Ok(n) if &buf[..n] == protocol::QUERY_PCI.as_bytes() => {
                     if let Some(reg) = self.registry_channel.as_ref() {
@@ -4091,6 +4103,44 @@ impl DriverManager {
             payload.len(),
             core::str::from_utf8(&hex[..16]).unwrap_or("?")
         );
+    }
+
+    /// Hand a console tool a duplicated handle on the single `ec-ctl`
+    /// channel served by `driver-host-ec`. The channel is a plain
+    /// message stream, so one diagnostic command at a time is the
+    /// supported shape (the shell runs foreground commands serially).
+    fn open_ec_ctl_service(&mut self) {
+        if let Some(registry) = self.registry_channel.as_ref() {
+            Self::open_ec_ctl_service_on(self.ec_ctl.as_ref(), registry);
+        }
+    }
+
+    fn open_ec_ctl_service_on(ec_ctl: Option<&Handle>, reply: &Channel) {
+        let Some(source) = ec_ctl else {
+            let _ = reply.write(protocol::EC_CTL_UNAVAILABLE.as_bytes());
+            return;
+        };
+        let rights =
+            huesos_abi::rights::READ | huesos_abi::rights::WRITE | huesos_abi::rights::TRANSFER;
+        match source.duplicate(rights) {
+            Ok(dup) => {
+                if let Err((error, _handle)) =
+                    reply.write_handle(protocol::EC_CTL_CHANNEL.as_bytes(), dup)
+                {
+                    println!(
+                        "[driver-manager] failed to return EC ctl channel: {}",
+                        error.as_str()
+                    );
+                }
+            }
+            Err(error) => {
+                println!(
+                    "[driver-manager] EC ctl duplicate failed: {}",
+                    error.as_str()
+                );
+                let _ = reply.write(protocol::EC_CTL_UNAVAILABLE.as_bytes());
+            }
+        }
     }
 
     fn open_hxfs_service(&mut self) {
@@ -4548,6 +4598,10 @@ impl DriverManager {
                                 ch,
                                 protocol::ATTACH_AUDIO_CLIENT_RO.as_bytes(),
                             );
+                            served = true;
+                        }
+                        Ok(n) if &buf[..n] == protocol::OPEN_EC_CTL.as_bytes() => {
+                            Self::open_ec_ctl_service_on(self.ec_ctl.as_ref(), ch);
                             served = true;
                         }
                         Ok(_) => {

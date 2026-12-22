@@ -1784,6 +1784,25 @@ fn launch_driver_host_ec(
         );
         return None;
     }
+    let (ctl_client, ctl_server) = match Channel::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: ctl channel pair failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    if let Err((e, _handle)) = dm_bootstrap.write_handle(b"ec-ctl", ctl_client.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: ctl channel transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
     let data_grant = ResourceGrant {
         kind: kind::IO_PORT,
         base: 0x62,
@@ -1793,6 +1812,18 @@ fn launch_driver_host_ec(
     let ctrl_grant = ResourceGrant {
         kind: kind::IO_PORT,
         base: 0x66,
+        len: 1,
+        exclusive: true,
+    };
+    let idx_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x2E,
+        len: 1,
+        exclusive: true,
+    };
+    let idxd_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x2F,
         len: 1,
         exclusive: true,
     };
@@ -1823,6 +1854,38 @@ fn launch_driver_host_ec(
             init_logln!(
                 logger,
                 "[init] driver-host-ec: ctrl IoPort mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let idx_port = match Resource::create(
+        idx_grant.kind,
+        idx_grant.base,
+        idx_grant.len,
+        idx_grant.exclusive,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: index IoPort mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let idxd_port = match Resource::create(
+        idxd_grant.kind,
+        idxd_grant.base,
+        idxd_grant.len,
+        idxd_grant.exclusive,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] driver-host-ec: index-data IoPort mint failed: {}",
                 e.as_str()
             );
             return None;
@@ -1861,10 +1924,38 @@ fn launch_driver_host_ec(
         );
         return None;
     }
+    let idx_label_len = format_grant_label(&mut label, "driver-host-ec", &idx_grant);
+    let idx_label = &label[..idx_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(idx_label, idx_port.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: index IoPort transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    let idxd_label_len = format_grant_label(&mut label, "driver-host-ec", &idxd_grant);
+    let idxd_label = &label[..idxd_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(idxd_label, idxd_port.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: index-data IoPort transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
     if let Err((e, _handle)) = bootstrap.write_handle(b"ec-host", server_end.into_handle()) {
         init_logln!(
             logger,
             "[init] driver-host-ec: service channel transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    if let Err((e, _handle)) = bootstrap.write_handle(b"ec-ctl", ctl_server.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] driver-host-ec: ctl channel transfer failed: {}",
             e.as_str()
         );
         return None;
