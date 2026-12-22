@@ -116,4 +116,24 @@ if ! grep -q 'hsh] ecctl id + sweep OK' "$log"; then
     exit 1
 fi
 
+# PR-4: full EC RAM control. The sim selftest writes two authorized
+# cells through the console path (ecctl -> ec-ctl -> driver -> WR_EC)
+# and the driver logs every write; neither write is damage, so the
+# violation count must still be exactly 3.
+if ! grep -q 'driver-host:ec] write 25=ab' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing control write (scratch) (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'driver-host:ec] write 34=60' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing control write (fan) (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'hsh] ecctl control OK' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing ecctl control gate (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+
 echo "ci-qemu-ec-sim: OK (profile=$profile smp=$cpus)"

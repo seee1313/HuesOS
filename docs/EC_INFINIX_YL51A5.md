@@ -189,16 +189,39 @@ Paste the chip-id line from bare metal here to close the `FAMILY` question.
    `acpi`/`btop` paths.
 4. **Hotkeys & brightness** (EC query/SCI events), later.
 
+### PR-4 control (2026-12-22)
+
+Full EC RAM control is now in place, per the tester's policy: *fan PWM,
+brightness and hotkeys may write EC RAM from day one — RAM damage is
+acceptable (it has been wedged and recovered before) — but the EC
+firmware flash must NEVER be written.*
+
+- `ecctl get <addr>` / `ecctl set <addr> <val>` — raw `RD_EC`/`WR_EC`
+  cell access (hex addresses, full control primitive);
+- `ecctl fan <duty>` — named fan PWM write; the driver maps the cell by
+  controller mode: `0x6d` on the real EC (v1 map, medium confidence),
+  `map::FAN_PWM` in the `ec_sim=1` model, where a manual duty overrides
+  the thermal curve and the tachometer visibly follows;
+- every executed write is logged (`[driver-host:ec] write aa=vv`) so
+  damage is always visible in the boot log;
+- `ecctl selftest` — sim-only control round-trip (two authorized cells
+  with readback); real and absent controllers answer an error instead,
+  so the boot gate never writes live hardware;
+- brightness and hotkey write cells land when the named AML fields do
+  (raw DSDT/SSDT awaited from the tester); the policy already allows
+  them.
+
 ### Safety rules for all EC work on this laptop
 
-- reads first; no writes to EC RAM/registers that are not fully understood;
 - **firmware flash is the one absolute line** (tester, 2026-12-20): EC RAM
   may be wedged by bad writes — that has happened and recovered — but the
   EC firmware flash must NEVER be written. No ROM/flash commands, no ITE
-  config-mode entry (`0x87 0x87` on `0x2E`), no reflashing from HuesOS;
-- every write target must be justified by live observation and documented in
-  this file first;
-- dump–verify–dump loops whenever a write is eventually required;
+  config-mode entry (`0x87 0x87` on `0x2E`), no reflashing from HuesOS.
+  The `ec-ctl` wire speaks only `RD_EC`/`WR_EC` RAM ops and has no flash
+  command by construction; the model flags any config-data-port write;
+- EC RAM writes are allowed at will (PR-4 policy: RAM damage acceptable
+  and expected); the driver logs every write, and dump–verify–dump loops
+  remain good practice when chasing a specific cell;
 - anything taken from other designs stays out (see the warning at the top).
 
 ## 6. EC RAM map (v1 — live observations, 2026-12-20)

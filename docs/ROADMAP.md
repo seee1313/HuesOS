@@ -210,13 +210,17 @@ without altering core kernel invariants:
     lives in userspace with kernel `IoPort` grants for `0x62`/`0x66`,
     acceptance = host tests + QEMU `ec_sim` smoke + `acpi -b` on bare
     metal.
-  * **PR-3** (discovery, in flight): chip-ID probe via `0x2E`/`0x2F` is approved
+  * **PR-3** (discovery, merged as PR #330): chip-ID probe via `0x2E`/`0x2F`
     (standard read-only ITE procedure: index registers `0x20..0x2F` only,
     never config mode), plus a read-only RAM sweep both at service start
     and on console command, results to log/docs.
-  * **PR-4** (control): full control policy — fan PWM, brightness and
-    hotkeys may write EC RAM from day one (RAM damage acceptable), with
-    the flash prohibition above as the only absolute line.
+  * **PR-4** (control, in flight): full control policy — fan PWM,
+    brightness and hotkeys may write EC RAM from day one (RAM damage
+    acceptable), with the flash prohibition above as the only absolute
+    line. Ships: `RD_EC`/`WR_EC` console cell access (`ecctl get`/`set`),
+    the named fan-duty write (`ecctl fan`, driver maps the cell by
+    controller mode), every write logged, and a sim-only `ecctl selftest`
+    control gate (real hardware gets no boot-time writes).
 - **S3 Suspend/Resume (future):** context-preserving suspend-to-RAM with SCI/
   GPE wake, reusing the `_PTS`/`_SST` and FADT PM1 `SLP_TYPa/b` plumbing proven
   by the S5 campaign. Firmware side is known-good: Linux S3 suspend/resume
