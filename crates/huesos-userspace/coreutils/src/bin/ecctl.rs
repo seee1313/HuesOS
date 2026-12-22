@@ -50,7 +50,7 @@ fn run() -> i32 {
                     cu::errln("usage: ecctl get <hex-addr>");
                     return 1;
                 };
-                request = Some(("get".into(), [ctl::REQ_READ_CELL, addr], 2));
+                request = Some(("get".into(), [ctl::REQ_READ_CELL, addr, 0], 2));
             }
             "set" => {
                 let (Some(addr), Some(value)) = (
