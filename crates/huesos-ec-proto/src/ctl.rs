@@ -54,6 +54,11 @@ pub enum Request {
 }
 
 /// Console response payload (the tag is supplied at encode time).
+/// The sweep variant dwarfs the rest by design: the protocol carries a
+/// whole 256-cell RAM image in one message, and this crate is
+/// `no_std`/no-alloc, so boxing it is not an option. Buffers sized
+/// `MAX_RESPONSE_LEN` already live on the caller's stack.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Response {
     /// Identification block, exactly [`CHIP_ID_LEN`] bytes.
