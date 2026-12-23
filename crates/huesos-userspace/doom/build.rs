@@ -32,9 +32,14 @@ fn main() {
     // on Windows, gcc only emits COFF objects, so the cc crate is pointed
     // at clang (LLVM) with an explicit freestanding ELF target triple.
     if cfg!(target_os = "windows") {
+        // clang's own <inttypes.h> unconditionally chains to a system header
+        // via #include_next, and x86_64-unknown-none-elf has no system libc
+        // for that chain to land on. c/win-include holds a freestanding
+        // replacement; Linux keeps using the host toolchain's headers.
         build
             .compiler("clang")
-            .flag("--target=x86_64-unknown-none-elf");
+            .flag("--target=x86_64-unknown-none-elf")
+            .include(root.join("c/win-include"));
     } else {
         build.compiler("gcc");
     }
