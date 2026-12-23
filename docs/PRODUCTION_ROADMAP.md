@@ -38,6 +38,9 @@ errors must not panic.
 
 ## Where the project stands (updated through PR #300; `HxFS v7`)
 
+(Historical stage log — the current implementation/evidence snapshot is
+[STATUS.md](STATUS.md).)
+
 All software-side mandatory tracks in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
 have landed on `main` (including `HxFS v7` CoW checkpoints, 64-bit generation-bound
 AES-GCM extent nonces, LZ4 compression, free-space quarantine/reclaim, snapshot

@@ -12,7 +12,8 @@ Linux flow.
   repo)
 - **QEMU** (`qemu-system-x86_64`)
 - **xorriso** and **mtools** for ISO generation
-- **GCC** (freestanding C objects for the separate DoomGeneric userspace port)
+- **GCC/G++** (freestanding C/C++ objects: the DoomGeneric port, the Scudo
+  heap in `libcanvas`, and uACPI)
 
 Note: **you do not need to separately install OVMF UEFI firmware** — a
 known-good OVMF build is vendored in this repo (see
@@ -140,7 +141,11 @@ make run PROFILE=release
 This launches QEMU with:
 - Q35 chipset, OVMF UEFI firmware
 - **2 CPUs** (`-smp 2` in `scripts/run.sh`) — SMP path is the default
-- 256 MB RAM
+- 512 MB RAM
+- a `virtio-net-pci` NIC (user-mode networking) and, when the installed QEMU
+  provides `virtio-snd-pci`, a virtual sound device
+- an NVMe disk with a GPT `HxFS v7` partition (`build/nvme.img`, sparse;
+  skip with `HUESOS_NO_NVME=1`)
 - Serial console on stdio (kernel + userspace `init` / driver-manager /
   terminal output)
 

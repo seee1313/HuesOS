@@ -1,6 +1,6 @@
 # HuesOS Technical Production Roadmap
 
-**Snapshot baseline:** `main` at `fb2e67b` (2026-11-27; through PR #300).
+**Snapshot baseline:** `main` at `a865505` (2026-12-22; through PR #332).
 
 Authoritative implementation and evidence boundaries live in [STATUS.md](STATUS.md).
 Subsystem gate details live in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
@@ -51,12 +51,14 @@ drive from userspace was the gap this section closed.
 > backup copy and marker pair asserted on disk), and the boot after that
 > adopts the rolled-back slot without a second rollback.
 
-- **Standalone bare-metal installer (`/bin/install.elf`):** partition/select a
+- **Standalone bare-metal installer (`/bin/install.elf`) (done, QEMU-verified
+  2026-12-04):** partition/select a
   target GPT range (`GUID_HXFS_V7`) without disturbing coexisting EFI or user
   data partitions, format `HxFS v7`, and populate the target FAT32 EFI System
   Partition (`GUID_ESP`) with `BOOTX64.EFI`, `limine.conf`, `huesos-boot`, and
   the signed `huesos.hbi` image so the machine boots natively without external
-  USB media.
+  USB media. Bare-metal installation on physical hardware is still to be
+  recorded.
 - **Deterministic unformatted-NVMe boot & live mount:** distinguish a valid GPT
   disk lacking a `GUID_HXFS_V7` partition from a bare superfloppy volume in
   `hxfs-service`, report `storage:degraded` immediately from `driver-manager` to
@@ -180,27 +182,30 @@ without altering core kernel invariants:
   into `driver-manager`'s unified pointer mux alongside USB HID mice, plus
   Ring-3 ACPI `PNP0C0A` battery (`_BIF`/`_BIX`, `_BST`) and thermal-zone
   (`_TMP`) telemetry. Status on Infinix YL51A5: thermal `_TMP` telemetry works
-  (`acpi -t`, `btop`); the touchpad is I2C(-HID) and **not working** (USB
-  mouse today) — needs an I2C controller + I2C-HID stack, and follows the EC
-  work below as the next hardware item.
-- **Native ITE EC driver (`driver-host-ec`, EC + battery + fan):** see the
+  (`acpi -t`, `btop`) and the battery works via the broker-mediated EC path
+  (PR #329, below). The touchpad is I2C(-HID) and **not working** (USB
+  mouse today) — it needs an I2C controller + I2C-HID stack and is now the
+  **next hardware item** (the EC work below is complete; acceptance locked
+  2026-12-22: host tests + a synthetic I2C-HID smoke in QEMU on a mock/sim
+  I2C bus, plus a real-laptop check).
+- **Native ITE EC driver (`driver-host-ec`, EC + battery + fan) — complete
+  (PRs #327–#331):** see the
   dedicated machine-specific notes in
   [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md) (the EC of the Infinix
   YL51A5, Ryzen 5 7430U — not any Intel board; `INTEL AL325A` is only the
-  firmware's project codename). `PNP0C0A` battery is missing (`acpi -b`) because `_BIF`/`_BST` read the
-  `EmbeddedControl` OpRegion, which the Ring-3 broker degrades as unsupported
-  (`hues_uacpi_log` "unsupported OpRegion"); ACPI also never exports fan
-  RPM/PWM ("птичьи права" per tester). Plan: mediated EC service (ACPI EC
-  protocol on `0x62`/`0x66`, read-only probes first) + broker
-  `EmbeddedControl` region handler → battery telemetry, then native fan
-  RPM/PWM, EC hotkeys and brightness surfaces.
+  firmware's project codename). The `PNP0C0A` battery is served since
+  PR #329: `_BIF`/`_BST` read the `EmbeddedControl` OpRegion, which the
+  Ring-3 broker now routes to `driver-host-ec` instead of degrading as
+  unsupported, so the native DSDT methods run unchanged. ACPI still never
+  exports fan RPM/PWM ("птичьи права" per tester) — fan duty is controlled
+  through `ecctl fan` instead.
 
   **Design decisions (2026-12-20, tester-confirmed).** *Hard limit, from
   the tester: EC RAM may be "damaged" by bad client behavior (it has been
   wedged before and recovered), but the EC firmware flash must NEVER be
   written — no ROM/flash commands, no ITE config-mode entry (the `0x87
   0x87` sequence on `0x2E`), nothing that can reflash, from any HuesOS
-  component.* Sub-PR sequence:
+  component.* Sub-PR sequence, all merged:
   * **PR-1** (merged, PRs #327/#328): `huesos-ec-vm` + `huesos-ec-proto`,
     `ec_sim=1` kernel PIO loopback, `ec-sim` service + `ec_smoke` suite,
     QEMU boot smoke (`ci-qemu-ec-sim.sh`).
@@ -214,13 +219,20 @@ without altering core kernel invariants:
     (standard read-only ITE procedure: index registers `0x20..0x2F` only,
     never config mode), plus a read-only RAM sweep both at service start
     and on console command, results to log/docs.
-  * **PR-4** (control, in flight): full control policy — fan PWM,
+  * **PR-4** (control, merged as PR #331): full control policy — fan PWM,
     brightness and hotkeys may write EC RAM from day one (RAM damage
     acceptable), with the flash prohibition above as the only absolute
     line. Ships: `RD_EC`/`WR_EC` console cell access (`ecctl get`/`set`),
     the named fan-duty write (`ecctl fan`, driver maps the cell by
     controller mode), every write logged, and a sim-only `ecctl selftest`
     control gate (real hardware gets no boot-time writes).
+
+  **Open follow-ups:** record the bare-metal `acpi -b`, `ecctl id`,
+  `ecctl dump` and `ecctl fan` results from the Infinix YL51A5 in
+  [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md); fan RPM/duty surfaces in
+  `acpi`/`btop`; brightness and hotkey write cells are **deferred by tester
+  decision (2026-12-22)** and also await the named AML fields from the raw
+  DSDT/SSDT.
 - **S3 Suspend/Resume (future):** context-preserving suspend-to-RAM with SCI/
   GPE wake, reusing the `_PTS`/`_SST` and FADT PM1 `SLP_TYPa/b` plumbing proven
   by the S5 campaign. Firmware side is known-good: Linux S3 suspend/resume
@@ -234,7 +246,32 @@ without altering core kernel invariants:
 
 ## Completed Milestones Summary
 
-- **ACPI S5 Power-Off Hardening (PR #322):** shared raw-AML `\_S5_` scanner
+- **Native Windows build support (PR #332, 2026-12-22):** the kernel, every
+  embedded userspace service, and the PE32+ win64 runtime DLLs compile
+  natively on Windows (`windows-build` CI job on `windows-latest`): `clang`/
+  `clang++` with `--target=x86_64-unknown-none-elf` for the freestanding
+  C/C++ objects (DoomGeneric, Scudo, uACPI — `gcc`/`g++` on Windows only
+  emit COFF), host-triple autodetection in `scripts/mkhbi.sh`, `rust-lld.exe`
+  discovery in `lld_gnu_command`, and a freestanding `<inttypes.h>` shim for
+  the DoomGeneric objects. `docs/BUILD_WINDOWS.md` documents the WSL2 and
+  native paths; the full test/CI gates remain Linux/WSL2-only.
+- **Embedded Controller, native battery telemetry & EC RAM control (PRs
+  #327–#331):** `huesos-ec-vm` + `huesos-ec-proto` (protocol, dynamics,
+  damage detection), `ec_sim=1` kernel PIO loopback + `ec-sim` service +
+  `ci-qemu-ec-sim.sh`, the broker `EmbeddedControl` OpRegion handler so the
+  native DSDT `_BIF`/`_BST` battery methods run unchanged, Ring-3
+  `driver-host-ec` with `IoPort` grants for `0x62`/`0x66`, the read-only ITE
+  chip-ID probe (`0x2E`/`0x2F`, index `0x20..=0x2F` only) and read-only
+  256-cell RAM sweep, and full EC RAM control (`ecctl id`/`dump`/`get`/`set`/
+  `fan`/`selftest`, every write logged). The EC firmware flash is never
+  written — no flash command exists in the `ec-ctl` wire protocol.
+- **Self-hosted UEFI/NVMe installer & rollback-safe A/B boot (QEMU-verified
+  2026-12-04):** `/bin/install.elf` lays down GPT + FAT32 ESP (A/B slots,
+  hash-locked `limine.conf`, signed HBI), flips the active slot atomically,
+  and boots cold from the installed ESP (`ci-qemu-installer-smoke.sh`);
+  `ci-qemu-ab-rollback-smoke.sh` proves the conf rollback to the fallback
+  slot when a boot dies before the health point.
+- **ACPI S5 Power-Off Hardening (PR #322): shared raw-AML `\_S5_` scanner
   (`huesos-amlscan`) with kernel `PM1a_CNT` fallback and Ring-3 recovery,
   unconditional `_PTS(5)`/`_SST(0)` evaluation, soft archive checksum policy
   (skip bad tables, fail closed only without FADT/DSDT), and truthful HPWR
@@ -288,5 +325,5 @@ without altering core kernel invariants:
 - **`HxFS v7`, `huesos-std`, Scripting `hsh` & Truecolor TUIs (PRs #265–#281):**
   `HxFS v7` symlinks/snapshots/`StatFs`/random-offset RMW/`truncate`,
   Scudo-backed `huesos-std`, Fish-UX scripting `hsh` with N-stage streaming
-  pipes, job control/`Ctrl-C` (`ProcessTerminate`), `@caps` attenuation, 50
+  pipes, job control/`Ctrl-C` (`ProcessTerminate`), `@caps` attenuation, 54
   `coreutils` binaries, and full-screen truecolor `btop` and `fdisk` TUI studios.

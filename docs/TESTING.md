@@ -481,11 +481,38 @@ kernel and init disable markers, must not print `[storage] nvme0` or
 `[driver-host:nvme] identified`, must still launch the terminal, and the
 image SHA-256 must be unchanged. CI runs this as `qemu-storage-off`.
 
+## EC sim smoke (`ec_sim=1`)
+
+```bash
+bash scripts/ci-qemu-ec-sim.sh release 2 180
+```
+
+The build carries `HUESOS_EC_SMOKE=1`, so init embeds and launches the
+`ec-sim` service, and the HBI command line carries `ec_sim=1`, which routes
+the kernel PIO loopback to the `huesos-ec-vm` model instead of hardware ports
+`0x62`/`0x66`. The gate requires the standard boot markers plus the suite's
+`EC_SMOKE_PASS`, no `EC_SMOKE_FAIL`, and exactly the three deliberate
+`EC_VIOLATION` damage lines the suite provokes against the model's
+damage-detection layer. It then asserts the driver side: the ready marker in
+`mode=sim`, the `ec-ctl` channel online, the read-only chip-ID probe line,
+the RAM sweep (`sweep f0:`), the console gate `hsh] ecctl id + sweep OK`,
+the two authorized writes (`write 25=ab`, `write 34=60`), and
+`hsh] ecctl control OK`. The model's violation ledger and harness cells
+(`0xF0..=0xFE`) exist only in `ec_sim=1` boots; on real hardware
+`ecctl selftest` answers an error instead of writing live EC RAM. See
+[EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md).
+
+The installer gates `scripts/ci-qemu-installer-smoke.sh` and
+`scripts/ci-qemu-ab-rollback-smoke.sh` (bare-disk GPT/ESP installation and
+the A/B conf rollback fault injection) are operator/local gates, not CI
+jobs; run them explicitly after touching the installer or ESP layout code.
+
 ## Real Hardware Smoke Tests
 
-See [HARDWARE.md](HARDWARE.md). One guest-laptop report exists (MSI Modern 15
-B5M, AMD Ryzen 5 5625U). First boots of a disk that already holds another OS
-must use `STORAGE_OFF=1`.
+See [HARDWARE.md](HARDWARE.md). The primary active bare-metal test laptop is
+an Infinix YL51A5 (AMD Ryzen 5 7430U); an earlier report covers an MSI
+Modern 15 B5M (AMD Ryzen 5 5625U). First boots of a disk that already holds
+another OS must use `STORAGE_OFF=1`.
 
 ### GDB Debugging
 
@@ -534,7 +561,11 @@ not a spec:
 | `qemu-irq-level-smoke` | raw-GSI level route masked/acknowledged/redelivered (`irq_test=1`) |
 | `qemu-iommu-vtd` | 3-leg Stage N.2 hardware IOMMU gate (`intel-iommu`, `amd-iommu`, and no-IOMMU `Trusted` fallback), debug **and** release |
 | `qemu-usb-xhci` | Ring-3 USB 3.x `xHCI` + Hub + QMP HID Keyboard/Mouse + BOT `/mnt/usb0` FAT32 R/W persistence under VT-d, debug **and** release |
+| `qemu-e1000e-pcid` | `Intel e1000e` NIC under VT-d with `+pcid,+invpcid` — DHCP/ICMP/TCP-listener smoke on the PCID context-switch path |
+| `qemu-ec-sim` | `HUESOS_EC_SMOKE=1` boot on the `ec_sim=1` model: `EC_SMOKE_PASS`, no `EC_SMOKE_FAIL`, exactly 3 deliberate `EC_VIOLATION` damage lines, chip-ID probe, `ecctl id` + sweep, and the `ecctl selftest` control round-trip (see below) |
+| `qemu-power-transition` | `reboot` into a second OVMF boot and natural QEMU exit after ACPI S5 `poweroff`, release SMP2 with an NVMe-backed HxFS volume |
 | `verified-boot-hardening` | `hbi-signature`, `smep-smap`, `key-broker-crash`, `tpm-sealed-key`, and `secure-boot` QEMU gates |
+| `windows-build` | native Windows compile proof: `cargo build -p huesos-boot -Z build-std=…` on `windows-latest` with MSVC host tools + `clang`/`clang++` (the ISO/QEMU/test gates stay Linux-only; see [BUILD_WINDOWS.md](BUILD_WINDOWS.md)) |
 
 `swtpm` and `swtpm-tools` are installed in every QEMU job, so the
 TPM-backed key path is exercised rather than silently skipped. Mode 6

@@ -7,9 +7,11 @@ treating roadmaps as current feature claims.
 ## Build, operate, and develop userspace
 
 1. [BUILD.md](BUILD.md) — pinned toolchain, build profiles, ISO, and QEMU.
+   [BUILD_WINDOWS.md](BUILD_WINDOWS.md) — building on Windows (WSL2 path and
+   the native path with `windows-latest` CI proof).
 2. [OPERATIONS.md](OPERATIONS.md) — runtime knobs, structured observations, and `STORAGE_OFF=1`.
 3. [USERSPACE.md](USERSPACE.md) — `huesos-std` vs `libcanvas` and capability rules.
-4. [SHELL_AND_STD.md](SHELL_AND_STD.md) — `hsh`, `@caps` attenuation, `huesos-std`, and the 50 `coreutils` binaries & TUIs.
+4. [SHELL_AND_STD.md](SHELL_AND_STD.md) — `hsh`, `@caps` attenuation, `huesos-std`, and the 54 `coreutils` binaries & TUIs.
 5. [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md) — static ELF64, `/lib/ld-huesos.so` dynamic linking, and native Win64 PE32+ (`/lib/ld-pe.so` + system DLLs).
 6. [TESTING.md](TESTING.md) — host, static-safety, sanitizer, QEMU, and hardware test gates.
 7. [HARDWARE.md](HARDWARE.md) — reported bare-metal smoke results and coverage limits.
@@ -29,7 +31,7 @@ treating roadmaps as current feature claims.
 ## Firmware, PCI, storage, networking, and display
 
 - [ACPI_RING3.md](ACPI_RING3.md), [UACPI.md](UACPI.md), [IOAPIC_ROUTING.md](IOAPIC_ROUTING.md), [IOMMU_VTD.md](IOMMU_VTD.md).
-- [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md) — the ITE embedded controller of the Infinix YL51A5 (Ryzen 5 7430U): firmware-dump notes, EC logic reconstruction, and the native `driver-host-ec` plan (battery, fan RPM/PWM, hotkeys).
+- [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md) — the ITE embedded controller of the Infinix YL51A5 (Ryzen 5 7430U): firmware-dump notes, EC logic reconstruction, the v1 EC RAM map, and the shipped `driver-host-ec`/`ecctl` interface (battery via native `_BIF`/`_BST`, fan PWM, chip-ID probe, RAM sweep; brightness/hotkeys deferred).
 - [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md), [USB_XHCI.md](USB_XHCI.md).
 - [NVME.md](NVME.md), [HXFS_DESIGN.md](HXFS_DESIGN.md), [HXFS_V6.md](HXFS_V6.md),
   [KEY_BROKER.md](KEY_BROKER.md), [VERIFIED_BOOT_TPM.md](VERIFIED_BOOT_TPM.md),

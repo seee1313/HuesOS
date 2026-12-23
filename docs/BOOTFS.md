@@ -35,18 +35,24 @@ payload bytes...
 ## Current BOOTFS namespace layout
 
 - `/services/*` — `acpi-manager.elf`, `pci-manager.elf`, `hxfs.elf`,
-  `shutdown-broker.elf`, `net.elf`, `wlan.elf` (plus `pci-hotplug-test.elf` in
-  `boot-selftest` builds)
+  `shutdown-broker.elf`, `net.elf`, `wlan.elf`, `audio.elf`, `btl.elf`
+  (plus `pci-hotplug-test.elf` in `boot-selftest` builds). The EC pieces are
+  embedded in `init` rather than shipped as separate entries: `driver-host-ec`
+  is always embedded, and `ec-sim` only in `HUESOS_EC_SMOKE=1` builds
 - `/drivers/*`, `/manifests/*` & `/storage/*` — `input-host.elf`,
-  `driver-host-nvme.elf`, `driver-host-xhci.elf`, `.hdriver` manifests,
+  `driver-host-nvme.elf`, `driver-host-xhci.elf`, `driver-host-snd.elf`,
+  `driver-host-eth.elf`, `.hdriver` manifests,
   `/storage/boot-drivers.manifest`, and `/manifests/bootfs.sha256`
 - `/lib/*` — `/lib/ld-huesos.so`, `/lib/libcanvas.so`, `/lib/ld-pe.so`, and
   native Win64 PE32+ system DLLs (`ntdll.dll`, `kernel32.dll`, `ucrtbase.dll`,
   `msvcrt.dll`, `ws2_32.dll`, `bcrypt.dll`, `bcryptprimitives.dll`,
   `advapi32.dll`; see [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md))
-- `/bin/*` — `terminal.elf`, `hsh.elf`, `fdisk.elf`, `doom.elf`, and the 45
+- `/bin/*` — `terminal.elf`, `hsh.elf`, `fdisk.elf`, `doom.elf`,
+  `install.elf`, the bundled PE32+ test apps (`win-hello.exe`,
+  `win-threads.exe`, `win-bench.exe`, `win-crt-smoke.exe`), and the 53
   user-facing `coreutils` binaries (`ls`, `cat`, `grep`, `tar`, `pci`, `lsusb`,
-  `acpi`, `btop`, `nano`, `netctl`, `wlanctl`, `ping`, `curl`, ..., plus
+  `acpi`, `ecctl`, `dmesg`, `btop`, `nano`, `netctl`, `wlanctl`, `ping`, `curl`,
+  ..., plus
   `/bin/std-smoke.elf` in `boot-selftest`; see [SHELL_AND_STD.md](SHELL_AND_STD.md))
 - `/lib/firmware/rtw88/rtw8821c_fw.bin` — Realtek `RTL8821CE` Wi-Fi firmware blob
 - `/etc/ssl/certs.pem` — Mozilla TLS 1.3 root CA bundle

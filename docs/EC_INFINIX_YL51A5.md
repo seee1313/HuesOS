@@ -136,9 +136,10 @@ this channel: each AML field read/write becomes a `0x80/0x81` transaction.
 
 - **Battery & charger** (`HYPOTHESIS` + `FACT` about ACPI): the pack talks
   SMBus to the EC; `_BIF`/`_BIX`/`_BST` in AML read EC RAM cells through the
-  `EmbeddedControl` region. On this machine `acpi -b` is empty because the
-  Ring-3 broker degrades `EmbeddedControl` regions as unsupported — the EC
-  side of the chain never gets asked.
+  `EmbeddedControl` region. `acpi -b` is served natively since PR #329: the
+  broker's `EmbeddedControl` handler routes the OpRegion accesses to
+  `driver-host-ec`, so the DSDT battery methods run unchanged (QEMU-gated by
+  `ec_sim=1`; the bare-metal confirmation run is pending — see §5).
 - **Thermal & fan** (`FACT` partial): temperature `_TMP` works (`acpi -t`,
   `btop`) — so the AML thermal path and EC temp cells are alive. Fan RPM and
   PWM duty are **never** exported through ACPI on this firmware ("птичьи
@@ -153,10 +154,11 @@ this channel: each AML field read/write becomes a `0x80/0x81` transaction.
 ### 3.4 Why ACPI shows so little
 
 The firmware deliberately exposes a thin slice: temps via `_TMP`, keyboard
-via query events, power-off via `_S5_`. Battery methods exist in AML but are
-dead-on-arrival in HuesOS because their `EmbeddedControl` reads are not
-mediated; fan objects were never exported. The information is all in the EC —
-it just needs a native driver, not more AML.
+via query events, power-off via `_S5_`. Battery methods in AML were
+dead-on-arrival until PR #329 broker-mediated their `EmbeddedControl` reads;
+fan objects were never exported — fan duty is controlled through
+`ecctl fan <duty>` instead. The information is all in the EC — the native
+driver now reaches it, not more AML.
 
 ## 4. Chip identification (open)
 
@@ -178,16 +180,21 @@ mode, never a data-port write. It runs at service start (serial log
 dump` adds the read-only 256-cell RAM sweep, same shape as `ec_probe.py`).
 Paste the chip-id line from bare metal here to close the `FAMILY` question.
 
-## 5. Driver plan (tracked in ROADMAP.md Part II)
+## 5. Driver status (shipped PRs #327–#331; tracked in ROADMAP.md Part II)
 
-1. **`driver-host-ec` (read-only first):** ACPI EC protocol state machine on
+1. **`driver-host-ec` (read-only first) — shipped (PRs #327/#328, #330):**
+   ACPI EC protocol state machine on
    `0x62`/`0x66`, bounded EC RAM reads, identity probes. Wired under the
-   existing I/O mediation (Port grants), not raw kernel access.
-2. **Broker `EmbeddedControl` handler:** route uACPI OpRegion accesses to the
-   EC service so `_BIF`/`_BST` battery methods work (`acpi -b`).
-3. **Telemetry surfaces:** battery in HPWR, fan RPM (tach) and PWM duty via
-   `acpi`/`btop` paths.
-4. **Hotkeys & brightness** (EC query/SCI events), later.
+   existing I/O mediation (kernel `IoPort` grants), not raw kernel access.
+2. **Broker `EmbeddedControl` handler — shipped (PR #329):** routes uACPI
+   OpRegion accesses to the EC service so `_BIF`/`_BST` battery methods work
+   (`acpi -b`, QEMU-gated; bare-metal confirmation pending).
+3. **Telemetry surfaces — partially shipped:** battery via `acpi -b` works;
+   fan PWM duty is writable via `ecctl fan <duty>` (PR #331). Fan RPM (tach)
+   and duty surfaces in `acpi`/`btop` remain open.
+4. **Hotkeys & brightness — deferred (tester decision, 2026-12-22):** the
+   policy allows their write cells, but they land later together with the
+   named AML fields from the raw DSDT/SSDT.
 
 ### PR-4 control (2026-12-22)
 

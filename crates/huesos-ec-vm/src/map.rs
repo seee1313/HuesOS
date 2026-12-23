@@ -2,9 +2,11 @@
 //!
 //! PLACEHOLDER map: the offsets below are a documented stand-in so the
 //! protocol, dynamics and damage-detection layers have concrete cells to
-//! work against. The real Infinix YL51A5 map replaces this module once
-//! the `ec_probe.py` sessions land (see `docs/EC_INFINIX_YL51A5.md`,
-//! "EC RAM map" section). Multi-byte cells are little-endian.
+//! work against. The `ec_probe.py` sessions have landed (see the v1
+//! "EC RAM map" section in `docs/EC_INFINIX_YL51A5.md`); this module is
+//! replaced by the real Infinix YL51A5 map once the DSDT AML fields are
+//! known — half-confirmed cell addresses would bake in wrong semantics.
+//! Multi-byte cells are little-endian.
 
 /// AC adapter present (0 = battery, 1 = AC).
 pub const AC_PRESENT: u8 = 0x30;

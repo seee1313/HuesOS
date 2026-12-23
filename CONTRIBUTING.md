@@ -223,8 +223,9 @@ behavior must update the relevant doc **in the same PR**. New subsystems need a
 new doc covering: purpose, design, invariants, security notes, testing, and
 **known limitations / not-yet-verified** items.
 
-Always keep `docs/ROADMAP.md` current: move finished items to "Done (recent)"
-with a short rationale, and keep "Needed" honest about what remains.
+Always keep `docs/ROADMAP.md` current: move finished items to the "Completed
+Milestones Summary" with a short rationale, and keep the remaining work
+honest about what is still open.
 
 ---
 
