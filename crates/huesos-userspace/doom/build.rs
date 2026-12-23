@@ -27,8 +27,18 @@ fn main() {
     ];
 
     let mut build = cc::Build::new();
+    // The DoomGeneric freestanding objects must be ELF for the HuesOS
+    // userspace target. On Linux the house compiler is gcc (docs/BUILD.md);
+    // on Windows, gcc only emits COFF objects, so the cc crate is pointed
+    // at clang (LLVM) with an explicit freestanding ELF target triple.
+    if cfg!(target_os = "windows") {
+        build
+            .compiler("clang")
+            .flag("--target=x86_64-unknown-none-elf");
+    } else {
+        build.compiler("gcc");
+    }
     build
-        .compiler("gcc")
         .include(&doom)
         .include(root.join("c/include"))
         .flag("-ffreestanding")
