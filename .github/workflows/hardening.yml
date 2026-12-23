@@ -865,5 +865,11 @@ jobs:
       - name: Build kernel + userspace + PE runtime on native Windows
         env:
           CARGO_BUILD_JOBS: "1"
+        shell: bash
         run: |
-          cargo build -p huesos-boot -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem
+          cargo build -p huesos-boot -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem > build-win.log 2>&1 || {
+            echo "build failed; last 50 lines as annotations:"
+            tail -50 build-win.log | sed 's/^/::error::/'
+            exit 1
+          }
+          echo "native Windows build OK"
