@@ -21,8 +21,19 @@ fn main() {
     }
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let windows_host = cfg!(target_os = "windows");
     let mut build = cc::Build::new();
-    let compiler = if target_os == "none" { "g++" } else { "c++" };
+    // The Scudo freestanding C++ objects must be ELF for the HuesOS
+    // target. Linux keeps the house compilers (g++ for `none`, c++
+    // otherwise, docs/BUILD.md); on Windows those only emit COFF, so
+    // the build uses clang++ with an explicit ELF target triple.
+    let compiler = if windows_host {
+        "clang++"
+    } else if target_os == "none" {
+        "g++"
+    } else {
+        "c++"
+    };
     let gcc_include = std::process::Command::new(compiler)
         .arg("-print-file-name=include")
         .output()
@@ -63,6 +74,10 @@ fn main() {
 
     if let Some(inc) = gcc_include {
         build.flag("-isystem").flag(inc);
+    }
+
+    if windows_host && target_os == "none" {
+        build.flag("--target=x86_64-unknown-none-elf");
     }
 
     if target_os == "none" {

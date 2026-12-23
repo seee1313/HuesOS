@@ -848,3 +848,29 @@ jobs:
           name: verified-boot-${{ matrix.gate }}
           path: ci-artifacts/
           if-no-files-found: warn
+
+  windows-build:
+    # Native Windows build proof (docs/BUILD_WINDOWS.md): the kernel,
+    # every embedded userspace service, and the PE32+ win64 runtime must
+    # compile with the MSVC host toolchain and clang for the DoomGeneric
+    # freestanding ELF objects. QEMU/ISO gates stay on the Linux jobs.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Build kernel + userspace + PE runtime on native Windows
+        env:
+          CARGO_BUILD_JOBS: "1"
+        shell: bash
+        run: |
+          cargo build -p huesos-boot -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem > build-win.log 2>&1 || {
+            echo "build failed; error lines + tail as annotations:"
+            grep -nE "error(\[|:)|fatal|panicked|not found|failed to" build-win.log | head -30 | sed 's/^/::error::/'
+            tail -15 build-win.log | sed 's/^/::error::tail: /'
+            exit 1
+          }
+          echo "native Windows build OK"

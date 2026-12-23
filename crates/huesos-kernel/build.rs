@@ -1076,20 +1076,34 @@ fn lld_gnu_command() -> Command {
         if output.status.success() {
             let libdir = String::from_utf8_lossy(&output.stdout);
             if let Some(target_dir) = Path::new(libdir.trim()).parent() {
-                let rust_lld = target_dir.join("bin").join("rust-lld");
+                // Windows ships the same tools with an `.exe` suffix.
+                let exe_suffix = if cfg!(target_os = "windows") {
+                    ".exe"
+                } else {
+                    ""
+                };
+                let rust_lld = target_dir.join("bin").join(format!("rust-lld{exe_suffix}"));
                 if rust_lld.is_file() {
                     let mut cmd = Command::new(rust_lld);
                     cmd.args(["-flavor", "gnu"]);
                     return cmd;
                 }
-                let gcc_ld = target_dir.join("bin").join("gcc-ld").join("ld.lld");
+                let gcc_ld = target_dir
+                    .join("bin")
+                    .join("gcc-ld")
+                    .join(format!("ld.lld{exe_suffix}"));
                 if gcc_ld.is_file() {
                     return Command::new(gcc_ld);
                 }
             }
         }
     }
-    Command::new("ld.lld")
+    let fallback = if cfg!(target_os = "windows") {
+        "ld.lld.exe"
+    } else {
+        "ld.lld"
+    };
+    Command::new(fallback)
 }
 
 fn run_checked_cmd(cmd: &mut Command, label: &str) {

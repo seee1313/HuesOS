@@ -24,6 +24,12 @@ fn main() {
     ];
 
     let mut build = cc::Build::new();
+    // uACPI compiles into freestanding ELF objects for the kernel. On
+    // Linux the cc crate picks the house gcc; on Windows that gcc emits
+    // COFF, so the compiler is clang with an explicit ELF target triple.
+    if cfg!(target_os = "windows") {
+        build.compiler("clang");
+    }
     build
         .include(vendor.join("include"))
         .define("UACPI_BAREBONES_MODE", None)
@@ -36,6 +42,9 @@ fn main() {
     // Bare-metal kernel objects use the large static code model. Host tests
     // link as PIE and therefore must retain cc-rs's default PIC mode.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
+        if cfg!(target_os = "windows") {
+            build.flag("--target=x86_64-unknown-none-elf");
+        }
         build
             .flag_if_supported("-fno-pic")
             .flag_if_supported("-mno-red-zone")

@@ -1,5 +1,9 @@
 # Building HuesOS
 
+On Windows, see [BUILD_WINDOWS.md](BUILD_WINDOWS.md) (WSL2 path and native
+Windows path with `windows-latest` CI proof). This document covers the
+Linux flow.
+
 ## Prerequisites
 
 - **Rust nightly** with `rust-src` and `llvm-tools-preview` components

@@ -24,6 +24,13 @@ fn main() {
     ];
 
     let mut build = cc::Build::new();
+    // uACPI compiles into freestanding ELF objects for the HuesOS
+    // userspace target. On Linux the cc crate picks the house gcc; on
+    // Windows that gcc emits COFF, so the compiler is clang with an
+    // explicit ELF target triple.
+    if cfg!(target_os = "windows") {
+        build.compiler("clang");
+    }
     build
         .include(vendor.join("include"))
         .define("UACPI_USE_BUILTIN_STRING", None)
@@ -41,6 +48,9 @@ fn main() {
         .warnings(true)
         .extra_warnings(true);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
+        if cfg!(target_os = "windows") {
+            build.flag("--target=x86_64-unknown-none-elf");
+        }
         build
             .flag_if_supported("-fno-pic")
             .flag_if_supported("-mno-red-zone")

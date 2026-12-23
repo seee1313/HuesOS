@@ -146,7 +146,8 @@ make run PROFILE=release
 
 See [docs/BUILD.md](docs/BUILD.md) for full build profiles (`iso-release` vs
 `boot-selftest`) and [docs/TESTING.md](docs/TESTING.md) for QEMU smoke/soak and
-sanitizer suites.
+sanitizer suites. Building on Windows: [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md)
+(WSL2 or native, with a `windows-latest` CI build proof).
 
 ## Documentation Map
 

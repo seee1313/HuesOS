@@ -22,7 +22,11 @@ fi
 # Always restore config.toml even if compilation fails
 trap 'if [ -f ".cargo/config.toml.bak" ]; then mv .cargo/config.toml.bak .cargo/config.toml; fi' EXIT
 
-cargo build --manifest-path tools/hbi-gen/Cargo.toml --target x86_64-unknown-linux-gnu --release
+# hbi-gen is a host tool: build it for the machine it runs on. The triple
+# was pinned to x86_64-unknown-linux-gnu, which cannot execute on Windows;
+# HUESOS_HOST_TARGET overrides, otherwise rustc reports the host triple.
+HOST_TARGET="${HUESOS_HOST_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
+cargo build --manifest-path tools/hbi-gen/Cargo.toml --target "${HOST_TARGET}" --release
 
 if [ -f ".cargo/config.toml.bak" ]; then
     mv .cargo/config.toml.bak .cargo/config.toml
@@ -69,7 +73,7 @@ if [[ -n "${HUESOS_SEALED_KEY_MODULE:-}" ]]; then
     SEALED_ARGS=(--sealed-key "$HUESOS_SEALED_KEY_MODULE")
 fi
 echo "[HBI] Generating signed HBI image at ${OUTPUT_HBI}..."
-./tools/hbi-gen/target/x86_64-unknown-linux-gnu/release/hbi-gen \
+./tools/hbi-gen/target/${HOST_TARGET}/release/hbi-gen \
     --kernel "${KERNEL}" \
     --bootfs "${BOOTFS_PATH}" \
     --cmdline "${CMDLINE_TXT}" \
