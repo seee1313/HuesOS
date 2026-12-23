@@ -15,7 +15,9 @@ an Ed25519-signed **HBI v2.2** boot image module.
 1. **Minimal Kernel** — Firmware AML execution (`acpi-manager`), PCI/PCIe
    enumeration and BAR/IRQ allocation (`pci-manager`), storage (`driver-host-nvme`,
    `hxfs-service`, `key-broker`), USB 3.x (`driver-host-xhci`), audio &
-   Bluetooth (`driver-host-snd`, `audio-service`, `btl-service`), networking
+   Bluetooth (`driver-host-snd`, `audio-service`, `btl-service`), wired Ethernet
+   (`driver-host-eth`), the Embedded Controller (`driver-host-ec`, plus the
+   `ec-sim` model in `ec_sim=1` boots), networking
    (`net-service`, `wlan-service`), dynamic linkers (`ld-huesos`, `ld-pe`), and
    the shell (`hsh`) all run in isolated Ring-3 processes. Only memory
    management, scheduling, IPC, IRQ/GSI routing, hardware IOMMU page tables,
@@ -35,7 +37,8 @@ an Ed25519-signed **HBI v2.2** boot image module.
    `huesos-proclife`, `huesos-handlemove`, `huesos-waitset`, `huesos-extable`,
    `huesos-ioapic`, `huesos-quota`, `huesos-net`, `huesos-tls`,
    `huesos-ieee80211`, `huesos-wpa`, `huesos-rtw88`, `huesos-bt`,
-   `huesos-audio`, `huesos-web`, `huesos-pe`, `huesos-hsh`)
+   `huesos-audio`, `huesos-eth`, `huesos-ec-vm`, `huesos-ec-proto`,
+   `huesos-amlscan`, `huesos-web`, `huesos-pe`, `huesos-hsh`)
    are standalone `#![no_std]`, `#![forbid(unsafe_code)]` host-tested crates.
 
 ## Crate Structure
@@ -47,21 +50,25 @@ boot/kernel:   huesos-boot, huesos-kernel, huesos-arch, huesos-hal,
 sched/policy:  huesos-sched, huesos-lifecycle, huesos-proclife,
                huesos-handlemove, huesos-waitset, huesos-extable,
                huesos-ioapic, huesos-iommu, huesos-quota, hues-async
-acpi/pci/hw:   huesos-uacpi, huesos-pci, huesos-usb, huesos-tpm, huesos-nvme
+acpi/pci/hw:   huesos-uacpi, huesos-pci, huesos-usb, huesos-tpm, huesos-nvme,
+               huesos-ec-vm, huesos-ec-proto
 storage:       huesos-hxfs, huesos-hxfs-proto, huesos-blobfs,
-               huesos-gpt, huesos-fat
+               huesos-gpt, huesos-fat, huesos-amlscan, huesos-klog,
+               huesos-blake2
 net/bt/web:    huesos-net, huesos-tls, huesos-ieee80211,
-               huesos-wpa, huesos-rtw88, huesos-bt, huesos-audio, huesos-web
+               huesos-wpa, huesos-rtw88, huesos-bt, huesos-audio,
+               huesos-eth, huesos-web
 loaders/shell: huesos-elf, huesos-pe, huesos-scudo, huesos-hsh
 fuzzing:       huesos-decoder-fuzz, huesos-scudo-fuzz
 userspace:     libcanvas, huesos-std, init, driver-manager,
                acpi-manager, uacpi-runtime, pci-manager, pci-hotplug-test,
                driver-host-input, driver-host-nvme, driver-host-xhci,
-               driver-host-snd, hxfs-service, key-broker, shutdown-broker,
+               driver-host-snd, driver-host-eth, driver-host-ec, ec-sim,
+               hxfs-service, key-broker, shutdown-broker,
                net-service, wlan-service, btl-service, audio-service,
                ld-huesos, ld-pe, win64-runtime,
-               terminal, hsh-bin, coreutils (50 binaries), fdisk, doom,
-               fault-probe
+               terminal, hsh-bin, coreutils (54 binaries), fdisk, install,
+               doom, fault-probe
 ```
 
 ## Boot Flow
@@ -96,9 +103,11 @@ userspace:     libcanvas, huesos-std, init, driver-manager,
    - `driver-manager` supervises `acpi-manager` (`HMCF`, `HPCI` v2, `HIOM` v1,
      `SCI -> GPE -> Notify` hotplug events), `pci-manager` (sole PCI config
      executor + `HPIN` v1 inventory), `key-broker`, `driver-host-input`,
-     `driver-host-nvme`, `driver-host-xhci`, `hxfs-service`, `net-service`, and
-     `wlan-service`.
-   - `init` launches `shutdown-broker` and `/bin/terminal.elf`, which spawns
+     `driver-host-nvme`, `driver-host-xhci`, `driver-host-snd`,
+     `driver-host-eth`, `hxfs-service`, `net-service`, `wlan-service`,
+     `btl-service`, and `audio-service`.
+   - `init` launches `shutdown-broker`, the embedded `driver-host-ec` (and
+     `ec-sim` in `ec_sim=1` boots), and `/bin/terminal.elf`, which spawns
      `/bin/hsh.elf` ([SHELL_AND_STD.md](SHELL_AND_STD.md)).
 
 ## SMP v2 & Scheduler v2

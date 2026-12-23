@@ -79,6 +79,9 @@ with status 0 after ACPI S5. The gate checks the transition and flush log
 markers. The test is wired into `.github/workflows/hardening.yml`; a configured
 workflow is not itself evidence that a particular commit's run passed.
 
-The physical-hardware smoke reported elsewhere in the status map covers boot
-with `STORAGE_OFF=1`, not ACPI power-off or hardware reboot. Bare-metal
-qualification of the power transitions across firmware/platforms remains open.
+Physical qualification: full ACPI S5 soft power-off is confirmed on bare
+metal on the Infinix YL51A5 (AMI UEFI, tester `seee1313`, PR #322) — the
+degraded-load path recovers `SLP_TYPa/b` from raw DSDT/SSDT AML
+(`huesos-amlscan`, kernel `PM1a_CNT` fallback) and evaluates `_PTS(5)`/
+`_SST(0)` unconditionally. Hardware `reboot` and the transitions on
+additional firmware/platforms remain to be qualified per platform.

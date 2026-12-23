@@ -1,8 +1,11 @@
 # HuesOS hardware compatibility notes
 
-> `shutdown` is intentionally a software halt, not physical power removal.
-> HuesOS disables PS/2 interfaces and halts all CPUs without ACPI; the operator
-> must switch off power after the final screen appears. See [SHUTDOWN.md](SHUTDOWN.md).
+> `shutdown`/`poweroff` perform a full ACPI S5 soft power-off (physically
+> confirmed on the Infinix YL51A5, PR #322); the orderly software halt is only
+> the conservative fallback when firmware S5 data or the broker path is
+> unavailable — in that case the operator must switch off power after the
+> final screen appears. `reboot` performs an orderly hardware reset. See
+> [SHUTDOWN.md](SHUTDOWN.md).
 
 This document records real-machine smoke tests reported by developers/users.
 It is not a certification matrix yet; it is a lightweight compatibility log so
@@ -77,7 +80,9 @@ project testers, not repeated long-soak certifications.
     working S3 sleep/resume (`ACPI: PM: Preparing to enter system sleep state S3`
     / `Waking up from system sleep state S3`).
 
-Observed HuesOS-relevant coverage from reports up through PR #322 (`7c713c1`):
+Observed HuesOS-relevant coverage from reports up through PR #322 (`7c713c1`)
+(EC/battery work from PRs #327–#331 is implemented and QEMU-gated; its
+bare-metal confirmation runs are pending):
 
 - Boots on bare metal to `hsh`; USB mouse and network work, and BT headphones
   connect.
@@ -95,14 +100,18 @@ Observed HuesOS-relevant coverage from reports up through PR #322 (`7c713c1`):
 
 Open items on this machine:
 
-- Battery telemetry is missing (`acpi -b`) while thermal zones work (`acpi -t`,
-  `btop`), which points at the unsupported `EmbeddedControl` OpRegion (battery
-  `_BIF`/`_BST` methods) rather than a whole-namespace failure. The native EC
-  work (battery, fan RPM/PWM, hotkeys) is tracked in
-  [`ROADMAP.md`](ROADMAP.md) Part II with machine-specific firmware research
-  in [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md); the power path itself no
-  longer depends on namespace completeness.
-- The I2C(-HID) touchpad does not work yet (USB mouse used today).
+- **Battery & EC (implemented, bare-metal confirmation pending):** battery
+  telemetry via the native DSDT `_BIF`/`_BST` methods over the broker
+  `EmbeddedControl` handler shipped in PR #329 (`acpi -b`, QEMU-gated by
+  `ec_sim=1`), and PRs #330/#331 added the `0x2E`/`0x2F` chip-ID probe, the
+  read-only 256-cell EC RAM sweep, and full EC RAM control (`ecctl id`,
+  `ecctl dump`, `ecctl get`/`set`/`fan`, `ecctl selftest` sim-only; EC flash
+  never written). The bare-metal confirmation runs on this laptop (`acpi -b`,
+  `ecctl id`/`dump`/`fan`) are pending the tester's next boot — see
+  [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md). Brightness/hotkeys are
+  deferred by tester decision (2026-12-22).
+- The I2C(-HID) touchpad does not work yet (USB mouse used today) — the next
+  hardware item after the completed EC work.
 - Native AMD Ryzen HD Audio speaker driver remains open.
 
 ### MSI Modern 15 B5M

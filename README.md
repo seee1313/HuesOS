@@ -84,7 +84,17 @@ machine.
   `#![forbid(unsafe_code)]` `huesos-audio` + `audio-service` + zero-heap
   `driver-host-snd` (`HARB` SPSC VMO mixer, `A2DP` `SBC` + `AVRCP`, `aplay`,
   `audioctl`, `btctl`, and Freedoom SFX + OPL2 music).
-- ✅ **Interactive userland & cross-platform `hsh` (`terminal`, `hsh/`, `huesos-std`, 50 `coreutils` binaries)**:
+- ✅ **Embedded Controller & native battery/fan control (`PRs #327–#331`)**: Ring-3
+  `driver-host-ec` with kernel `IoPort` grants for the ACPI EC channel
+  (`0x62`/`0x66`), a broker `EmbeddedControl` OpRegion handler so the **native
+  DSDT** `_BIF`/`_BST` battery methods run unchanged (`acpi -b`), read-only ITE
+  chip-ID probing via `0x2E`/`0x2F` (index `0x20..=0x2F` only, never config
+  mode), a read-only 256-cell EC RAM sweep, and full EC RAM control via
+  `ecctl id`/`dump`/`get`/`set`/`fan` (every write logged; `selftest` is
+  sim-only). The EC firmware flash is never written — no flash command exists
+  in the `ec-ctl` wire protocol. QEMU-gated by `ec_sim=1`
+  (`scripts/ci-qemu-ec-sim.sh`).
+- ✅ **Interactive userland & cross-platform `hsh` (`terminal`, `hsh/`, `huesos-std`, 54 `coreutils` binaries)**:
   buffered dirty-row truecolor terminal (`Cozette 6×13` & `8×8` ASCII + Cyrillic
   + box-drawing glyphs, `12×18` pixel mouse cursor, SGR 1006 mouse tracking),
   cross-platform `hsh` (`hsh/crates/hsh-core` + `hsh/crates/hsh-linux` + `/bin/hsh.elf`)
@@ -101,9 +111,14 @@ machine.
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the complete technical Production OS
 checklist:
 
-- **Self-hosted installation & power control:** HuesOS does not yet ship an
-  automated bare-metal UEFI/NVMe installer (`/bin/install.elf`) or ACPI `S5`
-  power-off / hardware `reboot` (`docs/SHUTDOWN.md`).
+- **Installer & power-transition qualification beyond one laptop:** the self-hosted
+  UEFI/NVMe installer (`/bin/install.elf`, A/B ESP, rollback-safe) and ACPI `S5`
+  power-off / hardware `reboot` are implemented and QEMU-gated
+  (`ci-qemu-installer-smoke.sh`, `ci-qemu-ab-rollback-smoke.sh`,
+  `ci-qemu-power-transition-smoke.sh`); S5 power-off is also physically
+  qualified on the Infinix YL51A5 ([docs/SHUTDOWN.md](docs/SHUTDOWN.md)), but
+  neither the installer nor the power transitions have been qualified on
+  additional bare-metal platforms yet.
 - **Storage & PCI production gates remain `false`:** `HxFS v7` format freeze
   awaits proven stability on physical NVMe hardware (read/write, reboot
   persistence, soak, and clean `scrub`/`fsck`; external third-party review is
@@ -164,14 +179,16 @@ Start at [docs/INDEX.md](docs/INDEX.md) and [docs/STATUS.md](docs/STATUS.md):
   [docs/USB_XHCI.md](docs/USB_XHCI.md),
   [docs/NVME.md](docs/NVME.md), [docs/HXFS_DESIGN.md](docs/HXFS_DESIGN.md),
   [docs/STORAGE_PRODUCTION_GATE.md](docs/STORAGE_PRODUCTION_GATE.md).
-- **Userspace, loaders, audio/BT & web:** [docs/USERSPACE.md](docs/USERSPACE.md),
+- **Userspace, loaders, audio/BT, EC & web:** [docs/USERSPACE.md](docs/USERSPACE.md),
   [docs/SHELL_AND_STD.md](docs/SHELL_AND_STD.md),
   [docs/EXECUTABLE_LOADERS.md](docs/EXECUTABLE_LOADERS.md),
   [docs/NETWORKING.md](docs/NETWORKING.md),
   [docs/AUDIO_AND_BTL.md](docs/AUDIO_AND_BTL.md),
+  [docs/EC_INFINIX_YL51A5.md](docs/EC_INFINIX_YL51A5.md),
   [docs/SURF_BROWSER.md](docs/SURF_BROWSER.md),
   [docs/OPERATIONS.md](docs/OPERATIONS.md).
-- **Hardware & roadmap:** [docs/HARDWARE.md](docs/HARDWARE.md),
+- **Hardware, build & roadmap:** [docs/HARDWARE.md](docs/HARDWARE.md),
+  [docs/BUILD.md](docs/BUILD.md), [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md),
   [docs/ROADMAP.md](docs/ROADMAP.md), [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md).
 
 ## Project Structure
@@ -184,19 +201,21 @@ HuesOS/
 │   ├── huesos-sched, huesos-lifecycle, huesos-proclife, huesos-handlemove,
 │   │   huesos-waitset, huesos-extable, huesos-ioapic, huesos-iommu, huesos-quota, hues-async
 │   ├── huesos-uacpi, huesos-pci, huesos-usb, huesos-tpm, huesos-nvme, huesos-gpt, huesos-fat
-│   ├── huesos-hxfs, huesos-hxfs-proto, huesos-blobfs
+│   ├── huesos-hxfs, huesos-hxfs-proto, huesos-blobfs, huesos-amlscan, huesos-klog, huesos-blake2
+│   ├── huesos-ec-vm, huesos-ec-proto
 │   ├── huesos-net, huesos-tls, huesos-ieee80211, huesos-wpa, huesos-rtw88,
-│   │   huesos-bt, huesos-audio, huesos-web
+│   │   huesos-bt, huesos-audio, huesos-eth, huesos-web
 │   ├── huesos-elf, huesos-pe, huesos-scudo, huesos-hsh
 │   ├── huesos-decoder-fuzz, huesos-scudo-fuzz
 │   └── huesos-userspace/
 │       ├── libcanvas, huesos-std
 │       ├── init, driver-manager, acpi-manager, pci-manager, uacpi-runtime
 │       ├── driver-host-input, driver-host-nvme, driver-host-xhci, driver-host-snd,
+│       │   driver-host-eth, driver-host-ec, ec-sim,
 │       │   hxfs-service, key-broker, shutdown-broker, pci-hotplug-test
 │       ├── net-service, wlan-service, btl-service, audio-service
 │       ├── ld-huesos, ld-pe, win64-runtime (ntdll, kernel32, ucrtbase, msvcrt, ws2_32, ...)
-│       └── terminal, hsh-bin, coreutils (50 binaries), fdisk, doom, fault-probe
+│       └── terminal, hsh-bin, coreutils (54 binaries), fdisk, install, doom, fault-probe
 ├── scripts/               # QEMU CI gates, ISO/HBI builders, dev-env bootstrap
 ├── tools/                 # Safety/lock/policy gates, hbi-gen, hxfs-migrate, benchmarks
 ├── third_party/           # Vendored Limine, OVMF, uACPI, RTL8821C FW, DoomGeneric, Freedoom, CA bundle

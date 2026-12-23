@@ -1,7 +1,7 @@
 # Shell (`hsh`), `huesos-std`, and Userspace Utilities
 
 - **Status:** implemented and verified in host suites (`huesos-hsh`) and QEMU
-  (`hsh`, `/bin/std-smoke.elf`, 50 `coreutils` binaries, `surf`/`fdisk`/`btop`/`nano` TUIs)
+  (`hsh`, `/bin/std-smoke.elf`, 54 `coreutils` binaries, `surf`/`fdisk`/`btop`/`nano` TUIs)
 - **Related:** [USERSPACE.md](USERSPACE.md), [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md),
   [NETWORKING.md](NETWORKING.md), [AUDIO_AND_BTL.md](AUDIO_AND_BTL.md),
   [SURF_BROWSER.md](SURF_BROWSER.md), [TERMINAL_RENDERING.md](TERMINAL_RENDERING.md)
@@ -104,9 +104,10 @@ Supported clauses cover canonical `fs` (`none|ro|rw`, alias `hxfs`), confined
 
 ## 3. Standalone utilities (`coreutils` & `fdisk`)
 
-All utilities live under `/bin/*.elf` in `BOOTFS` (50 binaries in
-`crates/huesos-userspace/coreutils/src/bin/` — 49 user-facing `/bin` tools plus
-`boot-selftest` `/bin/std-smoke.elf` — alongside `/bin/fdisk.elf`):
+All utilities live under `/bin/*.elf` in `BOOTFS` (54 binaries in
+`crates/huesos-userspace/coreutils/src/bin/` — 53 user-facing `/bin` tools plus
+`boot-selftest` `/bin/std-smoke.elf` — alongside `/bin/fdisk.elf` and the
+self-hosted installer `/bin/install.elf`):
 
 - **Filesystem & archives:** `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `ln`,
   `readlink`, `chmod`, `touch`, `write`, `stat`, `find`, `du`, `df`, `dd`,
@@ -127,7 +128,13 @@ All utilities live under `/bin/*.elf` in `BOOTFS` (50 binaries in
   - `ps`, `schedctl` (Fair weight / CBS deadline policy & 256-CPU affinity),
     `pci` (default TSV + `-v` / `--bars` / `--iommu` over read-only `HPIN` v1 VMO),
     `lsusb` (default TSV + `-v` over read-only `HUSB` v1 VMO + `--bot-smoke`),
-    `acpi`.
+    `acpi`, `dmesg` (kernel ring log — see [DMESG.md](DMESG.md)),
+    `ecctl` (EC chip-ID, 256-cell RAM dump, cell get/set, fan PWM duty, and a
+    sim-only selftest over `driver-host-ec` — see
+    [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md)), and `poweroff`/`reboot`
+    (the standalone binaries exist but are intentionally not an alternate
+    authority path — the interactive `hsh` commands are; see
+    [SHUTDOWN.md](SHUTDOWN.md)).
 - **Networking, wireless & web:** `netctl`, `wlanctl`, `ping`, `curl`
   (HTTP/1.1 + TLS 1.3 HTTPS), and `surf` (full-screen TrueColor HTTPS TUI web
   browser backed by `huesos-web` — see [SURF_BROWSER.md](SURF_BROWSER.md)).
