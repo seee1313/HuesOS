@@ -1082,9 +1082,7 @@ fn lld_gnu_command() -> Command {
                 } else {
                     ""
                 };
-                let rust_lld = target_dir
-                    .join("bin")
-                    .join(format!("rust-lld{exe_suffix}"));
+                let rust_lld = target_dir.join("bin").join(format!("rust-lld{exe_suffix}"));
                 if rust_lld.is_file() {
                     let mut cmd = Command::new(rust_lld);
                     cmd.args(["-flavor", "gnu"]);
@@ -1100,14 +1098,12 @@ fn lld_gnu_command() -> Command {
             }
         }
     }
-    Command::new(format!(
-        "ld.lld{}",
-        if cfg!(target_os = "windows") {
-            ".exe"
-        } else {
-            ""
-        }
-    ))
+    let fallback = if cfg!(target_os = "windows") {
+        "ld.lld.exe"
+    } else {
+        "ld.lld"
+    };
+    Command::new(fallback)
 }
 
 fn run_checked_cmd(cmd: &mut Command, label: &str) {
