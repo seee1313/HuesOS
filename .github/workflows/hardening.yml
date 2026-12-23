@@ -868,8 +868,9 @@ jobs:
         shell: bash
         run: |
           cargo build -p huesos-boot -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem > build-win.log 2>&1 || {
-            echo "build failed; last 50 lines as annotations:"
-            tail -50 build-win.log | sed 's/^/::error::/'
+            echo "build failed; error lines + tail as annotations:"
+            grep -nE "error(\[|:)|fatal|panicked|not found|failed to" build-win.log | head -30 | sed 's/^/::error::/'
+            tail -15 build-win.log | sed 's/^/::error::tail: /'
             exit 1
           }
           echo "native Windows build OK"

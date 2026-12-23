@@ -43,10 +43,11 @@ virtualization.
   and its components are fetched automatically by `rust-toolchain.toml`.
 - **Visual Studio Build Tools** with the "Desktop development with C++"
   workload — MSVC host linker for build scripts.
-- **LLVM** so `clang` is on `PATH` (https://releases.llvm.org or
-  `winget install LLVM.LLVM`). The DoomGeneric freestanding C objects are
-  ELF for the HuesOS userspace target; `gcc` on Windows only emits COFF,
-  so the build uses `clang --target=x86_64-unknown-none-elf` there.
+- **LLVM** so `clang`/`clang++` are on `PATH` (https://releases.llvm.org or
+  `winget install LLVM.LLVM`). The freestanding C/C++ objects (DoomGeneric,
+  Scudo allocator, uACPI) are ELF for the HuesOS target; `gcc`/`g++` on
+  Windows only emit COFF, so the build uses `clang`/`clang++` with an
+  explicit `--target=x86_64-unknown-none-elf` there.
 - **Git for Windows** (https://gitforwindows.org) — provides `bash`,
   `openssl`, `b2sum`, and the GNU coreutils the ISO scripts need. Run the
   shell steps below in **Git Bash**.
@@ -110,6 +111,8 @@ bundled `win-hello`/`win-threads`/`win-bench`/`win-crt-smoke` apps do.
 - `make test` and the host test suite (`scripts/test-host.sh` pins
   `x86_64-unknown-linux-gnu`).
 - The CI gates under `scripts/ci-*.sh` (QEMU smoke/soak, sanitizers).
+- `make build-test` (`--features boot-selftest`): the C smoke plugin and
+  `dyn-c-smoke` objects still compile with `gcc` there.
 
 Use WSL2 for those; the kernel and ISO flow above does not need them.
 
