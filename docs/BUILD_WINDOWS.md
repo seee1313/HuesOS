@@ -157,12 +157,19 @@ Use WSL2 for those; the kernel and ISO flow above does not need them.
   sure `/c/msys64/usr/bin` is on `PATH` in the building shell — that is
   where `ar.exe` lands.
 - **`LINK : fatal error LNK1104: cannot open file "C:\WINDOWS\lnk{...}.tmp"`**
-  while linking a host tool (for example `hbi-gen`): Git Bash passes a POSIX
-  `TMP=/tmp` to native tools, which `link.exe` cannot use, so it falls back
-  to `C:\WINDOWS`. The build scripts now normalize this themselves; to fix
-  an older checkout by hand run `export TMP="$(cygpath -w /tmp)"` and
-  `export TEMP="$TMP"` in Git Bash before building. If it still fails, make
-  sure `TMP` points to an existing writable Windows directory.
+  while linking a host tool (for example `hbi-gen`): the POSIX shell
+  (Git Bash/MSYS2) hands native tools a POSIX `TMP` path that `link.exe`
+  cannot use, so it falls back to `C:\WINDOWS` — which is not writable.
+  The build scripts now fix this themselves (`scripts/win-tmp-env.sh`
+  points `TMP`/`TEMP` at an existing Windows temp dir and passes the
+  linker's own `/LTMPDIR` option on the command line). To fix an older
+  checkout by hand in the building shell (Git Bash or MSYS2 UCRT64) run:
+
+  ```bash
+  mkdir -p /c/huestmp
+  export TMP='C:\huestmp' TEMP='C:\huestmp'
+  export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C link-arg=/LTMPDIR:C:\huestmp'
+  ```
 - **Long path errors**: enable Win32 long paths
   (`reg add HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1`)
   or clone to a short path such as `C:\huesos`.
