@@ -162,7 +162,7 @@ this channel: each AML field read/write becomes a `0x80/0x81` transaction.
   to `driver-host-ec`), and one-shot, so a driver channel arriving after
   namespace initialization could never arm it; the handler is now installed
   unconditionally and `ec_host.rs` re-arms it the moment the channel pings
-  (`ec-host: EmbeddedControl region armed via driver channel`). Failed EC
+  (`ec-host: EC region armed via driver channel`). Failed EC
   reads now return `UACPI_STATUS_HARDWARE_TIMEOUT` instead of silently
   reading zero. Optimistic display policy (tester decision, 2026-12-24):
   every `PNP0C0A` device in the namespace is always shown as a battery —

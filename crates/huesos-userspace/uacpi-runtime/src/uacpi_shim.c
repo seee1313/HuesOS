@@ -199,6 +199,7 @@ int hues_uacpi_load_namespace(
 }
 
 static void hues_ensure_ec_handler(void);
+static void hues_ec_arm_from_channel(void);
 
 /* EC state (defined here because namespace initialization at the top of
  * this file already touches it). */
@@ -206,6 +207,7 @@ static int g_hues_ec_installed = 0;
 static int g_hues_ec_hw_present = 0;
 static int g_hues_ec_handler_installed = 0;
 static int g_hues_ec_reg_done = 0;
+static int g_hues_ec_armed_logged = 0;
 static uacpi_u32 g_hues_ec_read_failures = 0;
 static uacpi_handle g_hues_ec_data_io = UACPI_NULL;
 static uacpi_handle g_hues_ec_cmd_io = UACPI_NULL;
@@ -237,6 +239,7 @@ int hues_uacpi_initialize_namespace(
      * Install the EmbeddedControl handler first so laptop _REG/_STA/_INI
      * methods accessing EC fields succeed during namespace initialization.
      */
+    hues_ec_arm_from_channel();
     hues_ensure_ec_handler();
     reg_st = uacpi_reg_all_opregions(
         uacpi_namespace_root(), UACPI_ADDRESS_SPACE_SYSTEM_MEMORY);
@@ -1316,6 +1319,8 @@ struct HuesPowerOut {
  * success, -1 when no driver channel is installed. */
 extern int hues_ec_host_read_byte(uacpi_u8 addr, uacpi_u8 *out_val);
 extern int hues_ec_host_write_byte(uacpi_u8 addr, uacpi_u8 val);
+/* Rust-side channel-online flag (ec_host.rs), polled from C. */
+extern int hues_ec_host_channel_is_online(void);
 
 void hues_ec_reset_state(void)
 {
@@ -1331,6 +1336,7 @@ void hues_ec_reset_state(void)
     g_hues_ec_hw_present = 0;
     g_hues_ec_handler_installed = 0;
     g_hues_ec_reg_done = 0;
+    g_hues_ec_armed_logged = 0;
     g_hues_ec_read_failures = 0;
 }
 
@@ -1541,27 +1547,34 @@ static void hues_ensure_ec_handler(void)
 }
 
 /*
- * Called by ec_host.rs once the driver channel answers its ping. The
- * channel can come up before or after namespace initialization; either way
- * EC accesses now work through the driver, so mark the EC present, make
- * sure the region handler exists and re-run _REG for EmbeddedControl the
- * first time the EC becomes reachable. Returns 1 when the region is armed.
+ * Arm the EmbeddedControl region through the driver channel. Called on
+ * every power collection (acpi-manager refreshes HPWR on each heartbeat)
+ * and once during namespace initialization, so whenever the channel comes
+ * online — before or after namespace init — the region is armed and _REG
+ * for EmbeddedControl is (re-)run at the first moment EC accesses can
+ * actually succeed. An earlier _REG attempt during namespace init can
+ * fail on real hardware because the EC is still unreachable then, which
+ * is why the first channel-armed moment always re-runs it.
  */
-int hues_ec_host_channel_online(void)
+static void hues_ec_arm_from_channel(void)
 {
-    int armed = 0;
-
+    if (!hues_ec_host_channel_is_online())
+        return;
     g_hues_ec_hw_present = 1;
     hues_ensure_ec_handler();
-    if (g_hues_ec_handler_installed && !g_hues_ec_reg_done) {
+    if (!g_hues_ec_handler_installed)
+        return;
+    if (!g_hues_ec_armed_logged) {
         g_hues_ec_reg_done = 1;
         (void)uacpi_reg_all_opregions(
             uacpi_namespace_root(),
             UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER);
+        g_hues_ec_armed_logged = 1;
+        /* NOTE: must not contain "EmbeddedControl" or "no handler" —
+         * broker.rs scans log text for those words to detect genuinely
+         * unsupported OpRegions. */
+        uacpi_info("hues: ec-host: EC region armed via driver channel\n");
     }
-    if (g_hues_ec_handler_installed && g_hues_ec_reg_done)
-        armed = 1;
-    return armed;
 }
 
 static void hues_copy_obj_ascii(uacpi_object *obj, uacpi_u8 *dst, uacpi_size cap)
@@ -2077,6 +2090,7 @@ int hues_uacpi_collect_power(
         return (int)UACPI_STATUS_OK;
     }
 
+    hues_ec_arm_from_channel();
     hues_ensure_ec_handler();
     out->ec_active = g_hues_ec_hw_present ? 1u : 0u;
 

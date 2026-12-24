@@ -9,6 +9,7 @@
 //! several evaluation contexts; the wire codec is
 //! [`huesos_ec_proto::host`], shared with the driver and host-tested.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use huesos_ec_proto::host;
 use libcanvas::{wait_any, Channel, ErrorCode, Signals, WaitItem};
 use spin::Mutex;
@@ -23,9 +24,11 @@ static SEQ: Mutex<u8> = Mutex::new(0);
 /// can take seconds per cell, and the shim's callers accept that.
 const RESPONSE_TIMEOUT_TICKS: u64 = 600;
 
-extern "C" {
-    fn hues_ec_host_channel_online() -> i32;
-}
+/// Set once the driver channel answered its ping; the uACPI shim polls it
+/// from C ([`hues_ec_host_channel_is_online`]) so the EmbeddedControl region
+/// gets armed the moment EC accesses can succeed — no Rust unsafe needed
+/// for the C side to read it.
+static CHANNEL_ONLINE: AtomicBool = AtomicBool::new(false);
 
 /// Install the driver channel and verify it answers a ping.
 pub fn install(channel: Channel) {
@@ -39,22 +42,12 @@ pub fn install(channel: Channel) {
             // The channel can arrive after namespace initialization (init
             // mints it only after DriverManager has already launched
             // acpi-manager, and on real hardware the EC driver is still
-            // probing the EC at that point). Arm the EmbeddedControl
-            // region now that EC accesses can succeed — without this the
-            // region handler stayed uninstalled forever and the native
-            // DSDT battery methods never ran on bare metal.
-            // SAFETY: the shim function only touches uACPI namespace state
-            // owned by this process and is safe to call from Rust.
-            let armed = unsafe { hues_ec_host_channel_online() };
-            if armed != 0 {
-                libcanvas::println!(
-                    "[uacpi-rt] ec-host: EmbeddedControl region armed via driver channel"
-                );
-            } else {
-                libcanvas::println!(
-                    "[uacpi-rt] ec-host: EmbeddedControl region handler not installed yet"
-                );
-            }
+            // probing the EC at that point). The uACPI shim polls this flag
+            // on every power collection and arms the EmbeddedControl region
+            // once EC accesses can succeed — without that the region
+            // handler stayed useless forever and the native DSDT battery
+            // methods never ran on bare metal.
+            CHANNEL_ONLINE.store(true, Ordering::Release);
         }
         None => {
             libcanvas::println!("[uacpi-rt] ec-host: driver channel dead on arrival");
@@ -121,6 +114,13 @@ fn exchange(request: host::Request, out: &mut [u8; host::MAX_RESPONSE_LEN]) -> O
             }
         }
     }
+}
+
+/// `1` once the EC driver channel answered its ping. Called from C
+/// (`hues_ec_arm_from_channel` in `uacpi_shim.c`) on every power collection.
+#[unsafe(no_mangle)]
+pub extern "C" fn hues_ec_host_channel_is_online() -> i32 {
+    i32::from(CHANNEL_ONLINE.load(Ordering::Acquire))
 }
 
 /// Read one EC cell through the driver. `0` on success.

@@ -115,7 +115,7 @@ fi
 # passed while real hardware (no direct port grants in acpi-manager) never
 # got an EmbeddedControl handler at all and `acpi -b` found no battery.
 # This assert pins the channel-armed path that bare metal actually uses.
-if ! grep -q 'ec-host: EmbeddedControl region armed via driver channel' "$log"; then
+if ! grep -q 'ec-host: EC region armed via driver channel' "$log"; then
     annotate error "ci-qemu-ec-sim: EmbeddedControl region not armed via driver channel (profile=$profile smp=$cpus)"
     dump_ec_lines
     exit 1

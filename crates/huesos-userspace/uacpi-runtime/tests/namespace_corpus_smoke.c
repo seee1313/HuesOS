@@ -226,6 +226,12 @@ int hues_rust_archive_s5(void)
     return 0;
 }
 
+/* No EC driver channel in the corpus harness. */
+int hues_ec_host_channel_is_online(void)
+{
+    return 0;
+}
+
 int hues_mmio_region_read(uacpi_u64 address, uacpi_u8 width, uacpi_u64 *out_value)
 {
     (void)address;
