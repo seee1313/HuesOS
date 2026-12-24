@@ -23,7 +23,7 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
-      - name: Run usb-xhci debug smoke (hardening-identical: 150s)
+      - name: Run usb-xhci debug smoke (hardening-identical 150s)
         run: |
           set +e
           CARGO_BUILD_JOBS=1 ARTIFACT_DIR=ci-artifacts bash scripts/ci-qemu-usb-xhci-smoke.sh debug 2 150 > /tmp/usb.log 2>&1
