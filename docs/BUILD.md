@@ -1,8 +1,9 @@
 # Building HuesOS
 
-On Windows, see [BUILD_WINDOWS.md](BUILD_WINDOWS.md) (WSL2 path and native
-Windows path with `windows-latest` CI proof). This document covers the
-Linux flow.
+On Windows, the **officially recommended** build environment is WSL2
+with Ubuntu or Debian — see [BUILD_WINDOWS.md](BUILD_WINDOWS.md) for the
+WSL2 path (recommended) and the best-effort native Windows path with
+`windows-latest` CI proof. This document covers the Linux flow.
 
 ## Prerequisites
 

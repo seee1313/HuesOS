@@ -166,8 +166,9 @@ make run PROFILE=release
 
 See [docs/BUILD.md](docs/BUILD.md) for full build profiles (`iso-release` vs
 `boot-selftest`) and [docs/TESTING.md](docs/TESTING.md) for QEMU smoke/soak and
-sanitizer suites. Building on Windows: [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md)
-(WSL2 or native, with a `windows-latest` CI build proof).
+sanitizer suites. Building on Windows — officially recommended: **WSL2 with Ubuntu/Debian**;
+see [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md) (WSL2 path plus a
+best-effort native Windows path with a `windows-latest` CI build proof).
 
 ## Documentation Map
 
