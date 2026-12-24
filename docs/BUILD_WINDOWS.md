@@ -1,17 +1,27 @@
 # Building HuesOS on Windows
 
-HuesOS builds from Linux and Windows. Two supported paths:
+**The officially recommended way to compile HuesOS on Windows is WSL2
+with an Ubuntu or Debian distribution.** It is the path exercised by CI
+end to end and the one used for every verified release image, including
+the bare-metal ones. Native Windows compilation also exists and is
+CI-proven, but it is best-effort: expect rough edges in the ISO chain and
+use WSL2 whenever you can.
 
-1. **WSL2 (recommended, fully exercised by CI):** the exact Linux flow from
-   [BUILD.md](BUILD.md) inside an Ubuntu WSL distro. Everything — ISO,
-   QEMU smoke gates, `make test` — works unchanged.
-2. **Native Windows (PowerShell + Git Bash):** the kernel, every embedded
-   userspace service, and the PE32+ win64 runtime compile with the MSVC
-   host toolchain and `clang`. Proven by the `windows-build` CI job on
-   `windows-latest`. The ISO/QEMU steps run in Git Bash; `make test` and
-   the CI gates still expect Linux (use WSL for those).
+Two supported paths, in order of recommendation:
 
-## Path 1: WSL2 (works today, zero repo changes)
+1. **WSL2 with Ubuntu/Debian (the official recommended way, fully
+   exercised by CI):** the exact Linux flow from [BUILD.md](BUILD.md)
+   inside an Ubuntu (or Debian) WSL distro. Everything — ISO, QEMU smoke
+   gates, `make test` — works unchanged.
+2. **Native Windows (PowerShell + Git Bash, best-effort):** the kernel,
+   every embedded userspace service, and the PE32+ win64 runtime compile
+   with the MSVC host toolchain and `clang`. Proven by the `windows-build`
+   CI job on `windows-latest`. The ISO/QEMU steps run in Git Bash and are
+   known to need occasional hand-holding (missing `binutils`/`ar`,
+   `link.exe` temp-dir quirks — see Troubleshooting); `make test` and the
+   CI gates still expect Linux (use WSL for those).
+
+## Path 1: WSL2 — the official recommended way (Ubuntu/Debian, zero repo changes)
 
 In PowerShell (admin):
 
