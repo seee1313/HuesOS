@@ -1,0 +1,61 @@
+name: usb-debug
+
+on:
+  push:
+    branches: ["arena/9865063c-huesos"]
+
+permissions:
+  contents: read
+
+jobs:
+  usb-debug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso qemu-system-x86
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Run usb-xhci debug smoke (hardening-identical: 150s)
+        run: |
+          set +e
+          CARGO_BUILD_JOBS=1 ARTIFACT_DIR=ci-artifacts bash scripts/ci-qemu-usb-xhci-smoke.sh debug 2 150 > /tmp/usb.log 2>&1
+          status=$?
+          echo "SMOKE_EXIT=$status" > /tmp/status.txt
+          echo "SMOKE_EXIT=$status"
+          exit 0
+      - name: Emit status + serial tail as annotations
+        run: |
+          {
+            cat /tmp/status.txt
+            echo "--- usb.log tail ---"
+            tail -15 /tmp/usb.log
+          } > /tmp/tail.txt
+          log=$(ls ci-artifacts/qemu-usb-xhci-debug-*.log 2>/dev/null | head -1)
+          if [ -n "$log" ]; then
+            echo "--- serial tail ---" >> /tmp/tail.txt
+            tail -25 "$log" >> /tmp/tail.txt
+          fi
+          wc -l /tmp/tail.txt
+      - name: Chunk 0
+        run: |
+          sed -n '1,10p' /tmp/tail.txt | while IFS= read -r line; do printf '::error::S00| %s\n' "$line"; done
+      - name: Chunk 1
+        run: |
+          sed -n '11,20p' /tmp/tail.txt | while IFS= read -r line; do printf '::error::S01| %s\n' "$line"; done
+      - name: Chunk 2
+        run: |
+          sed -n '21,30p' /tmp/tail.txt | while IFS= read -r line; do printf '::error::S02| %s\n' "$line"; done
+      - name: Chunk 3
+        run: |
+          sed -n '31,40p' /tmp/tail.txt | while IFS= read -r line; do printf '::error::S03| %s\n' "$line"; done
+      - name: Chunk 4
+        run: |
+          sed -n '41,50p' /tmp/tail.txt | while IFS= read -r line; do printf '::error::S04| %s\n' "$line"; done
