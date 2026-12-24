@@ -51,9 +51,27 @@ virtualization.
 - **Git for Windows** (https://gitforwindows.org) — provides `bash`,
   `openssl`, `b2sum`, and the GNU coreutils the ISO scripts need. Run the
   shell steps below in **Git Bash**.
-- Optional, for ISO and QEMU: **xorriso** and **QEMU** Windows builds
-  (MSYS2 `pacman -S xorriso qemu`, or the standalone Windows ports), and
-  GNU make (`pacman -S make`) if you want the `make` targets.
+- Optional, for ISO and QEMU: **xorriso** and **QEMU** Windows builds, and
+  GNU make if you want the `make` targets. The easiest source is **MSYS2**
+  (https://www.msys2.org, or `winget install MSYS2.MSYS2`). Important:
+  `pacman` is the **MSYS2** package manager — it does not exist in
+  PowerShell or cmd even after MSYS2 is installed. Open the **MSYS2
+  UCRT64** shell from the Start menu (a separate window) and run there:
+
+  ```bash
+  pacman -Syu                      # refresh the package database first
+  pacman -S --needed xorriso make
+  pacman -S --needed mingw-w64-ucrt-x86_64-qemu   # QEMU, for the `run.sh` path
+  ```
+
+  If the `pacman -Syu` step asks to close the terminal, reopen MSYS2
+  UCRT64 and repeat it. Do **not** add `C:\msys64\usr\bin` to the global
+  Windows PATH (it shadows Git for Windows' own tools); instead append it
+  inside Git Bash only when building an ISO or booting QEMU:
+
+  ```bash
+  export PATH="$PATH:/c/msys64/usr/bin:/c/msys64/ucrt64/bin"
+  ```
 
 ### Build the kernel + userspace (PowerShell)
 
@@ -62,6 +80,10 @@ git clone https://github.com/seee1313/HuesOS.git
 cd HuesOS
 cargo build -p huesos-boot -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem
 ```
+
+This step does not need MSYS2, `pacman`, `xorriso`, or QEMU — only the four
+prerequisites above. Those extra tools are required solely for the ISO and
+QEMU steps below.
 
 That single command compiles the kernel, every userspace service
 (init, driver-manager, driver-host-ec, hsh, coreutils including
@@ -73,6 +95,7 @@ time (unset → unsigned dev image).
 ### Build a bootable ISO (Git Bash)
 
 ```bash
+export PATH="$PATH:/c/msys64/usr/bin:/c/msys64/ucrt64/bin"   # xorriso from MSYS2
 cd /c/path/to/HuesOS
 bash scripts/ensure-hbi-signing-key.sh    # Ed25519 dev key via openssl
 export HUESOS_HBI_VERIFY_KEY_HEX=$(cat build/hbi-verify-key.hex)
@@ -88,6 +111,7 @@ from Git Bash on Windows.
 ### Boot in QEMU (Git Bash, no mtools needed)
 
 ```bash
+export PATH="$PATH:/c/msys64/usr/bin:/c/msys64/ucrt64/bin"   # qemu from MSYS2
 HUESOS_NO_NVME=1 bash scripts/run.sh debug
 ```
 
