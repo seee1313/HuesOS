@@ -26,6 +26,9 @@ trap 'if [ -f ".cargo/config.toml.bak" ]; then mv .cargo/config.toml.bak .cargo/
 # was pinned to x86_64-unknown-linux-gnu, which cannot execute on Windows;
 # HUESOS_HOST_TARGET overrides, otherwise rustc reports the host triple.
 HOST_TARGET="${HUESOS_HOST_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
+# On Windows shells (Git Bash/MSYS2) link.exe needs a real Windows TMP path
+# or it dies with LNK1104 trying C:\WINDOWS — see scripts/win-tmp-env.sh.
+eval "$(bash scripts/win-tmp-env.sh)"
 cargo build --manifest-path tools/hbi-gen/Cargo.toml --target "${HOST_TARGET}" --release
 
 if [ -f ".cargo/config.toml.bak" ]; then

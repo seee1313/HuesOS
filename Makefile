@@ -21,7 +21,7 @@ all: build
 
 build:
 	bash scripts/ensure-hbi-signing-key.sh
-	HUESOS_HBI_VERIFY_KEY_HEX="$$(cat build/hbi-verify-key.hex)" $(CARGO_BUILD)
+	eval "$$(bash scripts/win-tmp-env.sh)"; HUESOS_HBI_VERIFY_KEY_HEX="$$(cat build/hbi-verify-key.hex)" $(CARGO_BUILD)
 
 build-release:
 	$(MAKE) build PROFILE=release

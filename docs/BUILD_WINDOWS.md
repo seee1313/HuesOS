@@ -156,6 +156,13 @@ Use WSL2 for those; the kernel and ISO flow above does not need them.
   `binutils` in the MSYS2 shell (`pacman -S --needed binutils`) and make
   sure `/c/msys64/usr/bin` is on `PATH` in the building shell — that is
   where `ar.exe` lands.
+- **`LINK : fatal error LNK1104: cannot open file "C:\WINDOWS\lnk{...}.tmp"`**
+  while linking a host tool (for example `hbi-gen`): Git Bash passes a POSIX
+  `TMP=/tmp` to native tools, which `link.exe` cannot use, so it falls back
+  to `C:\WINDOWS`. The build scripts now normalize this themselves; to fix
+  an older checkout by hand run `export TMP="$(cygpath -w /tmp)"` and
+  `export TEMP="$TMP"` in Git Bash before building. If it still fails, make
+  sure `TMP` points to an existing writable Windows directory.
 - **Long path errors**: enable Win32 long paths
   (`reg add HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1`)
   or clone to a short path such as `C:\huesos`.
