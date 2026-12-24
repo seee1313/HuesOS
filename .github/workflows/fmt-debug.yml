@@ -19,6 +19,8 @@ jobs:
             --component rust-src,rustfmt,clippy,llvm-tools-preview
           rustup default nightly-2026-03-01
       - name: Emit full fmt diff as annotations
+        env:
+          GITHUB_ACTIONS: ""
         run: |
           python3 tools/fmt-all.py --check > /tmp/fmt.log 2>&1 || true
           echo "===== FULL FMT LOG ====="
