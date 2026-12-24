@@ -18,7 +18,7 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,rustfmt,clippy,llvm-tools-preview
           rustup default nightly-2026-03-01
-      - name: Emit full fmt diff as annotations
+      - name: Collect fmt diff lines
         run: |
           set +e
           {
@@ -29,12 +29,130 @@ jobs:
               fi
             done
           } > /tmp/fmt.log 2>&1
-          echo "===== FULL FMT LOG ====="
-          cat /tmp/fmt.log
-          echo "===== ANNOTATIONS ====="
-          n=0
-          while IFS= read -r line; do
-            printf '::error::FULLFMT| %s\n' "$line"
-            n=$((n+1))
-          done < <(grep -E "Diff in |^[+-][^+-]" /tmp/fmt.log)
-          echo "emitted $n lines"
+          grep -E "Diff in |^[+-][^+-]" /tmp/fmt.log > /tmp/lines.txt || true
+          wc -l /tmp/lines.txt
+      - name: Chunk 0
+        run: |
+          sed -n '1,10p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C00| %s\n' "$line"
+          done
+      - name: Chunk 1
+        run: |
+          sed -n '11,20p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C01| %s\n' "$line"
+          done
+      - name: Chunk 2
+        run: |
+          sed -n '21,30p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C02| %s\n' "$line"
+          done
+      - name: Chunk 3
+        run: |
+          sed -n '31,40p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C03| %s\n' "$line"
+          done
+      - name: Chunk 4
+        run: |
+          sed -n '41,50p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C04| %s\n' "$line"
+          done
+      - name: Chunk 5
+        run: |
+          sed -n '51,60p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C05| %s\n' "$line"
+          done
+      - name: Chunk 6
+        run: |
+          sed -n '61,70p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C06| %s\n' "$line"
+          done
+      - name: Chunk 7
+        run: |
+          sed -n '71,80p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C07| %s\n' "$line"
+          done
+      - name: Chunk 8
+        run: |
+          sed -n '81,90p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C08| %s\n' "$line"
+          done
+      - name: Chunk 9
+        run: |
+          sed -n '91,100p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C09| %s\n' "$line"
+          done
+      - name: Chunk 10
+        run: |
+          sed -n '101,110p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C10| %s\n' "$line"
+          done
+      - name: Chunk 11
+        run: |
+          sed -n '111,120p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C11| %s\n' "$line"
+          done
+      - name: Chunk 12
+        run: |
+          sed -n '121,130p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C12| %s\n' "$line"
+          done
+      - name: Chunk 13
+        run: |
+          sed -n '131,140p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C13| %s\n' "$line"
+          done
+      - name: Chunk 14
+        run: |
+          sed -n '141,150p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C14| %s\n' "$line"
+          done
+      - name: Chunk 15
+        run: |
+          sed -n '151,160p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C15| %s\n' "$line"
+          done
+      - name: Chunk 16
+        run: |
+          sed -n '161,170p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C16| %s\n' "$line"
+          done
+      - name: Chunk 17
+        run: |
+          sed -n '171,180p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C17| %s\n' "$line"
+          done
+      - name: Chunk 18
+        run: |
+          sed -n '181,190p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C18| %s\n' "$line"
+          done
+      - name: Chunk 19
+        run: |
+          sed -n '191,200p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C19| %s\n' "$line"
+          done
+      - name: Chunk 20
+        run: |
+          sed -n '201,210p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C20| %s\n' "$line"
+          done
+      - name: Chunk 21
+        run: |
+          sed -n '211,220p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C21| %s\n' "$line"
+          done
+      - name: Chunk 22
+        run: |
+          sed -n '221,230p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C22| %s\n' "$line"
+          done
+      - name: Chunk 23
+        run: |
+          sed -n '231,240p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C23| %s\n' "$line"
+          done
+      - name: Chunk 24
+        run: |
+          sed -n '241,250p' /tmp/lines.txt | while IFS= read -r line; do
+            printf '::error::C24| %s\n' "$line"
+          done
