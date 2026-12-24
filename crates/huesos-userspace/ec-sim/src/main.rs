@@ -217,7 +217,9 @@ fn run_smoke(data_port: &IoPort, ctrl_port: &IoPort) -> bool {
 
     // 2b. Manual fan round-trip through the real control pair
     //     (0x4F=0x40 + 0x4B=120) and back to auto — control, not damage.
-    let fan_ok = c.write_cell(map::FAN_MODE, map::FAN_MODE_MANUAL_BIT).is_ok()
+    let fan_ok = c
+        .write_cell(map::FAN_MODE, map::FAN_MODE_MANUAL_BIT)
+        .is_ok()
         && c.write_cell(map::FAN_PWM, 120).is_ok()
         && c.read_cell(map::FAN_PWM) == Ok(120);
     let restore_ok = c.write_cell(map::FAN_MODE, 0x00).is_ok();
