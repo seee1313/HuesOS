@@ -189,8 +189,14 @@ pub const CONST_INIT_3B: u8 = 0x3B;
 /// its high breakpoints (80–83 °C -> 130/200, 86 °C -> 150/200,
 /// 100 % only above 90 °C); the lower breakpoints below are modelled
 /// steps so the simulator has a monotone curve. Duty range 0..=200.
-pub const FAN_CURVE: [(u8, u8); 6] =
-    [(50, 0), (60, 64), (68, 110), (80, 130), (86, 150), (90, 200)];
+pub const FAN_CURVE: [(u8, u8); 6] = [
+    (50, 0),
+    (60, 64),
+    (68, 110),
+    (80, 130),
+    (86, 150),
+    (90, 200),
+];
 
 // --- battery ---------------------------------------------------------
 

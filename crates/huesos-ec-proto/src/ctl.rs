@@ -302,7 +302,12 @@ pub fn encode_response(response: Response, out: &mut [u8; MAX_RESPONSE_LEN]) -> 
             out[0] = RESP_FAN_TURBO;
             1
         }
-        Response::Sensors { rpm, cpu, ntc1, ntc2 } => {
+        Response::Sensors {
+            rpm,
+            cpu,
+            ntc1,
+            ntc2,
+        } => {
             let rpm_be = rpm.to_be_bytes();
             out[0] = RESP_SENSORS;
             out[1] = rpm_be[0];
@@ -444,7 +449,10 @@ mod tests {
             decode_request(&[REQ_WAKE_ALARM, 0x00, 0x1E]),
             Some(Request::WakeAlarm { secs: 30 })
         );
-        assert_eq!(decode_request(&[REQ_LED, 0x02]), Some(Request::Led { arg: 2 }));
+        assert_eq!(
+            decode_request(&[REQ_LED, 0x02]),
+            Some(Request::Led { arg: 2 })
+        );
         assert_eq!(decode_request(&[REQ_FN_LOCK]), Some(Request::FnLock));
         assert_eq!(decode_request(&[REQ_EC_RESET]), Some(Request::EcReset));
         assert_eq!(
@@ -458,7 +466,10 @@ mod tests {
         let mut block = [0u8; CHIP_ID_LEN];
         block[0] = 0x85;
         block[1] = 0x31;
-        assert_eq!(round_trip(Response::ChipId(block)), Some(Response::ChipId(block)));
+        assert_eq!(
+            round_trip(Response::ChipId(block)),
+            Some(Response::ChipId(block))
+        );
     }
 
     #[test]
@@ -467,7 +478,10 @@ mod tests {
         for (i, cell) in dump.iter_mut().enumerate() {
             *cell = i as u8;
         }
-        assert_eq!(round_trip(Response::Sweep(dump)), Some(Response::Sweep(dump)));
+        assert_eq!(
+            round_trip(Response::Sweep(dump)),
+            Some(Response::Sweep(dump))
+        );
     }
 
     #[test]

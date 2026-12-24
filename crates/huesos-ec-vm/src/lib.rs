@@ -1162,7 +1162,10 @@ mod tests {
         let mut vm = EcVm::new(0);
         // Chip ID at 0x2000..=0x2002.
         assert_eq!(vm.gm_read(map::GM_CHIP_ID_FIRST), map::GM_CHIP_ID_REGS[0]);
-        assert_eq!(vm.gm_read(map::GM_CHIP_ID_FIRST + 1), map::GM_CHIP_ID_REGS[1]);
+        assert_eq!(
+            vm.gm_read(map::GM_CHIP_ID_FIRST + 1),
+            map::GM_CHIP_ID_REGS[1]
+        );
         assert_eq!(vm.gm_read(map::GM_CHIP_ID_LAST), map::GM_CHIP_ID_REGS[2]);
         // Power state: S0.
         assert_eq!(vm.gm_read(map::GM_POWER_STATE), 0x01);
@@ -1170,7 +1173,10 @@ mod tests {
         vm.on_write_cmd(0, CMD_WR_EC);
         vm.on_write_data(2, map::SIM_SCRATCH);
         vm.on_write_data(4, 0x5A);
-        assert_eq!(vm.gm_read(map::GM_XRAM_BASE + u16::from(map::SIM_SCRATCH)), 0x5A);
+        assert_eq!(
+            vm.gm_read(map::GM_XRAM_BASE + u16::from(map::SIM_SCRATCH)),
+            0x5A
+        );
         // Unmodelled address reads 0xFF.
         assert_eq!(vm.gm_read(0x9999), 0xFF);
         assert_eq!(vm.violation_count(), 0);
