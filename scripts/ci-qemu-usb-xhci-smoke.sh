@@ -230,7 +230,7 @@ with open(path, "wb") as f:
 PY
 
 qemu-system-x86_64 \
-    -machine q35 -cpu qemu64 -smp "$cpus" -m 512M \
+    -machine q35 -cpu qemu64 -smp "$cpus" -m 768M \
     -device intel-iommu,intremap=off,caching-mode=on \
     -bios third_party/ovmf/OVMF.fd -cdrom build/huesos.iso \
     -drive "id=nvme0,if=none,format=raw,file=${nvme_img}" \

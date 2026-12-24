@@ -1472,6 +1472,39 @@ impl InteractiveShell {
             Err(e) => println!("[hsh] ecctl control ERROR: {e}"),
         }
 
+        // BIG EC Update gate: the extended console surface — sensors,
+        // charge-limit read and the GodMode read-only chip-ID read.
+        // All three are read-only, so they are safe on real hardware
+        // too; without an EC driver the request says so instead.
+        match smoke_env.eval_script("ecctl sensors", &mut self.host) {
+            Ok(res)
+                if (res.status == 0 && res.render_text().contains("sensors rpm="))
+                    || res.render_text().contains("no EC driver") =>
+            {
+                println!("[hsh] ecctl sensors OK");
+            }
+            Ok(res) => println!(
+                "[hsh] ecctl sensors FAILED status={} out={}",
+                res.status,
+                res.render_text()
+            ),
+            Err(e) => println!("[hsh] ecctl sensors ERROR: {e}"),
+        }
+        match smoke_env.eval_script("ecctl gm-read 0x2000", &mut self.host) {
+            Ok(res)
+                if (res.status == 0 && res.render_text().contains("gm-read 2000="))
+                    || res.render_text().contains("no EC driver") =>
+            {
+                println!("[hsh] ecctl gm-read OK");
+            }
+            Ok(res) => println!(
+                "[hsh] ecctl gm-read FAILED status={} out={}",
+                res.status,
+                res.render_text()
+            ),
+            Err(e) => println!("[hsh] ecctl gm-read ERROR: {e}"),
+        }
+
         match smoke_env.eval_script(
             "wlanctl -n 1 ; wlanctl tui -n 1 ; wlanctl scan ; wlanctl connect HuesOS-Lab-5G huesos-wifi-2026",
             &mut self.host,

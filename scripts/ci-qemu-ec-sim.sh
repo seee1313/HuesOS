@@ -12,7 +12,10 @@
 #
 # Success requires the standard boot markers (via ci-qemu-smoke.sh)
 # AND the suite's EC_SMOKE_PASS, with no EC_SMOKE_FAIL and exactly the
-# three deliberate EC_VIOLATION damage lines.
+# five deliberate EC_VIOLATION damage lines (BIG EC Update: the suite
+# also provokes the 0xDC flash-entry command and a GodMode write into
+# the GPIO power-rail red zone — against the model only, behind the
+# dual sim-magic proof).
 set -euo pipefail
 
 profile="${1:-release}"
@@ -72,13 +75,23 @@ if grep -q 'EC_SMOKE_FAIL' "$log"; then
     exit 1
 fi
 
-# Exactly three deliberate violations (UnauthorizedWrite,
-# ReadWithoutData, UnknownCommand) are injected by the suite and echoed
-# by the kernel as EC_VIOLATION lines.
+# Exactly five deliberate violations (UnauthorizedWrite,
+# ReadWithoutData, UnknownCommand, FlashCommand, GpioRedZone) are
+# injected by the suite and echoed by the kernel as EC_VIOLATION lines.
 violations=$(grep -c 'EC_VIOLATION' "$log" || true)
-if [[ "$violations" -ne 3 ]]; then
-    annotate error "ci-qemu-ec-sim: expected 3 EC_VIOLATION lines, saw $violations"
+if [[ "$violations" -ne 5 ]]; then
+    annotate error "ci-qemu-ec-sim: expected 5 EC_VIOLATION lines, saw $violations"
     grep 'EC_VIOLATION' "$log" >&2 || true
+    exit 1
+fi
+if ! grep -q 'EC_VIOLATION kind=FlashCommand' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing FlashCommand violation line"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'EC_VIOLATION kind=GpioRedZone' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing GpioRedZone violation line"
+    dump_ec_lines
     exit 1
 fi
 
@@ -99,7 +112,7 @@ fi
 # PR-3: read-only discovery. The chip-ID probe selects index registers
 # 0x20..=0x2F on 0x2E and reads 0x2F back; the RAM sweep reads every
 # cell 0x00..=0xFF; the console gate drives both through `ecctl`. None
-# of it writes anywhere — the violation count must still be exactly 3.
+# of it writes anywhere — the violation count must still be exactly 5.
 if ! grep -q 'driver-host:ec] chip-id' "$log"; then
     annotate error "ci-qemu-ec-sim: missing chip-id discovery (profile=$profile smp=$cpus)"
     dump_ec_lines
@@ -116,22 +129,54 @@ if ! grep -q 'hsh] ecctl id + sweep OK' "$log"; then
     exit 1
 fi
 
-# PR-4: full EC RAM control. The sim selftest writes two authorized
-# cells through the console path (ecctl -> ec-ctl -> driver -> WR_EC)
-# and the driver logs every write; neither write is damage, so the
-# violation count must still be exactly 3.
+# PR-4 + BIG EC Update: full EC RAM control on the REAL register map.
+# The sim selftest writes authorized cells through the console path
+# (ecctl -> ec-ctl -> driver -> WR_EC): scratch 0x25, fan manual mode
+# 0x4f=0x40 + duty 0x4b=0x60, charge limit 0x93=80, then restores fan
+# auto (0x4f=0x00 + mailbox 0xcc) and charge limit 100. None of it is
+# damage, so the violation count must still be exactly 5.
 if ! grep -q 'driver-host:ec] write 25=ab' "$log"; then
     annotate error "ci-qemu-ec-sim: missing control write (scratch) (profile=$profile smp=$cpus)"
     dump_ec_lines
     exit 1
 fi
-if ! grep -q 'driver-host:ec] write 34=60' "$log"; then
-    annotate error "ci-qemu-ec-sim: missing control write (fan) (profile=$profile smp=$cpus)"
+if ! grep -q 'driver-host:ec] write 4f=40' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing fan-mode write (0x4f=0x40) (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'driver-host:ec] write 4b=60' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing fan-duty write (0x4b=0x60) (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'driver-host:ec] write 93=50' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing charge-limit write (0x93=80) (profile=$profile smp=$cpus)"
     dump_ec_lines
     exit 1
 fi
 if ! grep -q 'hsh] ecctl control OK' "$log"; then
     annotate error "ci-qemu-ec-sim: missing ecctl control gate (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+
+# BIG EC Update: the extended console surface. Discovery now also reads
+# the GodMode silicon identity (read-only service commands 0xA3/0xA2/
+# 0xA4), and the console gates drive `ecctl sensors` and `ecctl
+# gm-read 0x2000` end to end against the model.
+if ! grep -q 'driver-host:ec] gm chip-id 85 31 01' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing GodMode chip-id read (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'hsh] ecctl sensors OK' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing ecctl sensors gate (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
+if ! grep -q 'hsh] ecctl gm-read OK' "$log"; then
+    annotate error "ci-qemu-ec-sim: missing ecctl gm-read gate (profile=$profile smp=$cpus)"
     dump_ec_lines
     exit 1
 fi

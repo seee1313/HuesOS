@@ -400,12 +400,13 @@ mod tests {
         let (tag, response) = round_trip(
             Request::ReadCell {
                 seq: 11,
-                addr: map::AC_PRESENT,
+                addr: map::POWER_STATUS,
             },
             &mut client,
         );
         assert_eq!(tag, REQ_READ_CELL);
-        assert_eq!(response, Response::Cell { seq: 11, value: 1 });
+        // AC present + battery present.
+        assert_eq!(response, Response::Cell { seq: 11, value: 3 });
     }
 
     #[test]
@@ -487,6 +488,6 @@ mod tests {
         let vm = &client.transport().vm;
         assert!(vm.violation_count() >= 1);
         let mask = vm.violation_kind_mask();
-        assert_ne!(mask & (1u8 << (ViolationKind::UnauthorizedWrite as u8)), 0);
+        assert_ne!(mask & (1u16 << (ViolationKind::UnauthorizedWrite as u8)), 0);
     }
 }

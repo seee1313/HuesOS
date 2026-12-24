@@ -770,7 +770,11 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "1"
           ARTIFACT_DIR: ci-artifacts
-        run: bash scripts/ci-qemu-usb-xhci-smoke.sh ${{ matrix.profile }} 2 150
+        # 300 s internal budget: debug TCG boots on contended runners can
+        # exceed 150 s (2026-12-24 flakes with "coreutil panic: memory
+        # allocation ... failed" and done.txt timeouts); the assertions
+        # are unchanged, only the deadline has headroom.
+        run: bash scripts/ci-qemu-usb-xhci-smoke.sh ${{ matrix.profile }} 2 300
       - name: Upload serial logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
