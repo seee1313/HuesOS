@@ -15,7 +15,10 @@
 extern crate alloc;
 
 use alloc::format;
-use huesos_abi::power::{BatteryState, ThermalSource, BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN};
+use huesos_abi::power::{
+    BatteryState, ThermalSource, BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN, BAT_DIAG_BST_OK,
+    BAT_DIAG_INFO_OK, BAT_DIAG_STA_OK, THERMAL_FLAG_CRIT_VALID,
+};
 use huesos_coreutils as cu;
 
 cu::coreutil_entry!(run);
@@ -68,15 +71,14 @@ fn run() -> i32 {
     if tsv {
         cu::outln("device\tkind\tstate\tvalue\tdetail");
         if snap.ac_present() {
-            cu::outln(&format!(
-                "ADP0\tac\t{}\t{}\t-",
-                if snap.ac_online() {
-                    "online"
-                } else {
-                    "offline"
-                },
-                u8::from(snap.ac_online())
-            ));
+            let (ac_state, ac_val) = if !snap.ac_psr_ok() {
+                ("unknown", alloc::string::String::from("unknown"))
+            } else if snap.ac_online() {
+                ("online", alloc::string::String::from("1"))
+            } else {
+                ("offline", alloc::string::String::from("0"))
+            };
+            cu::outln(&format!("ADP0\tac\t{}\t{}\t-", ac_state, ac_val));
         }
         let bcount = usize::from(snap.battery_count).min(snap.batteries.len());
         for bat in snap.batteries.iter().take(bcount) {
@@ -104,14 +106,30 @@ fn run() -> i32 {
                 ThermalSource::AcpiThermalZone => "acpi-tz",
                 ThermalSource::None => "none",
             };
+            let (state_tok, temp_tok) = if tz.temp_valid() {
+                (
+                    "ok",
+                    format!("{}.{}C", tz.temp_mc / 1000, (tz.temp_mc.abs() % 1000) / 100),
+                )
+            } else {
+                ("unknown", alloc::string::String::from("unknown"))
+            };
+            let crit_tok = if tz.flags & THERMAL_FLAG_CRIT_VALID != 0 {
+                format!(
+                    "{}.{}C",
+                    tz.crit_mc / 1000,
+                    (tz.crit_mc.abs() % 1000) / 100
+                )
+            } else {
+                alloc::string::String::from("unknown")
+            };
             cu::outln(&format!(
-                "{}\t{}\tok\t{}.{}C\tcrit={}.{}C",
+                "{}\t{}\t{}\t{}\tcrit={}",
                 tz.label_str(),
                 src,
-                tz.temp_mc / 1000,
-                (tz.temp_mc.abs() % 1000) / 100,
-                tz.crit_mc / 1000,
-                (tz.crit_mc.abs() % 1000) / 100
+                state_tok,
+                temp_tok,
+                crit_tok
             ));
         }
         return 0;
@@ -125,7 +143,7 @@ fn run() -> i32 {
         for (idx, bat) in snap.batteries.iter().take(bcount).enumerate() {
             printed_any = true;
             if !bat.present {
-                cu::outln(&format!("Battery {} ({}): slot empty", idx, bat.name_str()));
+                cu::outln(&format!("Battery {} ({}): not present", idx, bat.name_str()));
                 continue;
             }
             let pct = if bat.capacity_pct != BATTERY_PCT_UNKNOWN {
@@ -174,6 +192,24 @@ fn run() -> i32 {
                 v_whole,
                 v_frac
             ));
+            if bat.degraded() {
+                let mut missing = alloc::vec::Vec::new();
+                if bat.diag & BAT_DIAG_STA_OK == 0 {
+                    missing.push("_STA");
+                }
+                if bat.diag & BAT_DIAG_INFO_OK == 0 {
+                    missing.push("_BIF/_BIX");
+                }
+                if bat.diag & BAT_DIAG_BST_OK == 0 {
+                    missing.push("_BST");
+                }
+                cu::outln(&format!(
+                    "Battery {} ({}): degraded — firmware did not answer: {}",
+                    idx,
+                    bat.name_str(),
+                    missing.join(", ")
+                ));
+            }
             if verbose && bat.design_capacity_mwh > 0 {
                 let des_wh = bat.design_capacity_mwh / 1000;
                 let des_wh_f = (bat.design_capacity_mwh % 1000) / 10;
@@ -194,7 +230,7 @@ fn run() -> i32 {
             }
         }
         if only_bat && bcount == 0 {
-            cu::outln("No battery information available");
+            cu::outln("No battery information available (no PNP0C0A device in ACPI namespace)");
             printed_any = true;
         }
     }
@@ -203,6 +239,8 @@ fn run() -> i32 {
         printed_any = true;
         let st = if !snap.ac_present() {
             "not present"
+        } else if !snap.ac_psr_ok() {
+            "present (state unknown — firmware _PSR failed)"
         } else if snap.ac_online() {
             "on-line"
         } else {
@@ -221,7 +259,7 @@ fn run() -> i32 {
                 ThermalSource::AcpiThermalZone => "ACPI TZ",
                 ThermalSource::None => "Sensor",
             };
-            let crit_str = if tz.crit_mc > 0 {
+            let crit_str = if tz.flags & THERMAL_FLAG_CRIT_VALID != 0 {
                 format!(
                     " (crit = {}.{} C)",
                     tz.crit_mc / 1000,
@@ -230,15 +268,25 @@ fn run() -> i32 {
             } else {
                 alloc::string::String::new()
             };
-            cu::outln(&format!(
-                "Thermal {} ({} / {}): ok, {}.{} degrees C{}",
-                idx,
-                tz.label_str(),
-                src,
-                tz.temp_mc / 1000,
-                (tz.temp_mc.abs() % 1000) / 100,
-                crit_str
-            ));
+            if tz.temp_valid() {
+                cu::outln(&format!(
+                    "Thermal {} ({} / {}): ok, {}.{} degrees C{}",
+                    idx,
+                    tz.label_str(),
+                    src,
+                    tz.temp_mc / 1000,
+                    (tz.temp_mc.abs() % 1000) / 100,
+                    crit_str
+                ));
+            } else {
+                cu::outln(&format!(
+                    "Thermal {} ({} / {}): temperature unknown (firmware _TMP failed){}",
+                    idx,
+                    tz.label_str(),
+                    src,
+                    crit_str
+                ));
+            }
         }
         if only_therm && tcount == 0 {
             cu::outln("No thermal sensor information available");

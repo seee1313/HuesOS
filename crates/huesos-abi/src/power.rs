@@ -42,6 +42,11 @@ pub const FLAG_HPWR_PUBLISHED: u32 = 1 << 5;
 pub const FLAG_S5_NS_INIT_PENDING: u32 = 1 << 6;
 /// Snapshot flag: `initialize_namespace()` failed or `acpi-manager` exited before init.
 pub const FLAG_S5_NS_INIT_FAILED: u32 = 1 << 7;
+/// Snapshot flag: the AC adapter `_PSR` method answered, so
+/// [`FLAG_AC_ONLINE`] is meaningful. When [`FLAG_AC_PRESENT`] is set but this
+/// flag is clear, the adapter exists in the namespace but its state is
+/// unknown (firmware did not answer `_PSR`).
+pub const FLAG_AC_PSR_OK: u32 = 1 << 20;
 
 /// Bit shift for 4-bit [`S5DiagReason`] stored in `PowerSnapshot::flags`.
 pub const S5_DIAG_SHIFT: u32 = 8;
@@ -166,6 +171,28 @@ pub const BATTERY_PCT_UNKNOWN: u8 = 0xFF;
 /// Unknown time-remaining sentinel (`u32::MAX` minutes).
 pub const BATTERY_ETA_UNKNOWN: u32 = u32::MAX;
 
+/// Diagnostic bits of [`BatteryRecord::diag`]: which AML data the firmware
+/// evaluation returned successfully. A battery device present in the ACPI
+/// namespace is reported optimistically even when some bits are clear.
+pub const BAT_DIAG_STA_OK: u8 = 1 << 0;
+/// `_STA` reported the pack physically inserted (bit 4).
+pub const BAT_DIAG_STA_PRESENT: u8 = 1 << 1;
+/// `_BIX` or `_BIF` capacities decoded successfully.
+pub const BAT_DIAG_INFO_OK: u8 = 1 << 2;
+/// `_BST` state/charge decoded successfully.
+pub const BAT_DIAG_BST_OK: u8 = 1 << 3;
+/// `_STA` reported the device present (bit 0).
+pub const BAT_DIAG_STA_BIT0: u8 = 1 << 4;
+
+/// Thermal zone flags ([`ThermalRecord::flags`]).
+pub const THERMAL_FLAG_TEMP_VALID: u8 = 1 << 0;
+/// `_CRT` critical temperature decoded successfully.
+pub const THERMAL_FLAG_CRIT_VALID: u8 = 1 << 1;
+/// `_HOT` hot temperature decoded successfully.
+pub const THERMAL_FLAG_HOT_VALID: u8 = 1 << 2;
+/// `_PSV` passive trip point decoded successfully.
+pub const THERMAL_FLAG_PSV_VALID: u8 = 1 << 3;
+
 /// Battery charging/discharging state derived from ACPI `_BST`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -285,6 +312,9 @@ pub struct BatteryRecord {
     pub model: [u8; 24],
     /// OEM information from `_BIF`/`_BIX`, NUL-padded ASCII.
     pub oem: [u8; 16],
+    /// `BAT_DIAG_*` bits: which AML data came back. Non-degraded records
+    /// have `STA_OK | INFO_OK | BST_OK` set.
+    pub diag: u8,
 }
 
 impl Default for BatteryRecord {
@@ -304,11 +334,23 @@ impl Default for BatteryRecord {
             name: [0; 8],
             model: [0; 24],
             oem: [0; 16],
+            diag: 0,
         }
     }
 }
 
 impl BatteryRecord {
+    /// True when the pack is reported inserted but some AML data
+    /// (`_STA`/`_BIF`/`_BIX`/`_BST`) failed to decode — the record carries
+    /// whatever was readable and the rest is unknown.
+    pub fn degraded(&self) -> bool {
+        if !self.present {
+            return false;
+        }
+        (self.diag & (BAT_DIAG_INFO_OK | BAT_DIAG_BST_OK))
+            != (BAT_DIAG_INFO_OK | BAT_DIAG_BST_OK)
+    }
+
     /// Trim NUL/ASCII whitespace from `name`.
     pub fn name_str(&self) -> &str {
         trimmed_ascii(&self.name)
@@ -330,7 +372,7 @@ impl BatteryRecord {
 pub struct ThermalRecord {
     /// Sensor backend origin.
     pub source: ThermalSource,
-    /// Reserved flags (`0` in v1).
+    /// `THERMAL_FLAG_*` bits: which temperature values decoded successfully.
     pub flags: u8,
     /// Current temperature in millidegrees Celsius (`45_250` = `45.25 °C`).
     pub temp_mc: i32,
@@ -345,6 +387,11 @@ pub struct ThermalRecord {
 }
 
 impl ThermalRecord {
+    /// True when [`ThermalRecord::temp_mc`] holds a real `_TMP` reading.
+    pub fn temp_valid(&self) -> bool {
+        (self.flags & THERMAL_FLAG_TEMP_VALID) != 0
+    }
+
     /// Trim NUL/ASCII whitespace from `label`.
     pub fn label_str(&self) -> &str {
         trimmed_ascii(&self.label)
@@ -402,6 +449,13 @@ impl PowerSnapshot {
     /// True when AC external power is currently online (`_PSR == 1`).
     pub const fn ac_online(&self) -> bool {
         (self.flags & FLAG_AC_ONLINE) != 0
+    }
+
+    /// True when the AC adapter `_PSR` method answered. When this is false
+    /// but [`PowerSnapshot::ac_present`] is true, the adapter exists in the
+    /// namespace but its on-line state is unknown.
+    pub const fn ac_psr_ok(&self) -> bool {
+        (self.flags & FLAG_AC_PSR_OK) != 0
     }
 
     /// True when `\_S5_` sleep package decoded valid `SLP_TYPa` / `SLP_TYPb`.
@@ -520,6 +574,7 @@ pub fn encode_snapshot(snap: &PowerSnapshot, seq_even: u32, buf: &mut [u8]) -> O
         buf[base + 32..base + 40].copy_from_slice(&bat.name);
         buf[base + 40..base + 64].copy_from_slice(&bat.model);
         buf[base + 64..base + 80].copy_from_slice(&bat.oem);
+        buf[base + 80] = bat.diag;
     }
 
     let thm_start = HEADER_BYTES + MAX_BATTERIES * BATTERY_RECORD_BYTES;
@@ -595,6 +650,7 @@ pub fn decode_snapshot(buf: &[u8]) -> Option<PowerSnapshot> {
             name,
             model,
             oem,
+            diag: buf[base + 80],
         };
     }
 
@@ -802,6 +858,68 @@ mod tests {
         // Odd sequence number indicates writer in progress and must be rejected.
         put_u32(&mut buf, 8, 3);
         assert!(decode_snapshot(&buf).is_none());
+    }
+
+    #[test]
+    fn battery_diag_and_thermal_flags_roundtrip() {
+        let mut snap = PowerSnapshot {
+            seq: 2,
+            flags: FLAG_AC_PRESENT,
+            s5_slp_typa: 0,
+            s5_slp_typb: 0,
+            battery_count: 1,
+            thermal_count: 1,
+            snapshot_id: 9,
+            updated_ticks: 42,
+            ..PowerSnapshot::default()
+        };
+        // Degraded battery: inserted per optimistic policy but only _STA
+        // answered — capacities unknown.
+        snap.batteries[0] = BatteryRecord {
+            slot: 0,
+            present: true,
+            state: BatteryState::Unknown,
+            capacity_pct: BATTERY_PCT_UNKNOWN,
+            eta_minutes: BATTERY_ETA_UNKNOWN,
+            diag: BAT_DIAG_STA_OK | BAT_DIAG_STA_PRESENT,
+            ..BatteryRecord::default()
+        };
+        // Thermal zone with unknown _TMP but a valid critical trip point.
+        snap.thermals[0] = ThermalRecord {
+            source: ThermalSource::AcpiThermalZone,
+            flags: THERMAL_FLAG_CRIT_VALID,
+            temp_mc: 0,
+            crit_mc: 105_000,
+            hot_mc: 0,
+            psv_mc: 0,
+            label: [0; 12],
+        };
+
+        let mut buf = [0u8; VMO_BYTES];
+        assert_eq!(encode_snapshot(&snap, 2, &mut buf), Some(PAYLOAD_BYTES));
+        let decoded = decode_snapshot(&buf);
+        assert_eq!(decoded, Some(snap));
+        if let Some(d) = decoded {
+            assert!(d.batteries[0].degraded());
+            assert!(!d.thermals[0].temp_valid());
+            assert_eq!(d.thermals[0].crit_mc, 105_000);
+        }
+    }
+
+    #[test]
+    fn full_diag_battery_is_not_degraded() {
+        let bat = BatteryRecord {
+            present: true,
+            diag: BAT_DIAG_STA_OK | BAT_DIAG_STA_PRESENT | BAT_DIAG_INFO_OK | BAT_DIAG_BST_OK,
+            ..BatteryRecord::default()
+        };
+        assert!(!bat.degraded());
+        let absent = BatteryRecord {
+            present: false,
+            diag: BAT_DIAG_STA_OK,
+            ..BatteryRecord::default()
+        };
+        assert!(!absent.degraded());
     }
 
     #[test]

@@ -36,7 +36,7 @@ struct HuesBatteryRaw {
     uacpi_u8 present;
     uacpi_u8 state;
     uacpi_u8 power_unit;
-    uacpi_u8 _pad;
+    uacpi_u8 diag;
     uacpi_u32 design_capacity;
     uacpi_u32 full_charge_capacity;
     uacpi_u32 remaining_capacity;
@@ -53,6 +53,9 @@ struct HuesThermalRaw {
     uacpi_i32 crit_mc;
     uacpi_i32 hot_mc;
     uacpi_i32 psv_mc;
+    uacpi_u8 flags;
+    uacpi_u8 _pad;
+    uacpi_u16 _pad2;
     uacpi_u8 label[12];
 };
 
@@ -68,7 +71,8 @@ struct HuesPowerOut {
     uacpi_u8 thermal_count;
     uacpi_u8 s5_diag;
     uacpi_u8 s5_status_code;
-    uacpi_u8 _pad[5];
+    uacpi_u8 ac_diag;
+    uacpi_u8 _pad[4];
     struct HuesBatteryRaw batteries[4];
     struct HuesThermalRaw thermals[8];
 };
@@ -198,6 +202,28 @@ static void register_region(uacpi_phys_addr phys, const uint8_t *data, size_t le
         .data = data,
         .len = len,
     };
+}
+
+/* The shim's EC host channel and raw-archive S5 hooks are implemented in
+ * Rust (ec_host.rs / archive.rs) in the real build; the corpus smoke links
+ * the C shim alone, so provide fail-closed stubs: no driver channel. */
+int hues_ec_host_read_byte(uacpi_u8 addr, uacpi_u8 *out_val)
+{
+    (void)addr;
+    (void)out_val;
+    return -1;
+}
+
+int hues_ec_host_write_byte(uacpi_u8 addr, uacpi_u8 val)
+{
+    (void)addr;
+    (void)val;
+    return -1;
+}
+
+int hues_rust_archive_s5(void)
+{
+    return 0;
 }
 
 int hues_mmio_region_read(uacpi_u64 address, uacpi_u8 width, uacpi_u64 *out_value)
@@ -765,7 +791,11 @@ int main(void)
     }
     uacpi_state_reset();
 
-    /* AP-14 Case 4: Unsupported EmbeddedControl access inside _INI degrades cleanly. */
+    /* AP-14 Case 4: EmbeddedControl access inside _INI degrades cleanly
+     * through the region handler. Since 2026-12-24 the handler is installed
+     * unconditionally (real hardware never got one when the direct-port
+     * probe failed), so the access must fail with honest errors instead of
+     * "no handler" — and the "no handler" path must stay dead. */
     static const uint8_t init_ec_aml[] = {
         /* Scope(\_SB_) pkg_len = 69 (0x45 -> 0x45 0x04) */
         0x10, 0x45, 0x04, 0x5C, '_', 'S', 'B', '_',
@@ -780,8 +810,11 @@ int main(void)
     setup_corpus(init_ec_aml, sizeof(init_ec_aml));
     if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
         hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
-        g_no_handler_logs == 0 || g_error_logs == 0) {
-        fprintf(stderr, "AP-14 case 4 unsupported EC OpRegion check failed\n");
+        g_no_handler_logs != 0 || g_error_logs == 0) {
+        fprintf(stderr,
+                "AP-14 case 4 EC OpRegion degradation check failed "
+                "(no_handler=%u errs=%u)\n",
+                g_no_handler_logs, g_error_logs);
         return 1;
     }
     uacpi_state_reset();
@@ -1150,6 +1183,7 @@ int main(void)
             return 1;
         }
         if (pwr.ac_present != 1 || pwr.ac_online != 1 ||
+            pwr.ac_diag != 1 || /* ADP1 _PSR answered */
             pwr.s5_available != 1 || pwr.s5_slp_typa != 5 || pwr.s5_slp_typb != 5 ||
             pwr.s5_diag != 1 || pwr.s5_status_code != 0 ||
             pwr.battery_count != 1 || pwr.batteries[0].present != 1 ||
@@ -1159,6 +1193,7 @@ int main(void)
             strcmp((const char *)pwr.batteries[0].model, "YL51A5") != 0 ||
             pwr.thermal_count != 1 || pwr.thermals[0].temp_mc != 46500 ||
             pwr.thermals[0].crit_mc != 105000 ||
+            pwr.batteries[0].diag != 0x1Fu || /* _STA/_BIF/_BST all answered */
             strcmp((const char *)pwr.thermals[0].label, "TZ00") != 0) {
             fprintf(stderr, "Power corpus assertions failed: ac=%u/%u s5=%u/%u/%u bat=%u (%s %u/%u) tz=%u (%d)\n",
                     pwr.ac_present, pwr.ac_online, pwr.s5_available, pwr.s5_slp_typa, pwr.s5_slp_typb,
@@ -1191,6 +1226,57 @@ int main(void)
         if (pwr.s5_available != 0 || pwr.s5_diag != 2 || pwr.s5_status_code != UACPI_STATUS_NOT_FOUND) {
             fprintf(stderr, "Expected NOT_FOUND for missing _S5_, got avail=%u diag=%u st=%u\n",
                     pwr.s5_available, pwr.s5_diag, pwr.s5_status_code);
+            return 1;
+        }
+        uacpi_state_reset();
+    }
+
+    /* Case 13: optimistic battery policy (tester decision, 2026-12-24).
+     * A PNP0C0A device whose _STA aborts because its EC cell read cannot
+     * be served (exactly the Infinix bare-metal failure mode) is still
+     * reported as inserted (present=1) with every value unknown and the
+     * diagnostic bits clear — a laptop without its battery on screen is
+     * worse than a battery with incomplete data. */
+    {
+        static const uint8_t opt_bat_aml[] = {
+            /* Scope(\_SB_) pkg_len = 62 (0x3E -> 0x3E) */
+            0x10, 0x3E, 0x5C, '_', 'S', 'B', '_',
+            /* OperationRegion(ECX0, EmbeddedControl, 0, 0x10) */
+            0x5B, 0x80, 'E', 'C', 'X', '0', 0x03, 0x00, 0x0A, 0x10,
+            /* Field(ECX0, ByteAcc, NoLock, Preserve) { EREG, 8 } */
+            0x5B, 0x81, 0x0B, 'E', 'C', 'X', '0', 0x00, 'E', 'R', 'E', 'G', 0x08,
+            /* Device(BAT1) pkg_len = 31 (0x1F -> 0x1F) */
+            0x5B, 0x82, 0x1F, 'B', 'A', 'T', '1',
+                /* Name (_HID, "PNP0C0A") */
+                0x08, '_', 'H', 'I', 'D', 0x0D, 'P', 'N', 'P', '0', 'C', '0', 'A', 0x00,
+                /* Method (_STA, 0) { Return (EREG) } — fails on real
+                 * hardware exactly like the Infinix battery did: the EC
+                 * cell read cannot be served, so _STA aborts. */
+                0x14, 0x0B, '_', 'S', 'T', 'A', 0x00, 0xA4, 'E', 'R', 'E', 'G',
+        };
+        struct HuesPowerOut pwr;
+        setup_corpus(opt_bat_aml, sizeof(opt_bat_aml));
+        if (hues_uacpi_load_namespace(5, 64) != UACPI_STATUS_OK ||
+            hues_uacpi_initialize_namespace(5, 64, &pic_st) != UACPI_STATUS_OK ||
+            hues_uacpi_collect_power(5, 64, &pwr) != UACPI_STATUS_OK) {
+            fprintf(stderr, "Optimistic battery corpus collection failed\n");
+            return 1;
+        }
+        if (pwr.battery_count != 1 || pwr.batteries[0].present != 1 ||
+            pwr.ac_present != 0 || pwr.ac_diag != 0 ||
+            strcmp((const char *)pwr.batteries[0].name, "BAT1") != 0 ||
+            pwr.batteries[0].diag != 0 ||
+            pwr.batteries[0].design_capacity != 0 ||
+            pwr.batteries[0].full_charge_capacity != 0 ||
+            pwr.batteries[0].remaining_capacity != 0 ||
+            pwr.batteries[0].state != 0) {
+            fprintf(stderr,
+                    "Optimistic battery assertions failed: count=%u present=%u "
+                    "diag=0x%02x name=%s cap=%u/%u/%u state=%u\n",
+                    pwr.battery_count, pwr.batteries[0].present, pwr.batteries[0].diag,
+                    (const char *)pwr.batteries[0].name,
+                    pwr.batteries[0].design_capacity, pwr.batteries[0].full_charge_capacity,
+                    pwr.batteries[0].remaining_capacity, pwr.batteries[0].state);
             return 1;
         }
         uacpi_state_reset();

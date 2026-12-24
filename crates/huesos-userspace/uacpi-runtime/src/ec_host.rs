@@ -23,6 +23,10 @@ static SEQ: Mutex<u8> = Mutex::new(0);
 /// can take seconds per cell, and the shim's callers accept that.
 const RESPONSE_TIMEOUT_TICKS: u64 = 600;
 
+extern "C" {
+    fn hues_ec_host_channel_online() -> i32;
+}
+
 /// Install the driver channel and verify it answers a ping.
 pub fn install(channel: Channel) {
     let mut guard = EC_HOST.lock();
@@ -32,6 +36,25 @@ pub fn install(channel: Channel) {
     match exchange(host::Request::Ping { seq: 0 }, &mut scratch) {
         Some(_) => {
             libcanvas::println!("[uacpi-rt] ec-host: driver channel online");
+            // The channel can arrive after namespace initialization (init
+            // mints it only after DriverManager has already launched
+            // acpi-manager, and on real hardware the EC driver is still
+            // probing the EC at that point). Arm the EmbeddedControl
+            // region now that EC accesses can succeed — without this the
+            // region handler stayed uninstalled forever and the native
+            // DSDT battery methods never ran on bare metal.
+            // SAFETY: the shim function only touches uACPI namespace state
+            // owned by this process and is safe to call from Rust.
+            let armed = unsafe { hues_ec_host_channel_online() };
+            if armed != 0 {
+                libcanvas::println!(
+                    "[uacpi-rt] ec-host: EmbeddedControl region armed via driver channel"
+                );
+            } else {
+                libcanvas::println!(
+                    "[uacpi-rt] ec-host: EmbeddedControl region handler not installed yet"
+                );
+            }
         }
         None => {
             libcanvas::println!("[uacpi-rt] ec-host: driver channel dead on arrival");
