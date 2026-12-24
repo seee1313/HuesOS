@@ -205,7 +205,12 @@ pub enum Response {
     FanTurboOk,
     /// Sensor block: fan RPM (already decoded from the big-endian
     /// register) plus CPU / NTC1 / NTC2 temperatures in °C.
-    Sensors { rpm: u16, cpu: u8, ntc1: u8, ntc2: u8 },
+    Sensors {
+        rpm: u16,
+        cpu: u8,
+        ntc1: u8,
+        ntc2: u8,
+    },
     /// Charge-limit value after read or set.
     ChargeLimit { pct: u8 },
     /// Wake alarm armed; `ticks` is the 10 ms tick count written.
