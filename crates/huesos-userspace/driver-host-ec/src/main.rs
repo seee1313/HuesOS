@@ -154,7 +154,13 @@ impl EcTransport for IoTransport<'_> {
 fn probe_mode(data: &IoPort, ctrl: &IoPort) -> &'static str {
     let mut client = EcClient::new(IoTransport { data, ctrl }, PROBE_TIMEOUT_MS);
     let m1 = client.read_cell(map::SIM_MAGIC);
-    let m2 = client.read_cell(map::SIM_MAGIC2);
+    let m2 = match m1 {
+        // A silent bus (no EC) times out on the first read; probing the
+        // second cell too would double the boot delay on machines
+        // without a controller, so stop here.
+        Ok(_) => client.read_cell(map::SIM_MAGIC2),
+        Err(_) => return "absent",
+    };
     match (m1, m2) {
         (Ok(map::SIM_MAGIC_VALUE), Ok(map::SIM_MAGIC_VALUE)) => "sim",
         (Ok(_), _) | (_, Ok(_)) => "real",
