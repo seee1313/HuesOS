@@ -147,7 +147,10 @@ this channel: each AML field read/write becomes a `0x80/0x81` transaction.
   `EmbeddedControl` region. `acpi -b` is served natively since PR #329: the
   broker's `EmbeddedControl` handler routes the OpRegion accesses to
   `driver-host-ec`, so the DSDT battery methods run unchanged (QEMU-gated by
-  `ec_sim=1`; the bare-metal confirmation run is pending — see §5).
+  `ec_sim=1`). On bare metal (2026-12-24, first confirmation run) the EC
+  channel itself works — every `ecctl` command ran on real hardware — but
+  `acpi -b` did not discover the battery although the device is present in
+  the ACPI tables; that gap is open and under investigation.
 - **Thermal & fan** (`FACT` partial): temperature `_TMP` works (`acpi -t`,
   `btop`) — so the AML thermal path and EC temp cells are alive. Fan RPM and
   PWM duty are **never** exported through ACPI on this firmware ("птичьи
@@ -201,7 +204,9 @@ Paste both lines from bare metal here to close the chip question.
    existing I/O mediation (kernel `IoPort` grants), not raw kernel access.
 2. **Broker `EmbeddedControl` handler — shipped (PR #329):** routes uACPI
    OpRegion accesses to the EC service so `_BIF`/`_BST` battery methods work
-   (`acpi -b`, QEMU-gated; bare-metal confirmation pending).
+   (`acpi -b`, QEMU-gated). Bare metal (2026-12-24): EC traffic confirmed
+   working, but `acpi -b` does not discover the battery despite the device
+   being present in the ACPI tables — open issue, under investigation.
 3. **Full EC RAM control — shipped (PR #331, re-targeted by the BIG EC
    Update):** `ecctl get/set`, the named operations below; every write is
    logged. Fan RPM and duty surfaces in `acpi`/`btop` remain open.
@@ -241,6 +246,17 @@ New console surface (all native `ecctl`, no Linux-only recipes):
 | `ecctl fn-lock` | `0x11=0x01` | toggle Fn-Lock |
 | `ecctl ec-reset` | `0x1F=0xAA` | arm the deferred EC reset: watchdog-resets ~3 s into S5, AC required. RAM-safe, explicit only |
 | `ecctl gm-read <addr>` | GodMode `0xA3`/`0xA2`/`0xA4` | read-only peek at any internal XRAM/MMIO byte |
+
+**First bare-metal run (2026-12-24, tester, release ISO built in WSL2):**
+every command in this table was exercised on the real Infinix YL51A5 and
+worked — except `ec-reset` and `led`, which the tester chose not to run.
+The S5 self-wake alarm (`ecctl wake 60`) physically powered the laptop
+back on ~60 s after arming. The alarm deserves special note: it is a
+**vendor-hidden feature** — it exists nowhere in the laptop's ACPI tables
+and in no published specification of this machine, yet the EC firmware
+implements it (`0xE6..=0xE7` → virtual power press `0xD8E7` in S5) and it
+works exactly as the recovered firmware says. It is documented only here,
+because only the firmware reverse found it.
 
 **Fan guard watchdog (red zone #3 made self-healing).** In manual mode
 this EC *obeys the written duty even at 95 °C* — it will not ramp up on
@@ -489,9 +505,21 @@ full hexdump sha256 `2fe565e4…b5349397`, a ~40 s `watch` run, three
   write would NOT have controlled the fan on hardware), the fan-guard
   watchdog added, and new console commands shipped (`fan auto/turbo`,
   `sensors`, `charge-limit`, `wake`, `led`, `fn-lock`, `ec-reset`,
-  `gm-read`). All of it tested on the simulator (`ec_sim=1` QEMU gate);
-  bare-metal confirmation of the new commands happens on the tester's
-  next boot.
+  `gm-read`). All of it tested on the simulator (`ec_sim=1` QEMU gate).
+- **First bare-metal run (2026-12-24):** HuesOS booted on the Infinix
+  YL51A5 itself (release ISO built in WSL2, `STORAGE_OFF=1`). Every
+  `ecctl` command listed in the console surface above was exercised and
+  worked on real hardware — `id`, `dump`, `get`/`set`, `fan`/`auto`/`turbo`,
+  `sensors`, `charge-limit`, `fn-lock`, `gm-read`, and `wake`. The S5
+  self-wake alarm powered the laptop on ~60 s after arming; this alarm is
+  a vendor-hidden feature, described neither in the ACPI tables nor in any
+  published material for this machine — only the firmware reverse exposed
+  it. Two commands were not exercised, by the tester's explicit choice:
+  `ec-reset` and `led`. One gap found: `acpi -b` does not discover the
+  battery on bare metal although the device is present in the ACPI tables
+  (QEMU-gated path works) — under investigation. The exact chip-ID
+  register values returned by `gm-read 0x2000..0x2002` are still pending
+  pasting, so the exact EC part number remains open.
 
 ## 8. Simulator coverage (`ec_sim=1`)
 
