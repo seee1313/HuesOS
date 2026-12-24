@@ -19,10 +19,16 @@ jobs:
             --component rust-src,rustfmt,clippy,llvm-tools-preview
           rustup default nightly-2026-03-01
       - name: Emit full fmt diff as annotations
-        env:
-          GITHUB_ACTIONS: ""
         run: |
-          python3 tools/fmt-all.py --check > /tmp/fmt.log 2>&1 || true
+          set +e
+          {
+            cargo fmt --all -- --check
+            for d in crates/huesos-userspace/*/; do
+              if [ -f "$d/Cargo.toml" ]; then
+                (cd "$d" && cargo fmt -p "$(basename "$d")" -- --check)
+              fi
+            done
+          } > /tmp/fmt.log 2>&1
           echo "===== FULL FMT LOG ====="
           cat /tmp/fmt.log
           echo "===== ANNOTATIONS ====="
