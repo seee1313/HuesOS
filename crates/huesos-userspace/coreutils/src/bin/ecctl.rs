@@ -233,7 +233,15 @@ fn run_request(ctl_ch: &Channel, verb: &str, frame: &[u8]) -> i32 {
             cu::outln("[ecctl] fan turbo engaged (guard restores auto in 60s)");
             0
         }
-        ("sensors", Some(ctl::Response::Sensors { rpm, cpu, ntc1, ntc2 })) => {
+        (
+            "sensors",
+            Some(ctl::Response::Sensors {
+                rpm,
+                cpu,
+                ntc1,
+                ntc2,
+            }),
+        ) => {
             cu::outln(&format!(
                 "[ecctl] sensors rpm={} cpu={}C ntc1={}C ntc2={}C",
                 rpm, cpu, ntc1, ntc2
