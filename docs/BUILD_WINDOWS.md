@@ -60,9 +60,13 @@ virtualization.
 
   ```bash
   pacman -Syu                      # refresh the package database first
-  pacman -S --needed xorriso make
+  pacman -S --needed xorriso make binutils
   pacman -S --needed mingw-w64-ucrt-x86_64-qemu   # QEMU, for the `run.sh` path
   ```
+
+  `binutils` is not optional: the freestanding C objects (uACPI, Scudo,
+  DoomGeneric) are archived with `ar`, and without it the build dies in
+  `cc-rs` with `failed to find tool "ar": program not found`.
 
   If the `pacman -Syu` step asks to close the terminal, reopen MSYS2
   UCRT64 and repeat it. Do **not** add `C:\msys64\usr\bin` to the global
@@ -148,6 +152,10 @@ Use WSL2 for those; the kernel and ISO flow above does not need them.
   workload and run from a "Developer PowerShell" if the shell predates it.
 - **`xorriso: command not found`**: install it in MSYS2 or build the ISO
   in WSL2 from the same checkout and write it with Rufus.
+- **`failed to find tool "ar": program not found`** in `cc-rs`: install
+  `binutils` in the MSYS2 shell (`pacman -S --needed binutils`) and make
+  sure `/c/msys64/usr/bin` is on `PATH` in the building shell — that is
+  where `ar.exe` lands.
 - **Long path errors**: enable Win32 long paths
   (`reg add HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1`)
   or clone to a short path such as `C:\huesos`.
