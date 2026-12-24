@@ -104,10 +104,16 @@ Open items on this machine:
   telemetry via the native DSDT `_BIF`/`_BST` methods over the broker
   `EmbeddedControl` handler shipped in PR #329 (`acpi -b`, QEMU-gated by
   `ec_sim=1`), and PRs #330/#331 added the `0x2E`/`0x2F` chip-ID probe, the
-  read-only 256-cell EC RAM sweep, and full EC RAM control (`ecctl id`,
-  `ecctl dump`, `ecctl get`/`set`/`fan`, `ecctl selftest` sim-only; EC flash
+  read-only 256-cell EC RAM sweep, and full EC RAM control on the real
+  reverse-engineered register map (`ecctl id`, `ecctl dump`, `ecctl
+  get`/`set`, `ecctl fan <0..200|auto|turbo>` with a 60 s fan-guard
+  watchdog, `ecctl sensors`, `ecctl charge-limit`, `ecctl wake`, `ecctl
+  led`, `ecctl fn-lock`, `ecctl ec-reset`, `ecctl gm-read` — GodMode is
+  read-only, EC flash
   never written). The bare-metal confirmation runs on this laptop (`acpi -b`,
-  `ecctl id`/`dump`/`fan`) are pending the tester's next boot — see
+  `ecctl id`/`dump`/`sensors`/`fan`/`charge-limit`/`wake`/`gm-read`) are
+  pending the tester's next boot — the register table itself was
+  live-tested on this laptop on a Linux live image (2026-12-24) — see
   [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md). Brightness/hotkeys are
   deferred by tester decision (2026-12-22).
 - The I2C(-HID) touchpad does not work yet (USB mouse used today) — the next

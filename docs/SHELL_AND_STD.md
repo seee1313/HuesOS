@@ -129,8 +129,10 @@ self-hosted installer `/bin/install.elf`):
     `pci` (default TSV + `-v` / `--bars` / `--iommu` over read-only `HPIN` v1 VMO),
     `lsusb` (default TSV + `-v` over read-only `HUSB` v1 VMO + `--bot-smoke`),
     `acpi`, `dmesg` (kernel ring log — see [DMESG.md](DMESG.md)),
-    `ecctl` (EC chip-ID, 256-cell RAM dump, cell get/set, fan PWM duty, and a
-    sim-only selftest over `driver-host-ec` — see
+    `ecctl` (EC chip-ID, 256-cell RAM dump, cell get/set, fan control
+    `<0..200|auto|turbo>` with guard, `sensors`, `charge-limit`, `wake`,
+    `led`, `fn-lock`, `ec-reset`, GodMode `gm-read`, and a sim-only
+    selftest over `driver-host-ec` — see
     [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md)), and `poweroff`/`reboot`
     (the standalone binaries exist but are intentionally not an alternate
     authority path — the interactive `hsh` commands are; see

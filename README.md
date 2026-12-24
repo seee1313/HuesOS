@@ -84,15 +84,20 @@ machine.
   `#![forbid(unsafe_code)]` `huesos-audio` + `audio-service` + zero-heap
   `driver-host-snd` (`HARB` SPSC VMO mixer, `A2DP` `SBC` + `AVRCP`, `aplay`,
   `audioctl`, `btctl`, and Freedoom SFX + OPL2 music).
-- ✅ **Embedded Controller & native battery/fan control (`PRs #327–#331`)**: Ring-3
-  `driver-host-ec` with kernel `IoPort` grants for the ACPI EC channel
-  (`0x62`/`0x66`), a broker `EmbeddedControl` OpRegion handler so the **native
-  DSDT** `_BIF`/`_BST` battery methods run unchanged (`acpi -b`), read-only ITE
-  chip-ID probing via `0x2E`/`0x2F` (index `0x20..=0x2F` only, never config
-  mode), a read-only 256-cell EC RAM sweep, and full EC RAM control via
-  `ecctl id`/`dump`/`get`/`set`/`fan` (every write logged; `selftest` is
-  sim-only). The EC firmware flash is never written — no flash command exists
-  in the `ec-ctl` wire protocol. QEMU-gated by `ec_sim=1`
+- ✅ **Embedded Controller & native battery/fan control (`PRs #327–#331` + BIG EC
+  Update)**: Ring-3 `driver-host-ec` with kernel `IoPort` grants for the ACPI EC
+  channel (`0x62`/`0x66`), a broker `EmbeddedControl` OpRegion handler so the
+  **native DSDT** `_BIF`/`_BST` battery methods run unchanged (`acpi -b`),
+  read-only ITE chip-ID probing via `0x2E`/`0x2F` plus GodMode chip-ID read, a
+  read-only 256-cell EC RAM sweep, and full EC RAM control on the **real
+  reverse-engineered Infinix register map** (live-tested on the user's
+  laptop): `ecctl fan <0..200|auto|turbo>` with a 60 s fan-guard watchdog,
+  `sensors`, `charge-limit`, `wake` (S5 alarm), `led`, `fn-lock`, `ec-reset`,
+  `gm-read` (GodMode, read-only) and raw `get`/`set` — every write logged,
+  `selftest` sim-only. The EC firmware flash is never written and GodMode is
+  read-only — no flash command and no GodMode write exist in the wire
+  protocol; the model flags the `0xDC` flash command and GPIO power-rail
+  writes as violations. QEMU-gated by `ec_sim=1`
   (`scripts/ci-qemu-ec-sim.sh`).
 - ✅ **Interactive userland & cross-platform `hsh` (`terminal`, `hsh/`, `huesos-std`, 54 `coreutils` binaries)**:
   buffered dirty-row truecolor terminal (`Cozette 6×13` & `8×8` ASCII + Cyrillic

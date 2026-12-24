@@ -7,16 +7,21 @@
 //! through the same `huesos-ec-proto` client the host tests use — the
 //! shared model crates run on both sides of the syscall boundary.
 //!
-//! Damage visibility: the suite deliberately performs three operations
+//! Damage visibility: the suite deliberately performs five operations
 //! that would wedge or damage a real EC (unauthorized RAM write, data
-//! read with no output pending, unknown command), then reads the
-//! model's violation ledger through the sim block and fails unless all
-//! three were flagged and nothing else was. On the console the kernel
-//! echoes each flag as an `EC_VIOLATION` line.
+//! read with no output pending, unknown command, the `0xDC`
+//! flash-entry command, a GodMode write into the GPIO power-rail red
+//! zone), then reads the model's violation ledger through the sim
+//! block and fails unless all five were flagged and nothing else was.
+//! On the console the kernel echoes each flag as an `EC_VIOLATION`
+//! line.
 //!
-//! Flash safety: the suite never sends anything but the ordinary RAM
-//! read/write/query commands (0x80/0x81/0x84). EC firmware/flash write
-//! pathways are out of scope for every HuesOS component, now and later.
+//! Flash safety: the destructive probes run ONLY after the dual
+//! sim-magic check (`0xDA`/`0xDB` both `0xEC`) proved the kernel
+//! loopback model is behind the ports — on real hardware the suite
+//! stops before the first write. The `0xDC` byte never leaves the
+//! model. EC firmware/flash write pathways are out of scope for every
+//! HuesOS component, now and later.
 
 #![no_std]
 #![no_main]
@@ -150,10 +155,18 @@ impl EcTransport for IoTransport<'_> {
     }
 }
 
-/// Read the sim-block violation ledger (u16 LE).
+/// Read the sim-block violation ledger count (u16 LE).
 fn read_violation_count(c: &mut EcClient<IoTransport<'_>>) -> u16 {
     let lo = c.read_cell(map::SIM_VIOLATION_COUNT).unwrap_or(0xFF);
     let hi = c.read_cell(map::SIM_VIOLATION_COUNT_HI).unwrap_or(0xFF);
+    u16::from(hi) << 8 | u16::from(lo)
+}
+
+/// Read the sim-block violation kind mask (u16 LE; there are more
+/// than eight violation kinds).
+fn read_violation_kinds(c: &mut EcClient<IoTransport<'_>>) -> u16 {
+    let lo = c.read_cell(map::SIM_VIOLATION_KINDS).unwrap_or(0xFF);
+    let hi = c.read_cell(map::SIM_VIOLATION_KINDS_HI).unwrap_or(0xFF);
     u16::from(hi) << 8 | u16::from(lo)
 }
 
@@ -179,18 +192,43 @@ fn run_smoke(data_port: &IoPort, ctrl_port: &IoPort) -> bool {
         }
     }
 
-    // 2. Default battery-info cell via the protocol.
+    // 1b. Second magic cell — the driver's dual-cell probe must agree.
+    match c.read_cell(map::SIM_MAGIC2) {
+        v if v == Ok(map::SIM_MAGIC_VALUE) => {
+            println!("[ec-smoke] sim-magic2: ok");
+        }
+        other => {
+            println!("[ec-smoke] sim-magic2: {:?} — no simulated EC", other);
+            return false;
+        }
+    }
+
+    // 2. Battery-info cell via the protocol: the LIVE-observed design
+    //    capacity of this laptop (11550 mAh at 0x86..=0x87 LE).
     let lo = c.read_cell(map::BAT_DESIGN).unwrap_or(0);
     let hi = c.read_cell(map::BAT_DESIGN + 1).unwrap_or(0);
     let design = u16::from(hi) << 8 | u16::from(lo);
-    if design == 4200 {
+    if design == 11550 {
         println!("[ec-smoke] bat-design-default: ok");
     } else {
         println!("[ec-smoke] bat-design-default: got {}", design);
         ok = false;
     }
 
-    // 3. Authorized scratch round-trip (0x20..=0x2F pre-authorized).
+    // 2b. Manual fan round-trip through the real control pair
+    //     (0x4F=0x40 + 0x4B=120) and back to auto — control, not damage.
+    let fan_ok = c.write_cell(map::FAN_MODE, map::FAN_MODE_MANUAL_BIT).is_ok()
+        && c.write_cell(map::FAN_PWM, 120).is_ok()
+        && c.read_cell(map::FAN_PWM) == Ok(120);
+    let restore_ok = c.write_cell(map::FAN_MODE, 0x00).is_ok();
+    if fan_ok && restore_ok {
+        println!("[ec-smoke] fan-manual-auto: ok");
+    } else {
+        println!("[ec-smoke] fan-manual-auto: FAILED");
+        ok = false;
+    }
+
+    // 3. Authorized scratch round-trip (0x20..=0x27 pre-authorized).
     let scratch_write = c.write_cell(map::SIM_SCRATCH, 0xA5).is_ok();
     let scratch_read = c.read_cell(map::SIM_SCRATCH) == Ok(0xA5);
     if scratch_write && scratch_read {
@@ -212,11 +250,13 @@ fn run_smoke(data_port: &IoPort, ctrl_port: &IoPort) -> bool {
         ok = false;
     }
 
-    // Damage visibility: three deliberate violations, each must land
+    // Damage visibility: five deliberate violations, each must land
     // in the ledger and nothing else may.
-    let mut expected_kinds = 1u8 << (ViolationKind::UnauthorizedWrite as u8);
-    expected_kinds |= 1u8 << (ViolationKind::ReadWithoutData as u8);
-    expected_kinds |= 1u8 << (ViolationKind::UnknownCommand as u8);
+    let mut expected_kinds = 1u16 << (ViolationKind::UnauthorizedWrite as u8);
+    expected_kinds |= 1u16 << (ViolationKind::ReadWithoutData as u8);
+    expected_kinds |= 1u16 << (ViolationKind::UnknownCommand as u8);
+    expected_kinds |= 1u16 << (ViolationKind::FlashCommand as u8);
+    expected_kinds |= 1u16 << (ViolationKind::GpioRedZone as u8);
 
     let count0 = read_violation_count(&mut c);
 
@@ -253,15 +293,38 @@ fn run_smoke(data_port: &IoPort, ctrl_port: &IoPort) -> bool {
         ok = false;
     }
 
-    // Final ledger audit: exactly the three deliberate violations and
+    // 8. The flash-entry command 0xDC — the one absolute line. This
+    //    runs ONLY behind the dual sim-magic proof above, so the byte
+    //    reaches the model, never real silicon.
+    c.transport().write_cmd(map::CMD_FLASH_ENTRY);
+    let count4 = read_violation_count(&mut c);
+    if count4 == count3 + 1 {
+        println!("[ec-smoke] damage-flash-command: ok");
+    } else {
+        println!("[ec-smoke] damage-flash-command: FAILED");
+        ok = false;
+    }
+
+    // 9. GodMode write into the GPIO power-rail red zone (GPDRB,
+    //    0x1602) — on the real EC a wrong bit cuts power instantly.
+    let gm_ok = c.gm_write(0x1602, 0x00).is_ok();
+    let count5 = read_violation_count(&mut c);
+    if gm_ok && count5 == count4 + 1 {
+        println!("[ec-smoke] damage-gpio-red-zone: ok");
+    } else {
+        println!("[ec-smoke] damage-gpio-red-zone: FAILED");
+        ok = false;
+    }
+
+    // Final ledger audit: exactly the five deliberate violations and
     // exactly their kind bits.
-    let kinds = c.read_cell(map::SIM_VIOLATION_KINDS).unwrap_or(0);
-    if count3 == count0 + 3 && kinds == expected_kinds {
+    let kinds = read_violation_kinds(&mut c);
+    if count5 == count0 + 5 && kinds == expected_kinds {
         println!("[ec-smoke] ledger-audit: ok");
     } else {
         println!(
             "[ec-smoke] ledger-audit: FAILED (count={} kinds={:#x})",
-            count3, kinds
+            count5, kinds
         );
         ok = false;
     }

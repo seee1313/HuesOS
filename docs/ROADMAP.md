@@ -226,13 +226,34 @@ without altering core kernel invariants:
     the named fan-duty write (`ecctl fan`, driver maps the cell by
     controller mode), every write logged, and a sim-only `ecctl selftest`
     control gate (real hardware gets no boot-time writes).
+  * **BIG EC Update** (2026-12-24, merged): the tester's agent fully
+    reverse-engineered this EC's firmware and live-tested the recovered
+    registers on this machine (Linux live image) — the full register table
+    now lives in [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md) §6 and is
+    the single source of truth for code, simulator and docs. Ships: the
+    `huesos-ec-vm` model rewritten faithful to the real map (big-endian
+    fan RPM `0x76..=0x77` and S5 alarm `0xE6..=0xE7`, factory command
+    mailbox `0x30`/`0x32`/`0x33`, GodMode service channel `0xA3`/`0xA2`/
+    `0xA4`/`0xA5` with XRAM alias and chip-ID, real `\_Qxx` query
+    numbers, red-zone violations `FlashCommand`/`GpioRedZone`); the
+    `ecctl fan` bug fixed (the real manual pair is `0x4F`/`0x4B` 0..=200 —
+    the old `0x6d` write would not have controlled the fan on hardware);
+    a 60 s fan-guard watchdog restoring auto mode (red zone #3: manual
+    duty is obeyed even at 95 °C); new console commands `fan auto`/
+    `fan turbo`/`sensors`/`charge-limit`/`wake`/`led`/`fn-lock`/
+    `ec-reset`/`gm-read` (GodMode read-only — no GodMode write exists in
+    the wire); CI gate extended (exactly 5 deliberate violations incl. the
+    flash-entry command and a GPIO red-zone write against the model,
+    GodMode chip-ID, sensors and gm-read console gates).
 
   **Open follow-ups:** record the bare-metal `acpi -b`, `ecctl id`,
-  `ecctl dump` and `ecctl fan` results from the Infinix YL51A5 in
-  [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md); fan RPM/duty surfaces in
-  `acpi`/`btop`; brightness and hotkey write cells are **deferred by tester
-  decision (2026-12-22)** and also await the named AML fields from the raw
-  DSDT/SSDT.
+  `ecctl dump`, `ecctl sensors`, `ecctl fan`/`fan auto`, `ecctl
+  charge-limit`, `ecctl wake` and `ecctl gm-read 0x2000` results from the
+  Infinix YL51A5 in [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md); fan
+  RPM/duty surfaces in `acpi`/`btop`; brightness and hotkey write cells are
+  **deferred by tester decision (2026-12-22)** (the agent's `0x10`/
+  `0xA6`/`0xA7`/GodMode `0x1806` findings make them cheaper) and also
+  await the named AML fields from the raw DSDT/SSDT.
 - **S3 Suspend/Resume (future):** context-preserving suspend-to-RAM with SCI/
   GPE wake, reusing the `_PTS`/`_SST` and FADT PM1 `SLP_TYPa/b` plumbing proven
   by the S5 campaign. Firmware side is known-good: Linux S3 suspend/resume
@@ -256,15 +277,19 @@ without altering core kernel invariants:
   the DoomGeneric objects. `docs/BUILD_WINDOWS.md` documents the WSL2 and
   native paths; the full test/CI gates remain Linux/WSL2-only.
 - **Embedded Controller, native battery telemetry & EC RAM control (PRs
-  #327–#331):** `huesos-ec-vm` + `huesos-ec-proto` (protocol, dynamics,
-  damage detection), `ec_sim=1` kernel PIO loopback + `ec-sim` service +
+  #327–#331 + BIG EC Update):** `huesos-ec-vm` + `huesos-ec-proto`
+  (protocol, dynamics, damage detection, faithful to the recovered Infinix
+  YL51A5 register map), `ec_sim=1` kernel PIO loopback + `ec-sim` service +
   `ci-qemu-ec-sim.sh`, the broker `EmbeddedControl` OpRegion handler so the
   native DSDT `_BIF`/`_BST` battery methods run unchanged, Ring-3
   `driver-host-ec` with `IoPort` grants for `0x62`/`0x66`, the read-only ITE
-  chip-ID probe (`0x2E`/`0x2F`, index `0x20..=0x2F` only) and read-only
-  256-cell RAM sweep, and full EC RAM control (`ecctl id`/`dump`/`get`/`set`/
-  `fan`/`selftest`, every write logged). The EC firmware flash is never
-  written — no flash command exists in the `ec-ctl` wire protocol.
+  chip-ID probe (`0x2E`/`0x2F`, index `0x20..=0x2F` only) plus GodMode
+  chip-ID read, read-only 256-cell RAM sweep, and full EC RAM control on the
+  real register map (`ecctl fan <0..200|auto|turbo>` with a 60 s fan-guard
+  watchdog, `sensors`, `charge-limit`, `wake`, `led`, `fn-lock`, `ec-reset`,
+  `gm-read`, `get`/`set`/`selftest`, every write logged). The EC firmware
+  flash is never written and GodMode is read-only — no flash command and no
+  GodMode write exist in the `ec-ctl` wire protocol.
 - **Self-hosted UEFI/NVMe installer & rollback-safe A/B boot (QEMU-verified
   2026-12-04):** `/bin/install.elf` lays down GPT + FAT32 ESP (A/B slots,
   hash-locked `limine.conf`, signed HBI), flips the active slot atomically,

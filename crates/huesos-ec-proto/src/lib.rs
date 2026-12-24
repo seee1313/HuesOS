@@ -41,6 +41,18 @@ pub const CMD_WR_EC: u8 = 0x81;
 /// Fetch one pending ACPI query event (0x00 when none).
 pub const CMD_QRY: u8 = 0x84;
 
+/// GodMode command: latch address high byte (one data byte follows).
+pub const CMD_GM_ADDR_HI: u8 = 0xA3;
+/// GodMode command: latch address low byte (one data byte follows).
+pub const CMD_GM_ADDR_LO: u8 = 0xA2;
+/// GodMode command: read the addressed internal byte (response on data
+/// port). Full internal XRAM/MMIO access, `0x0000..=0xFFFF`.
+pub const CMD_GM_READ: u8 = 0xA4;
+/// GodMode command: write the addressed internal byte (one data byte
+/// follows). Only the model and host tests use this — no shipped
+/// HuesOS control path can express it.
+pub const CMD_GM_WRITE: u8 = 0xA5;
+
 /// Status bit: output buffer full (response byte ready).
 const ST_OBF: u8 = 1 << 0;
 /// Status bit: input buffer full (EC still accepting).
@@ -92,6 +104,48 @@ impl<T: EcTransport> EcClient<T> {
         self.t.write_cmd(CMD_WR_EC);
         self.wait_ibf_clear()?;
         self.t.write_data(addr);
+        self.wait_ibf_clear()?;
+        self.t.write_data(value);
+        self.wait_ibf_clear()?;
+        Ok(())
+    }
+
+    /// GodMode service-channel read of one internal byte at `addr`
+    /// (`0x0000..=0xFFFF` XRAM/MMIO): latch ADDR_HI (`0xA3`), latch
+    /// ADDR_LO (`0xA2`), then read (`0xA4`). Read-only access to the
+    /// EC internals — chip-ID, power state, PWM registers. The write
+    /// direction exists only in the model and host tests.
+    pub fn gm_read(&mut self, addr: u16) -> Result<u8, EcError> {
+        self.wait_ibf_clear()?;
+        self.t.write_cmd(CMD_GM_ADDR_HI);
+        self.wait_ibf_clear()?;
+        self.t.write_data((addr >> 8) as u8);
+        self.wait_ibf_clear()?;
+        self.t.write_cmd(CMD_GM_ADDR_LO);
+        self.wait_ibf_clear()?;
+        self.t.write_data((addr & 0xFF) as u8);
+        self.wait_ibf_clear()?;
+        self.t.write_cmd(CMD_GM_READ);
+        self.wait_obf_set()?;
+        Ok(self.t.read_data())
+    }
+
+    /// GodMode service-channel write of one internal byte. This is
+    /// the full-access path — including the GPIO power-rail red zone —
+    /// so no shipped HuesOS control path calls it; it exists for the
+    /// model's damage-visibility tests and for harness use. EC flash
+    /// is NOT reachable through GodMode on this firmware family.
+    pub fn gm_write(&mut self, addr: u16, value: u8) -> Result<(), EcError> {
+        self.wait_ibf_clear()?;
+        self.t.write_cmd(CMD_GM_ADDR_HI);
+        self.wait_ibf_clear()?;
+        self.t.write_data((addr >> 8) as u8);
+        self.wait_ibf_clear()?;
+        self.t.write_cmd(CMD_GM_ADDR_LO);
+        self.wait_ibf_clear()?;
+        self.t.write_data((addr & 0xFF) as u8);
+        self.wait_ibf_clear()?;
+        self.t.write_cmd(CMD_GM_WRITE);
         self.wait_ibf_clear()?;
         self.t.write_data(value);
         self.wait_ibf_clear()?;
@@ -209,11 +263,11 @@ mod tests {
     #[test]
     fn reads_default_map_cells() {
         let mut c = EcClient::new(Link::new(), 50);
-        let ac = c.read_cell(map::AC_PRESENT).unwrap_or(0);
-        assert_eq!(ac, 1);
+        let power = c.read_cell(map::POWER_STATUS).unwrap_or(0);
+        assert_eq!(power & map::PWR_AC_BIT, map::PWR_AC_BIT);
         let lo = c.read_cell(map::BAT_DESIGN).unwrap_or(0);
         let hi = c.read_cell(map::BAT_DESIGN + 1).unwrap_or(0);
-        assert_eq!(u16::from(lo) | (u16::from(hi) << 8), 4200);
+        assert_eq!(u16::from(lo) | (u16::from(hi) << 8), 11550);
     }
 
     #[test]
@@ -242,9 +296,9 @@ mod tests {
     #[test]
     fn query_event_and_no_event() {
         let mut c = EcClient::new(Link::new(), 50);
-        c.transport().vm.inject_query(map::EVT_LID);
+        c.transport().vm.inject_query(map::EVT_LID_CLOSE);
         let ev = c.query_event().unwrap_or(0);
-        assert_eq!(ev, map::EVT_LID);
+        assert_eq!(ev, map::EVT_LID_CLOSE);
         assert_eq!(c.query_event(), Err(EcError::NoEvent));
     }
 
@@ -290,10 +344,10 @@ mod tests {
         sc.load_pct = 100;
         c.transport().vm.set_scenario(0, sc);
         c.transport().vm.advance(30_000);
-        let _ = c.read_cell(map::TEMP_CPU);
+        let _ = c.read_cell(map::CPU_TEMP);
         let _ = c.read_cell(map::FAN_RPM);
         let _ = c.read_cell(map::BAT_REMAIN);
-        assert_eq!(c.query_event(), Err(EcError::NoEvent));
+        let _ = c.gm_read(map::GM_POWER_STATE);
         assert_eq!(c.transport().vm.violation_count(), 0);
     }
 
@@ -305,9 +359,40 @@ mod tests {
         sc.load_pct = 100;
         c.transport().vm.set_scenario(0, sc);
         c.transport().vm.advance(60_000);
-        let rpm = c.read_cell(map::FAN_RPM).unwrap_or(0);
+        let rpm_hi = c.read_cell(map::FAN_RPM).unwrap_or(0);
+        let rpm_lo = c.read_cell(map::FAN_RPM + 1).unwrap_or(0);
+        assert!(rpm_hi > 0 || rpm_lo > 0);
         let rate_lo = c.read_cell(map::BAT_RATE).unwrap_or(0);
-        assert!(rpm > 0 || c.read_cell(map::FAN_RPM + 1).unwrap_or(0) > 0);
         assert!(rate_lo > 0);
+    }
+
+    #[test]
+    fn gm_read_reads_chip_id_and_xram() {
+        let mut c = EcClient::new(Link::new(), 50);
+        let id0 = c.gm_read(map::GM_CHIP_ID_FIRST).unwrap_or(0);
+        assert_eq!(id0, map::GM_CHIP_ID_REGS[0]);
+        let ps = c.gm_read(map::GM_POWER_STATE).unwrap_or(0);
+        assert_eq!(ps, 0x01);
+        // XRAM alias: write an EC RAM cell, read it back through
+        // GodMode.
+        let _ = c.write_cell(map::SIM_SCRATCH, 0x3C);
+        let via_gm = c
+            .gm_read(map::GM_XRAM_BASE + u16::from(map::SIM_SCRATCH))
+            .unwrap_or(0);
+        assert_eq!(via_gm, 0x3C);
+        assert_eq!(c.transport().vm.violation_count(), 0);
+    }
+
+    #[test]
+    fn gm_write_to_gpio_red_zone_is_flagged() {
+        let mut c = EcClient::new(Link::new(), 50);
+        let _ = c.gm_write(0x1602, 0x00);
+        let flagged = c
+            .transport()
+            .vm
+            .violations()
+            .iter()
+            .any(|v| v.kind == ViolationKind::GpioRedZone);
+        assert!(flagged, "GPIO red-zone write must be flagged");
     }
 }

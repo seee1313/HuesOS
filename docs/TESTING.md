@@ -491,16 +491,22 @@ The build carries `HUESOS_EC_SMOKE=1`, so init embeds and launches the
 `ec-sim` service, and the HBI command line carries `ec_sim=1`, which routes
 the kernel PIO loopback to the `huesos-ec-vm` model instead of hardware ports
 `0x62`/`0x66`. The gate requires the standard boot markers plus the suite's
-`EC_SMOKE_PASS`, no `EC_SMOKE_FAIL`, and exactly the three deliberate
+`EC_SMOKE_PASS`, no `EC_SMOKE_FAIL`, and exactly the five deliberate
 `EC_VIOLATION` damage lines the suite provokes against the model's
-damage-detection layer. It then asserts the driver side: the ready marker in
-`mode=sim`, the `ec-ctl` channel online, the read-only chip-ID probe line,
-the RAM sweep (`sweep f0:`), the console gate `hsh] ecctl id + sweep OK`,
-the two authorized writes (`write 25=ab`, `write 34=60`), and
-`hsh] ecctl control OK`. The model's violation ledger and harness cells
-(`0xF0..=0xFE`) exist only in `ec_sim=1` boots; on real hardware
-`ecctl selftest` answers an error instead of writing live EC RAM. See
-[EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md).
+damage-detection layer (unauthorized write, read-without-data, unknown
+command, the `0xDC` flash-entry command, and a GodMode write into the GPIO
+power-rail red zone — the last two run only behind the dual sim-magic
+proof, against the model). It then asserts the driver side: the ready
+marker in `mode=sim`, the `ec-ctl` channel online, the read-only chip-ID
+probe line, the GodMode chip-ID line (`gm chip-id 85 31 01`), the RAM sweep
+(`sweep f0:`), the console gates `hsh] ecctl id + sweep OK`,
+`hsh] ecctl sensors OK`, `hsh] ecctl gm-read OK`, the authorized control
+writes on the real register map (`write 25=ab`, `write 4f=40`, `write
+4b=60`, `write 93=50`), and `hsh] ecctl control OK`. The model's violation
+ledger and harness cells (`0xD0..=0xDB`, moved from `0xF0` because the
+real map owns `0xF1`/`0xFD`) exist only in `ec_sim=1` boots; on real
+hardware `ecctl selftest` answers an error instead of writing live EC RAM.
+See [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md).
 
 The installer gates `scripts/ci-qemu-installer-smoke.sh` and
 `scripts/ci-qemu-ab-rollback-smoke.sh` (bare-disk GPT/ESP installation and
@@ -562,7 +568,7 @@ not a spec:
 | `qemu-iommu-vtd` | 3-leg Stage N.2 hardware IOMMU gate (`intel-iommu`, `amd-iommu`, and no-IOMMU `Trusted` fallback), debug **and** release |
 | `qemu-usb-xhci` | Ring-3 USB 3.x `xHCI` + Hub + QMP HID Keyboard/Mouse + BOT `/mnt/usb0` FAT32 R/W persistence under VT-d, debug **and** release |
 | `qemu-e1000e-pcid` | `Intel e1000e` NIC under VT-d with `+pcid,+invpcid` — DHCP/ICMP/TCP-listener smoke on the PCID context-switch path |
-| `qemu-ec-sim` | `HUESOS_EC_SMOKE=1` boot on the `ec_sim=1` model: `EC_SMOKE_PASS`, no `EC_SMOKE_FAIL`, exactly 3 deliberate `EC_VIOLATION` damage lines, chip-ID probe, `ecctl id` + sweep, and the `ecctl selftest` control round-trip (see below) |
+| `qemu-ec-sim` | `HUESOS_EC_SMOKE=1` boot on the `ec_sim=1` model: `EC_SMOKE_PASS`, no `EC_SMOKE_FAIL`, exactly 5 deliberate `EC_VIOLATION` damage lines (incl. `FlashCommand`/`GpioRedZone`), chip-ID + GodMode chip-ID, `ecctl id` + sweep, `ecctl sensors`, `ecctl gm-read`, and the `ecctl selftest` control round-trip on the real register-map cells (see below) |
 | `qemu-power-transition` | `reboot` into a second OVMF boot and natural QEMU exit after ACPI S5 `poweroff`, release SMP2 with an NVMe-backed HxFS volume |
 | `verified-boot-hardening` | `hbi-signature`, `smep-smap`, `key-broker-crash`, `tpm-sealed-key`, and `secure-boot` QEMU gates |
 | `windows-build` | native Windows compile proof: `cargo build -p huesos-boot -Z build-std=…` on `windows-latest` with MSVC host tools + `clang`/`clang++` (the ISO/QEMU/test gates stay Linux-only; see [BUILD_WINDOWS.md](BUILD_WINDOWS.md)) |
