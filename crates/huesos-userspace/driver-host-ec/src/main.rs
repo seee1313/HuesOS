@@ -211,7 +211,10 @@ fn discover(data: &IoPort, ctrl: &IoPort, index: &IoPort, index_data: &IoPort) {
     let g0 = client.gm_read(map::GM_CHIP_ID_FIRST).unwrap_or(0xFF);
     let g1 = client.gm_read(map::GM_CHIP_ID_FIRST + 1).unwrap_or(0xFF);
     let g2 = client.gm_read(map::GM_CHIP_ID_LAST).unwrap_or(0xFF);
-    println!("[driver-host:ec] gm chip-id {:02x} {:02x} {:02x}", g0, g1, g2);
+    println!(
+        "[driver-host:ec] gm chip-id {:02x} {:02x} {:02x}",
+        g0, g1, g2
+    );
     let dump = sweep_ram_cells(&mut client);
     log_sweep(&dump);
 }
@@ -428,15 +431,7 @@ fn serve(
                 }
             }
         }
-        serve_ctl(
-            ctl_service,
-            data,
-            ctrl,
-            index,
-            index_data,
-            mode,
-            &mut guard,
-        );
+        serve_ctl(ctl_service, data, ctrl, index, index_data, mode, &mut guard);
         // Fan guard watchdog: a manual duty left unattended would keep
         // the EC from ramping the fan even at 95 °C (red zone). After
         // the deadline, restore automatic mode and clear turbo.
@@ -540,11 +535,7 @@ fn run_ctl_request(
 }
 
 /// Write one RAM cell, log it, acknowledge.
-fn write_cell_logged(
-    client: &mut EcClient<IoTransport<'_>>,
-    addr: u8,
-    value: u8,
-) -> ctl::Response {
+fn write_cell_logged(client: &mut EcClient<IoTransport<'_>>, addr: u8, value: u8) -> ctl::Response {
     match client.write_cell(addr, value) {
         Ok(()) => {
             log_write(addr, value);
@@ -577,10 +568,7 @@ fn write_fan_manual(
         Ok(()) => {
             log_write(map::FAN_PWM, duty);
             guard.arm(now_ms());
-            println!(
-                "[driver-host:ec] fan guard armed ({} ms)",
-                FAN_GUARD_MS
-            );
+            println!("[driver-host:ec] fan guard armed ({} ms)", FAN_GUARD_MS);
             ctl::Response::Fan {
                 addr: map::FAN_PWM,
                 duty,
@@ -599,7 +587,10 @@ fn restore_fan_auto(client: &mut EcClient<IoTransport<'_>>) {
     if client.write_cell(map::FAN_MODE, 0x00).is_ok() {
         log_write(map::FAN_MODE, 0x00);
     }
-    if client.write_cell(map::FACTORY_ARG, map::FCMD_MAILBOX_RESET).is_ok() {
+    if client
+        .write_cell(map::FACTORY_ARG, map::FCMD_MAILBOX_RESET)
+        .is_ok()
+    {
         log_write(map::FACTORY_ARG, map::FCMD_MAILBOX_RESET);
     }
     if client
@@ -642,7 +633,12 @@ fn read_sensors(client: &mut EcClient<IoTransport<'_>>) -> ctl::Response {
     let cpu = client.read_cell(map::CPU_TEMP).unwrap_or(0xFF);
     let ntc1 = client.read_cell(map::NTC1_TEMP).unwrap_or(0xFF);
     let ntc2 = client.read_cell(map::NTC2_TEMP).unwrap_or(0xFF);
-    ctl::Response::Sensors { rpm, cpu, ntc1, ntc2 }
+    ctl::Response::Sensors {
+        rpm,
+        cpu,
+        ntc1,
+        ntc2,
+    }
 }
 
 /// Set the charge limit (`0x93`), clamped to 1..=100 percent.
