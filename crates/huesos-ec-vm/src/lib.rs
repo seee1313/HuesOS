@@ -597,10 +597,8 @@ impl EcVm {
                 self.ram[usize::from(map::ACPI_OS_ENABLE)] |= map::ACPI_OS_ENABLED_BIT;
             }
             map::TOUCHPAD_MODE => self.push_query(map::EVT_TOUCHPAD),
-            map::EC_RESET => {
-                if value == map::EC_RESET_KEY {
-                    self.ec_reset_armed = true;
-                }
+            map::EC_RESET if value == map::EC_RESET_KEY => {
+                self.ec_reset_armed = true;
             }
             _ => {}
         }

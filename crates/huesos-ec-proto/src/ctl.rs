@@ -315,7 +315,7 @@ pub fn encode_response(response: Response, out: &mut [u8; MAX_RESPONSE_LEN]) -> 
             out[3] = cpu;
             out[4] = ntc1;
             out[5] = ntc2;
-            2 + SENSORS_LEN
+            1 + SENSORS_LEN
         }
         Response::ChargeLimit { pct } => {
             out[0] = RESP_CHARGE_LIMIT;
