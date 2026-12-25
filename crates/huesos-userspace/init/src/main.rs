@@ -1920,10 +1920,13 @@ fn launch_touchpad_platform(
         }
     }
     let mut address = [0u8; 40];
-    let mut writer = FixedWriter::new(&mut address);
-    let _ = writer.write_bytes(b"touchpad:platform:addr=0x");
-    let _ = writer.write_hex_u64(u64::from(platform.slave_address));
-    let _ = bootstrap.write(&address[..writer.len()]);
+    let address_len = {
+        let mut writer = FixedWriter::new(&mut address);
+        let _ = writer.write_bytes(b"touchpad:platform:addr=0x");
+        let _ = writer.write_hex_u64(u64::from(platform.slave_address));
+        writer.len()
+    };
+    let _ = bootstrap.write(&address[..address_len]);
     if let Err((error, _handle)) =
         dm_channel.write_handle(b"touchpad-host", mouse_manager.into_handle())
     {

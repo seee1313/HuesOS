@@ -48,6 +48,13 @@ jobs:
           CARGO_BUILD_JOBS: "2"
         run: |
           set +e
+          # Standalone userspace builds embed sibling ELFs through
+          # env!("HUESOS_*_PATH"); point every such variable at an empty file
+          # so a compile-only check does not need the full kernel build.
+          : > /tmp/empty-elf
+          for v in $(grep -rho 'HUESOS_[A-Z0-9_]*_PATH' src | sort -u); do
+            export "$v=/tmp/empty-elf"
+          done
           cargo check --release --message-format=json > diag.json 2>diag.err
           status=$?
           if [ $status -ne 0 ]; then
