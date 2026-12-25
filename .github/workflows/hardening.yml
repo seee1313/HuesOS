@@ -100,10 +100,6 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
-      - name: Cache cargo target (${{ matrix.profile }} only)
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: huesos-ci-target-iso-${{ matrix.profile }}
       - name: Build selftest ISO (${{ matrix.profile }})
         env:
           CARGO_BUILD_JOBS: "1"
@@ -324,6 +320,39 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: qemu-ec-sim-release-smp2
+          path: ci-artifacts/
+          if-no-files-found: warn
+
+  qemu-i2c-hid-smoke:
+    # Synthetic I2C-HID touchpad boot smoke. The kernel PIO loopback
+    # (i2c_sim=1) serves the simulated I2C controller ports 0x6A/0x6B
+    # from the in-kernel huesos-i2c-hid SyntheticI2cHidTouchpad model;
+    # driver-host-touchpad runs the real HID-over-I2C register protocol
+    # over the IoPort syscalls (descriptor, RESET, SET_POWER, input
+    # report) and must observe the synthetic contact at x=512 y=768.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: I2C-HID touchpad boot smoke
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: bash scripts/ci-qemu-i2c-hid-smoke.sh release 2 180
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qemu-i2c-hid-release-smp2
           path: ci-artifacts/
           if-no-files-found: warn
 
