@@ -293,11 +293,17 @@ mod tests {
 
     #[test]
     fn decodes_coordinates_and_buttons() {
-        let map = compile_report_descriptor(DESCRIPTOR).expect("descriptor");
+        let Ok(map) = compile_report_descriptor(DESCRIPTOR) else {
+            unreachable!()
+        };
         let report = payload(true, 1234, 3210, buttons::LEFT | buttons::MIDDLE);
-        let frame = decode_touch_frame(&map, &report).expect("frame");
+        let Some(frame) = decode_touch_frame(&map, &report) else {
+            unreachable!()
+        };
         assert_eq!(frame.contact_count, 1);
-        let contact = primary_contact(&frame).expect("primary");
+        let Some(contact) = primary_contact(&frame) else {
+            unreachable!()
+        };
         assert_eq!(contact.x, 1234);
         assert_eq!(contact.y, 3210);
         assert_eq!(frame.buttons, buttons::LEFT | buttons::MIDDLE);
@@ -305,11 +311,15 @@ mod tests {
 
     #[test]
     fn sign_extension_round_trips_negative_values() {
-        let map = compile_report_descriptor(&[
+        let descriptor = [
             0x05, 0x01, 0x09, 0x30, 0x15, 0x80, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
-        ])
-        .expect("descriptor");
-        let slot = map.field(FieldKind::X).expect("x");
+        ];
+        let Ok(map) = compile_report_descriptor(&descriptor) else {
+            unreachable!()
+        };
+        let Some(slot) = map.field(FieldKind::X) else {
+            unreachable!()
+        };
         assert_eq!(decode_field(&[0xFF], slot), -1);
         assert_eq!(decode_field(&[0x80], slot), -128);
         assert_eq!(decode_field(&[0x7F], slot), 127);
@@ -317,8 +327,12 @@ mod tests {
 
     #[test]
     fn short_payload_never_reads_out_of_bounds() {
-        let map = compile_report_descriptor(DESCRIPTOR).expect("descriptor");
-        let slot = map.field(FieldKind::Y).expect("y");
+        let Ok(map) = compile_report_descriptor(DESCRIPTOR) else {
+            unreachable!()
+        };
+        let Some(slot) = map.field(FieldKind::Y) else {
+            unreachable!()
+        };
         assert_eq!(decode_field(&[0x00, 0x00], slot), 0);
     }
 }

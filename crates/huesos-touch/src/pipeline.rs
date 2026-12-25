@@ -498,8 +498,12 @@ mod tests {
         let _ = pipeline.process(&frame(&[(2000, 2000)], 0), 40);
         let queued = pipeline.process(&frame(&[], 0), 80);
         assert!(queued >= 2);
-        let first = pipeline.pop().expect("press");
-        let second = pipeline.pop().expect("release");
+        let Some(first) = pipeline.pop() else {
+            unreachable!()
+        };
+        let Some(second) = pipeline.pop() else {
+            unreachable!()
+        };
         assert_eq!(first.buttons & buttons::LEFT, buttons::LEFT);
         assert_eq!(second.buttons & buttons::LEFT, 0);
     }

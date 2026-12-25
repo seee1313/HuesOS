@@ -696,16 +696,24 @@ mod tests {
 
     #[test]
     fn compiles_simple_touchpad_offsets() {
-        let map = compile_report_descriptor(SIMPLE_TOUCHPAD).expect("descriptor compiles");
+        let Ok(map) = compile_report_descriptor(SIMPLE_TOUCHPAD) else {
+            unreachable!()
+        };
         assert!(map.is_touchpad());
-        let tip = map.field(FieldKind::TipSwitch).expect("tip field");
+        let Some(tip) = map.field(FieldKind::TipSwitch) else {
+            unreachable!()
+        };
         assert_eq!(tip.bit_offset, 0);
         assert_eq!(tip.bit_len, 1);
-        let x = map.field(FieldKind::X).expect("x field");
+        let Some(x) = map.field(FieldKind::X) else {
+            unreachable!()
+        };
         // 8 bits of tip+padding, then X.
         assert_eq!(x.bit_offset, 8);
         assert_eq!(x.bit_len, 12);
-        let y = map.field(FieldKind::Y).expect("y field");
+        let Some(y) = map.field(FieldKind::Y) else {
+            unreachable!()
+        };
         assert_eq!(y.bit_offset, 20);
         assert_eq!(map.input_report_bits(0), Some(32));
         assert_eq!(map.input_report_id(), 0);
@@ -717,8 +725,12 @@ mod tests {
         const DESCRIPTOR: &[u8] = &[
             0x05, 0x01, 0x09, 0x30, 0x15, 0x80, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
         ];
-        let map = compile_report_descriptor(DESCRIPTOR).expect("descriptor compiles");
-        let x = map.field(FieldKind::X).expect("x field");
+        let Ok(map) = compile_report_descriptor(DESCRIPTOR) else {
+            unreachable!()
+        };
+        let Some(x) = map.field(FieldKind::X) else {
+            unreachable!()
+        };
         assert!(x.is_signed());
         assert_eq!(x.logical_min, -128);
         assert_eq!(x.logical_max, 127);
@@ -737,8 +749,12 @@ mod tests {
             0x09, 0x30, // Usage (X)
             0x81, 0x02, // Input -> 8-bit X on page 0x01
         ];
-        let map = compile_report_descriptor(DESCRIPTOR).expect("descriptor compiles");
-        let x = map.field(FieldKind::X).expect("x field");
+        let Ok(map) = compile_report_descriptor(DESCRIPTOR) else {
+            unreachable!()
+        };
+        let Some(x) = map.field(FieldKind::X) else {
+            unreachable!()
+        };
         assert_eq!(x.bit_len, 8);
     }
 
@@ -755,12 +771,16 @@ mod tests {
             0x02, // input mode
             0xC0,
         ];
-        let map = compile_report_descriptor(DESCRIPTOR).expect("descriptor compiles");
+        let Ok(map) = compile_report_descriptor(DESCRIPTOR) else {
+            unreachable!()
+        };
         assert_eq!(map.input_report_id(), 1);
         assert_eq!(map.input_report_bits(1), Some(32));
         assert_eq!(map.feature_report_bits(3), Some(8));
         assert!(map.supports_precision_mode());
-        let mode = map.field(FieldKind::InputMode).expect("input mode");
+        let Some(mode) = map.field(FieldKind::InputMode) else {
+            unreachable!()
+        };
         assert_eq!(mode.report_id, 3);
         assert_eq!(mode.logical_max, 3);
     }

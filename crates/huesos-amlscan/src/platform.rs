@@ -297,7 +297,9 @@ mod tests {
         aml[70] = 0;
         aml[71] = 0;
         aml[72] = 0;
-        let device = find_i2c_hid(&aml).expect("device");
+        let Some(device) = find_i2c_hid(&aml) else {
+            unreachable!()
+        };
         assert_eq!(device.slave_address, 0x2C);
         assert_eq!(device.irq, Some(42));
         assert_eq!(device.hid_code, fnv1a(b"PNP0C50"));
