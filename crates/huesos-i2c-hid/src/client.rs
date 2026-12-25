@@ -245,19 +245,22 @@ impl<'a, B: I2cBus> I2cHidClient<'a, B> {
         }
         self.reset()?;
         self.set_power(power::ON)?;
-        if map.supports_precision_mode() {
-            if let Some(slot) = map.field(FieldKind::InputMode) {
-                let mut payload = [0u8; 8];
-                let report_id = slot.report_id;
-                if report_id != 0 {
-                    payload[0] = report_id;
-                }
-                if encode_field(&mut payload, slot, 3) {
-                    let value_start = usize::from(report_id != 0);
-                    let bit_end = usize::from(slot.bit_offset) + usize::from(slot.bit_len);
-                    let data_len = (value_start + bit_end.div_ceil(8)).min(payload.len());
-                    self.set_feature_report(report_id, &payload[value_start..data_len])?;
-                }
+        let input_mode_slot = if map.supports_precision_mode() {
+            map.field(FieldKind::InputMode)
+        } else {
+            None
+        };
+        if let Some(slot) = input_mode_slot {
+            let mut payload = [0u8; 8];
+            let report_id = slot.report_id;
+            if report_id != 0 {
+                payload[0] = report_id;
+            }
+            if encode_field(&mut payload, slot, 3) {
+                let value_start = usize::from(report_id != 0);
+                let bit_end = usize::from(slot.bit_offset) + usize::from(slot.bit_len);
+                let data_len = (value_start + bit_end.div_ceil(8)).min(payload.len());
+                self.set_feature_report(report_id, &payload[value_start..data_len])?;
             }
         }
         self.report_map = Some(map);

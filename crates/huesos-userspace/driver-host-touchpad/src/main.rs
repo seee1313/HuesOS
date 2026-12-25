@@ -492,9 +492,8 @@ fn bring_up_platform(
         let address = candidates[idx];
         idx += 1;
         let mut client = I2cHidClient::new(&mut *bus, address);
-        match client.read_descriptor() {
-            Ok(_) => {}
-            Err(_) => continue,
+        if client.read_descriptor().is_err() {
+            continue;
         }
         match client.bring_up_touchpad(&mut *scratch) {
             Ok(map) if map.is_touchpad() => return Some((map, address)),
