@@ -414,6 +414,8 @@ fn main() {
 
     let ec_smoke = env::var_os("HUESOS_EC_SMOKE").is_some();
     println!("cargo:rerun-if-env-changed=HUESOS_EC_SMOKE");
+    let touchpad_smoke = env::var_os("HUESOS_TOUCHPAD_SMOKE").is_some();
+    println!("cargo:rerun-if-env-changed=HUESOS_TOUCHPAD_SMOKE");
     let ec_sim = if ec_smoke {
         Some(build_userspace_program(
             &userspace_root,
@@ -435,6 +437,18 @@ fn main() {
         &[],
         &[],
     );
+    let driver_host_touchpad = if touchpad_smoke {
+        Some(build_userspace_program(
+            &userspace_root,
+            "driver-host-touchpad",
+            "huesos-driver-host-touchpad",
+            profile,
+            &[],
+            &[],
+        ))
+    } else {
+        None
+    };
     let mut init_env: Vec<(&str, &OsStr)> = vec![
         ("HUESOS_DRIVER_HOST_EC_PATH", driver_host_ec.as_os_str()),
         ("HUESOS_DRIVER_MANAGER_PATH", driver_manager.as_os_str()),
@@ -449,6 +463,9 @@ fn main() {
     ];
     if let Some(ref es) = ec_sim {
         init_env.push(("HUESOS_EC_SIM_PATH", es.as_os_str()));
+    }
+    if let Some(ref tp) = driver_host_touchpad {
+        init_env.push(("HUESOS_DRIVER_HOST_TOUCHPAD_PATH", tp.as_os_str()));
     }
     if let Some(ref fp) = fault_probe {
         init_env.push(("HUESOS_FAULT_PROBE_PATH", fp.as_os_str()));
@@ -465,6 +482,9 @@ fn main() {
     }
     if ec_smoke {
         init_features.push("ec-sim".to_string());
+    }
+    if touchpad_smoke {
+        init_features.push("touchpad-sim".to_string());
     }
     let mut init_args_owned: Vec<String> = Vec::new();
     if !init_features.is_empty() {

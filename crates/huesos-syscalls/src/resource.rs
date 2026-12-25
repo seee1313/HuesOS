@@ -306,6 +306,9 @@ fn ioport_read(port: u16, width: u64) -> u64 {
     if let Some(v) = crate::ec_sim::route_read(port, width) {
         return v;
     }
+    if let Some(v) = crate::i2c_sim::route_read(port, width) {
+        return v;
+    }
     // SAFETY: the port lies inside a range the caller was granted; the
     // capability gate has been performed. Each arm executes exactly one
     // `in` instruction of the requested (naturally aligned) width.
@@ -322,6 +325,9 @@ fn ioport_read(port: u16, width: u64) -> u64 {
 /// [`ioport_read`].
 fn ioport_write(port: u16, width: u64, value: u64) {
     if crate::ec_sim::route_write(port, width, value) {
+        return;
+    }
+    if crate::i2c_sim::route_write(port, width, value) {
         return;
     }
     // SAFETY: same capability contract as `ioport_read`; each arm

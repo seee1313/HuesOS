@@ -19,6 +19,7 @@ pub mod config_mint;
 mod debug;
 mod device_lease;
 pub mod ec_sim;
+pub mod i2c_sim;
 mod entropy;
 mod framebuffer;
 mod futex;

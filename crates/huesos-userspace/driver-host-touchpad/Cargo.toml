@@ -1,0 +1,22 @@
+[package]
+name = "huesos-driver-host-touchpad"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "huesos-driver-host-touchpad"
+path = "src/main.rs"
+
+[dependencies]
+libcanvas = { path = "../libcanvas" }
+huesos-i2c-hid = { path = "../../huesos-i2c-hid" }
+
+[profile.release]
+opt-level = 1
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

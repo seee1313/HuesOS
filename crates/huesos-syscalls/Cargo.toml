@@ -10,6 +10,7 @@ huesos-object = { path = "../huesos-object" }
 huesos-arch = { path = "../huesos-arch" }
 huesos-abi = { path = "../huesos-abi" }
 huesos-ec-vm = { path = "../huesos-ec-vm" }
+huesos-i2c-hid = { path = "../huesos-i2c-hid" }
 huesos-fb = { path = "../huesos-fb" }
 hues-async = { path = "../hues-async" }
 huesos-waitset = { path = "../huesos-waitset" }

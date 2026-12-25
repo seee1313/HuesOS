@@ -318,6 +318,10 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
     if ec_sim_requested {
         huesos_syscalls::ec_sim::enable(|| scheduler::monotonic_ns() / 1_000_000);
     }
+    let i2c_sim_requested = cmdline_flag_present(&verified_hbi, b"i2c_sim=1");
+    if i2c_sim_requested {
+        huesos_syscalls::i2c_sim::enable();
+    }
     let sealed_key_module = verified_hbi
         .get_module(boot::hbi::ModuleType::SealedKey)
         .ok();
