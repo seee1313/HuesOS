@@ -107,7 +107,10 @@ fn run() -> i32 {
                 ThermalSource::None => "none",
             };
             let (state_tok, temp_tok) = if tz.temp_valid() {
-                ("ok", format!("{}.{}C", tz.temp_mc / 1000, (tz.temp_mc.abs() % 1000) / 100))
+                (
+                    "ok",
+                    format!("{}.{}C", tz.temp_mc / 1000, (tz.temp_mc.abs() % 1000) / 100),
+                )
             } else {
                 ("unknown", alloc::string::String::from("unknown"))
             };
@@ -136,7 +139,11 @@ fn run() -> i32 {
         for (idx, bat) in snap.batteries.iter().take(bcount).enumerate() {
             printed_any = true;
             if !bat.present {
-                cu::outln(&format!("Battery {} ({}): not present", idx, bat.name_str()));
+                cu::outln(&format!(
+                    "Battery {} ({}): not present",
+                    idx,
+                    bat.name_str()
+                ));
                 continue;
             }
             let pct = if bat.capacity_pct != BATTERY_PCT_UNKNOWN {
