@@ -10,6 +10,7 @@ path = "src/main.rs"
 [features]
 boot-selftest = ["libcanvas/kernel-smoke-tests"]
 ec-sim = []
+touchpad-sim = []
 
 [dependencies]
 libcanvas = { path = "../libcanvas" }

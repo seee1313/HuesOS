@@ -83,6 +83,7 @@ run_host_tests() {
         -p huesos-web \
         -p huesos-eth \
         -p huesos-amlscan \
+        -p huesos-i2c-hid \
         -p huesos-ec-vm \
         -p huesos-ec-proto \
         --target x86_64-unknown-linux-gnu

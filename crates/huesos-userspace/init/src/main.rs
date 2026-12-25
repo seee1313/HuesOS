@@ -119,6 +119,10 @@ static KEY_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_KEY_BROKER_PATH"));
 /// `HUESOS_EC_SMOKE=1` builds (init `ec-sim` feature).
 #[cfg(feature = "ec-sim")]
 static EC_SIM_ELF: &[u8] = include_bytes!(env!("HUESOS_EC_SIM_PATH"));
+
+/// `HUESOS_TOUCHPAD_SMOKE=1` builds (init `touchpad-sim` feature).
+#[cfg(feature = "touchpad-sim")]
+static TOUCHPAD_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_TOUCHPAD_PATH"));
 static DRIVER_HOST_EC_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_EC_PATH"));
 
 /// ROADMAP Part I.1: set when the kernel cmdline carries `install.auto=1`.
@@ -308,6 +312,11 @@ pub extern "C" fn _start() -> ! {
     // production images intentionally omit the service.
     #[cfg(feature = "ec-sim")]
     let _ = launch_ec_sim(&mut logger);
+
+    // I2C-HID touchpad smoke (test boots only; embedded when built with
+    // HUESOS_TOUCHPAD_SMOKE=1). Quiet launch, same contract as ec-sim.
+    #[cfg(feature = "touchpad-sim")]
+    let _ = launch_touchpad_sim(&mut logger);
 
     // Userspace EC driver (PR-2): owns IoPort 0x62/0x66 and serves the
     // uACPI runtime's EmbeddedControl OpRegion accesses so native DSDT
@@ -1640,6 +1649,84 @@ fn launch_key_broker(logger: &mut InitLogger) -> Option<(Process, Channel, Optio
             None
         }
     }
+}
+
+/// Launch the I2C-HID touchpad smoke service and transfer its two
+/// `IoPort` grants (sim controller index 0x6A + data 0x6B, exclusive)
+/// over the bootstrap channel. Same shape as [`launch_ec_sim`].
+#[cfg(feature = "touchpad-sim")]
+fn launch_touchpad_sim(logger: &mut InitLogger) -> Option<(Process, Channel)> {
+    use libcanvas::manifest::ResourceGrant;
+    use libcanvas::resource::{kind, Resource};
+
+    let index_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x6a,
+        len: 1,
+        exclusive: true,
+    };
+    let data_grant = ResourceGrant {
+        kind: kind::IO_PORT,
+        base: 0x6b,
+        len: 1,
+        exclusive: true,
+    };
+    let mint = |grant: &ResourceGrant| {
+        Resource::create(grant.kind, grant.base, grant.len, grant.exclusive)
+    };
+    let index_port = match mint(&index_grant) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] touchpad-sim: index IoPort mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let data_port = match mint(&data_grant) {
+        Ok(r) => r,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] touchpad-sim: data IoPort mint failed: {}",
+                e.as_str()
+            );
+            return None;
+        }
+    };
+    let (process, bootstrap) =
+        match libcanvas::process::spawn_elf("driver-host-touchpad", TOUCHPAD_ELF) {
+            Ok(pair) => pair,
+            Err(e) => {
+                init_logln!(logger, "[init] touchpad-sim: spawn failed: {}", e.as_str());
+                return None;
+            }
+        };
+    let mut label = [0u8; 96];
+    let index_label_len = format_grant_label(&mut label, "touchpad-sim", &index_grant);
+    let index_label = &label[..index_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(index_label, index_port.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] touchpad-sim: index IoPort transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    let data_label_len = format_grant_label(&mut label, "touchpad-sim", &data_grant);
+    let data_label = &label[..data_label_len.min(label.len())];
+    if let Err((e, _handle)) = bootstrap.write_handle(data_label, data_port.into_handle()) {
+        init_logln!(
+            logger,
+            "[init] touchpad-sim: data IoPort transfer failed: {}",
+            e.as_str()
+        );
+        return None;
+    }
+    init_logln!(logger, "[init] touchpad-sim: launched (I2C-HID smoke)");
+    Some((process, bootstrap))
 }
 
 /// Launch the ec-sim test service and transfer its two `IoPort` grants

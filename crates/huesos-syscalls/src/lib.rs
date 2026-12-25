@@ -23,6 +23,7 @@ mod entropy;
 mod framebuffer;
 mod futex;
 mod handle;
+pub mod i2c_sim;
 mod job;
 mod key;
 mod observe;
