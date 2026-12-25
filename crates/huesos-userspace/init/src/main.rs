@@ -123,7 +123,12 @@ static EC_SIM_ELF: &[u8] = include_bytes!(env!("HUESOS_EC_SIM_PATH"));
 /// I2C-HID touchpad driver, embedded in every image; init launches it when
 /// the ACPI archive exposes a DesignWare controller, and the `touchpad-sim`
 /// feature additionally launches it against the loopback IoPorts.
+#[cfg(feature = "touchpad-image")]
 static TOUCHPAD_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_TOUCHPAD_PATH"));
+/// Standalone `cargo build` of init (host tests, format-only builds) has no
+/// embedded driver; the ACPI platform path then degrades to "no touchpad".
+#[cfg(not(feature = "touchpad-image"))]
+static TOUCHPAD_ELF: &[u8] = &[];
 static DRIVER_HOST_EC_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_EC_PATH"));
 
 /// ROADMAP Part I.1: set when the kernel cmdline carries `install.auto=1`.
@@ -1759,6 +1764,9 @@ fn prepare_touchpad_platform(
 ) -> Option<PlatformTouchpad> {
     use libcanvas::resource::kind;
 
+    if TOUCHPAD_ELF.is_empty() {
+        return None;
+    }
     let (controller, hid, snapshot_id) = discover_i2c_touchpad(tables)?;
     let device_id = (u64::from(hid.hid_code) << 32) | u64::from(hid.slave_address);
     let lease = match libcanvas::device_lease::create_acpi_platform(
@@ -1867,7 +1875,7 @@ fn launch_touchpad_platform(
         return;
     }
     if let Err((error, _handle)) =
-        bootstrap.write_handle(b"driver-host-touchpad:lease", platform.lease.into_raw())
+        bootstrap.write_handle(b"driver-host-touchpad:lease", platform.lease)
     {
         init_logln!(
             logger,
@@ -1886,7 +1894,7 @@ fn launch_touchpad_platform(
     let mut label = [0u8; 96];
     let mmio_label_len = format_grant_label(&mut label, "driver-host-touchpad", &mmio_grant);
     let mmio_label = &label[..mmio_label_len.min(label.len())];
-    if let Err((error, _handle)) = bootstrap.write_handle(mmio_label, platform.mmio.into_raw()) {
+    if let Err((error, _handle)) = bootstrap.write_handle(mmio_label, platform.mmio) {
         init_logln!(
             logger,
             "[init] touchpad: MMIO transfer failed: {}",
@@ -1903,7 +1911,7 @@ fn launch_touchpad_platform(
         };
         let irq_label_len = format_grant_label(&mut label, "driver-host-touchpad", &irq_grant);
         let irq_label = &label[..irq_label_len.min(label.len())];
-        if let Err((error, _handle)) = bootstrap.write_handle(irq_label, irq.into_raw()) {
+        if let Err((error, _handle)) = bootstrap.write_handle(irq_label, irq) {
             init_logln!(
                 logger,
                 "[init] touchpad: IRQ transfer failed: {}",

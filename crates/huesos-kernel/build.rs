@@ -483,6 +483,9 @@ fn main() {
     if ec_smoke {
         init_features.push("ec-sim".to_string());
     }
+    // The driver ELF is embedded in every image (the platform path needs
+    // it); `touchpad-smoke` additionally selects the loopback launch.
+    init_features.push("touchpad-image".to_string());
     if touchpad_smoke {
         init_features.push("touchpad-sim".to_string());
     }
