@@ -419,12 +419,13 @@ fn run_platform(
     // its interrupt line. The controller is still polled *inside* a
     // transfer (the DesignWare has no usable per-report DMA), but the driver
     // no longer wakes every 2 ms to ask an idle bus.
-    let mut irq_endpoint: Option<(Interrupt, Port)> = grants.irq.take().and_then(|(handle, gsi)| {
-        let interrupt = Interrupt::create_gsi_from_resource(&handle, gsi).ok()?;
-        let port = Port::create().ok()?;
-        interrupt.bind_port(&port, IRQ_KEY).ok()?;
-        Some((interrupt, port))
-    });
+    let mut irq_endpoint: Option<(Interrupt, Port)> =
+        grants.irq.take().and_then(|(handle, gsi)| {
+            let interrupt = Interrupt::create_gsi_from_resource(&handle, gsi).ok()?;
+            let port = Port::create().ok()?;
+            interrupt.bind_port(&port, IRQ_KEY).ok()?;
+            Some((interrupt, port))
+        });
     match irq_endpoint.as_ref() {
         Some((_, port)) => {
             // Drop anything the controller latched before the bind.
