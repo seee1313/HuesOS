@@ -1,0 +1,15 @@
+[package]
+name = "huesos-dw-i2c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# DesignWare `DW_apb_i2c` master core (the controller behind Intel LPSS
+# I2C, where the I2C-HID touchpad sits on real Infinix hardware). The
+# crate implements `huesos_i2c_hid::I2cBus` over a 32-bit register
+# accessor, so the shared HID-over-I2C client drives real silicon and
+# the in-memory model with the same code. Polling only, no interrupts,
+# no allocation, no `unsafe`.
+
+[dependencies]
+huesos-i2c-hid = { path = "../huesos-i2c-hid" }
