@@ -114,15 +114,20 @@ mod tests {
         assert_eq!(result, Err(I2cError::Asleep));
     }
 
-    // A contact has to be queued AFTER bring-up: RESET (part of bring-up)
-    // clears the pending queue by design, which is what
-    // `reset_clears_power_and_pending_contact` pins down.
+    // Contacts are queued after bring-up, because RESET (part of bring-up)
+    // clears the pending queue by design — `reset_clears_power_and_pending_contact`
+    // pins that behaviour down. Bring-up therefore lives in its own scope:
+    // the client holds `&mut bus`, so it must be released before the test
+    // touches the pad directly.
     #[test]
     fn queued_contact_arrives_with_coordinates() {
         let mut bus = MockBus::new();
-        let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
-        assert!(client.bring_up().is_ok());
+        {
+            let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
+            assert!(client.bring_up().is_ok());
+        }
         bus.pad_mut().queue_contact(contact(1, 0x123, 0x456, true));
+        let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
         let result = client.read_touch_contact();
         assert!(result.is_ok());
         assert_eq!(result.unwrap_or(None), Some(contact(1, 0x123, 0x456, true)));
@@ -132,9 +137,12 @@ mod tests {
     #[test]
     fn second_read_yields_no_contact() {
         let mut bus = MockBus::new();
-        let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
-        assert!(client.bring_up().is_ok());
+        {
+            let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
+            assert!(client.bring_up().is_ok());
+        }
         bus.pad_mut().queue_contact(contact(0, 10, 20, true));
+        let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
         let first = client.read_touch_contact();
         assert_eq!(first.unwrap_or(None), Some(contact(0, 10, 20, true)));
         let result = client.read_touch_contact();
