@@ -310,10 +310,10 @@ impl DeviceLease {
         let inner = self.inner.lock();
         inner.setup_mapping
             || inner.iommu_bound
-            && matches!(
-                inner.state,
-                DeviceLeaseState::Configured | DeviceLeaseState::Online
-            )
+                && matches!(
+                    inner.state,
+                    DeviceLeaseState::Configured | DeviceLeaseState::Online
+                )
     }
 
     /// Return `true` if the lease has been revoked (`Removing`/`Removed`/`Failed`).

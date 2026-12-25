@@ -3361,14 +3361,12 @@ fn establish_device_leases(
                 continue;
             };
             let device_id = packed | (1u64 << 32);
-            let Ok(handle) =
-                libcanvas::device_lease::create_with_setup_mapping(
-                    lease_auth,
-                    device_id,
-                    snapshot_id,
-                    packed,
-                )
-            else {
+            let Ok(handle) = libcanvas::device_lease::create_with_setup_mapping(
+                lease_auth,
+                device_id,
+                snapshot_id,
+                packed,
+            ) else {
                 println!(
                     "[pci-manager] obs g2-lease bdf={:02x}:{:02x}.{} status=create-failed",
                     addr.bus(),
