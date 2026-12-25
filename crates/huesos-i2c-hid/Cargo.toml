@@ -15,3 +15,11 @@ license = "MIT"
 # kernel workspace and by the standalone driver-host-touchpad build.
 
 [dependencies]
+
+# Standalone workspace (like the userspace driver hosts): the crate is
+# consumed by both the kernel workspace (huesos-syscalls) and the
+# standalone driver-host-touchpad build. Keeping it outside the kernel
+# workspace members list prevents cargo from mixing the two build
+# graphs (that mixing broke the userspace-target build of
+# driver-host-touchpad with 'can't find crate for core' in log).
+[workspace]

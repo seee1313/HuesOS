@@ -22,7 +22,6 @@ members = [
     "crates/huesos-amlscan",
     "crates/huesos-ec-vm",
     "crates/huesos-ec-proto",
-    "crates/huesos-i2c-hid",
     "crates/huesos-decoder-fuzz",
     "crates/huesos-lifecycle",
     "crates/huesos-iommu",
