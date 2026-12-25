@@ -1,0 +1,49 @@
+# TEMPORARY diagnostic workflow (remove before merge): compile-only check of
+# the userspace crates touched by the touchpad/platform-lease work, so the
+# Rust errors surface in minutes instead of after the full hardening job.
+name: userspace check
+
+on:
+  pull_request:
+  push:
+    branches: ["arena/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: userspace-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - init
+          - driver-host-touchpad
+          - driver-manager
+          - pci-manager
+          - driver-host-eth
+          - driver-host-nvme
+          - driver-host-snd
+          - acpi-manager
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,rustfmt,clippy
+          rustup default nightly-2026-03-01
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/huesos-userspace/${{ matrix.dir }} -> target
+          shared-key: userspace-check-${{ matrix.dir }}
+      - name: cargo check
+        working-directory: crates/huesos-userspace/${{ matrix.dir }}
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: cargo check --release --message-format=short
