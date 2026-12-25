@@ -88,8 +88,11 @@ if ! grep -q 'driver-host:touchpad] I2C-HID touchpad report OK' "$log"; then
     exit 1
 fi
 
-# No protocol step may have failed anywhere in the boot.
-if grep -q 'driver-host:touchpad: error\|driver-host:touchpad: missing-caps\|driver-host:touchpad] I2C-HID bring-up failed\|driver-host:touchpad] input report failed' "$log"; then
+# No protocol step may have failed anywhere in the boot. The patterns
+# are the driver's own serial lines (its bootstrap messages go to init,
+# not to the log), and 'no contact pending' is included because the
+# demo contact must arrive on the first read.
+if grep -q 'driver-host:touchpad] missing IoPort grants\|driver-host:touchpad] I2C-HID bring-up failed\|driver-host:touchpad] input report failed\|driver-host:touchpad] no contact pending' "$log"; then
     annotate error "ci-qemu-i2c-hid: touchpad driver reported an error (profile=$profile smp=$cpus)"
     dump_i2c_lines
     exit 1
