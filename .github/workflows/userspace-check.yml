@@ -46,4 +46,4 @@ jobs:
         working-directory: crates/huesos-userspace/${{ matrix.dir }}
         env:
           CARGO_BUILD_JOBS: "2"
-        run: cargo check --release --message-format=short
+        run: cargo check --release
