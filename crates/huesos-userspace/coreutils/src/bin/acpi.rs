@@ -107,19 +107,12 @@ fn run() -> i32 {
                 ThermalSource::None => "none",
             };
             let (state_tok, temp_tok) = if tz.temp_valid() {
-                (
-                    "ok",
-                    format!("{}.{}C", tz.temp_mc / 1000, (tz.temp_mc.abs() % 1000) / 100),
-                )
+                ("ok", format!("{}.{}C", tz.temp_mc / 1000, (tz.temp_mc.abs() % 1000) / 100))
             } else {
                 ("unknown", alloc::string::String::from("unknown"))
             };
             let crit_tok = if tz.flags & THERMAL_FLAG_CRIT_VALID != 0 {
-                format!(
-                    "{}.{}C",
-                    tz.crit_mc / 1000,
-                    (tz.crit_mc.abs() % 1000) / 100
-                )
+                format!("{}.{}C", tz.crit_mc / 1000, (tz.crit_mc.abs() % 1000) / 100)
             } else {
                 alloc::string::String::from("unknown")
             };

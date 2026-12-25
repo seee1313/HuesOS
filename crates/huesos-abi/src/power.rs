@@ -347,8 +347,7 @@ impl BatteryRecord {
         if !self.present {
             return false;
         }
-        (self.diag & (BAT_DIAG_INFO_OK | BAT_DIAG_BST_OK))
-            != (BAT_DIAG_INFO_OK | BAT_DIAG_BST_OK)
+        (self.diag & (BAT_DIAG_INFO_OK | BAT_DIAG_BST_OK)) != (BAT_DIAG_INFO_OK | BAT_DIAG_BST_OK)
     }
 
     /// Trim NUL/ASCII whitespace from `name`.
