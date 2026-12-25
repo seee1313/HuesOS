@@ -6,7 +6,7 @@
 //! register is `I2cError::Malformed`. The tests below run the full
 //! bring-up and input-report cycle through [`client::I2cHidClient`].
 
-use crate::model::{is_touchpad_addr, SyntheticI2cHidTouchpad, DEFAULT_TOUCHPAD_ADDR};
+use crate::model::{is_touchpad_addr, SyntheticI2cHidTouchpad};
 use crate::{I2cBus, I2cError};
 
 /// In-memory I2C bus hosting one synthetic touchpad.
@@ -59,7 +59,7 @@ impl I2cBus for MockBus {
 mod tests {
     use super::*;
     use crate::client::{HidDescriptor, I2cHidClient};
-    use crate::model::SYNTHETIC_DESCRIPTOR;
+    use crate::model::{DEFAULT_TOUCHPAD_ADDR, SYNTHETIC_DESCRIPTOR};
     use crate::report::TouchContact;
 
     fn contact(id: u8, x: u16, y: u16, tip: bool) -> TouchContact {
