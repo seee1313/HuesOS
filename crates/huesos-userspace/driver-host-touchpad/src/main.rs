@@ -34,9 +34,9 @@ use huesos_i2c_hid::report::TouchContact;
 use huesos_i2c_hid::{I2cBus, I2cError};
 use huesos_touch::{TouchConfig, TouchPipeline};
 use libcanvas::channel::bootstrap;
+use libcanvas::port::Port;
 use libcanvas::resource::{IoPort, MappedWindow};
 use libcanvas::{println, Channel, ErrorCode, Handle, Signals, WaitItem};
-use libcanvas::port::Port;
 
 const READY_MESSAGE: &[u8] = b"driver-host:touchpad:ready";
 /// Must match `I2cHidClient::MAX_REPORT_DESCRIPTOR`.
@@ -162,7 +162,10 @@ impl Grants {
 }
 
 fn parse_hex(s: &str) -> Option<u64> {
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     u64::from_str_radix(s, 16).ok()
 }
 
@@ -254,7 +257,8 @@ pub extern "C" fn _start() -> ! {
 }
 
 fn run_sim(bootstrap: Channel, mut grants: Grants) -> ! {
-    let (Some(index_port), Some(data_port)) = (grants.ports[0].take(), grants.ports[1].take()) else {
+    let (Some(index_port), Some(data_port)) = (grants.ports[0].take(), grants.ports[1].take())
+    else {
         libcanvas::process::exit(-1);
     };
     let mut bus = SimI2cBus {
@@ -359,7 +363,8 @@ fn run_platform(bootstrap: Channel, mmio_handle: Handle, base: u64, len: u64, gr
     }
 
     let mut desc_scratch = [0u8; REPORT_DESCRIPTOR_MAX];
-    let (map, address) = match bring_up_platform(&mut bus, grants.platform_addr, &mut desc_scratch) {
+    let (map, address) = match bring_up_platform(&mut bus, grants.platform_addr, &mut desc_scratch)
+    {
         Some(result) => result,
         None => {
             println!("[driver-host:touchpad] no I2C-HID touchpad answered on the bus");

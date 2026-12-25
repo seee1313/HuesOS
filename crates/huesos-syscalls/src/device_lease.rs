@@ -5,8 +5,8 @@ use huesos_abi::pci_lease::{
     revoke_flags, DeviceLeaseBindPortArgs, DeviceLeaseCreateArgs, DeviceLeaseInfo,
     DeviceLeaseMintResourceArgs,
 };
-use huesos_object::DeviceSource;
 use huesos_abi::{ErrorCode, HandleValue, ResourceKindAbi};
+use huesos_object::DeviceSource;
 use huesos_object::{
     current_process, unregister_object, DeviceLease, DeviceLeaseError, Handle, KernelObject,
     KernelObjectExt, Port, Resource, ResourceError, ResourceKind, Rights,

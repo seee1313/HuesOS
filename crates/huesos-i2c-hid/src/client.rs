@@ -185,11 +185,8 @@ impl<'a, B: I2cBus> I2cHidClient<'a, B> {
         payload[2..2 + data.len()].copy_from_slice(data);
         self.bus
             .write_reg(self.addr, descriptor.command_reg, &[command::SET_REPORT])?;
-        self.bus.write_reg(
-            self.addr,
-            descriptor.data_reg,
-            &payload[..2 + data.len()],
-        )
+        self.bus
+            .write_reg(self.addr, descriptor.data_reg, &payload[..2 + data.len()])
     }
 
     /// Full device bring-up: descriptor, RESET, power on.
@@ -257,8 +254,7 @@ impl<'a, B: I2cBus> I2cHidClient<'a, B> {
                 }
                 if encode_field(&mut payload, slot, 3) {
                     let value_start = usize::from(report_id != 0);
-                    let bit_end =
-                        usize::from(slot.bit_offset) + usize::from(slot.bit_len);
+                    let bit_end = usize::from(slot.bit_offset) + usize::from(slot.bit_len);
                     let data_len = (value_start + (bit_end + 7) / 8).min(payload.len());
                     self.set_feature_report(report_id, &payload[value_start..data_len])?;
                 }

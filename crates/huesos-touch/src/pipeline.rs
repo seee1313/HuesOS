@@ -220,8 +220,8 @@ impl TouchPipeline {
         if span <= 0 || extent == 0 {
             return 0;
         }
-        let numerator = i64::from(raw.saturating_sub(min))
-            .saturating_mul(i64::from(extent.saturating_sub(1)));
+        let numerator =
+            i64::from(raw.saturating_sub(min)).saturating_mul(i64::from(extent.saturating_sub(1)));
         numerator.saturating_mul(ONE) / span
     }
 
@@ -317,11 +317,8 @@ impl TouchPipeline {
                         if dt_q > 0 && delta != 0 {
                             let px_per_s = div(delta, dt_q);
                             let ticks_per_s = div(px_per_s, step);
-                            self.scroll_velocity = clamp(
-                                ticks_per_s.saturating_mul(direction),
-                                -8 * ONE,
-                                8 * ONE,
-                            );
+                            self.scroll_velocity =
+                                clamp(ticks_per_s.saturating_mul(direction), -8 * ONE, 8 * ONE);
                         }
                     }
                     self.buttons = buttons_now;
@@ -434,7 +431,6 @@ impl TouchPipeline {
             self.inertia_accum = 0;
         }
     }
-
 }
 
 #[cfg(test)]

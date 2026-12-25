@@ -1717,7 +1717,11 @@ fn discover_i2c_touchpad(
         let mut cursor = 0u64;
         while cursor < table_len {
             let chunk = usize::try_from((table_len - cursor).min(window.len() as u64)).ok()?;
-            if tables.read(entry.offset + cursor, &mut window[..chunk]).ok()? != chunk {
+            if tables
+                .read(entry.offset + cursor, &mut window[..chunk])
+                .ok()?
+                != chunk
+            {
                 break;
             }
             if controller.is_none() {
@@ -1793,23 +1797,16 @@ fn prepare_touchpad_platform(
         }
     };
     let irq = hid.irq.and_then(|vector| {
-        libcanvas::device_lease::mint_resource(
-            &lease,
-            kind::IRQ,
-            1,
-            u64::from(vector),
-            1,
-            true,
-        )
-        .map_err(|error| {
-            init_logln!(
-                logger,
-                "[init] touchpad: leased IRQ {} mint failed: {}",
-                vector,
-                error.as_str()
-            );
-        })
-        .ok()
+        libcanvas::device_lease::mint_resource(&lease, kind::IRQ, 1, u64::from(vector), 1, true)
+            .map_err(|error| {
+                init_logln!(
+                    logger,
+                    "[init] touchpad: leased IRQ {} mint failed: {}",
+                    vector,
+                    error.as_str()
+                );
+            })
+            .ok()
     });
     init_logln!(
         logger,
@@ -1858,7 +1855,8 @@ fn launch_touchpad_platform(
         init_logln!(logger, "[init] touchpad: mouse channel pair failed");
         return;
     };
-    if let Err((error, _handle)) = bootstrap.write_handle(b"mouse:submit", mouse_driver.into_handle())
+    if let Err((error, _handle)) =
+        bootstrap.write_handle(b"mouse:submit", mouse_driver.into_handle())
     {
         init_logln!(
             logger,
@@ -1867,10 +1865,9 @@ fn launch_touchpad_platform(
         );
         return;
     }
-    if let Err((error, _handle)) = bootstrap.write_handle(
-        b"driver-host-touchpad:lease",
-        platform.lease.into_handle(),
-    ) {
+    if let Err((error, _handle)) =
+        bootstrap.write_handle(b"driver-host-touchpad:lease", platform.lease.into_handle())
+    {
         init_logln!(
             logger,
             "[init] touchpad: lease transfer failed: {}",
