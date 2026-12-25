@@ -41,16 +41,28 @@ pub const SEARCH_WINDOW: usize = 4096;
 pub const MAX_CONTROLLER_WINDOW: u32 = 0x1_0000;
 
 /// ACPI `_HID` values used by Synopsys DesignWare I2C controllers.
+const AMDI0010: &[u8] = b"AMDI0010";
+const AMDI0011: &[u8] = b"AMDI0011";
+const AMDI0019: &[u8] = b"AMDI0019";
+const INTEL_BSW_I2C: &[u8] = b"80860F41";
+const INTEL_BSW_I2C_ALT: &[u8] = b"808622C1";
+
+/// All DesignWare controller `_HID` values recognised by the scanner.
 pub const DESIGNWARE_HIDS: [&[u8]; 5] = [
-    &b"AMDI0010"[..],
-    &b"AMDI0011"[..],
-    &b"AMDI0019"[..],
-    &b"80860F41"[..],
-    &b"808622C1"[..],
+    AMDI0010,
+    AMDI0011,
+    AMDI0019,
+    INTEL_BSW_I2C,
+    INTEL_BSW_I2C_ALT,
 ];
 
 /// ACPI `_HID`/`_CID` of a HID-over-I2C touchpad.
-pub const I2C_HID_IDS: [&[u8]; 3] = [&b"PNP0C50"[..], &b"PNP0C51"[..], &b"MSFT0001"[..]];
+const PNP0C50: &[u8] = b"PNP0C50";
+const PNP0C51: &[u8] = b"PNP0C51";
+const MSFT0001: &[u8] = b"MSFT0001";
+
+/// All HID-over-I2C device `_HID`/`_CID` values recognised by the scanner.
+pub const I2C_HID_IDS: [&[u8]; 3] = [PNP0C50, PNP0C51, MSFT0001];
 
 /// One DesignWare controller memory window from `_CRS`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
