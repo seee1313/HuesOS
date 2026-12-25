@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn finds_hid_device_address_and_irq() {
         let mut aml = [0u8; 256];
-        aml[8..16].copy_from_slice(b"PNP0C50");
+        aml[8..15].copy_from_slice(b"PNP0C50");
         push_i2c_serial(&mut aml, 32, 0x2C);
         aml[64] = 0x89;
         aml[65] = 9;
@@ -320,14 +320,14 @@ mod tests {
     #[test]
     fn missing_crs_is_not_a_device() {
         let mut aml = [0u8; 64];
-        aml[8..16].copy_from_slice(b"PNP0C50");
+        aml[8..15].copy_from_slice(b"PNP0C50");
         assert_eq!(find_i2c_hid(&aml), None);
     }
 
     #[test]
     fn bounded_search_ignores_crs_far_away() {
         let mut aml = [0u8; SEARCH_WINDOW + 512];
-        aml[8..16].copy_from_slice(b"PNP0C50");
+        aml[8..15].copy_from_slice(b"PNP0C50");
         let far = SEARCH_WINDOW + 64;
         push_i2c_serial(&mut aml, far, 0x2C);
         assert_eq!(find_i2c_hid(&aml), None);
