@@ -785,9 +785,9 @@ mod tests {
 
     #[test]
     fn truncated_item_is_rejected() {
-        assert_eq!(
+        assert!(matches!(
             compile_report_descriptor(&[0x05]),
             Err(DescriptorError::Truncated)
-        );
+        ));
     }
 }
