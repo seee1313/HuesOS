@@ -997,6 +997,18 @@ fn insert_new_hotplug_endpoints(
                 println!("[pci-manager] hotplug NVMe {:?} DMA mint failed", address);
                 continue;
             };
+            // Install the hardware IOMMU domain before anyone can map this
+            // lease's MMIO (the kernel gate is evaluated at map time). The
+            // later attach from DriverManager reuses the same domain.
+            if let Err(error) =
+                libcanvas::device_lease::attach_dma(&handle, &dma_handle, info.generation)
+            {
+                println!(
+                    "[pci-manager] hotplug NVMe {:?} IOMMU attach failed: {}",
+                    address,
+                    error.as_str()
+                );
+            }
             let Ok(lease_for_manager) =
                 handle.duplicate(rights::READ | rights::WRITE | rights::TRANSFER)
             else {

@@ -120,8 +120,9 @@ static KEY_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_KEY_BROKER_PATH"));
 #[cfg(feature = "ec-sim")]
 static EC_SIM_ELF: &[u8] = include_bytes!(env!("HUESOS_EC_SIM_PATH"));
 
-/// `HUESOS_TOUCHPAD_SMOKE=1` builds (init `touchpad-sim` feature).
-#[cfg(feature = "touchpad-sim")]
+/// I2C-HID touchpad driver, embedded in every image; init launches it when
+/// the ACPI archive exposes a DesignWare controller, and the `touchpad-sim`
+/// feature additionally launches it against the loopback IoPorts.
 static TOUCHPAD_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_TOUCHPAD_PATH"));
 static DRIVER_HOST_EC_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_EC_PATH"));
 
@@ -1866,7 +1867,7 @@ fn launch_touchpad_platform(
         return;
     }
     if let Err((error, _handle)) =
-        bootstrap.write_handle(b"driver-host-touchpad:lease", platform.lease.into_handle())
+        bootstrap.write_handle(b"driver-host-touchpad:lease", platform.lease.into_raw())
     {
         init_logln!(
             logger,
@@ -1885,7 +1886,7 @@ fn launch_touchpad_platform(
     let mut label = [0u8; 96];
     let mmio_label_len = format_grant_label(&mut label, "driver-host-touchpad", &mmio_grant);
     let mmio_label = &label[..mmio_label_len.min(label.len())];
-    if let Err((error, _handle)) = bootstrap.write_handle(mmio_label, platform.mmio.into_handle()) {
+    if let Err((error, _handle)) = bootstrap.write_handle(mmio_label, platform.mmio.into_raw()) {
         init_logln!(
             logger,
             "[init] touchpad: MMIO transfer failed: {}",
@@ -1902,7 +1903,7 @@ fn launch_touchpad_platform(
         };
         let irq_label_len = format_grant_label(&mut label, "driver-host-touchpad", &irq_grant);
         let irq_label = &label[..irq_label_len.min(label.len())];
-        if let Err((error, _handle)) = bootstrap.write_handle(irq_label, irq.into_handle()) {
+        if let Err((error, _handle)) = bootstrap.write_handle(irq_label, irq.into_raw()) {
             init_logln!(
                 logger,
                 "[init] touchpad: IRQ transfer failed: {}",
