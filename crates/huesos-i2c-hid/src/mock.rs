@@ -114,26 +114,29 @@ mod tests {
         assert_eq!(result, Err(I2cError::Asleep));
     }
 
+    // A contact has to be queued AFTER bring-up: RESET (part of bring-up)
+    // clears the pending queue by design, which is what
+    // `reset_clears_power_and_pending_contact` pins down.
     #[test]
     fn queued_contact_arrives_with_coordinates() {
         let mut bus = MockBus::new();
-        bus.pad_mut().queue_contact(contact(1, 0x123, 0x456, true));
         let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
         assert!(client.bring_up().is_ok());
+        bus.pad_mut().queue_contact(contact(1, 0x123, 0x456, true));
         let result = client.read_touch_contact();
         assert!(result.is_ok());
-        let parsed = result.unwrap_or(None);
-        assert_eq!(parsed, Some(contact(1, 0x123, 0x456, true)));
+        assert_eq!(result.unwrap_or(None), Some(contact(1, 0x123, 0x456, true)));
         assert_eq!(bus.pad().reports_served(), 1);
     }
 
     #[test]
     fn second_read_yields_no_contact() {
         let mut bus = MockBus::new();
-        bus.pad_mut().queue_contact(contact(0, 10, 20, true));
         let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
         assert!(client.bring_up().is_ok());
-        assert!(client.read_touch_contact().is_ok());
+        bus.pad_mut().queue_contact(contact(0, 10, 20, true));
+        let first = client.read_touch_contact();
+        assert_eq!(first.unwrap_or(None), Some(contact(0, 10, 20, true)));
         let result = client.read_touch_contact();
         assert!(result.is_ok());
         assert_eq!(result.unwrap_or(None), None);
