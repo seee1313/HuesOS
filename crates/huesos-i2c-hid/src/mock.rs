@@ -128,6 +128,9 @@ mod tests {
         }
         bus.pad_mut().queue_contact(contact(1, 0x123, 0x456, true));
         let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
+        // A fresh client has no cached descriptor, so it must read one
+        // before it can address the input register.
+        assert!(client.read_descriptor().is_ok());
         let result = client.read_touch_contact();
         assert!(result.is_ok());
         assert_eq!(result.unwrap_or(None), Some(contact(1, 0x123, 0x456, true)));
@@ -143,6 +146,7 @@ mod tests {
         }
         bus.pad_mut().queue_contact(contact(0, 10, 20, true));
         let mut client = I2cHidClient::new(&mut bus, DEFAULT_TOUCHPAD_ADDR);
+        assert!(client.read_descriptor().is_ok());
         let first = client.read_touch_contact();
         assert_eq!(first.unwrap_or(None), Some(contact(0, 10, 20, true)));
         let result = client.read_touch_contact();
