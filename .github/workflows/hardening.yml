@@ -100,13 +100,9 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
-      - name: Cache cargo target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: huesos-ci-target
       - name: Build selftest ISO (${{ matrix.profile }})
         env:
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "1"
         run: |
           case "${{ matrix.profile }}" in
             debug) HUESOS_BOOT_SELFTEST=1 make iso PROFILE=debug ;;
