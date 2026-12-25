@@ -75,7 +75,7 @@ pub fn decode_field(payload: &[u8], slot: &FieldSlot) -> i32 {
     let total_bits = (payload.len() as u32).saturating_mul(8);
     if start
         .checked_add(bit_len)
-        .map_or(true, |end| end > total_bits)
+        .is_none_or(|end| end > total_bits)
     {
         return 0;
     }

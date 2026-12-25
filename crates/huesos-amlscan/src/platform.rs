@@ -116,7 +116,7 @@ pub fn find_i2c_hid(aml: &[u8]) -> Option<I2cHidDevice> {
 }
 
 /// FNV-1a over the HID string: stable across boots, no allocation.
-pub const fn fnv1a(bytes: &[u8]) -> u32 {
+pub fn fnv1a(bytes: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
     let mut index = 0usize;
     while index < bytes.len() {

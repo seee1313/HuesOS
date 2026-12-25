@@ -573,9 +573,9 @@ pub fn compile_report_descriptor(bytes: &[u8]) -> Result<CompiledReportMap, Desc
                     stack_len += 1;
                 }
                 0xB => {
-                    if stack_len > 0 {
-                        stack_len -= 1;
-                        globals = stack[stack_len];
+                    if let Some(restored) = stack_len.checked_sub(1) {
+                        stack_len = restored;
+                        globals = stack[restored];
                     }
                 }
                 _ => {}

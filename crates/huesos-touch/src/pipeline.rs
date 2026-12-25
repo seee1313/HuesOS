@@ -80,6 +80,12 @@ pub struct TouchConfig {
     pub d_cutoff: i64,
 }
 
+impl Default for TouchConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TouchConfig {
     /// Defaults for a 1920×1080 panel and a 125 Hz pad.
     pub const fn new() -> Self {
@@ -106,12 +112,6 @@ impl TouchConfig {
         self.screen_width = width;
         self.screen_height = height;
         self
-    }
-}
-
-impl Default for TouchConfig {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
