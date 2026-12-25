@@ -23,6 +23,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,rustfmt,clippy,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Enforce safety, lock, alloc-free and formatting policies
         run: make audit-check
       - name: Clippy
@@ -72,7 +76,52 @@ jobs:
           path: build/storage-bench.json
           if-no-files-found: warn
 
+  build-iso:
+    # Build the plain selftest ISO once per profile and hand it to the
+    # qemu-boot matrix. All 8 boot jobs used to rebuild the identical
+    # image from scratch (~10 min of cargo each); they now download the
+    # artifact and boot it with HUESOS_SMOKE_SKIP_BUILD=1 (the skip path
+    # ci-qemu-smoke.sh already supported). Gates keep running unchanged.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debug, release]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
+      - name: Build selftest ISO (${{ matrix.profile }})
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          case "${{ matrix.profile }}" in
+            debug) HUESOS_BOOT_SELFTEST=1 make iso PROFILE=debug ;;
+            release) HUESOS_BOOT_SELFTEST=1 make iso-release ;;
+            *) echo "unsupported profile: ${{ matrix.profile }}" >&2; exit 2 ;;
+          esac
+      - name: Upload selftest ISO
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-boot-${{ matrix.profile }}
+          path: build/huesos.iso
+          if-no-files-found: error
+
   qemu-boot:
+    needs: [build-iso]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -86,14 +135,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install nightly-2026-03-01 --profile minimal \
-            --component rust-src,llvm-tools-preview
-          rustup default nightly-2026-03-01
+            qemu-system-x86 swtpm swtpm-tools
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-boot-${{ matrix.profile }}
+          path: build/
       - name: Boot QEMU
         env:
+          HUESOS_SMOKE_SKIP_BUILD: "1"
           CARGO_BUILD_JOBS: "1"
           ARTIFACT_DIR: ci-artifacts
         run: bash scripts/ci-qemu-smoke.sh ${{ matrix.profile }} ${{ matrix.cpus }} 120
@@ -122,6 +172,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: QEMU IOAPIC live-delivery smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -154,6 +208,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: QEMU reboot + S5 poweroff smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -189,6 +247,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: PCI mediation smoke (ECAM backend)
         env:
           CARGO_BUILD_JOBS: "1"
@@ -228,6 +290,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: ACPI Manager restart smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -265,6 +331,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: EC simulator boot smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -308,6 +378,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: NVMe + Hxfs QEMU smoke (protective MBR + GPT layout)
         # The default image is a superfloppy; this leg proves the partitioned
         # path too: the generator writes a protective MBR + GPT with an HxFS v7
@@ -359,6 +433,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: NVMe + Hxfs GCM injection QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -399,6 +477,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: NVMe + Hxfs CRC injection QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -441,6 +523,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: NVMe + Hxfs no-TPM QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -483,6 +569,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Hxfs power-fail crash/recovery cycles
         env:
           CARGO_BUILD_JOBS: "1"
@@ -521,6 +611,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: NVMe + Hxfs graceful-shutdown QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -556,6 +650,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: NVMe + Hxfs stress QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -593,6 +691,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Long soak (one full pass)
         env:
           CARGO_BUILD_JOBS: "1"
@@ -626,6 +728,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Storage-off QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -670,6 +776,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Extable smoke (synthetic recoverable-copy probe)
         env:
           CARGO_BUILD_JOBS: "1"
@@ -705,6 +815,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: IRQ level-route smoke (raw-GSI mask/ack/redelivery)
         env:
           CARGO_BUILD_JOBS: "1"
@@ -741,6 +855,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Intel VT-d + AMD-Vi hardware isolation + Trusted fallback QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -773,6 +891,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Ring-3 USB 3.x xHCI + Hub + HID + BOT + VT-d QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -805,6 +927,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Q35 PCID/INVPCID + VT-d + Intel e1000e GbE + TcpListener QEMU smoke
         env:
           CARGO_BUILD_JOBS: "1"
@@ -840,6 +966,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-target
       - name: Run hardening gate
         env:
           CARGO_BUILD_JOBS: "1"
