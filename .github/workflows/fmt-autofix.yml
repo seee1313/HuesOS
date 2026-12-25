@@ -1,0 +1,40 @@
+name: fmt-autofix
+
+# Agent-assist helper: rustfmt the PR branch in place so the author does not
+# have to reconstruct rustfmt's diff from truncated check annotations.
+# Skips its own commits. Removed before merge.
+
+on:
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  format:
+    if: github.actor != 'github-actions[bot]' && !contains(github.event.pull_request.title, '[skip-fmt]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.head_ref }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,rustfmt
+          rustup default nightly-2026-03-01
+      - name: Format
+        run: python3 tools/fmt-all.py
+      - name: Commit and push
+        run: |
+          if git diff --quiet; then
+            echo "already formatted"
+            exit 0
+          fi
+          git config user.name "huesos-fmt-bot"
+          git config user.email "fmt-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "style: rustfmt all crates"
+          git push origin HEAD:refs/heads/${{ github.head_ref }}
