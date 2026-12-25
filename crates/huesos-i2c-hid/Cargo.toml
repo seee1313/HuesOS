@@ -1,8 +1,8 @@
 [package]
 name = "huesos-i2c-hid"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 # I2C-HID protocol (HID over I2C) client and the synthetic touchpad
 # device model. The client speaks the standard register protocol
@@ -10,16 +10,6 @@ license = "MIT"
 # `I2cBus` implementation; the model answers those same register
 # accesses in memory. Both sides share this crate so host tests and
 # the QEMU `i2c_sim=1` smoke exercise one protocol implementation.
-# Dependency-free, `no_std`, no `unsafe`. Explicit version fields (not
-# workspace inheritance) because this crate is consumed both by the
-# kernel workspace and by the standalone driver-host-touchpad build.
+# Dependency-free, `no_std`, no `unsafe`.
 
 [dependencies]
-
-# Standalone workspace (like the userspace driver hosts): the crate is
-# consumed by both the kernel workspace (huesos-syscalls) and the
-# standalone driver-host-touchpad build. Keeping it outside the kernel
-# workspace members list prevents cargo from mixing the two build
-# graphs (that mixing broke the userspace-target build of
-# driver-host-touchpad with 'can't find crate for core' in log).
-[workspace]

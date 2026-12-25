@@ -83,6 +83,7 @@ run_host_tests() {
         -p huesos-web \
         -p huesos-eth \
         -p huesos-amlscan \
+        -p huesos-i2c-hid \
         -p huesos-ec-vm \
         -p huesos-ec-proto \
         --target x86_64-unknown-linux-gnu
@@ -93,12 +94,6 @@ run_host_tests() {
     # design: poisoning every free frame at init would slow TCG boot far
     # beyond the QEMU smoke budgets, so the kernel image never enables it.
     cargo test -p huesos-pmm --features alloc-poison \
-        --target x86_64-unknown-linux-gnu
-
-    # huesos-i2c-hid is a standalone workspace (shared between the
-    # kernel workspace and the standalone driver-host-touchpad build),
-    # so its host suite runs through its own manifest.
-    cargo test --manifest-path crates/huesos-i2c-hid/Cargo.toml --no-fail-fast \
         --target x86_64-unknown-linux-gnu
 
     (
