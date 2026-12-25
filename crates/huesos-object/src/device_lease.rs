@@ -286,13 +286,15 @@ impl DeviceLease {
     }
 
     /// Whether this lease requires an active IOMMU domain before MMIO may be
-    /// minted or mapped.
+    /// mapped.
     pub const fn requires_iommu(&self) -> bool {
         self.requires_iommu
     }
 
     /// Kernel gate for `Resource::is_mapping_allowed`: a DMA-capable device
-    /// may not touch its registers until the IOMMU domain is programmed.
+    /// may not map (and therefore cannot touch) its registers until the IOMMU
+    /// domain is programmed. Minting the handle before the DmaPool is
+    /// attached is allowed; only `sys_resource_map` is gated.
     pub fn mapping_gate_open(&self) -> bool {
         if !self.requires_iommu {
             return true;

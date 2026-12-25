@@ -95,17 +95,20 @@ Following the microkernel policy-crate split enforced by
 
 ## Lease MMIO gate (2026-12-25)
 
-`DeviceLease` now carries `requires_iommu` (`CREATE_FLAG_REQUIRE_IOMMU`). When
-set, the kernel refuses to mint or map an `Mmio` resource bound to that lease
-until `attach_dma_range()` has installed the hardware domain
-(`Resource::is_mapping_allowed` is checked by both
-`sys_device_lease_mint_resource` and `sys_resource_map`). `revoke()` and
+`DeviceLease` now carries `requires_iommu` (`CREATE_FLAG_REQUIRE_IOMMU`).
+Every PCI lease created by `libcanvas::device_lease::create()` sets it, so the
+kernel refuses to **map** any `Mmio` resource bound to that lease until
+`attach_dma_range()` has installed the hardware domain:
+`Resource::is_mapping_allowed` is checked by `sys_resource_map`. Minting the
+handle earlier is deliberately allowed because `pci-manager` mints `Mmio`
+before DriverManager attaches the `DmaPool`; the driver only maps after the
+`resource:transfer-complete` sentinel, i.e. after the attach. `revoke()` and
 `DeviceLease::drop` clear the gate and tear the domain down synchronously, so a
-replacement generation cannot map before its own domain exists.
+replacement generation cannot map before its own domain exists. On a platform
+without an active IOMMU the arch hook is a no-op success and the gate opens
+without claiming isolation (`Trusted` mode).
 
-`requires_iommu` is opt-in today because the current `pci-manager` order mints
-`Mmio` before the DMA pool handle is attached; enabling it by default needs
-DMA-first minting. ACPI platform leases pass `false` only for polled,
-non-DMA-master controllers (DesignWare I2C); a platform lease that asks for
-the gate fails closed with `IommuBindFailed` until an ACPI-HID→DeviceID
-resolver exists. See `docs/TOUCHPAD_I2C.md` §6 and `docs/ACPI_RING3.md` §14.
+ACPI platform leases pass `false` only for polled, non-DMA-master controllers
+(DesignWare I2C); a platform lease that asks for the gate fails closed with
+`IommuBindFailed` until an ACPI-HID→DeviceID resolver exists. See
+`docs/TOUCHPAD_I2C.md` §6 and `docs/ACPI_RING3.md` §14.

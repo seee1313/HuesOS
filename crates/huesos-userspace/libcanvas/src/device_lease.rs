@@ -17,7 +17,11 @@ pub fn create(
 ) -> Result<Handle> {
     let args = DeviceLeaseCreateArgs {
         authority: authority.raw(),
-        flags: 0,
+        // Every PCI/PCIe function is a potential DMA master: its registers
+        // must not be mapped until the IOMMU domain exists. The gate is
+        // enforced at mmap time (`sys_resource_map`), so minting the Mmio
+        // handle before the DmaPool is attached stays legal.
+        flags: huesos_abi::pci_lease::CREATE_FLAG_REQUIRE_IOMMU,
         source: huesos_abi::pci_lease::device_source::PCI,
         reserved: 0,
         device_id,

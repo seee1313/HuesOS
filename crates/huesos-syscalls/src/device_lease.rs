@@ -95,11 +95,6 @@ pub(crate) fn sys_device_lease_mint_resource(
         _ => return Err(ErrorCode::InvalidArgs),
     };
 
-    if kind == ResourceKind::Mmio && !lease.mapping_gate_open() {
-        // Fail closed: no MMIO mint before the IOMMU domain is installed.
-        return Err(ErrorCode::AccessDenied);
-    }
-
     if kind == ResourceKind::DmaPool
         && (!huesos_object::dma_pool_range_owned(args.base, args.len)
             || !huesos_object::dynamic_slot_range_owned(args.base, args.len))

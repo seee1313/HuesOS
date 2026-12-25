@@ -122,10 +122,11 @@ of a single mouse-like blob.
 * `source` — `Pci` or `AcpiPlatform`;
 * `requires_iommu` — kernel-enforced MMIO gate.
 
-`Resource::is_mapping_allowed()` is consulted by `sys_resource_map` and by
-`DeviceLeaseMintResource` for `Mmio`: a lease-bound DMA master cannot mint or
-map its registers until `attach_dma_range()` has installed the hardware
-domain. `revoke()`/`Drop` still synchronously tear that domain down.
+`Resource::is_mapping_allowed()` is consulted by `sys_resource_map`: a
+lease-bound DMA master cannot map its registers until `attach_dma_range()` has
+installed the hardware domain. Every PCI lease sets the flag by default, so
+this is the normal path, not an opt-in. `revoke()`/`Drop` still synchronously
+tear that domain down.
 
 ACPI platform leases pass `requires_iommu = false` **only** for the polled
 DesignWare path: the driver never enables the controller's DMA handshake, so
@@ -134,11 +135,10 @@ irrelevant. If such a device ever becomes a DMA master, setting the flag makes
 the kernel fail closed (`IommuBindFailed`) because no ACPI-HID→DeviceID
 resolver exists yet. That is deliberate: no pretend isolation.
 
-PCI leases created through `libcanvas::device_lease::create()` keep
-`requires_iommu = false` for compatibility with the current pci-manager
-ordering (MMIO minted before the DMA handle is attached); the flag is exposed
-(`CREATE_FLAG_REQUIRE_IOMMU`) and the map gate is active for any lease that
-sets it.
+PCI leases created through `libcanvas::device_lease::create()` always set
+`CREATE_FLAG_REQUIRE_IOMMU`. The gate is evaluated at map time, so `pci-manager`
+may still mint `Mmio` before DriverManager attaches the `DmaPool`; drivers map
+only after `resource:transfer-complete`, which is sent after the attach.
 
 ## 7. Pointer pipeline: integer 1-Euro, tap, scroll, inertia
 

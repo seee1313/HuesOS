@@ -484,10 +484,9 @@ ring-3 authority model is extended, not bypassed:
   `libcanvas::device_lease::create_acpi_platform()` **before** delegating the
   unique `DeviceLeaseAuthority`, then mints the `_CRS` `Mmio` window and
   optional `Irq` under that lease and transfers them to the driver.
-- `sys_resource_map` and lease-bound `Mmio` minting consult
-  `Resource::is_mapping_allowed()`: for a lease with
-  `requires_iommu = true` no register window exists until the hardware IOMMU
-  domain is programmed. Polled I2C controllers are explicitly not DMA masters
+- `sys_resource_map` consults `Resource::is_mapping_allowed()`: for a lease
+  with `requires_iommu = true` (now every PCI lease) the register window
+  cannot be mapped until the hardware IOMMU domain is programmed. Polled I2C controllers are explicitly not DMA masters
   and carry `requires_iommu = false`; setting the flag on a platform lease
   fails closed because no ACPI-HID→IVRS DeviceID resolver exists yet.
 - Narrowness is unchanged: the driver receives exactly the controller's
