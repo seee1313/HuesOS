@@ -278,7 +278,11 @@ mod tests {
             ..good
         }
         .validate());
-        assert!(!DeviceLeaseCreateArgs { flags: 1 << 1, ..good }.validate());
+        assert!(!DeviceLeaseCreateArgs {
+            flags: 1 << 1,
+            ..good
+        }
+        .validate());
         assert!(DeviceLeaseCreateArgs {
             flags: CREATE_FLAG_REQUIRE_IOMMU,
             ..good
