@@ -294,12 +294,17 @@ mod tests {
         }
         .validate());
         assert!(!DeviceLeaseCreateArgs {
-            flags: 1 << 1,
+            flags: 1 << 2,
             ..good
         }
         .validate());
         assert!(DeviceLeaseCreateArgs {
             flags: CREATE_FLAG_REQUIRE_IOMMU,
+            ..good
+        }
+        .validate());
+        assert!(DeviceLeaseCreateArgs {
+            flags: CREATE_FLAG_REQUIRE_IOMMU | CREATE_FLAG_SETUP_MAPPING,
             ..good
         }
         .validate());
