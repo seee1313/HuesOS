@@ -10,6 +10,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod platform;
+
 fn decode_aml_pkg_length(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     let lead = *bytes.get(start)?;
     let extra = usize::from(lead >> 6);

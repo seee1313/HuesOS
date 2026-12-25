@@ -37,6 +37,24 @@ impl DeviceLeaseStateAbi {
     }
 }
 
+/// Device transport a lease is bound to.
+pub mod device_source {
+    /// PCI/PCIe function addressed by a packed `(segment,bus,device,function)`.
+    pub const PCI: u32 = 0;
+    /// ACPI platform device addressed by `(HID << 32) | UID` (DesignWare I2C,
+    /// GPIO controllers, ...). No BDF exists for these devices.
+    pub const ACPI_PLATFORM: u32 = 1;
+}
+
+/// Lease-creation flag: refuse to mint MMIO until the hardware IOMMU domain
+/// for this device is active.
+///
+/// PCI bus masters always need it. Platform devices that are not DMA masters
+/// (the polled DesignWare I2C touchpad path) deliberately leave it clear.
+pub const CREATE_FLAG_REQUIRE_IOMMU: u32 = 1 << 0;
+/// All creation flags understood by this kernel.
+pub const CREATE_FLAGS_ALL: u32 = CREATE_FLAG_REQUIRE_IOMMU;
+
 /// Revocation flags passed to [`crate::Syscall::DeviceLeaseRevoke`].
 pub mod revoke_flags {
     /// Mark the revoked lease as failed-closed (`Failed`) instead of `Removed`.
@@ -79,23 +97,45 @@ pub const fn unpack_pci_address(packed: u64) -> Option<(u16, u8, u8, u8)> {
 pub struct DeviceLeaseCreateArgs {
     /// Caller-owned `DeviceLeaseAuthority` capability handle.
     pub authority: HandleValue,
-    /// Reserved creation flags. Must be zero.
+    /// [`CREATE_FLAG_REQUIRE_IOMMU`] or zero.
     pub flags: u32,
+    /// [`device_source::PCI`] or [`device_source::ACPI_PLATFORM`].
+    pub source: u32,
+    /// Reserved padding. Must be zero.
+    pub reserved: u32,
     /// Non-zero stable device presence identity.
     pub device_id: u64,
     /// Non-zero firmware snapshot identity (`HMCF` / boot archive).
     pub firmware_snapshot_id: u64,
-    /// Canonical packed PCI address from [`pack_pci_address`].
+    /// Canonical packed PCI address, or `(HID << 32) | UID` for platform
+    /// devices.
     pub pci_address_packed: u64,
 }
 
 impl DeviceLeaseCreateArgs {
     /// Validate structural fields before entering object creation.
     pub const fn validate(&self) -> bool {
-        self.flags == 0
-            && self.device_id != 0
-            && self.firmware_snapshot_id != 0
-            && unpack_pci_address(self.pci_address_packed).is_some()
+        if self.flags & !CREATE_FLAGS_ALL != 0
+            || self.reserved != 0
+            || self.device_id == 0
+            || self.firmware_snapshot_id == 0
+        {
+            return false;
+        }
+        match self.source {
+            device_source::PCI => unpack_pci_address(self.pci_address_packed).is_some(),
+            device_source::ACPI_PLATFORM => {
+                // ACPI HID lives in the high word and must be non-zero; the
+                // instance UID may legitimately be zero.
+                (self.pci_address_packed >> 32) != 0
+            }
+            _ => false,
+        }
+    }
+
+    /// True when this lease must not mint MMIO before its IOMMU domain is up.
+    pub const fn requires_iommu(&self) -> bool {
+        self.flags & CREATE_FLAG_REQUIRE_IOMMU != 0
     }
 }
 
@@ -173,12 +213,17 @@ pub struct DeviceLeaseInfo {
     pub generation: u64,
     /// Firmware snapshot identity bound at creation.
     pub firmware_snapshot_id: u64,
-    /// Canonical packed PCI address.
+    /// Canonical packed PCI address, or `(HID << 32) | UID` for platform
+    /// devices.
     pub pci_address_packed: u64,
     /// Current [`DeviceLeaseStateAbi`] discriminant.
     pub state: u32,
     /// Non-zero when the lease has been revoked (`DeviceGone`).
     pub revoked: u32,
+    /// [`device_source::PCI`] or [`device_source::ACPI_PLATFORM`].
+    pub source: u32,
+    /// Reserved padding, always zero.
+    pub reserved: u32,
 }
 
 #[cfg(test)]
@@ -202,10 +247,12 @@ mod tests {
 
     #[test]
     fn lease_args_layouts_match_kernel_user_record_expectations() {
-        assert_eq!(core::mem::size_of::<DeviceLeaseCreateArgs>(), 32);
+        // 4 x u32 (authority, flags, source, reserved) + 3 x u64.
+        assert_eq!(core::mem::size_of::<DeviceLeaseCreateArgs>(), 40);
         assert_eq!(core::mem::size_of::<DeviceLeaseMintResourceArgs>(), 40);
         assert_eq!(core::mem::size_of::<DeviceLeaseBindPortArgs>(), 24);
-        assert_eq!(core::mem::size_of::<DeviceLeaseInfo>(), 40);
+        // 4 x u64 + 4 x u32 (state, revoked, source, reserved).
+        assert_eq!(core::mem::size_of::<DeviceLeaseInfo>(), 48);
     }
 
     #[test]
@@ -214,6 +261,8 @@ mod tests {
         let good = DeviceLeaseCreateArgs {
             authority: 9,
             flags: 0,
+            source: device_source::PCI,
+            reserved: 0,
             device_id: 1,
             firmware_snapshot_id: 2,
             pci_address_packed: valid_addr,
@@ -229,7 +278,25 @@ mod tests {
             ..good
         }
         .validate());
-        assert!(!DeviceLeaseCreateArgs { flags: 1, ..good }.validate());
+        assert!(!DeviceLeaseCreateArgs { flags: 1 << 1, ..good }.validate());
+        assert!(DeviceLeaseCreateArgs {
+            flags: CREATE_FLAG_REQUIRE_IOMMU,
+            ..good
+        }
+        .validate());
+        // ACPI platform leases carry `(HID << 32) | UID` instead of a BDF.
+        assert!(DeviceLeaseCreateArgs {
+            source: device_source::ACPI_PLATFORM,
+            pci_address_packed: (0x414D_4449u64 << 32) | 1,
+            ..good
+        }
+        .validate());
+        assert!(!DeviceLeaseCreateArgs {
+            source: device_source::ACPI_PLATFORM,
+            pci_address_packed: 1,
+            ..good
+        }
+        .validate());
 
         let good_mint = DeviceLeaseMintResourceArgs {
             lease: 10,

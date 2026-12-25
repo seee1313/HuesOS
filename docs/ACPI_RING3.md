@@ -468,3 +468,32 @@ executor, generation-safe restart, and explicit degradation.
 
 The staged production qualification gates are tracked in
 [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md).
+
+---
+
+## 14. Non-PCI platform devices (2026-12-25)
+
+ACPI platform devices (DesignWare I2C, GPIO, ...) have no BDF and no PCI
+config space, so they cannot use `pci-manager`'s lease minting path. The
+ring-3 authority model is extended, not bypassed:
+
+- `DeviceLease` now records `DeviceSource::{Pci, AcpiPlatform}`; the token is
+  a packed BDF for PCI and `(HID fingerprint << 32) | instance` for platform
+  devices.
+- `init` (the root supervisor) mints the platform lease with
+  `libcanvas::device_lease::create_acpi_platform()` **before** delegating the
+  unique `DeviceLeaseAuthority`, then mints the `_CRS` `Mmio` window and
+  optional `Irq` under that lease and transfers them to the driver.
+- `sys_resource_map` and lease-bound `Mmio` minting consult
+  `Resource::is_mapping_allowed()`: for a lease with
+  `requires_iommu = true` no register window exists until the hardware IOMMU
+  domain is programmed. Polled I2C controllers are explicitly not DMA masters
+  and carry `requires_iommu = false`; setting the flag on a platform lease
+  fails closed because no ACPI-HID→IVRS DeviceID resolver exists yet.
+- Narrowness is unchanged: the driver receives exactly the controller's
+  `_CRS` window, the device's `_CRS` vector, the leased handles, and the
+  7-bit slave address. No physical range is hard-coded in the driver.
+
+Discovery and the complete transport/decode design are documented in
+[TOUCHPAD_I2C.md](TOUCHPAD_I2C.md); the `acpi -b` failure analysis is in
+[BATTERY_PNP0C0A.md](BATTERY_PNP0C0A.md).

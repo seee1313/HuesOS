@@ -22,6 +22,8 @@
 #![deny(unsafe_code)]
 
 pub mod client;
+pub mod decode;
+pub mod descriptor;
 pub mod mock;
 pub mod model;
 pub mod report;
@@ -35,8 +37,22 @@ pub const HID_DESCRIPTOR_LEN: usize = 30;
 pub mod command {
     /// Reset the device.
     pub const RESET: u8 = 0x01;
+    /// Retrieve a report (feature/input/output) into the data register.
+    pub const GET_REPORT: u8 = 0x02;
+    /// Set a feature report from the data register.
+    pub const SET_REPORT: u8 = 0x03;
     /// Sleep / wake (argument in the data register).
     pub const SET_POWER: u8 = 0x08;
+}
+
+/// Report type byte used by `GET_REPORT` / `SET_REPORT`.
+pub mod report_type {
+    /// Input report.
+    pub const INPUT: u8 = 0x01;
+    /// Output report.
+    pub const OUTPUT: u8 = 0x02;
+    /// Feature report.
+    pub const FEATURE: u8 = 0x03;
 }
 
 /// `SET_POWER` arguments.

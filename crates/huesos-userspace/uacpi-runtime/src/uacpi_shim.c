@@ -1630,8 +1630,16 @@ static uacpi_iteration_decision hues_ac_cb(
     uacpi_object_name nm;
     (void)node_depth;
 
-    if (!uacpi_device_matches_pnp_id(node, ac_hids))
-        return UACPI_ITERATION_DECISION_CONTINUE;
+    if (!uacpi_device_matches_pnp_id(node, ac_hids)) {
+        /*
+         * Fallback identification: some firmwares hide the AC adapter's
+         * _HID behind a failing EC-backed method, but a device exposing
+         * _PSR is an AC adapter by definition (ACPI 6.5 §10.2.2.5).
+         */
+        uacpi_namespace_node *psr_node = UACPI_NULL;
+        if (uacpi_namespace_node_find(node, "_PSR", &psr_node) != UACPI_STATUS_OK)
+            return UACPI_ITERATION_DECISION_CONTINUE;
+    }
 
     nm = uacpi_namespace_node_name(node);
     out->ac_present = 1;
@@ -1667,8 +1675,22 @@ static uacpi_iteration_decision hues_bat_cb(
     int got_info = 0;
     (void)node_depth;
 
-    if (!uacpi_device_matches_pnp_id(node, bat_hids))
-        return UACPI_ITERATION_DECISION_CONTINUE;
+    if (!uacpi_device_matches_pnp_id(node, bat_hids)) {
+        /*
+         * _HID/_CID evaluation can fail on firmware whose device methods
+         * touch an unreachable EC (Infinix YL51A5, 2026-12-24: _STA timed
+         * out and the battery was reported as "no PNP0C0A device"). A
+         * node that implements _BIF or _BIX is a battery regardless of
+         * how its _HID evaluates, so fall back to method presence.
+         */
+        uacpi_namespace_node *info_node = UACPI_NULL;
+        if (uacpi_namespace_node_find(node, "_BIF", &info_node) != UACPI_STATUS_OK &&
+            uacpi_namespace_node_find(node, "_BIX", &info_node) != UACPI_STATUS_OK)
+            return UACPI_ITERATION_DECISION_CONTINUE;
+        uacpi_info(
+            "hues: battery %.4s identified by _BIF/_BIX (HID match failed)\n",
+            uacpi_namespace_node_name(node).text);
+    }
 
     if (out->battery_count >= HUES_MAX_BATTERIES)
         return UACPI_ITERATION_DECISION_BREAK;
@@ -2054,6 +2076,76 @@ static void hues_cache_s5_after_load(void)
     }
 }
 
+struct HuesNamespaceCensus {
+    uacpi_u32 devices;
+    uacpi_u32 battery_methods;
+    uacpi_u32 ac_methods;
+    uacpi_u32 thermal_zones;
+};
+
+static uacpi_iteration_decision hues_census_cb(
+    void *user,
+    uacpi_namespace_node *node,
+    uacpi_u32 node_depth)
+{
+    struct HuesNamespaceCensus *census = (struct HuesNamespaceCensus *)user;
+    uacpi_namespace_node *probe = UACPI_NULL;
+    (void)node_depth;
+
+    census->devices++;
+    if (uacpi_namespace_node_find(node, "_BIF", &probe) == UACPI_STATUS_OK ||
+        uacpi_namespace_node_find(node, "_BIX", &probe) == UACPI_STATUS_OK)
+        census->battery_methods++;
+    if (uacpi_namespace_node_find(node, "_PSR", &probe) == UACPI_STATUS_OK)
+        census->ac_methods++;
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static uacpi_iteration_decision hues_census_tz_cb(
+    void *user,
+    uacpi_namespace_node *node,
+    uacpi_u32 node_depth)
+{
+    struct HuesNamespaceCensus *census = (struct HuesNamespaceCensus *)user;
+    (void)node;
+    (void)node_depth;
+    census->thermal_zones++;
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+/*
+ * Independent, _HID-free view of what the namespace actually contains.
+ *
+ * The 2026-12-24 Infinix failure mode was indistinguishable from "the
+ * battery device was never loaded" versus "the battery device is present
+ * but its _HID/_CID evaluation fails". These counters separate the two in
+ * one log line without touching _STA (and therefore without EC I/O).
+ */
+static void hues_log_namespace_census(void)
+{
+    struct HuesNamespaceCensus census = { 0, 0, 0, 0 };
+    (void)uacpi_namespace_for_each_child(
+        uacpi_namespace_root(),
+        hues_census_cb,
+        UACPI_NULL,
+        UACPI_OBJECT_DEVICE_BIT,
+        UACPI_MAX_DEPTH_ANY,
+        &census);
+    (void)uacpi_namespace_for_each_child(
+        uacpi_namespace_root(),
+        hues_census_tz_cb,
+        UACPI_NULL,
+        UACPI_OBJECT_THERMAL_ZONE_BIT,
+        UACPI_MAX_DEPTH_ANY,
+        &census);
+    uacpi_info(
+        "hues: namespace census: devices=%u battery_methods=%u ac_methods=%u tz=%u\n",
+        (unsigned)census.devices,
+        (unsigned)census.battery_methods,
+        (unsigned)census.ac_methods,
+        (unsigned)census.thermal_zones);
+}
+
 int hues_uacpi_collect_power(
     uacpi_u32 loop_timeout_secs,
     uacpi_u32 max_stack_depth,
@@ -2093,6 +2185,7 @@ int hues_uacpi_collect_power(
     hues_ec_arm_from_channel();
     hues_ensure_ec_handler();
     out->ec_active = g_hues_ec_hw_present ? 1u : 0u;
+    hues_log_namespace_census();
 
     /*
      * Do NOT use uacpi_find_devices() here: its find_one_device() evaluates

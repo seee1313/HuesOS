@@ -273,6 +273,23 @@ impl Resource {
             .is_some_and(|lease| lease.is_generation_active(lease_gen))
     }
 
+    /// Stricter gate used for `Mmio` minting and mapping: the bound lease
+    /// must be active **and**, for DMA-capable devices, have its hardware
+    /// IOMMU domain installed. Unbound resources and non-DMA platform
+    /// leases pass immediately.
+    pub fn is_mapping_allowed(&self) -> bool {
+        let Some((lease_koid, lease_gen)) = self.lease_binding else {
+            return true;
+        };
+        let Some(object) = crate::lookup_object(lease_koid) else {
+            return false;
+        };
+        let Some(lease) = object.downcast_ref::<crate::DeviceLease>() else {
+            return false;
+        };
+        lease.is_generation_active(lease_gen) && lease.mapping_gate_open()
+    }
+
     /// Resource kind (IoPort, Mmio, or Irq).
     pub const fn kind(&self) -> ResourceKind {
         self.kind

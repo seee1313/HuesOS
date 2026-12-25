@@ -10,6 +10,8 @@ path = "src/main.rs"
 [dependencies]
 libcanvas = { path = "../libcanvas" }
 huesos-i2c-hid = { path = "../../huesos-i2c-hid" }
+huesos-touch = { path = "../../huesos-touch" }
+huesos-abi = { path = "../../huesos-abi" }
 
 [profile.release]
 opt-level = 1

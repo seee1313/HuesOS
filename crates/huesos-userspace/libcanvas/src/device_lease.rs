@@ -18,9 +18,51 @@ pub fn create(
     let args = DeviceLeaseCreateArgs {
         authority: authority.raw(),
         flags: 0,
+        source: huesos_abi::pci_lease::device_source::PCI,
+        reserved: 0,
         device_id,
         firmware_snapshot_id,
         pci_address_packed,
+    };
+    let mut out: HandleValue = INVALID_HANDLE;
+    let ret = raw::syscall2(
+        Syscall::DeviceLeaseCreate,
+        &args as *const DeviceLeaseCreateArgs as u64,
+        &mut out as *mut HandleValue as u64,
+    );
+    raw::decode(ret)?;
+    if out == INVALID_HANDLE {
+        return Err(crate::ErrorCode::Internal);
+    }
+    Ok(Handle::from_syscall_out(out))
+}
+
+/// Create one `DeviceLease` for an ACPI platform device.
+///
+/// The token is `(hid_code << 32) | instance`; `requires_iommu` stays clear
+/// because the caller only uses this for polled, non-DMA platform devices
+/// (the DesignWare I2C touchpad). The kernel still refuses MMIO mapping for
+/// such a lease if `require_iommu` is ever set, so this is not a bypass.
+pub fn create_acpi_platform(
+    authority: &Handle,
+    device_id: u64,
+    firmware_snapshot_id: u64,
+    hid_code: u32,
+    instance: u32,
+    require_iommu: bool,
+) -> Result<Handle> {
+    let args = DeviceLeaseCreateArgs {
+        authority: authority.raw(),
+        flags: if require_iommu {
+            huesos_abi::pci_lease::CREATE_FLAG_REQUIRE_IOMMU
+        } else {
+            0
+        },
+        source: huesos_abi::pci_lease::device_source::ACPI_PLATFORM,
+        reserved: 0,
+        device_id,
+        firmware_snapshot_id,
+        pci_address_packed: (u64::from(hid_code) << 32) | u64::from(instance),
     };
     let mut out: HandleValue = INVALID_HANDLE;
     let ret = raw::syscall2(

@@ -1,0 +1,15 @@
+[package]
+name = "huesos-touch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Zero-heap pointer processing for the I2C-HID touchpad driver:
+# fixed-point Q16.16 1-Euro smoothing, tap-to-click, two-finger scrolling
+# and inertial scrolling. No allocation, no `unsafe`, no floating point.
+# The crate is transport agnostic: it consumes `huesos-i2c-hid` frames and
+# emits the `[b'm', buttons, dx, dy, wheel]` packets the terminal already
+# understands.
+
+[dependencies]
+huesos-i2c-hid = { path = "../huesos-i2c-hid" }

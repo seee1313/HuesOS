@@ -49,6 +49,11 @@ pub const ACPI_TABLES_VMO: &str = "acpi-tables-vmo";
 /// Init passes the unique deny-by-default ACPI broker capability.
 pub const ACPI_BROKER: &str = "acpi-broker";
 
+/// Init passes the I2C-HID touchpad driver's `'m'` packet stream with
+/// this label. DriverManager merges it into the multiplexed mouse
+/// channel next to the USB HID mouse, so the terminal sees one pointer.
+pub const TOUCHPAD_HOST: &str = "touchpad-host";
+
 /// EC driver service channel (init -> DriverManager; forwarded to each
 /// acpi-manager generation as [`ACPI_MANAGER_EC_HOST`]).
 pub const ACPI_EC_HOST: &str = "acpi-ec-host";

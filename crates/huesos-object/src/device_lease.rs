@@ -17,6 +17,32 @@ use crate::irq_guard::IrqSafeMutex;
 use crate::wait::WaitQueue;
 use crate::{alloc_koid, KernelObject, Koid, ObjectType, Port, PortPacket, ResourceError};
 
+/// Transport a `DeviceLease` is bound to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum DeviceSource {
+    /// PCI/PCIe function; the token is a packed `(segment,bus,dev,fn)`.
+    Pci = 0,
+    /// ACPI platform device; the token is `(HID << 32) | UID`.
+    AcpiPlatform = 1,
+}
+
+impl DeviceSource {
+    /// Decode the ABI discriminant.
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Pci,
+            1 => Self::AcpiPlatform,
+            _ => return None,
+        })
+    }
+
+    /// Wire discriminant.
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
 /// Port packet type matching `huesos_abi::PORT_PACKET_DEVICE_GONE`.
 pub const PORT_PACKET_DEVICE_GONE: u32 = 5;
 
@@ -48,8 +74,14 @@ pub struct DeviceLeaseSnapshot {
     pub generation: u64,
     /// Bound firmware snapshot identity.
     pub firmware_snapshot_id: u64,
-    /// Canonical packed PCI address.
+    /// Canonical packed PCI address, or `(HID << 32) | UID` for ACPI
+    /// platform devices.
     pub pci_address_packed: u64,
+    /// Transport this lease is bound to.
+    pub source: DeviceSource,
+    /// Whether MMIO minting/mapping is blocked until the IOMMU domain is
+    /// active.
+    pub requires_iommu: bool,
     /// Current lifecycle state.
     pub state: DeviceLeaseState,
     /// Whether this lease has been revoked (`DeviceGone`).
@@ -104,6 +136,10 @@ pub fn set_iommu_lease_hooks(hooks: Option<IommuLeaseHooks>) {
 struct DeviceLeaseInner {
     generation: u64,
     pci_address_packed: u64,
+    source: DeviceSource,
+    /// `true` when a device capable of DMA must not receive MMIO until its
+    /// hardware IOMMU domain exists.
+    requires_iommu: bool,
     state: DeviceLeaseState,
     iommu_bound: bool,
     gone_ports: Vec<(Arc<Port>, u64)>,
@@ -114,6 +150,8 @@ pub struct DeviceLease {
     koid: Koid,
     device_id: u64,
     firmware_snapshot_id: u64,
+    source: DeviceSource,
+    requires_iommu: bool,
     inner: IrqSafeMutex<DeviceLeaseInner>,
     /// Lock-free active-generation observation used while the object registry
     /// scans bound resources. It avoids acquiring `inner` under the registry
@@ -130,16 +168,60 @@ impl DeviceLease {
         firmware_snapshot_id: u64,
         pci_address_packed: u64,
     ) -> Result<Arc<Self>, DeviceLeaseError> {
-        if device_id == 0 || firmware_snapshot_id == 0 || (pci_address_packed >> 32) != 0 {
+        Self::try_create_with_source(
+            device_id,
+            firmware_snapshot_id,
+            DeviceSource::Pci,
+            pci_address_packed,
+            false,
+        )
+    }
+
+    /// Construct a lease for `source` addressed by `device_token`.
+    ///
+    /// `requires_iommu` is the kernel-enforced MMIO gate: when set, no
+    /// `Mmio` resource minted under this lease can be mapped until
+    /// [`Self::attach_dma_range`] has installed the hardware domain. Platform
+    /// devices that are not DMA masters (polled I2C) pass `false`.
+    pub fn try_create_with_source(
+        device_id: u64,
+        firmware_snapshot_id: u64,
+        source: DeviceSource,
+        device_token: u64,
+        requires_iommu: bool,
+    ) -> Result<Arc<Self>, DeviceLeaseError> {
+        if device_id == 0 || firmware_snapshot_id == 0 {
             return Err(DeviceLeaseError::InvalidArgs);
+        }
+        match source {
+            DeviceSource::Pci => {
+                if (device_token >> 32) != 0 {
+                    return Err(DeviceLeaseError::InvalidArgs);
+                }
+            }
+            DeviceSource::AcpiPlatform => {
+                if (device_token >> 32) == 0 {
+                    return Err(DeviceLeaseError::InvalidArgs);
+                }
+                if requires_iommu {
+                    // No ACPI-HID -> IVRS DeviceID resolver exists yet;
+                    // fail closed instead of pretending to isolate the
+                    // device.
+                    return Err(DeviceLeaseError::IommuBindFailed);
+                }
+            }
         }
         let lease = Arc::new(Self {
             koid: alloc_koid(),
             device_id,
             firmware_snapshot_id,
+            source,
+            requires_iommu,
             inner: IrqSafeMutex::new(DeviceLeaseInner {
                 generation: 1,
-                pci_address_packed,
+                pci_address_packed: device_token,
+                source,
+                requires_iommu,
                 state: DeviceLeaseState::Configured,
                 iommu_bound: false,
                 gone_ports: Vec::new(),
@@ -198,6 +280,31 @@ impl DeviceLease {
         operation()
     }
 
+    /// Transport this lease is bound to.
+    pub const fn source(&self) -> DeviceSource {
+        self.source
+    }
+
+    /// Whether this lease requires an active IOMMU domain before MMIO may be
+    /// minted or mapped.
+    pub const fn requires_iommu(&self) -> bool {
+        self.requires_iommu
+    }
+
+    /// Kernel gate for `Resource::is_mapping_allowed`: a DMA-capable device
+    /// may not touch its registers until the IOMMU domain is programmed.
+    pub fn mapping_gate_open(&self) -> bool {
+        if !self.requires_iommu {
+            return true;
+        }
+        let inner = self.inner.lock();
+        inner.iommu_bound
+            && matches!(
+                inner.state,
+                DeviceLeaseState::Configured | DeviceLeaseState::Online
+            )
+    }
+
     /// Return `true` if the lease has been revoked (`Removing`/`Removed`/`Failed`).
     pub fn is_revoked(&self) -> bool {
         let inner = self.inner.lock();
@@ -219,6 +326,8 @@ impl DeviceLease {
             generation: inner.generation,
             firmware_snapshot_id: self.firmware_snapshot_id,
             pci_address_packed: inner.pci_address_packed,
+            source: inner.source,
+            requires_iommu: inner.requires_iommu,
             state: inner.state,
             revoked,
         }

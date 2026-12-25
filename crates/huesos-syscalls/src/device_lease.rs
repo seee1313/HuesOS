@@ -5,6 +5,7 @@ use huesos_abi::pci_lease::{
     revoke_flags, DeviceLeaseBindPortArgs, DeviceLeaseCreateArgs, DeviceLeaseInfo,
     DeviceLeaseMintResourceArgs,
 };
+use huesos_object::DeviceSource;
 use huesos_abi::{ErrorCode, HandleValue, ResourceKindAbi};
 use huesos_object::{
     current_process, unregister_object, DeviceLease, DeviceLeaseError, Handle, KernelObject,
@@ -35,10 +36,13 @@ pub(crate) fn sys_device_lease_create(
     }
     let _auth_obj = require_resource_of_kind(args.authority, ResourceKind::DeviceLeaseAuthority)?;
 
-    let lease = DeviceLease::try_create(
+    let source = DeviceSource::from_raw(args.source).ok_or(ErrorCode::InvalidArgs)?;
+    let lease = DeviceLease::try_create_with_source(
         args.device_id,
         args.firmware_snapshot_id,
+        source,
         args.pci_address_packed,
+        args.requires_iommu(),
     )
     .map_err(map_lease_error)?;
     let koid = lease.koid();
@@ -90,6 +94,11 @@ pub(crate) fn sys_device_lease_mint_resource(
         Some(ResourceKindAbi::DmaPool) => ResourceKind::DmaPool,
         _ => return Err(ErrorCode::InvalidArgs),
     };
+
+    if kind == ResourceKind::Mmio && !lease.mapping_gate_open() {
+        // Fail closed: no MMIO mint before the IOMMU domain is installed.
+        return Err(ErrorCode::AccessDenied);
+    }
 
     if kind == ResourceKind::DmaPool
         && (!huesos_object::dma_pool_range_owned(args.base, args.len)
@@ -239,6 +248,8 @@ pub(crate) fn sys_device_lease_query(
         pci_address_packed: snap.pci_address_packed,
         state: snap.state as u32,
         revoked: u32::from(snap.revoked),
+        source: snap.source.as_u32(),
+        reserved: 0,
     };
     user_memory::write_value(out_info, &info)?;
     Ok(0)

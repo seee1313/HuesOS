@@ -234,6 +234,8 @@ pub struct DriverManager {
     active_keyboard_tx: Option<Channel>,
     ps2_kbd_rx: Option<Channel>,
     active_mouse_tx: Option<Channel>,
+    /// I2C-HID touchpad packet stream from init (`'m'` frames).
+    touchpad_rx: Option<Channel>,
     net_wlan_bridged: bool,
     net_eth_bridged: bool,
     wlan_hxfs_attached: bool,
@@ -745,6 +747,7 @@ impl DriverManager {
             active_keyboard_tx: None,
             ps2_kbd_rx: None,
             active_mouse_tx: None,
+            touchpad_rx: None,
             net_wlan_bridged: false,
             net_eth_bridged: false,
             wlan_hxfs_attached: false,
@@ -3454,6 +3457,10 @@ impl DriverManager {
                     }
                     self.acpi_ec_host = Some(handle);
                 }
+                Ok((n, Some(handle))) if &buf[..n] == protocol::TOUCHPAD_HOST.as_bytes() => {
+                    println!("[driver-manager] received I2C-HID touchpad stream from init");
+                    self.touchpad_rx = Some(Channel::from_handle(handle));
+                }
                 Ok((n, Some(handle))) if &buf[..n] == protocol::EC_CTL.as_bytes() => {
                     println!("[driver-manager] received EC ctl channel from init");
                     self.ec_ctl = Some(handle);
@@ -5521,6 +5528,34 @@ impl DriverManager {
 
     fn poll_mouse_mux(&mut self) {
         let mut buf = [0u8; 32];
+        // The I2C-HID touchpad is not an xHCI slot: drain its channel first
+        // and merge the packets into the same pointer stream.
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            budget = match budget.checked_sub(1) {
+                Some(rem) => rem,
+                None => break,
+            };
+            let read = match self.touchpad_rx.as_ref() {
+                Some(rx) => rx.read_into(&mut buf),
+                None => break,
+            };
+            match read {
+                Ok(n) if n >= 5 && buf[0] == b'm' => {
+                    if let Some(tx) = self.active_mouse_tx.as_ref() {
+                        if tx.write(&buf[..5]) == Err(ErrorCode::PeerClosed) {
+                            self.active_mouse_tx = None;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) => break,
+                Err(_) => {
+                    self.touchpad_rx = None;
+                    break;
+                }
+            }
+        }
         for idx in 0..MAX_XHCI_SLOTS {
             let mut budget = POLL_BUDGET_PER_TICK;
             loop {

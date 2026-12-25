@@ -92,3 +92,20 @@ Following the microkernel policy-crate split enforced by
   canary DMA, synchronous post-`revoke()` DMA blocking + fault capture, and full
   Ring-3 NVMe + `HxFS v7` + `virtio-net-pci,iommu_platform=on` bring-up under
   `mode=Isolated` on both Intel VT-d and AMD-Vi.
+
+## Lease MMIO gate (2026-12-25)
+
+`DeviceLease` now carries `requires_iommu` (`CREATE_FLAG_REQUIRE_IOMMU`). When
+set, the kernel refuses to mint or map an `Mmio` resource bound to that lease
+until `attach_dma_range()` has installed the hardware domain
+(`Resource::is_mapping_allowed` is checked by both
+`sys_device_lease_mint_resource` and `sys_resource_map`). `revoke()` and
+`DeviceLease::drop` clear the gate and tear the domain down synchronously, so a
+replacement generation cannot map before its own domain exists.
+
+`requires_iommu` is opt-in today because the current `pci-manager` order mints
+`Mmio` before the DMA pool handle is attached; enabling it by default needs
+DMA-first minting. ACPI platform leases pass `false` only for polled,
+non-DMA-master controllers (DesignWare I2C); a platform lease that asks for
+the gate fails closed with `IommuBindFailed` until an ACPI-HID→DeviceID
+resolver exists. See `docs/TOUCHPAD_I2C.md` §6 and `docs/ACPI_RING3.md` §14.

@@ -1,43 +1,60 @@
 //! `/drivers/driver-host-touchpad.elf` — userspace I2C-HID touchpad driver.
 //!
-//! Owns the two single-port `IoPort` grants of the simulated I2C
-//! controller (`0x6A` register index, `0x6B` register data) minted and
-//! transferred by init, and speaks the HID-over-I2C register protocol
-//! through the shared [`huesos_i2c_hid`] client — the exact code the
-//! host tests run against the in-memory bus. With `i2c_sim=1` on the
-//! HBI command line the kernel loops those ports back into the
-//! [`huesos_i2c_hid::model::SyntheticI2cHidTouchpad`] model, so this
-//! driver exercises a full I2C-HID bring-up (descriptor, RESET,
-//! SET_POWER, input report) with no I2C silicon involved.
+//! Two transports, one protocol stack:
 //!
-//! Boot flow: adopt both grants from bootstrap, build the sim I2C bus
-//! transport, run `I2cHidClient::bring_up`, poll one touch contact and
-//! log it, then keep polling while serving attach requests from init.
-//! A failure on any protocol step logs `driver-host:touchpad:error`
-//! and exits — the QEMU smoke greps the OK marker and treats anything
-//! else as a regression.
+//! * **Platform / real hardware** — init discovers the DesignWare
+//!   (`AMDI0010`/`80860F41`) controller and the `PNP0C50` HID device in the
+//!   ACPI tables, mints a narrow `Mmio` window plus the optional `Irq`, and
+//!   passes the 7-bit slave address over bootstrap. This driver maps the
+//!   window with [`MappedWindow`], programs the controller
+//!   ([`designware::DesignWareI2c`]), compiles the device's own HID report
+//!   descriptor, switches it to Windows Precision Touchpad mode when
+//!   available, and streams decoded frames through [`TouchPipeline`]
+//!   (`huesos-touch`) into `[b'm', buttons, dx, dy, wheel]` packets.
+//! * **Simulation** — with `i2c_sim=1` init grants the two loopback `IoPort`s
+//!   of the synthetic controller; the same [`I2cHidClient`] speaks the same
+//!   register protocol against the kernel model, so QEMU exercises the
+//!   exact bring-up sequence.
+//!
+//! No heap, no floating point, no address constants: the controller window,
+//! IRQ and slave address all arrive as capabilities/config, and the HID
+//! layout comes from the device itself.
 
 #![no_std]
 #![no_main]
 
+mod designware;
+
 use core::panic::PanicInfo;
+use designware::DesignWareI2c;
+use huesos_abi::vmar_flags;
 use huesos_i2c_hid::client::I2cHidClient;
+use huesos_i2c_hid::descriptor::{CompiledReportMap, FieldKind};
 use huesos_i2c_hid::report::TouchContact;
 use huesos_i2c_hid::{I2cBus, I2cError};
+use huesos_touch::{TouchConfig, TouchPipeline};
 use libcanvas::channel::bootstrap;
-use libcanvas::resource::IoPort;
-use libcanvas::{println, wait_any, Channel, ErrorCode, Signals, WaitItem};
+use libcanvas::resource::{IoPort, MappedWindow};
+use libcanvas::{println, Channel, ErrorCode, Handle, Signals, WaitItem};
+use libcanvas::port::Port;
 
-const RESOURCE_LABEL_PREFIX: &[u8] = b"resource:";
 const READY_MESSAGE: &[u8] = b"driver-host:touchpad:ready";
+/// Must match `I2cHidClient::MAX_REPORT_DESCRIPTOR`.
+const REPORT_DESCRIPTOR_MAX: usize = 512;
+const RESOURCE_LABEL_PREFIX: &[u8] = b"resource:";
+const TOUCHPAD_LABEL_PREFIX: &[u8] = b"resource:driver-host-touchpad:";
+const PLATFORM_ADDR_PREFIX: &[u8] = b"touchpad:platform:addr=0x";
+const MOUSE_SUBMIT_LABEL: &[u8] = b"mouse:submit";
+const LEASE_LABEL: &[u8] = b"driver-host-touchpad:lease";
+
+/// Virtual address the controller window is mapped at in this process.
+const MMIO_MAP_VA: u64 = 0x0000_7710_0000_0000;
 
 /// Simulated I2C controller ports (kept in sync with
 /// `huesos_syscalls::i2c_sim`).
 const I2C_SIM_INDEX_PORT: u16 = 0x6a;
 const I2C_SIM_DATA_PORT: u16 = 0x6b;
 
-/// Simulated controller register map (kept in sync with
-/// `huesos_syscalls::i2c_sim::reg`).
 const REG_STATUS: u8 = 0x00;
 const REG_ADDR: u8 = 0x01;
 const REG_REG_LO: u8 = 0x02;
@@ -73,7 +90,6 @@ impl SimI2cBus<'_> {
         let _ = self.data.write_u8(I2C_SIM_DATA_PORT, value);
     }
 
-    /// Run one controller transfer and report ACK.
     fn transfer(&self, addr: u8, reg: u16, buf: &mut [u8], write: bool) -> Result<(), I2cError> {
         if buf.is_empty() || buf.len() > 32 {
             return Err(I2cError::Malformed);
@@ -120,24 +136,135 @@ impl I2cBus for SimI2cBus<'_> {
     }
 }
 
+/// Capabilities collected from the bootstrap channel.
+struct Grants {
+    mmio: Option<(Handle, u64, u64)>,
+    irq: Option<Handle>,
+    lease: Option<Handle>,
+    mouse: Option<Channel>,
+    ports: [Option<IoPort>; 2],
+    port_count: usize,
+    platform_addr: Option<u8>,
+}
+
+impl Grants {
+    const fn new() -> Self {
+        Self {
+            mmio: None,
+            irq: None,
+            lease: None,
+            mouse: None,
+            ports: [None, None],
+            port_count: 0,
+            platform_addr: None,
+        }
+    }
+}
+
+fn parse_hex(s: &str) -> Option<u64> {
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u64::from_str_radix(s, 16).ok()
+}
+
+fn drain_bootstrap(bootstrap: &Channel) -> Grants {
+    let mut grants = Grants::new();
+    let mut label = [0u8; 160];
+    let mut idle = 0u32;
+    while idle < 20 {
+        match bootstrap.read_optional_handle_timeout(&mut label, 20) {
+            Ok((n, handle)) => {
+                idle = 0;
+                let bytes = &label[..n];
+                if let Some(handle) = handle {
+                    if bytes == MOUSE_SUBMIT_LABEL {
+                        grants.mouse = Some(Channel::from_handle(handle));
+                    } else if bytes == LEASE_LABEL {
+                        grants.lease = Some(handle);
+                    } else if let Some(rest) = bytes
+                        .strip_prefix(TOUCHPAD_LABEL_PREFIX)
+                        .and_then(|rest| core::str::from_utf8(rest).ok())
+                    {
+                        let mut parts = rest.split(':');
+                        let kind = parts.next().unwrap_or("");
+                        let base = parts.next().and_then(parse_hex).unwrap_or(0);
+                        let len = parts.next().and_then(parse_hex).unwrap_or(0);
+                        if kind == "mmio" {
+                            grants.mmio = Some((handle, base, len));
+                        } else if kind == "irq" {
+                            grants.irq = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if bytes.starts_with(RESOURCE_LABEL_PREFIX) {
+                        // Simulation path: two IoPort grants, in order.
+                        if grants.port_count < 2 {
+                            grants.ports[grants.port_count] = Some(IoPort::from_handle(handle));
+                            grants.port_count += 1;
+                        } else {
+                            drop(handle);
+                        }
+                    } else {
+                        drop(handle);
+                    }
+                } else if let Some(rest) = bytes.strip_prefix(PLATFORM_ADDR_PREFIX) {
+                    if let Ok(text) = core::str::from_utf8(rest) {
+                        grants.platform_addr = parse_hex(text.trim()).map(|v| v as u8);
+                    }
+                }
+            }
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                idle += 1;
+                if grants.mmio.is_some() || grants.port_count == 2 {
+                    // Resources arrived; one more idle poll is enough to
+                    // catch the address message that follows them.
+                    if idle >= 2 {
+                        break;
+                    }
+                }
+            }
+            Err(ErrorCode::PeerClosed) => break,
+            Err(_) => break,
+        }
+    }
+    grants
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     println!("[driver-host:touchpad] started");
     let bootstrap = bootstrap();
     let _ = bootstrap.write(b"driver-host:touchpad:starting");
 
-    let Some((index_port, data_port)) = receive_ports(&bootstrap) else {
-        println!("[driver-host:touchpad] missing IoPort grants; exiting");
-        let _ = bootstrap.write(b"driver-host:touchpad:missing-caps");
+    let mut grants = drain_bootstrap(&bootstrap);
+
+    // Take the window out first: running the platform path moves all grants,
+    // and moving a struct field then the whole struct is rejected.
+    let mmio_grant = grants.mmio.take();
+    if let Some((mmio_handle, base, len)) = mmio_grant {
+        run_platform(bootstrap, mmio_handle, base, len, grants);
+    }
+
+    if grants.port_count == 2 {
+        run_sim(bootstrap, grants);
+    }
+
+    println!("[driver-host:touchpad] no usable grants (need Mmio or two IoPorts)");
+    let _ = bootstrap.write(b"driver-host:touchpad:missing-caps");
+    libcanvas::process::exit(-1);
+}
+
+fn run_sim(bootstrap: Channel, mut grants: Grants) -> ! {
+    let (Some(index_port), Some(data_port)) = (grants.ports[0].take(), grants.ports[1].take()) else {
         libcanvas::process::exit(-1);
     };
-
     let mut bus = SimI2cBus {
         index: &index_port,
         data: &data_port,
     };
-    let mut client = I2cHidClient::new(&mut bus, huesos_i2c_hid::model::DEFAULT_TOUCHPAD_ADDR);
-
+    let addr = grants
+        .platform_addr
+        .unwrap_or(huesos_i2c_hid::model::DEFAULT_TOUCHPAD_ADDR);
+    let mut client = I2cHidClient::new(&mut bus, addr);
     let descriptor = match client.bring_up() {
         Ok(descriptor) => descriptor,
         Err(e) => {
@@ -172,7 +299,22 @@ pub extern "C" fn _start() -> ! {
     }
     println!("[driver-host:touchpad] I2C-HID touchpad report OK");
 
-    serve_loop(&bootstrap, &index_port, &data_port);
+    // Keep the simulation alive so init's bootstrap contract is unchanged.
+    let items = [WaitItem::new(
+        bootstrap.handle().raw(),
+        Signals::READABLE | Signals::PEER_CLOSED,
+        0,
+    )];
+    loop {
+        match libcanvas::wait_any(&items, 1000) {
+            Ok(_) => {}
+            Err(ErrorCode::TimedOut) | Err(ErrorCode::ShouldWait) => {}
+            Err(_) => libcanvas::process::yield_now(),
+        }
+        if let Ok(Some(contact)) = client.read_touch_contact() {
+            log_contact(&contact);
+        }
+    }
 }
 
 fn log_contact(contact: &TouchContact) {
@@ -182,130 +324,187 @@ fn log_contact(contact: &TouchContact) {
     );
 }
 
-/// Adopt both `IoPort` grants from the bootstrap channel.
-fn receive_ports(bootstrap: &Channel) -> Option<(IoPort, IoPort)> {
-    let mut label = [0u8; 96];
-    let items = [WaitItem::new(
-        bootstrap.handle().raw(),
-        Signals::READABLE | Signals::PEER_CLOSED,
-        0,
-    )];
-    let mut index_port: Option<IoPort> = None;
-    let mut data_port: Option<IoPort> = None;
-    loop {
-        if let Err(e) = wait_any(&items, 0) {
+fn run_platform(bootstrap: Channel, mmio_handle: Handle, base: u64, len: u64, grants: Grants) -> ! {
+    if len == 0 || len > 0x1_0000 {
+        println!("[driver-host:touchpad] controller window out of range: {len:#x}");
+        let _ = bootstrap.write(b"driver-host:touchpad:error");
+        libcanvas::process::exit(-1);
+    }
+    let map_len = (len + 0xFFF) & !0xFFF;
+    let flags = vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC;
+    let mmio = match MappedWindow::map(mmio_handle, 0, MMIO_MAP_VA, map_len, flags) {
+        Ok(window) => window,
+        Err(e) => {
             println!(
-                "[driver-host:touchpad] bootstrap wait failed: {}",
+                "[driver-host:touchpad] MMIO map failed at {base:#x}: {}",
                 e.as_str()
             );
-            return None;
+            let _ = bootstrap.write(b"driver-host:touchpad:error");
+            libcanvas::process::exit(-1);
         }
-        loop {
-            match bootstrap.read_optional_handle(&mut label) {
-                Ok((n, Some(handle))) => {
-                    if label[..n].starts_with(RESOURCE_LABEL_PREFIX) {
-                        if index_port.is_none() {
-                            index_port = Some(IoPort::from_handle(handle));
-                        } else if data_port.is_none() {
-                            data_port = Some(IoPort::from_handle(handle));
-                        } else {
-                            println!("[driver-host:touchpad] extra resource handle dropped");
-                            drop(handle);
-                        }
-                    } else {
-                        println!("[driver-host:touchpad] unexpected handle label dropped");
-                        drop(handle);
-                    }
-                    if index_port.is_some() && data_port.is_some() {
-                        return Some((index_port?, data_port?));
-                    }
-                }
-                Ok((n, None)) => {
-                    println!("[driver-host:touchpad] ignoring {} plain byte(s)", n);
-                }
-                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => break,
-                Err(ErrorCode::PeerClosed) => {
-                    println!("[driver-host:touchpad] init closed bootstrap before caps");
-                    return None;
-                }
-                Err(e) => {
-                    println!(
-                        "[driver-host:touchpad] bootstrap read failed: {}",
-                        e.as_str()
-                    );
-                    return None;
-                }
+    };
+
+    let mut bus = DesignWareI2c::new(&mmio, 100_000_000);
+    let component = bus.component_type();
+    println!(
+        "[driver-host:touchpad] DesignWare controller at {base:#x} len={len:#x} comp={component:#010x}"
+    );
+    if let Err(e) = bus.init(400_000) {
+        println!(
+            "[driver-host:touchpad] controller init failed: {}",
+            e.as_str()
+        );
+        let _ = bootstrap.write(b"driver-host:touchpad:error");
+        libcanvas::process::exit(-1);
+    }
+
+    let mut desc_scratch = [0u8; REPORT_DESCRIPTOR_MAX];
+    let (map, address) = match bring_up_platform(&mut bus, grants.platform_addr, &mut desc_scratch) {
+        Some(result) => result,
+        None => {
+            println!("[driver-host:touchpad] no I2C-HID touchpad answered on the bus");
+            let _ = bootstrap.write(b"driver-host:touchpad:error");
+            libcanvas::process::exit(-1);
+        }
+    };
+    println!(
+        "[driver-host:touchpad] touchpad at {address:#04x}: contacts={} precision={} irq={}",
+        map.contact_count(),
+        map.supports_precision_mode(),
+        u8::from(grants.irq.is_some())
+    );
+    let _ = bootstrap.write(READY_MESSAGE);
+
+    let mut pipeline = TouchPipeline::new(config_from_map(&map));
+    let gone_port = grants.lease.as_ref().and_then(|lease| {
+        let port = Port::create().ok()?;
+        libcanvas::device_lease::bind_gone_port(lease, &port, 0x70_0C_4A_0D).ok()?;
+        Some(port)
+    });
+
+    let mut client = I2cHidClient::new(&mut bus, address);
+    let mut desc_again = [0u8; REPORT_DESCRIPTOR_MAX];
+    if let Err(e) = client.bring_up_touchpad(&mut desc_again) {
+        println!(
+            "[driver-host:touchpad] second bring-up failed: {}",
+            e.as_str()
+        );
+        let _ = bootstrap.write(b"driver-host:touchpad:error");
+        libcanvas::process::exit(-1);
+    }
+
+    let mut now_ms: u32 = 0;
+    let mut errors: u32 = 0;
+    let mut frames: u32 = 0;
+    loop {
+        if let Some(port) = gone_port.as_ref() {
+            if port.read().is_ok() {
+                println!("[driver-host:touchpad] device lease revoked; stopping");
+                libcanvas::process::exit(0);
             }
         }
+        let mut got = 0u32;
+        while got < 8 {
+            match client.read_touch_frame() {
+                Ok(Some(frame)) => {
+                    errors = 0;
+                    frames = frames.saturating_add(1);
+                    now_ms = now_ms.wrapping_add(2);
+                    let _ = pipeline.process(&frame, now_ms);
+                    while let Some(packet) = pipeline.pop() {
+                        if let Some(mouse) = grants.mouse.as_ref() {
+                            let _ = mouse.write(&packet.encode());
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    errors = errors.saturating_add(1);
+                    if errors == 1 || errors % 1000 == 0 {
+                        println!(
+                            "[driver-host:touchpad] poll error ({errors}): {}",
+                            e.as_str()
+                        );
+                    }
+                    if errors >= 10_000 {
+                        println!("[driver-host:touchpad] bus wedged; exiting");
+                        let _ = bootstrap.write(b"driver-host:touchpad:error");
+                        libcanvas::process::exit(-1);
+                    }
+                    break;
+                }
+            }
+            got += 1;
+        }
+        if frames == 1 {
+            println!("[driver-host:touchpad] first input frame decoded");
+            let _ = bootstrap.write(b"driver-host:touchpad:contact-ok");
+        }
+        libcanvas::system::sleep_ms(2);
+        now_ms = now_ms.wrapping_add(2);
     }
 }
 
-/// Park on the bootstrap channel; wake on attach requests and on the
-/// poll timeout to look for fresh contacts.
-fn serve_loop(bootstrap: &Channel, index_port: &IoPort, data_port: &IoPort) -> ! {
-    let mut bus = SimI2cBus {
-        index: index_port,
-        data: data_port,
-    };
-    let mut client = I2cHidClient::new(&mut bus, huesos_i2c_hid::model::DEFAULT_TOUCHPAD_ADDR);
-    // The descriptor is cached after bring_up; re-read it here so the
-    // poll loop can run independently of the initial bring-up client.
-    let _ = client.bring_up();
+fn config_from_map(map: &CompiledReportMap) -> TouchConfig {
+    let mut config = TouchConfig::new();
+    if let (Some(x), Some(y)) = (map.field(FieldKind::X), map.field(FieldKind::Y)) {
+        if x.logical_max > x.logical_min && y.logical_max > y.logical_min {
+            config.logical_min_x = x.logical_min;
+            config.logical_max_x = x.logical_max;
+            config.logical_min_y = y.logical_min;
+            config.logical_max_y = y.logical_max;
+        }
+    }
+    config
+}
 
-    let items = [WaitItem::new(
-        bootstrap.handle().raw(),
-        Signals::READABLE | Signals::PEER_CLOSED,
-        0,
-    )];
-    let mut buf = [0u8; 96];
-    loop {
-        match wait_any(&items, 1000) {
-            Ok(outcome) => {
-                let mut bootstrap_ready = false;
-                for result in outcome.satisfied() {
-                    if result.key == 0 {
-                        bootstrap_ready = true;
-                    }
-                }
-                if bootstrap_ready {
-                    loop {
-                        match bootstrap.read_into(&mut buf) {
-                            Ok(n) if n > 0 => {
-                                let text = core::str::from_utf8(&buf[..n]).unwrap_or("?");
-                                println!("[driver-host:touchpad] bootstrap message: {}", text);
-                            }
-                            Ok(_) | Err(ErrorCode::ShouldWait) => break,
-                            Err(ErrorCode::PeerClosed) => {
-                                println!("[driver-host:touchpad] init closed; exiting");
-                                libcanvas::process::exit(0);
-                            }
-                            Err(e) => {
-                                println!(
-                                    "[driver-host:touchpad] bootstrap read failed: {}",
-                                    e.as_str()
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Ok(Some(contact)) = client.read_touch_contact() {
-                    log_contact(&contact);
-                    let _ = bootstrap.write(b"driver-host:touchpad:contact");
-                }
-            }
-            Err(ErrorCode::TimedOut) | Err(ErrorCode::ShouldWait) => {
-                if let Ok(Some(contact)) = client.read_touch_contact() {
-                    log_contact(&contact);
-                    let _ = bootstrap.write(b"driver-host:touchpad:contact");
-                }
-            }
+/// Probe for the HID device, compile its descriptor and enable precision mode.
+fn bring_up_platform(
+    bus: &mut DesignWareI2c<'_>,
+    hinted_addr: Option<u8>,
+    scratch: &mut [u8],
+) -> Option<(CompiledReportMap, u8)> {
+    let mut candidates = [0u8; 114];
+    let mut count = 0usize;
+    if let Some(addr) = hinted_addr {
+        candidates[count] = addr;
+        count += 1;
+    }
+    // Probe the 7-bit address space, skipping reserved 0x00-0x07 and
+    // 0x78-0x7f. The first device that answers with a valid HID descriptor
+    // and a touchpad report map wins; a NACK costs one short transfer.
+    let mut addr = 0x08u8;
+    while addr <= 0x77 {
+        if Some(addr) != hinted_addr {
+            candidates[count] = addr;
+            count += 1;
+        }
+        addr += 1;
+    }
+
+    let mut idx = 0usize;
+    while idx < count {
+        let address = candidates[idx];
+        idx += 1;
+        let mut client = I2cHidClient::new(&mut *bus, address);
+        match client.read_descriptor() {
+            Ok(_) => {}
+            Err(_) => continue,
+        }
+        match client.bring_up_touchpad(&mut *scratch) {
+            Ok(map) if map.is_touchpad() => return Some((map, address)),
+            Ok(_) => continue,
             Err(e) => {
-                println!("[driver-host:touchpad] wait_any failed: {}", e.as_str());
-                libcanvas::process::yield_now();
+                if e != I2cError::Bus {
+                    println!(
+                        "[driver-host:touchpad] {address:#04x} is not a touchpad: {}",
+                        e.as_str()
+                    );
+                }
             }
         }
     }
+    None
 }
 
 #[panic_handler]
