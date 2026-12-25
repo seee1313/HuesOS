@@ -1501,7 +1501,7 @@ fn build_power_thermal_box(power: Option<&PowerSnapshot>, width: usize) -> Vec<S
 
     let tcount = usize::from(ps.thermal_count).min(ps.thermals.len());
     for slot in 0..2usize {
-        if slot < tcount {
+        if slot < tcount && ps.thermals[slot].temp_mc > 0 {
             let tz = &ps.thermals[slot];
             let col = temp_color(tz.temp_mc);
             let src = match tz.source {

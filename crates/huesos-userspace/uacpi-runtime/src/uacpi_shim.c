@@ -199,6 +199,18 @@ int hues_uacpi_load_namespace(
 }
 
 static void hues_ensure_ec_handler(void);
+static void hues_ec_arm_from_channel(void);
+
+/* EC state (defined here because namespace initialization at the top of
+ * this file already touches it). */
+static int g_hues_ec_installed = 0;
+static int g_hues_ec_hw_present = 0;
+static int g_hues_ec_handler_installed = 0;
+static int g_hues_ec_reg_done = 0;
+static int g_hues_ec_armed_logged = 0;
+static uacpi_u32 g_hues_ec_read_failures = 0;
+static uacpi_handle g_hues_ec_data_io = UACPI_NULL;
+static uacpi_handle g_hues_ec_cmd_io = UACPI_NULL;
 
 int hues_uacpi_initialize_namespace(
     uacpi_u32 loop_timeout_secs,
@@ -227,10 +239,17 @@ int hues_uacpi_initialize_namespace(
      * Install the EmbeddedControl handler first so laptop _REG/_STA/_INI
      * methods accessing EC fields succeed during namespace initialization.
      */
+    hues_ec_arm_from_channel();
     hues_ensure_ec_handler();
     reg_st = uacpi_reg_all_opregions(
         uacpi_namespace_root(), UACPI_ADDRESS_SPACE_SYSTEM_MEMORY);
     (void)reg_st;
+    if (g_hues_ec_handler_installed && !g_hues_ec_reg_done) {
+        g_hues_ec_reg_done = 1;
+        (void)uacpi_reg_all_opregions(
+            uacpi_namespace_root(),
+            UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER);
+    }
 
     init_st = uacpi_namespace_initialize();
     return (int)init_st;
@@ -1215,11 +1234,23 @@ void uacpi_kernel_log(uacpi_log_level level, const uacpi_char *message)
 #define HUES_EC_CMD_WRITE 0x81u
 #define HUES_EC_POLL_BUDGET 2048u
 
+/* Per-battery diagnostic bits (HuesBatteryRaw::diag): which AML data came
+ * back successfully. The battery record is reported optimistically even
+ * when some of these are clear — see hues_bat_cb(). */
+#define HUES_BAT_DIAG_STA_OK (1u << 0)
+#define HUES_BAT_DIAG_STA_PRESENT (1u << 1)
+#define HUES_BAT_DIAG_INFO_OK (1u << 2)
+#define HUES_BAT_DIAG_BST_OK (1u << 3)
+#define HUES_BAT_DIAG_STA_BIT0 (1u << 4)
+
+/* Per-AC-adapter diagnostic bit (HuesPowerOut::ac_diag). */
+#define HUES_AC_DIAG_PSR_OK (1u << 0)
+
 struct HuesBatteryRaw {
     uacpi_u8 present;
     uacpi_u8 state;
     uacpi_u8 power_unit;
-    uacpi_u8 _pad;
+    uacpi_u8 diag;
     uacpi_u32 design_capacity;
     uacpi_u32 full_charge_capacity;
     uacpi_u32 remaining_capacity;
@@ -1231,11 +1262,21 @@ struct HuesBatteryRaw {
     uacpi_u8 oem[16];
 };
 
+/* Per-thermal-zone valid bits (HuesThermalRaw::flags). A zone is reported
+ * even when some of these are clear — temps are then shown as unknown. */
+#define HUES_TZ_FLAG_TEMP_VALID (1u << 0)
+#define HUES_TZ_FLAG_CRIT_VALID (1u << 1)
+#define HUES_TZ_FLAG_HOT_VALID (1u << 2)
+#define HUES_TZ_FLAG_PSV_VALID (1u << 3)
+
 struct HuesThermalRaw {
     uacpi_i32 temp_mc;
     uacpi_i32 crit_mc;
     uacpi_i32 hot_mc;
     uacpi_i32 psv_mc;
+    uacpi_u8 flags;
+    uacpi_u8 _pad;
+    uacpi_u16 _pad2;
     uacpi_u8 label[12];
 };
 
@@ -1267,20 +1308,19 @@ struct HuesPowerOut {
     uacpi_u8 thermal_count;
     uacpi_u8 s5_diag;
     uacpi_u8 s5_status_code;
-    uacpi_u8 _pad[5];
+    uacpi_u8 ac_diag;
+    uacpi_u8 _pad[4];
     struct HuesBatteryRaw batteries[HUES_MAX_BATTERIES];
     struct HuesThermalRaw thermals[HUES_MAX_THERMALS];
 };
 
-static int g_hues_ec_installed = 0;
-static int g_hues_ec_hw_present = 0;
-static uacpi_handle g_hues_ec_data_io = UACPI_NULL;
-static uacpi_handle g_hues_ec_cmd_io = UACPI_NULL;
 
 /* Userspace EC driver channel (uacpi-runtime/src/ec_host.rs): 0 on
  * success, -1 when no driver channel is installed. */
 extern int hues_ec_host_read_byte(uacpi_u8 addr, uacpi_u8 *out_val);
 extern int hues_ec_host_write_byte(uacpi_u8 addr, uacpi_u8 val);
+/* Rust-side channel-online flag (ec_host.rs), polled from C. */
+extern int hues_ec_host_channel_is_online(void);
 
 void hues_ec_reset_state(void)
 {
@@ -1294,6 +1334,10 @@ void hues_ec_reset_state(void)
     }
     g_hues_ec_installed = 0;
     g_hues_ec_hw_present = 0;
+    g_hues_ec_handler_installed = 0;
+    g_hues_ec_reg_done = 0;
+    g_hues_ec_armed_logged = 0;
+    g_hues_ec_read_failures = 0;
 }
 
 static int hues_ec_wait_ibf_clear(void)
@@ -1331,12 +1375,28 @@ static int hues_ec_wait_obf_set(uacpi_u8 *out_byte)
     return -1;
 }
 
+/* Log EC read failures without flooding the console: the first eight and
+ * every 256th are reported. Silent zero-filling of failed reads is what
+ * previously turned a missing EC channel into "battery not present". */
+static void hues_ec_log_read_failure(uacpi_u8 addr)
+{
+    g_hues_ec_read_failures++;
+    if (g_hues_ec_read_failures <= 8u || (g_hues_ec_read_failures & 0xFFu) == 0u) {
+        uacpi_warn(
+            "hues: EC cell read failed (addr=0x%02x, %u failures so far)\n",
+            (unsigned)addr,
+            (unsigned)g_hues_ec_read_failures);
+    }
+}
+
 static int hues_ec_read_byte(uacpi_u8 addr, uacpi_u8 *out_val)
 {
     if (hues_ec_host_read_byte(addr, out_val) == 0)
         return 0;
-    if (!g_hues_ec_hw_present)
+    if (!g_hues_ec_hw_present) {
+        hues_ec_log_read_failure(addr);
         return -1;
+    }
     if (hues_ec_wait_ibf_clear() != 0)
         return -1;
     if (uacpi_kernel_io_write8(g_hues_ec_cmd_io, 0, HUES_EC_CMD_READ) != UACPI_STATUS_OK)
@@ -1390,10 +1450,12 @@ static uacpi_status hues_ec_region_handler(
         for (i = 0; i < data->byte_width; ++i) {
             uacpi_u8 b = 0;
             uacpi_u64 reg = data->address + i;
-            if (reg > 0xFFu)
-                break;
+            if (reg > 0xFFu) {
+                hues_ec_log_read_failure((uacpi_u8)(reg & 0xFFu));
+                return UACPI_STATUS_HARDWARE_TIMEOUT;
+            }
             if (hues_ec_read_byte((uacpi_u8)reg, &b) != 0)
-                b = 0;
+                return UACPI_STATUS_HARDWARE_TIMEOUT;
             acc |= ((uacpi_u64)b) << (i * 8u);
         }
         data->value = acc;
@@ -1456,16 +1518,62 @@ static void hues_ensure_ec_handler(void)
         }
     }
 
-    if (g_hues_ec_hw_present) {
-        if (uacpi_install_address_space_handler(
-                uacpi_namespace_root(),
-                UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER,
-                hues_ec_region_handler,
-                UACPI_NULL) == UACPI_STATUS_OK) {
+    /*
+     * Install the EmbeddedControl handler unconditionally. The ec-host
+     * driver channel can arrive after namespace initialization: init mints
+     * it only after DriverManager has already launched acpi-manager, and on
+     * real hardware driver-host-ec needs noticeably longer to probe the EC
+     * than the QEMU simulator. Gating installation on the direct-port
+     * probe left real hardware with no handler at all — every AML EC access
+     * failed and the native DSDT battery methods (_STA/_BIF/_BST) never
+     * ran. The handler's read path prefers the driver channel whenever it
+     * is installed, so installing early is harmless: reads fail honestly
+     * until the channel is online.
+     */
+    if (uacpi_install_address_space_handler(
+            uacpi_namespace_root(),
+            UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER,
+            hues_ec_region_handler,
+            UACPI_NULL) == UACPI_STATUS_OK) {
+        g_hues_ec_handler_installed = 1;
+        if (g_hues_ec_hw_present && !g_hues_ec_reg_done) {
+            g_hues_ec_reg_done = 1;
             (void)uacpi_reg_all_opregions(
                 uacpi_namespace_root(),
                 UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER);
         }
+        uacpi_info("hues: EmbeddedControl region handler installed\n");
+    }
+}
+
+/*
+ * Arm the EmbeddedControl region through the driver channel. Called on
+ * every power collection (acpi-manager refreshes HPWR on each heartbeat)
+ * and once during namespace initialization, so whenever the channel comes
+ * online — before or after namespace init — the region is armed and _REG
+ * for EmbeddedControl is (re-)run at the first moment EC accesses can
+ * actually succeed. An earlier _REG attempt during namespace init can
+ * fail on real hardware because the EC is still unreachable then, which
+ * is why the first channel-armed moment always re-runs it.
+ */
+static void hues_ec_arm_from_channel(void)
+{
+    if (!hues_ec_host_channel_is_online())
+        return;
+    g_hues_ec_hw_present = 1;
+    hues_ensure_ec_handler();
+    if (!g_hues_ec_handler_installed)
+        return;
+    if (!g_hues_ec_armed_logged) {
+        g_hues_ec_reg_done = 1;
+        (void)uacpi_reg_all_opregions(
+            uacpi_namespace_root(),
+            UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER);
+        g_hues_ec_armed_logged = 1;
+        /* NOTE: must not contain "EmbeddedControl" or "no handler" —
+         * broker.rs scans log text for those words to detect genuinely
+         * unsupported OpRegions. */
+        uacpi_info("hues: ec-host: EC region armed via driver channel\n");
     }
 }
 
@@ -1516,14 +1624,29 @@ static uacpi_iteration_decision hues_ac_cb(
     uacpi_namespace_node *node,
     uacpi_u32 node_depth)
 {
+    static const uacpi_char *const ac_hids[] = { "ACPI0003", UACPI_NULL };
     struct HuesPowerOut *out = (struct HuesPowerOut *)user;
     uacpi_u64 psr = 0;
+    uacpi_object_name nm;
     (void)node_depth;
 
+    if (!uacpi_device_matches_pnp_id(node, ac_hids))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
+    nm = uacpi_namespace_node_name(node);
     out->ac_present = 1;
     if (uacpi_eval_simple_integer(node, "_PSR", &psr) == UACPI_STATUS_OK) {
+        out->ac_diag |= HUES_AC_DIAG_PSR_OK;
         if (psr != 0)
             out->ac_online = 1;
+        uacpi_info(
+            "hues: AC adapter %.4s: _PSR ok online=%u\n",
+            nm.text,
+            (unsigned)out->ac_online);
+    } else {
+        uacpi_warn(
+            "hues: AC adapter %.4s: _PSR unavailable; state unknown\n",
+            nm.text);
     }
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
@@ -1533,28 +1656,56 @@ static uacpi_iteration_decision hues_bat_cb(
     uacpi_namespace_node *node,
     uacpi_u32 node_depth)
 {
+    static const uacpi_char *const bat_hids[] = { "PNP0C0A", UACPI_NULL };
     struct HuesPowerOut *out = (struct HuesPowerOut *)user;
     struct HuesBatteryRaw *bat;
     uacpi_u32 sta_flags = 0;
+    uacpi_status sta_st;
     uacpi_object_name nm;
     uacpi_object *pkg_obj = UACPI_NULL;
     uacpi_object_array arr;
     int got_info = 0;
     (void)node_depth;
 
+    if (!uacpi_device_matches_pnp_id(node, bat_hids))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+
     if (out->battery_count >= HUES_MAX_BATTERIES)
         return UACPI_ITERATION_DECISION_BREAK;
 
-    if (uacpi_eval_sta(node, &sta_flags) != UACPI_STATUS_OK)
-        return UACPI_ITERATION_DECISION_CONTINUE;
-    if ((sta_flags & 0x01u) == 0)
-        return UACPI_ITERATION_DECISION_CONTINUE;
+    nm = uacpi_namespace_node_name(node);
+    uacpi_info("hues: battery device found: %.4s\n", nm.text);
 
     bat = &out->batteries[out->battery_count];
     uacpi_memset(bat, 0, sizeof(*bat));
-    bat->present = ((sta_flags & 0x10u) != 0) ? 1u : 0u;
 
-    nm = uacpi_namespace_node_name(node);
+    /*
+     * Optimistic policy (tester decision, 2026-12-24): a battery device
+     * present in the namespace is always reported as inserted. _STA/_BIX/
+     * _BIF/_BST failures degrade the record (diag bits) instead of hiding
+     * the battery — a laptop without its battery on screen is worse than
+     * a battery with incomplete data.
+     */
+    bat->present = 1u;
+    sta_st = uacpi_eval_sta(node, &sta_flags);
+    if (sta_st == UACPI_STATUS_OK) {
+        bat->diag |= HUES_BAT_DIAG_STA_OK;
+        if ((sta_flags & 0x01u) != 0u)
+            bat->diag |= HUES_BAT_DIAG_STA_BIT0;
+        if ((sta_flags & 0x10u) != 0u)
+            bat->diag |= HUES_BAT_DIAG_STA_PRESENT;
+        uacpi_info(
+            "hues: battery %.4s: _STA ok flags=0x%02x (reported optimistically)\n",
+            nm.text,
+            (unsigned)sta_flags);
+    } else {
+        uacpi_warn(
+            "hues: battery %.4s: _STA failed: %s (0x%x); reporting optimistically\n",
+            nm.text,
+            uacpi_status_to_string(sta_st),
+            (unsigned)sta_st);
+    }
+
     bat->name[0] = (uacpi_u8)nm.text[0];
     bat->name[1] = (uacpi_u8)nm.text[1];
     bat->name[2] = (uacpi_u8)nm.text[2];
@@ -1588,6 +1739,7 @@ static uacpi_iteration_decision hues_bat_cb(
             if (arr.count > 19)
                 hues_copy_obj_ascii(arr.objects[19], bat->oem, sizeof(bat->oem));
             got_info = 1;
+            bat->diag |= HUES_BAT_DIAG_INFO_OK;
         }
         if (pkg_obj != UACPI_NULL) {
             uacpi_object_unref(pkg_obj);
@@ -1612,11 +1764,18 @@ static uacpi_iteration_decision hues_bat_cb(
                     hues_copy_obj_ascii(arr.objects[9], bat->model, sizeof(bat->model));
                 if (arr.count > 12)
                     hues_copy_obj_ascii(arr.objects[12], bat->oem, sizeof(bat->oem));
+                got_info = 1;
+                bat->diag |= HUES_BAT_DIAG_INFO_OK;
             }
             if (pkg_obj != UACPI_NULL) {
                 uacpi_object_unref(pkg_obj);
                 pkg_obj = UACPI_NULL;
             }
+        }
+        if (!got_info) {
+            uacpi_warn(
+                "hues: battery %.4s: _BIX/_BIF unavailable; capacities unknown\n",
+                nm.text);
         }
 
         if (uacpi_eval_simple_package(node, "_BST", &pkg_obj) == UACPI_STATUS_OK
@@ -1632,6 +1791,11 @@ static uacpi_iteration_decision hues_bat_cb(
             bat->present_rate = hues_clamp_u32(rate);
             bat->remaining_capacity = hues_clamp_u32(rem);
             bat->present_voltage = hues_clamp_u32(pvolt);
+            bat->diag |= HUES_BAT_DIAG_BST_OK;
+        } else {
+            uacpi_warn(
+                "hues: battery %.4s: _BST unavailable; state unknown\n",
+                nm.text);
         }
         if (pkg_obj != UACPI_NULL) {
             uacpi_object_unref(pkg_obj);
@@ -1639,6 +1803,11 @@ static uacpi_iteration_decision hues_bat_cb(
         }
     }
 
+    uacpi_info(
+        "hues: battery %.4s reported: present=%u diag=0x%02x\n",
+        nm.text,
+        (unsigned)bat->present,
+        (unsigned)bat->diag);
     out->battery_count++;
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
@@ -1656,17 +1825,29 @@ static uacpi_iteration_decision hues_tz_cb(
 
     if (out->thermal_count >= HUES_MAX_THERMALS)
         return UACPI_ITERATION_DECISION_BREAK;
-    if (!hues_eval_dk_to_mc(node, "_TMP", &temp_mc))
-        return UACPI_ITERATION_DECISION_CONTINUE;
-
-    tz = &out->thermals[out->thermal_count];
-    uacpi_memset(tz, 0, sizeof(*tz));
-    tz->temp_mc = temp_mc;
-    (void)hues_eval_dk_to_mc(node, "_CRT", &tz->crit_mc);
-    (void)hues_eval_dk_to_mc(node, "_HOT", &tz->hot_mc);
-    (void)hues_eval_dk_to_mc(node, "_PSV", &tz->psv_mc);
 
     nm = uacpi_namespace_node_name(node);
+    tz = &out->thermals[out->thermal_count];
+    uacpi_memset(tz, 0, sizeof(*tz));
+
+    /* Optimistic policy (tester decision, 2026-12-24): the zone is always
+     * reported; a failed _TMP/_CRT/_HOT/_PSV only clears the matching valid
+     * bit and the value shows up as unknown. */
+    if (hues_eval_dk_to_mc(node, "_TMP", &temp_mc)) {
+        tz->temp_mc = temp_mc;
+        tz->flags |= HUES_TZ_FLAG_TEMP_VALID;
+    } else {
+        uacpi_warn(
+            "hues: thermal zone %.4s: _TMP unavailable; temp unknown\n",
+            nm.text);
+    }
+    if (hues_eval_dk_to_mc(node, "_CRT", &tz->crit_mc))
+        tz->flags |= HUES_TZ_FLAG_CRIT_VALID;
+    if (hues_eval_dk_to_mc(node, "_HOT", &tz->hot_mc))
+        tz->flags |= HUES_TZ_FLAG_HOT_VALID;
+    if (hues_eval_dk_to_mc(node, "_PSV", &tz->psv_mc))
+        tz->flags |= HUES_TZ_FLAG_PSV_VALID;
+
     tz->label[0] = (uacpi_u8)nm.text[0];
     tz->label[1] = (uacpi_u8)nm.text[1];
     tz->label[2] = (uacpi_u8)nm.text[2];
@@ -1679,6 +1860,10 @@ static uacpi_iteration_decision hues_tz_cb(
         }
     }
 
+    uacpi_info(
+        "hues: thermal zone %.4s reported (flags=0x%02x)\n",
+        nm.text,
+        (unsigned)tz->flags);
     out->thermal_count++;
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
@@ -1905,11 +2090,34 @@ int hues_uacpi_collect_power(
         return (int)UACPI_STATUS_OK;
     }
 
+    hues_ec_arm_from_channel();
     hues_ensure_ec_handler();
     out->ec_active = g_hues_ec_hw_present ? 1u : 0u;
 
-    (void)uacpi_find_devices("ACPI0003", hues_ac_cb, out);
-    (void)uacpi_find_devices("PNP0C0A", hues_bat_cb, out);
+    /*
+     * Do NOT use uacpi_find_devices() here: its find_one_device() evaluates
+     * _STA and SKIPS the device entirely when the evaluation errors. On the
+     * Infinix bare-metal laptop (2026-12-24) the battery _STA reads EC cells
+     * and the EC was unreachable, so the battery vanished before the
+     * callback ever ran — the root cause of "battery in the ACPI tables but
+     * acpi -b finds nothing". Walk every Device node and match the PNP id
+     * inside the callbacks instead; namespace_for_each_child never filters
+     * on _STA.
+     */
+    (void)uacpi_namespace_for_each_child(
+        uacpi_namespace_root(),
+        hues_ac_cb,
+        UACPI_NULL,
+        UACPI_OBJECT_DEVICE_BIT,
+        UACPI_MAX_DEPTH_ANY,
+        out);
+    (void)uacpi_namespace_for_each_child(
+        uacpi_namespace_root(),
+        hues_bat_cb,
+        UACPI_NULL,
+        UACPI_OBJECT_DEVICE_BIT,
+        UACPI_MAX_DEPTH_ANY,
+        out);
     (void)uacpi_namespace_for_each_child(
         uacpi_namespace_root(),
         hues_tz_cb,
@@ -1918,5 +2126,12 @@ int hues_uacpi_collect_power(
         UACPI_MAX_DEPTH_ANY,
         out);
 
+    uacpi_info(
+        "hues: power snapshot collected: ac=%u/%u bat=%u tz=%u ec_active=%u\n",
+        (unsigned)out->ac_present,
+        (unsigned)out->ac_online,
+        (unsigned)out->battery_count,
+        (unsigned)out->thermal_count,
+        (unsigned)out->ec_active);
     return (int)UACPI_STATUS_OK;
 }

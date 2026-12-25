@@ -4968,6 +4968,7 @@ impl DriverManager {
     fn reply_query_power_on(&self, channel: &Channel) {
         use huesos_abi::power::{
             encode_snapshot, ThermalRecord, ThermalSource, MAX_THERMAL_ZONES, PAYLOAD_BYTES,
+            THERMAL_FLAG_TEMP_VALID,
         };
         let mut snap = self.read_hpwr_snapshot();
         let mut merged = [ThermalRecord::default(); MAX_THERMAL_ZONES];
@@ -4979,7 +4980,7 @@ impl DriverManager {
                 label[..8].copy_from_slice(b"CPU Tctl");
                 merged[count] = ThermalRecord {
                     source: ThermalSource::CpuAmdZenSmn,
-                    flags: 0,
+                    flags: THERMAL_FLAG_TEMP_VALID,
                     temp_mc: amd_mc,
                     crit_mc: 100_000,
                     hot_mc: 95_000,
@@ -4996,7 +4997,7 @@ impl DriverManager {
                 label[..7].copy_from_slice(b"CPU Pkg");
                 merged[count] = ThermalRecord {
                     source: ThermalSource::CpuIntelDts,
-                    flags: 0,
+                    flags: THERMAL_FLAG_TEMP_VALID,
                     temp_mc: dts.temp_mc,
                     crit_mc: dts.tjmax_mc,
                     hot_mc: 0,

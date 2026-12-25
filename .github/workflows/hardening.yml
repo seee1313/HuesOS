@@ -39,6 +39,13 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "2"
         run: make test
+      # Runs the complete AP-3 uACPI userspace C source set plus the shim
+      # (namespace init, EC region handler, battery/thermal collection)
+      # under ASan/UBSan against a synthetic AML corpus. This gate caught
+      # the 2026-12-24 "battery in tables but acpi -b finds nothing" class of
+      # bugs and must stay wired into CI.
+      - name: uACPI runtime C shims (ASan/UBSan corpus)
+        run: bash scripts/test-uacpi-runtime.sh
       - name: Hxfs production feature matrix
         env:
           CARGO_BUILD_JOBS: "2"

@@ -150,7 +150,27 @@ this channel: each AML field read/write becomes a `0x80/0x81` transaction.
   `ec_sim=1`). On bare metal (2026-12-24, first confirmation run) the EC
   channel itself works — every `ecctl` command ran on real hardware — but
   `acpi -b` did not discover the battery although the device is present in
-  the ACPI tables; that gap is open and under investigation.
+  the ACPI tables. ROOT-CAUSED AND FIXED the same day (power-path fix PR,
+  2026-12-24): two compounding defects. (1) uACPI's `uacpi_find_devices()`
+  evaluates `_STA` and SKIPS the device entirely when the evaluation errors —
+  the Infinix battery `_STA` reads EC cells, and the EC was unreachable at
+  collection time, so `hues_bat_cb` never even ran; the collector now walks
+  every Device node via `uacpi_namespace_for_each_child()` and matches the
+  PNP id inside the callback (no `_STA` filtering). (2) The `EmbeddedControl`
+  region handler was installed only when the direct `0x62`/`0x66` port probe
+  succeeded — impossible on real hardware (the ports are granted exclusively
+  to `driver-host-ec`), and one-shot, so a driver channel arriving after
+  namespace initialization could never arm it; the handler is now installed
+  unconditionally and `ec_host.rs` re-arms it the moment the channel pings
+  (`ec-host: EC region armed via driver channel`). Failed EC
+  reads now return `UACPI_STATUS_HARDWARE_TIMEOUT` instead of silently
+  reading zero. Optimistic display policy (tester decision, 2026-12-24):
+  every `PNP0C0A` device in the namespace is always shown as a battery —
+  readable values are displayed, the rest shows `unknown`, and per-battery
+  `diag` bits plus boot-log warnings say exactly which of
+  `_STA`/`_BIF`/`_BIX`/`_BST` failed. Regression gates: corpus smoke case 13
+  (battery with failing `_STA` must still be reported) and the
+  region-armed-via-channel marker in `ci-qemu-ec-sim.sh`.
 - **Thermal & fan** (`FACT` partial): temperature `_TMP` works (`acpi -t`,
   `btop`) — so the AML thermal path and EC temp cells are alive. Fan RPM and
   PWM duty are **never** exported through ACPI on this firmware ("птичьи
@@ -202,11 +222,14 @@ Paste both lines from bare metal here to close the chip question.
    ACPI EC protocol state machine on
    `0x62`/`0x66`, bounded EC RAM reads, identity probes. Wired under the
    existing I/O mediation (kernel `IoPort` grants), not raw kernel access.
-2. **Broker `EmbeddedControl` handler — shipped (PR #329):** routes uACPI
-   OpRegion accesses to the EC service so `_BIF`/`_BST` battery methods work
-   (`acpi -b`, QEMU-gated). Bare metal (2026-12-24): EC traffic confirmed
-   working, but `acpi -b` does not discover the battery despite the device
-   being present in the ACPI tables — open issue, under investigation.
+2. **Broker `EmbeddedControl` handler — shipped (PR #329), reworked
+   (power-path fix PR, 2026-12-24):** routes uACPI OpRegion accesses to the
+   EC service so `_BIF`/`_BST` battery methods work (`acpi -b`, QEMU-gated).
+   Bare metal (2026-12-24): EC traffic confirmed working, `acpi -b` did not
+   discover the battery — root-caused the same day to `_STA`-error device
+   skipping in `uacpi_find_devices()` plus the never-armed region handler
+   (see §3.3); both fixed, awaiting the tester's next bare-metal boot for
+   confirmation.
 3. **Full EC RAM control — shipped (PR #331, re-targeted by the BIG EC
    Update):** `ecctl get/set`, the named operations below; every write is
    logged. Fan RPM and duty surfaces in `acpi`/`btop` remain open.

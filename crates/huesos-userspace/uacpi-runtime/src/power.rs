@@ -4,9 +4,9 @@
 use crate::namespace::{AML_LOOP_TIMEOUT_SECS, AML_MAX_STACK_DEPTH};
 use huesos_abi::power::{
     BatteryRecord, BatteryState, PowerSnapshot, S5DiagReason, ThermalRecord, ThermalSource,
-    BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN, FLAG_AC_ONLINE, FLAG_AC_PRESENT, FLAG_EC_ACTIVE,
-    FLAG_HPWR_PUBLISHED, FLAG_RESET_REG_AVAILABLE, FLAG_S5_AVAILABLE, MAX_BATTERIES,
-    MAX_THERMAL_ZONES,
+    BATTERY_ETA_UNKNOWN, BATTERY_PCT_UNKNOWN, FLAG_AC_ONLINE, FLAG_AC_PRESENT, FLAG_AC_PSR_OK,
+    FLAG_EC_ACTIVE, FLAG_HPWR_PUBLISHED, FLAG_RESET_REG_AVAILABLE, FLAG_S5_AVAILABLE,
+    MAX_BATTERIES, MAX_THERMAL_ZONES,
 };
 
 #[repr(C)]
@@ -15,7 +15,7 @@ struct RawBattery {
     present: u8,
     state: u8,
     power_unit: u8,
-    _pad: u8,
+    diag: u8,
     design_capacity: u32,
     full_charge_capacity: u32,
     remaining_capacity: u32,
@@ -33,7 +33,7 @@ impl RawBattery {
             present: 0,
             state: 0,
             power_unit: 0,
-            _pad: 0,
+            diag: 0,
             design_capacity: 0,
             full_charge_capacity: 0,
             remaining_capacity: 0,
@@ -54,6 +54,9 @@ struct RawThermal {
     crit_mc: i32,
     hot_mc: i32,
     psv_mc: i32,
+    flags: u8,
+    _pad: u8,
+    _pad2: u16,
     label: [u8; 12],
 }
 
@@ -64,10 +67,16 @@ impl RawThermal {
             crit_mc: 0,
             hot_mc: 0,
             psv_mc: 0,
+            flags: 0,
+            _pad: 0,
+            _pad2: 0,
             label: [0; 12],
         }
     }
 }
+
+/// Mirrors `HUES_AC_DIAG_PSR_OK` in `uacpi_shim.c`.
+const AC_DIAG_PSR_OK: u8 = 1 << 0;
 
 #[repr(C)]
 struct RawPowerOut {
@@ -82,7 +91,8 @@ struct RawPowerOut {
     thermal_count: u8,
     s5_diag: u8,
     s5_status_code: u8,
-    _pad: [u8; 5],
+    ac_diag: u8,
+    _pad: [u8; 4],
     batteries: [RawBattery; MAX_BATTERIES],
     thermals: [RawThermal; MAX_THERMAL_ZONES],
 }
@@ -101,7 +111,8 @@ impl RawPowerOut {
             thermal_count: 0,
             s5_diag: 0,
             s5_status_code: 0,
-            _pad: [0; 5],
+            ac_diag: 0,
+            _pad: [0; 4],
             batteries: [RawBattery::zero(); MAX_BATTERIES],
             thermals: [RawThermal::zero(); MAX_THERMAL_ZONES],
         }
@@ -214,6 +225,9 @@ pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<Po
     if raw.ac_present != 0 {
         flags |= FLAG_AC_PRESENT;
     }
+    if raw.ac_diag & AC_DIAG_PSR_OK != 0 {
+        flags |= FLAG_AC_PSR_OK;
+    }
     if raw.ac_online != 0 {
         flags |= FLAG_AC_ONLINE;
     }
@@ -323,13 +337,14 @@ pub fn collect_power_snapshot(snapshot_id: u64, updated_ticks: u64) -> Option<Po
             name: rbat.name,
             model: rbat.model,
             oem: rbat.oem,
+            diag: rbat.diag,
         };
     }
 
     for (idx, rtz) in raw.thermals.iter().take(thm_count).enumerate() {
         snap.thermals[idx] = ThermalRecord {
             source: ThermalSource::AcpiThermalZone,
-            flags: 0,
+            flags: rtz.flags,
             temp_mc: rtz.temp_mc,
             crit_mc: rtz.crit_mc,
             hot_mc: rtz.hot_mc,

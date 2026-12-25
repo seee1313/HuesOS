@@ -108,6 +108,18 @@ if ! grep -q 'ec-host: driver channel online' "$log"; then
     dump_ec_lines
     exit 1
 fi
+# The EmbeddedControl region must be armed THROUGH the driver channel, not
+# by the direct-port simulator fallback. Before the 2026-12-24 fix the
+# handler was only installed when direct port probing succeeded, which is
+# exactly what the ec_sim=1 kernel model provides — so the QEMU gate
+# passed while real hardware (no direct port grants in acpi-manager) never
+# got an EmbeddedControl handler at all and `acpi -b` found no battery.
+# This assert pins the channel-armed path that bare metal actually uses.
+if ! grep -q 'ec-host: EC region armed via driver channel' "$log"; then
+    annotate error "ci-qemu-ec-sim: EmbeddedControl region not armed via driver channel (profile=$profile smp=$cpus)"
+    dump_ec_lines
+    exit 1
+fi
 
 # PR-3: read-only discovery. The chip-ID probe selects index registers
 # 0x20..=0x2F on 0x2E and reads 0x2F back; the RAM sweep reads every
