@@ -1669,6 +1669,7 @@ struct PlatformTouchpad {
     lease: libcanvas::Handle,
     mmio: libcanvas::Handle,
     irq: Option<libcanvas::Handle>,
+    irq_vector: Option<u16>,
     mmio_base: u64,
     mmio_len: u32,
     slave_address: u8,
@@ -1828,6 +1829,7 @@ fn prepare_touchpad_platform(
         lease,
         mmio,
         irq,
+        irq_vector: hid.irq,
         mmio_base: controller.mmio_base,
         mmio_len: controller.mmio_len,
         slave_address: hid.slave_address,
@@ -1902,10 +1904,10 @@ fn launch_touchpad_platform(
         );
         return;
     }
-    if let Some(irq) = platform.irq {
+    if let (Some(irq), Some(vector)) = (platform.irq, platform.irq_vector) {
         let irq_grant = libcanvas::manifest::ResourceGrant {
             kind: kind::IRQ,
-            base: 0,
+            base: u64::from(vector),
             len: 1,
             exclusive: true,
         };

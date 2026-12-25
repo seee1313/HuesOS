@@ -325,6 +325,26 @@ mod tests {
     }
 
     #[test]
+    fn accepts_gsi_above_the_legacy_isa_range() {
+        let mut aml = [0u8; 128];
+        aml[8..15].copy_from_slice(b"PNP0C50");
+        push_i2c_serial(&mut aml, 32, 0x2C);
+        aml[64] = 0x89;
+        aml[65] = 9;
+        aml[66] = 0;
+        aml[67] = 0;
+        aml[68] = 1;
+        aml[69] = 0x2C;
+        aml[70] = 0x01;
+        aml[71] = 0;
+        aml[72] = 0;
+        let Some(device) = find_i2c_hid(&aml) else {
+            unreachable!()
+        };
+        assert_eq!(device.irq, Some(300));
+    }
+
+    #[test]
     fn missing_crs_is_not_a_device() {
         let mut aml = [0u8; 64];
         aml[8..15].copy_from_slice(b"PNP0C50");

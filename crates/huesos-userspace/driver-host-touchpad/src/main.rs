@@ -10,7 +10,11 @@
 //!   ([`designware::DesignWareI2c`]), compiles the device's own HID report
 //!   descriptor, switches it to Windows Precision Touchpad mode when
 //!   available, and streams decoded frames through [`TouchPipeline`]
-//!   (`huesos-touch`) into `[b'm', buttons, dx, dy, wheel]` packets.
+//!   (`huesos-touch`) into `[b'm', buttons, dx, dy, wheel]` packets. When
+//!   ACPI exposes an `Interrupt` (`0x89`) descriptor for the device, init
+//!   mints it under the lease and the driver binds the GSI to a Port: the
+//!   idle loop sleeps in `wait_any` and only touches the bus after the
+//!   kernel delivers an interrupt (with a 100 ms lost-IRQ safety poll).
 //! * **Simulation** — with `i2c_sim=1` init grants the two loopback `IoPort`s
 //!   of the synthetic controller; the same [`I2cHidClient`] speaks the same
 //!   register protocol against the kernel model, so QEMU exercises the
@@ -36,7 +40,7 @@ use huesos_touch::{TouchConfig, TouchPipeline};
 use libcanvas::channel::bootstrap;
 use libcanvas::port::Port;
 use libcanvas::resource::{IoPort, MappedWindow};
-use libcanvas::{println, Channel, ErrorCode, Handle, Signals, WaitItem};
+use libcanvas::{println, Channel, ErrorCode, Handle, Interrupt, Signals, WaitItem};
 
 const READY_MESSAGE: &[u8] = b"driver-host:touchpad:ready";
 /// Must match `I2cHidClient::MAX_REPORT_DESCRIPTOR`.
@@ -46,6 +50,11 @@ const TOUCHPAD_LABEL_PREFIX: &[u8] = b"resource:driver-host-touchpad:";
 const PLATFORM_ADDR_PREFIX: &[u8] = b"touchpad:platform:addr=0x";
 const MOUSE_SUBMIT_LABEL: &[u8] = b"mouse:submit";
 const LEASE_LABEL: &[u8] = b"driver-host-touchpad:lease";
+/// Port key for the platform IRQ notification.
+const IRQ_KEY: u64 = 0x70_0C_1;
+/// `wait_any` timeout while idle, in 100 Hz scheduler ticks (100 ms). A
+/// timeout is not an error: it is the lost-interrupt safety poll.
+const IRQ_WAIT_TICKS: u64 = 10;
 
 /// Virtual address the controller window is mapped at in this process.
 const MMIO_MAP_VA: u64 = 0x0000_7710_0000_0000;
@@ -139,7 +148,7 @@ impl I2cBus for SimI2cBus<'_> {
 /// Capabilities collected from the bootstrap channel.
 struct Grants {
     mmio: Option<(Handle, u64, u64)>,
-    irq: Option<Handle>,
+    irq: Option<(Handle, u32)>,
     lease: Option<Handle>,
     mouse: Option<Channel>,
     ports: [Option<IoPort>; 2],
@@ -194,7 +203,7 @@ fn drain_bootstrap(bootstrap: &Channel) -> Grants {
                         if kind == "mmio" {
                             grants.mmio = Some((handle, base, len));
                         } else if kind == "irq" {
-                            grants.irq = Some(handle);
+                            grants.irq = Some((handle, base as u32));
                         } else {
                             drop(handle);
                         }
@@ -328,7 +337,13 @@ fn log_contact(contact: &TouchContact) {
     );
 }
 
-fn run_platform(bootstrap: Channel, mmio_handle: Handle, base: u64, len: u64, grants: Grants) -> ! {
+fn run_platform(
+    bootstrap: Channel,
+    mmio_handle: Handle,
+    base: u64,
+    len: u64,
+    mut grants: Grants,
+) -> ! {
     if len == 0 || len > 0x1_0000 {
         println!("[driver-host:touchpad] controller window out of range: {len:#x}");
         let _ = bootstrap.write(b"driver-host:touchpad:error");
@@ -372,11 +387,12 @@ fn run_platform(bootstrap: Channel, mmio_handle: Handle, base: u64, len: u64, gr
             libcanvas::process::exit(-1);
         }
     };
+    let irq_gsi = grants.irq.as_ref().map(|(_, gsi)| *gsi);
     println!(
         "[driver-host:touchpad] touchpad at {address:#04x}: contacts={} precision={} irq={}",
         map.contact_count(),
         map.supports_precision_mode(),
-        u8::from(grants.irq.is_some())
+        irq_gsi.map_or(0, |gsi| gsi)
     );
     let _ = bootstrap.write(READY_MESSAGE);
 
@@ -398,6 +414,29 @@ fn run_platform(bootstrap: Channel, mmio_handle: Handle, base: u64, len: u64, gr
         libcanvas::process::exit(-1);
     }
 
+    // Interrupt mode: bind the platform GSI minted under the lease to a
+    // Port and let the kernel wake this thread when the touchpad asserts
+    // its interrupt line. The controller is still polled *inside* a
+    // transfer (the DesignWare has no usable per-report DMA), but the driver
+    // no longer wakes every 2 ms to ask an idle bus.
+    let mut irq_endpoint: Option<(Interrupt, Port)> = grants.irq.take().and_then(|(handle, gsi)| {
+        let interrupt = Interrupt::create_gsi_from_resource(&handle, gsi).ok()?;
+        let port = Port::create().ok()?;
+        interrupt.bind_port(&port, IRQ_KEY).ok()?;
+        Some((interrupt, port))
+    });
+    match irq_endpoint.as_ref() {
+        Some((_, port)) => {
+            // Drop anything the controller latched before the bind.
+            while port.read().is_ok() {}
+            println!(
+                "[driver-host:touchpad] interrupt mode gsi={}",
+                irq_gsi.unwrap_or(0)
+            );
+        }
+        None => println!("[driver-host:touchpad] polled mode (no usable IRQ grant)"),
+    }
+
     let mut now_ms: u32 = 0;
     let mut errors: u32 = 0;
     let mut frames: u32 = 0;
@@ -408,13 +447,46 @@ fn run_platform(bootstrap: Channel, mmio_handle: Handle, base: u64, len: u64, gr
                 libcanvas::process::exit(0);
             }
         }
+        let mut irq_fired = false;
+        let mut irq_dead = false;
+        if let Some((interrupt, port)) = irq_endpoint.as_ref() {
+            let items = [WaitItem::new(port.raw_handle(), Signals::READABLE, IRQ_KEY)];
+            match libcanvas::wait_any(&items, IRQ_WAIT_TICKS) {
+                Ok(outcome) => {
+                    if !outcome.is_empty() {
+                        while port.read().is_ok() {}
+                        let _ = interrupt.acknowledge();
+                        irq_fired = true;
+                    }
+                }
+                Err(ErrorCode::TimedOut) | Err(ErrorCode::ShouldWait) => {}
+                Err(error) => {
+                    println!(
+                        "[driver-host:touchpad] IRQ wait failed ({}); falling back to polling",
+                        error.as_str()
+                    );
+                    irq_dead = true;
+                }
+            }
+        } else {
+            libcanvas::system::sleep_ms(2);
+        }
+        if irq_dead {
+            irq_endpoint = None;
+        }
+        // On an interrupt (or with no IRQ at all) drain every pending report;
+        // after a timeout do a single safety read in case a level IRQ was
+        // coalesced or lost.
+        let budget = if irq_endpoint.is_none() || irq_fired { 8 } else { 1 };
         let mut got = 0u32;
-        while got < 8 {
+        while got < budget {
             match client.read_touch_frame() {
                 Ok(Some(frame)) => {
                     errors = 0;
                     frames = frames.saturating_add(1);
-                    now_ms = now_ms.wrapping_add(2);
+                    now_ms = libcanvas::system::monotonic_ns()
+                        .map(|ns| (ns / 1_000_000) as u32)
+                        .unwrap_or_else(|_| now_ms.wrapping_add(2));
                     let _ = pipeline.process(&frame, now_ms);
                     while let Some(packet) = pipeline.pop() {
                         if let Some(mouse) = grants.mouse.as_ref() {
@@ -445,8 +517,6 @@ fn run_platform(bootstrap: Channel, mmio_handle: Handle, base: u64, len: u64, gr
             println!("[driver-host:touchpad] first input frame decoded");
             let _ = bootstrap.write(b"driver-host:touchpad:contact-ok");
         }
-        libcanvas::system::sleep_ms(2);
-        now_ms = now_ms.wrapping_add(2);
     }
 }
 

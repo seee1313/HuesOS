@@ -22,7 +22,7 @@ effectively dead code.
 |---|---|---|---|
 | controller | one of `DESIGNWARE_HIDS` | `Memory32Fixed` (`0x86`, len 9) | base non-zero, 4 KiB aligned, `len` non-zero, page multiple, ≤ 64 KiB, `_RNG` bits ≤ 1 |
 | touchpad | one of `I2C_HID_IDS` | `I2cSerialBus` (`0x8E`) | ACPI 6.4 layout, bus type 1, address 1..=0x7F, type data length ≥ 6 |
-| interrupt (optional) | — | `Interrupt` (`0x89`) | count ≥ 1, vector 1..255 |
+| interrupt (optional) | — | `Interrupt` (`0x89`) | count ≥ 1, 32-bit GSI 1..=0xFFFF |
 
 Each search is bounded to `SEARCH_WINDOW` = 4 KiB after the HID string, so a
 stray `0x86`/`0x8E` byte elsewhere in the table cannot fabricate a device. The
@@ -161,10 +161,24 @@ only after `resource:transfer-complete`, which is sent after the attach.
 `'m'` packets into the same multiplexed mouse stream as USB HID, so the
 terminal needs no changes.
 
-Polling rate is 2 ms with up to 8 reports drained per tick; a bus error is
-retried and only 10 000 consecutive failures stop the driver. IRQ delivery is
-accepted as a capability but not required: polling works on firmware with
-broken/missing `GpioInt` descriptors.
+### Interrupt-driven idle loop
+
+When the device `_CRS` exposes an `Interrupt` (`0x89`) descriptor, `init`
+mints the GSI under the platform lease and sends it in the grant label
+(`resource:driver-host-touchpad:irq:<gsi>:1:true`). The driver creates
+`Interrupt::create_gsi_from_resource()` and binds it to a private `Port`;
+the idle loop then blocks in `wait_any()` for up to 10 scheduler ticks
+(100 ms) instead of waking every 2 ms. Each wake drains the Port, calls
+`acknowledge()` for level-triggered routes and reads up to 8 input reports;
+a timeout performs one safety read so a coalesced or lost level IRQ cannot
+stall the pointer. Without a usable IRQ (or if the bind fails) the driver
+logs `polled mode` and keeps the 2 ms loop. Bus errors are retried and only
+10 000 consecutive failures stop the driver.
+
+The controller is still polled *inside* a transfer: `DW_apb_i2c` has no
+per-report DMA, and this driver keeps the device a non-DMA platform master
+(§6). "IRQ instead of polled IO" therefore applies to the idle/wake path,
+not to the FIFO handshake of an individual register read.
 
 ## 8. Diagnostics
 
@@ -172,7 +186,8 @@ Driver markers (greppable):
 
 ```text
 [driver-host:touchpad] DesignWare controller at 0x... len=0x... comp=0x44570140
-[driver-host:touchpad] touchpad at 0x2c: contacts=5 precision=true irq=false
+[driver-host:touchpad] touchpad at 0x2c: contacts=5 precision=true irq=42
+[driver-host:touchpad] interrupt mode gsi=42
 [driver-host:touchpad] first input frame decoded
 [driver-host:touchpad] device lease revoked; stopping
 ```
@@ -183,8 +198,12 @@ failed`). `driver-manager` logs `received I2C-HID touchpad stream from init`.
 
 ## 9. What is not done
 
-* No IRQ-driven input yet; the controller's interrupt is carried but polling
-  is the active path.
+* `GpioInt` (`0x8C`) descriptors are not interpreted: a touchpad whose
+  data-ready line is a GPIO pin (the common laptop layout) has no `0x89`
+  GSI, so init passes no IRQ and the driver stays in `polled mode`. Driving
+  the pin needs a GPIO/pinctrl stack, which does not exist yet.
+* The DesignWare controller's own interrupt line is not used; transfer
+  completion is still a bounded FIFO spin inside the driver.
 * Report IDs above 7, array fields, and more than five contacts are outside
   the compiler's fixed bounds (they degrade to "field not found").
 * ACPI-HID→IVRS DeviceID resolution (for genuinely DMA-capable platform
