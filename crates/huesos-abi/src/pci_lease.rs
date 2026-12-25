@@ -52,8 +52,17 @@ pub mod device_source {
 /// PCI bus masters always need it. Platform devices that are not DMA masters
 /// (the polled DesignWare I2C touchpad path) deliberately leave it clear.
 pub const CREATE_FLAG_REQUIRE_IOMMU: u32 = 1 << 0;
+/// Lease-creation flag: the trusted PCI manager may map this lease's MMIO
+/// before the DMA binding exists, so it can program MSI-X tables and other
+/// register state while the function is still quiescent.
+///
+/// Only a holder of a `DeviceLeaseAuthority` capability can create a lease at
+/// all, and the kernel clears the flag as soon as [`CREATE_FLAG_REQUIRE_IOMMU`]
+/// is satisfied by `DeviceLeaseAttachDma`. Every later mapping is therefore
+/// gated exactly like a driver mapping.
+pub const CREATE_FLAG_SETUP_MAPPING: u32 = 1 << 1;
 /// All creation flags understood by this kernel.
-pub const CREATE_FLAGS_ALL: u32 = CREATE_FLAG_REQUIRE_IOMMU;
+pub const CREATE_FLAGS_ALL: u32 = CREATE_FLAG_REQUIRE_IOMMU | CREATE_FLAG_SETUP_MAPPING;
 
 /// Revocation flags passed to [`crate::Syscall::DeviceLeaseRevoke`].
 pub mod revoke_flags {
@@ -97,7 +106,8 @@ pub const fn unpack_pci_address(packed: u64) -> Option<(u16, u8, u8, u8)> {
 pub struct DeviceLeaseCreateArgs {
     /// Caller-owned `DeviceLeaseAuthority` capability handle.
     pub authority: HandleValue,
-    /// [`CREATE_FLAG_REQUIRE_IOMMU`] or zero.
+    /// [`CREATE_FLAG_REQUIRE_IOMMU`], optionally with
+    /// [`CREATE_FLAG_SETUP_MAPPING`], or zero.
     pub flags: u32,
     /// [`device_source::PCI`] or [`device_source::ACPI_PLATFORM`].
     pub source: u32,
@@ -136,6 +146,11 @@ impl DeviceLeaseCreateArgs {
     /// True when this lease must not mint MMIO before its IOMMU domain is up.
     pub const fn requires_iommu(&self) -> bool {
         self.flags & CREATE_FLAG_REQUIRE_IOMMU != 0
+    }
+
+    /// True when the creating manager may map MMIO before the DMA binding.
+    pub const fn setup_mapping(&self) -> bool {
+        self.flags & CREATE_FLAG_SETUP_MAPPING != 0
     }
 }
 

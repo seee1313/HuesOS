@@ -899,7 +899,7 @@ fn insert_new_hotplug_endpoints(
         // the reserved DMA slice. No configured silicon is left without a
         // lease authority or a driver handoff decision.
         let device_id = (1u64 << 63) | policy.device_id().get();
-        let Ok(handle) = libcanvas::device_lease::create(
+        let Ok(handle) = libcanvas::device_lease::create_with_setup_mapping(
             &lease_authority,
             device_id,
             authority.firmware_snapshot_id,
@@ -3362,7 +3362,12 @@ fn establish_device_leases(
             };
             let device_id = packed | (1u64 << 32);
             let Ok(handle) =
-                libcanvas::device_lease::create(lease_auth, device_id, snapshot_id, packed)
+                libcanvas::device_lease::create_with_setup_mapping(
+                    lease_auth,
+                    device_id,
+                    snapshot_id,
+                    packed,
+                )
             else {
                 println!(
                     "[pci-manager] obs g2-lease bdf={:02x}:{:02x}.{} status=create-failed",

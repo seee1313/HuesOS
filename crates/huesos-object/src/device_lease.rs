@@ -142,6 +142,9 @@ struct DeviceLeaseInner {
     requires_iommu: bool,
     state: DeviceLeaseState,
     iommu_bound: bool,
+    /// Pre-handoff MMIO mapping window granted to the PCI manager so it can
+    /// program MSI-X before the driver process exists; cleared on DMA bind.
+    setup_mapping: bool,
     gone_ports: Vec<(Arc<Port>, u64)>,
 }
 
@@ -174,6 +177,7 @@ impl DeviceLease {
             DeviceSource::Pci,
             pci_address_packed,
             false,
+            false,
         )
     }
 
@@ -183,12 +187,15 @@ impl DeviceLease {
     /// `Mmio` resource minted under this lease can be mapped until
     /// [`Self::attach_dma_range`] has installed the hardware domain. Platform
     /// devices that are not DMA masters (polled I2C) pass `false`.
+    /// `setup_mapping` lets the trusted PCI manager map MMIO while the
+    /// function is still quiescent; the first DMA bind clears it.
     pub fn try_create_with_source(
         device_id: u64,
         firmware_snapshot_id: u64,
         source: DeviceSource,
         device_token: u64,
         requires_iommu: bool,
+        setup_mapping: bool,
     ) -> Result<Arc<Self>, DeviceLeaseError> {
         if device_id == 0 || firmware_snapshot_id == 0 {
             return Err(DeviceLeaseError::InvalidArgs);
@@ -224,6 +231,7 @@ impl DeviceLease {
                 requires_iommu,
                 state: DeviceLeaseState::Configured,
                 iommu_bound: false,
+                setup_mapping,
                 gone_ports: Vec::new(),
             }),
             active_generation: AtomicU64::new(1),
@@ -300,7 +308,8 @@ impl DeviceLease {
             return true;
         }
         let inner = self.inner.lock();
-        inner.iommu_bound
+        inner.setup_mapping
+            || inner.iommu_bound
             && matches!(
                 inner.state,
                 DeviceLeaseState::Configured | DeviceLeaseState::Online
@@ -418,6 +427,10 @@ impl DeviceLease {
             }
         }
         inner.iommu_bound = true;
+        // The hardware domain now exists: from here on every MMIO mapping is
+        // gated by it, including mappings from the manager that set up the
+        // device before handoff.
+        inner.setup_mapping = false;
         Ok(())
     }
 
@@ -447,6 +460,7 @@ impl DeviceLease {
             let was_bound = inner.iommu_bound;
             inner.generation = next_generation;
             inner.iommu_bound = false;
+            inner.setup_mapping = false;
             inner.state = if failed {
                 DeviceLeaseState::Failed
             } else {

@@ -15,13 +15,50 @@ pub fn create(
     firmware_snapshot_id: u64,
     pci_address_packed: u64,
 ) -> Result<Handle> {
+    create_with_flags(
+        authority,
+        device_id,
+        firmware_snapshot_id,
+        pci_address_packed,
+        huesos_abi::pci_lease::CREATE_FLAG_REQUIRE_IOMMU,
+    )
+}
+
+/// Create a PCI lease that the trusted manager may map before the DMA bind.
+///
+/// pci-manager programs MSI-X tables (BAR MMIO) while the function is still
+/// quiescent; the kernel closes this window when `attach_dma` installs the
+/// hardware domain.
+pub fn create_with_setup_mapping(
+    authority: &Handle,
+    device_id: u64,
+    firmware_snapshot_id: u64,
+    pci_address_packed: u64,
+) -> Result<Handle> {
+    create_with_flags(
+        authority,
+        device_id,
+        firmware_snapshot_id,
+        pci_address_packed,
+        huesos_abi::pci_lease::CREATE_FLAG_REQUIRE_IOMMU
+            | huesos_abi::pci_lease::CREATE_FLAG_SETUP_MAPPING,
+    )
+}
+
+fn create_with_flags(
+    authority: &Handle,
+    device_id: u64,
+    firmware_snapshot_id: u64,
+    pci_address_packed: u64,
+    flags: u32,
+) -> Result<Handle> {
     let args = DeviceLeaseCreateArgs {
         authority: authority.raw(),
-        // Every PCI/PCIe function is a potential DMA master: its registers
-        // must not be mapped until the IOMMU domain exists. The gate is
-        // enforced at mmap time (`sys_resource_map`), so minting the Mmio
-        // handle before the DmaPool is attached stays legal.
-        flags: huesos_abi::pci_lease::CREATE_FLAG_REQUIRE_IOMMU,
+        // Every PCI/PCIe function is a potential DMA master. `flags` carries
+        // `CREATE_FLAG_REQUIRE_IOMMU`; pci-manager additionally sets
+        // `CREATE_FLAG_SETUP_MAPPING` for its pre-handoff MSI-X programming
+        // window, which the kernel closes on the first DMA bind.
+        flags,
         source: huesos_abi::pci_lease::device_source::PCI,
         reserved: 0,
         device_id,

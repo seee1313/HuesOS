@@ -43,6 +43,7 @@ pub(crate) fn sys_device_lease_create(
         source,
         args.pci_address_packed,
         args.requires_iommu(),
+        args.setup_mapping(),
     )
     .map_err(map_lease_error)?;
     let koid = lease.koid();

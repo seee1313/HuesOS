@@ -225,9 +225,16 @@ fn find_serial_bus_and_irq(bytes: &[u8]) -> Option<(u8, Option<u16>)> {
             0x89 => {
                 let len = usize::from(u16::from_le_bytes([bytes[idx + 1], bytes[idx + 2]]));
                 if (9..=64).contains(&len) && idx + len <= bytes.len() && bytes[idx + 4] >= 1 {
-                    let vector = u16::from_le_bytes([bytes[idx + 5], bytes[idx + 6]]);
-                    if vector > 0 && vector < 256 && irq.is_none() {
-                        irq = Some(vector);
+                    // ACPI 6.4 §6.4.3.8.5: the interrupt table holds one
+                    // 32-bit GSI per entry, not a 16-bit ISA IRQ.
+                    let vector = u32::from_le_bytes([
+                        bytes[idx + 5],
+                        bytes[idx + 6],
+                        bytes[idx + 7],
+                        bytes[idx + 8],
+                    ]);
+                    if vector > 0 && vector <= u32::from(u16::MAX) && irq.is_none() {
+                        irq = Some(vector as u16);
                     }
                 }
                 idx += 1;

@@ -108,6 +108,14 @@ replacement generation cannot map before its own domain exists. On a platform
 without an active IOMMU the arch hook is a no-op success and the gate opens
 without claiming isolation (`Trusted` mode).
 
+The one pre-bind window is `CREATE_FLAG_SETUP_MAPPING`, set by `pci-manager`
+(through `libcanvas::device_lease::create_with_setup_mapping()`) on the leases
+it establishes: the manager has to program MSI-X table entries in the BAR
+while the function is still quiescent, before the driver process exists. The
+window is capability-gated (only a `DeviceLeaseAuthority` holder can create a
+lease) and the kernel clears the flag on the first successful DMA bind, so
+every mapping after handoff still needs the hardware domain.
+
 ACPI platform leases pass `false` only for polled, non-DMA-master controllers
 (DesignWare I2C); a platform lease that asks for the gate fails closed with
 `IommuBindFailed` until an ACPI-HID→DeviceID resolver exists. See
