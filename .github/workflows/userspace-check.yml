@@ -46,4 +46,15 @@ jobs:
         working-directory: crates/huesos-userspace/${{ matrix.dir }}
         env:
           CARGO_BUILD_JOBS: "2"
-        run: cargo check --release
+        run: |
+          set +e
+          cargo check --release --message-format=json > diag.json 2>diag.err
+          status=$?
+          if [ $status -ne 0 ]; then
+            jq -r 'select(.reason=="compiler-message") | .message
+                   | select(.level=="error" or .level=="warning")
+                   | "::\(.level) file=\(.spans[0].file_name // "unknown"),line=\(.spans[0].line_start // 1)::\(.message | gsub("\n"; " "))"' diag.json | head -40
+            echo "::error::cargo check exited $status"
+            tail -20 diag.err
+          fi
+          exit $status
