@@ -249,6 +249,10 @@ name = "huesos-alloc"
 version = "0.1.0"
 
 [[package]]
+name = "huesos-amlscan"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-arch"
 version = "0.1.0"
 dependencies = [
@@ -305,6 +309,17 @@ version = "0.1.0"
 dependencies = [
  "huesos-abi",
 ]
+
+[[package]]
+name = "huesos-ec-proto"
+version = "0.1.0"
+dependencies = [
+ "huesos-ec-vm",
+]
+
+[[package]]
+name = "huesos-ec-vm"
+version = "0.1.0"
 
 [[package]]
 name = "huesos-elf"
@@ -380,6 +395,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "huesos-i2c-hid"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-ieee80211"
 version = "0.1.0"
 dependencies = [
@@ -402,6 +421,7 @@ dependencies = [
  "hues-async",
  "huesos-abi",
  "huesos-alloc",
+ "huesos-amlscan",
  "huesos-arch",
  "huesos-elf",
  "huesos-extable",
@@ -524,8 +544,10 @@ dependencies = [
  "hues-async",
  "huesos-abi",
  "huesos-arch",
+ "huesos-ec-vm",
  "huesos-fb",
  "huesos-handlemove",
+ "huesos-i2c-hid",
  "huesos-object",
  "huesos-quota",
  "huesos-waitset",
@@ -547,6 +569,13 @@ dependencies = [
  "hmac",
  "sha2",
  "subtle",
+]
+
+[[package]]
+name = "huesos-touch"
+version = "0.1.0"
+dependencies = [
+ "huesos-i2c-hid",
 ]
 
 [[package]]
