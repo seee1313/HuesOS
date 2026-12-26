@@ -77,14 +77,14 @@ pub fn blend_premultiplied(dst: u32, src: u32, alpha: u8) -> u32 {
     }
     let a = alpha as u32;
     let inv = 255 - a;
-    let dr = ((dst >> 16) & 0xFF) as u32;
-    let dg = ((dst >> 8) & 0xFF) as u32;
-    let db = (dst & 0xFF) as u32;
-    let da = ((dst >> 24) & 0xFF) as u32;
-    let sr = ((src >> 16) & 0xFF) as u32;
-    let sg = ((src >> 8) & 0xFF) as u32;
-    let sb = (src & 0xFF) as u32;
-    let sa = ((src >> 24) & 0xFF) as u32;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let da = (dst >> 24) & 0xFF;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let sa = (src >> 24) & 0xFF;
     let r = (dr * inv + sr * a) / 255;
     let g = (dg * inv + sg * a) / 255;
     let b = (db * inv + sb * a) / 255;
@@ -137,12 +137,12 @@ mod tests {
     #[test]
     fn fill_span_clamps() {
         let mut t = WideTile::new();
-        t.fill_span(0, 0, 4, 0xFF_FF_0000, 255);
-        assert_eq!(t.pixels[0], 0xFF_FF_0000);
-        assert_eq!(t.pixels[1], 0xFF_FF_0000);
+        t.fill_span(0, 0, 4, 0xFFFF_0000, 255);
+        assert_eq!(t.pixels[0], 0xFFFF_0000);
+        assert_eq!(t.pixels[1], 0xFFFF_0000);
         assert_eq!(t.pixels[4], 0);
-        t.fill_span(10, 0, 10, 0xFF_00FF00, 255); // out of tile h
-        assert_eq!(t.pixels[0], 0xFF_FF_0000);
+        t.fill_span(10, 0, 10, 0xFF00_FF00, 255); // out of tile h
+        assert_eq!(t.pixels[0], 0xFFFF_0000);
     }
 
     #[test]
