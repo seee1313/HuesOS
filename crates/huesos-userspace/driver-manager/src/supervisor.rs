@@ -234,6 +234,15 @@ pub struct DriverManager {
     active_keyboard_tx: Option<Channel>,
     ps2_kbd_rx: Option<Channel>,
     active_mouse_tx: Option<Channel>,
+    /// A client asked for the keyboard service; keep (re)attaching
+    /// sources as they appear instead of dropping the one-shot
+    /// request when no source is online yet. Terminal sends
+    /// `open:keyboard` exactly once at startup and gives up after a
+    /// bounded timeout, so a dropped request here is unrecoverable
+    /// for that boot — reply first, attach as sources come online.
+    keyboard_requested: bool,
+    /// Same latch for the mouse service (`open:mouse`).
+    mouse_requested: bool,
     /// I2C-HID touchpad packet stream from init (`'m'` frames).
     touchpad_rx: Option<Channel>,
     net_wlan_bridged: bool,
@@ -5533,11 +5542,8 @@ impl DriverManager {
             let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
             return;
         };
-        for idx in 0..MAX_XHCI_SLOTS {
-            if self.xhci_slots[idx].host.is_some() && self.xhci_slots[idx].mouse_rx.is_none() {
-                self.attach_usb_mouse_stream(idx);
-            }
-        }
+        self.mouse_requested = true;
+        self.attach_available_mouse_sources();
         let Some(registry) = self.registry_channel.as_ref() else {
             return;
         };
