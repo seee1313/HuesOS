@@ -1,0 +1,9 @@
+[package]
+name = "huesos-hexagon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Hexagon compositor pure math: Sparse Strips, TileBitset, MPO planner, per-frame bump arena — host-testable, forbid unsafe"
+
+[dependencies]
