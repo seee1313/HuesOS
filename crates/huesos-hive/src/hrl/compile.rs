@@ -175,7 +175,7 @@ fn eval(e: &Expr, env: &mut BTreeMap<String, Value>, fns: &FnTable, depth: u32) 
                     )));
                 }
                 let mut local: BTreeMap<String, Value> = BTreeMap::new();
-                for (p, v) in params.iter().zip(vals.into_iter()) {
+                for (p, v) in params.iter().zip(vals) {
                     local.insert(p.clone(), v);
                 }
                 return eval(body, &mut local, fns, depth + 1);

@@ -55,7 +55,7 @@ pub fn hex(bytes: &[u8]) -> alloc::string::String {
 
 /// Parse a hex commit hash back to bytes.
 pub fn unhex(s: &str) -> Option<alloc::vec::Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let b = s.as_bytes();
