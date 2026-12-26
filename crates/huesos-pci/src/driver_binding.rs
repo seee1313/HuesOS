@@ -18,6 +18,17 @@ use crate::write_policy::{
 };
 use crate::{ClassCode, ConfigWidth, PciAddress, CONVENTIONAL_CONFIG_BYTES};
 
+/// Encode a VT-d remapped MSI address for `handle` (IRTE index). Single-vector
+/// uses `SHV=0`, multi-vector `SHV=1` (see VT-d §5.1.3.1). Extracted from
+/// `huesos-iommu::ir` helpers so driver binding remains `#![no_std]` testable.
+const fn encode_remapped_msi_address(handle: u16, shv: bool) -> u32 {
+    let h = handle as u32;
+    let low_handle = (h & 0x7FFF) << 5;
+    let high_handle = ((h >> 15) & 1) << 2;
+    let shv_bit = if shv { 1 << 3 } else { 0 };
+    0xFEE0_0000 | low_handle | (1 << 4) | shv_bit | high_handle
+}
+
 /// Conventional PCI capability ID for MSI.
 pub const PCI_CAP_ID_MSI: u8 = 0x05;
 /// Conventional PCI capability ID for MSI-X.
@@ -384,6 +395,11 @@ pub struct InterruptAllocatorContext {
     pub available_vectors: u16,
     /// Base vector number to assign if `available_vectors > 0`.
     pub next_base_vector: u32,
+    /// When `interrupt_remapping_active && remap_handle.is_some()`, the MSI/MSI-X
+    /// transaction is programmed in VT-d Remapped Format (Addr bit4=1, SHV=0,
+    /// Handle=remap_handle, Data=0, vector/destination live in IRTE).
+    /// Leave `None` for compatibility format (pre-N.3) or when no IRTE allocated yet.
+    pub remap_handle: Option<u16>,
 }
 
 /// Failure planning an interrupt transaction (Stage I.1).
@@ -502,13 +518,14 @@ pub fn plan_interrupt_transaction(
                     .min(ctx.available_vectors)
                     .max(1);
                 if count > 0 && count <= ctx.available_vectors {
-                    let writes = build_msi_enable_writes(
+                    let writes = build_msi_enable_writes_with_remap(
                         address,
                         msi_info,
                         ctx.destination_apic_id,
                         ctx.next_base_vector,
                         count,
                         current_command,
+                        ctx.remap_handle,
                     );
                     return Ok(InterruptPlan {
                         address,
@@ -685,16 +702,46 @@ fn build_msi_enable_writes(
     vector_count: u16,
     current_command: u16,
 ) -> Vec<WriteRequest> {
+    build_msi_enable_writes_with_remap(
+        address,
+        msi,
+        destination_apic_id,
+        base_vector,
+        vector_count,
+        current_command,
+        None,
+    )
+}
+
+fn build_msi_enable_writes_with_remap(
+    address: PciAddress,
+    msi: MsiCapabilityInfo,
+    destination_apic_id: u32,
+    base_vector: u32,
+    vector_count: u16,
+    current_command: u16,
+    remap_handle: Option<u16>,
+) -> Vec<WriteRequest> {
     let mut writes = Vec::new();
     let cap = u16::from(msi.cap_offset);
-    // `MME` is the log2 of the number of vectors *minus one*, so a device that
-    // honours the field may use MME+1 vectors. The planner passes whatever
-    // contiguous window it got, which need not be a power of two; flooring
-    // without rounding down first would let the device emit vectors past the
-    // window (`count` is clamped to the per-device cap, not to a power of two).
     let mme_bits = msi_mme_bits(vector_count);
-    let msi_addr_lo = 0xFEE0_0000 | ((destination_apic_id & 0xFF) << 12);
-    let msi_data = base_vector & 0xFF;
+    // When remap_handle is Some and vector_count fits the single-IRTE model,
+    // emit Remapped Format (VT-d §5.1.3.1): Addr=0xFEE0_0000 | Handle<<5 | 0x10 [+SHV],
+    // Data=0 (vector lives in IRTE). Otherwise emit legacy Compatibility format.
+    let (msi_addr_lo, msi_data) = if let Some(handle) = remap_handle {
+        // Single-vector MSI: SHV=0, Data=0. Multi-vector would need SHV=1 + subhandle range.
+        let addr = if vector_count > 1 {
+            // Multi-MSI with IR: need SHV=1 so Data carries subhandle (0..N-1).
+            // Use contiguous IRTEs from `handle` — helper encodes SHV=1.
+            encode_remapped_msi_address(handle, true)
+        } else {
+            encode_remapped_msi_address(handle, false)
+        };
+        let data = if vector_count > 1 { 0u32 } else { 0 };
+        (u32::from(addr), data)
+    } else {
+        (0xFEE0_0000 | ((destination_apic_id & 0xFF) << 12), base_vector & 0xFF)
+    };
 
     // Disable legacy INTx.
     writes.push(WriteRequest {
@@ -1150,6 +1197,7 @@ mod tests {
             interrupt_remapping_active: false,
             available_vectors: 8,
             next_base_vector: 0xD0,
+            remap_handle: None,
         };
         let bad_plan = plan_interrupt_transaction(
             addr,
@@ -1172,6 +1220,7 @@ mod tests {
             interrupt_remapping_active: false,
             available_vectors: 8,
             next_base_vector: 0xD0,
+            remap_handle: None,
         };
         assert_eq!(
             plan_interrupt_transaction(
@@ -1218,6 +1267,7 @@ mod tests {
             interrupt_remapping_active: false,
             available_vectors: 0,
             next_base_vector: 0,
+            remap_handle: None,
         };
         let msi = MsiCapabilityInfo {
             cap_offset: 0x50,
@@ -1272,6 +1322,7 @@ mod tests {
             interrupt_remapping_active: false,
             available_vectors: 2,
             next_base_vector: 0xC0,
+            remap_handle: None,
         };
         let msi_plan = plan_interrupt_transaction(
             addr,

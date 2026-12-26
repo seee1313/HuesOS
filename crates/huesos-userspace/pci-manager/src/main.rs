@@ -4126,6 +4126,7 @@ fn run_driver_binding_and_handoff(
                     ),
                     available_vectors,
                     next_base_vector,
+                    remap_handle: None,
                 };
                 let irq_plan = match driver_binding::plan_interrupt_transaction(
                     lease.address,
