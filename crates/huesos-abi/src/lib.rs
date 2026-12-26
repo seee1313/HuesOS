@@ -712,6 +712,11 @@ pub enum Syscall {
     /// may not exist, this is a *pull*: the log survives on machines with no
     /// UART, and can be dumped to disk or the screen after a failure.
     SystemLogRead = 101,
+    /// Allocate `N` contiguous VT-d Interrupt Remapping Table Entries for
+    /// `a1`=`pci_address_packed`+`a2`=`(lease_koid, generation)` covering
+    /// `a3`=`vector_count` (`1..=32`, power-of-two) at `a4`=`destination_apic_id`.
+    /// Returns base `Handle` (`u16`) in `a1` on success (N.3).
+    SystemIommuAllocIr = 102,
 }
 
 /// Userspace execution personality tracked per [`Process`] and published in
@@ -1172,7 +1177,7 @@ impl Syscall {
     /// Total number of defined syscalls (i.e. one past the highest
     /// currently-assigned number). The dispatcher uses this to reject
     /// obviously-out-of-range numbers before a `match`.
-    pub const COUNT: u64 = 99;
+    pub const COUNT: u64 = 103;
 
     /// Convert a raw syscall number back into a [`Syscall`], if valid.
     pub const fn from_raw(n: u64) -> Option<Self> {
@@ -1279,6 +1284,7 @@ impl Syscall {
             99 => Self::PowerTransition,
             100 => Self::SystemCpuThermal,
             101 => Self::SystemLogRead,
+            102 => Self::SystemIommuAllocIr,
             _ => return None,
         })
     }
@@ -2288,7 +2294,7 @@ mod tests {
         assert_eq!(Syscall::ResourceUnmap as u64, 65);
         assert_eq!(Syscall::InterruptCreateGsiForResource as u64, 66);
         assert_eq!(Syscall::InterruptAcknowledge as u64, 67);
-        assert_eq!(Syscall::COUNT, 99);
+        assert_eq!(Syscall::COUNT, 103);
         assert_eq!(Syscall::SystemTaskQuery as u64, 87);
         assert_eq!(Syscall::HandleGetKoid as u64, 88);
         assert_eq!(Syscall::ProcessSetAffinityMask256 as u64, 89);
@@ -2304,7 +2310,9 @@ mod tests {
         assert_eq!(Syscall::PowerTransition as u64, 99);
         assert_eq!(Syscall::SystemCpuThermal as u64, 100);
         assert_eq!(Syscall::SystemLogRead as u64, 101);
+        assert_eq!(Syscall::SystemIommuAllocIr as u64, 102);
         assert_eq!(Syscall::from_raw(101), Some(Syscall::SystemLogRead));
+        assert_eq!(Syscall::from_raw(102), Some(Syscall::SystemIommuAllocIr));
         assert_eq!(Syscall::ProcessTerminate as u64, 83);
         assert_eq!(Syscall::FutexWait as u64, 84);
         assert_eq!(Syscall::FutexWake as u64, 85);
@@ -2345,7 +2353,8 @@ mod tests {
         assert_eq!(Syscall::from_raw(99), Some(Syscall::PowerTransition));
         assert_eq!(Syscall::from_raw(100), Some(Syscall::SystemCpuThermal));
         assert_eq!(Syscall::from_raw(101), Some(Syscall::SystemLogRead));
-        assert_eq!(Syscall::from_raw(102), None);
+        assert_eq!(Syscall::from_raw(102), Some(Syscall::SystemIommuAllocIr));
+        assert_eq!(Syscall::from_raw(103), None);
         assert_eq!(Syscall::from_raw(28), Some(Syscall::VmoCreateEx));
         assert_eq!(Syscall::from_raw(30), Some(Syscall::VmarProtect));
         assert_eq!(Syscall::from_raw(31), Some(Syscall::ChannelPeek));
@@ -2440,8 +2449,9 @@ mod tests {
         assert_eq!(Syscall::from_raw(99), Some(Syscall::PowerTransition));
         assert_eq!(Syscall::from_raw(100), Some(Syscall::SystemCpuThermal));
         assert_eq!(Syscall::from_raw(101), Some(Syscall::SystemLogRead));
+        assert_eq!(Syscall::from_raw(102), Some(Syscall::SystemIommuAllocIr));
         // Append-only: the next number past the newest syscall stays unmapped.
-        assert_eq!(Syscall::from_raw(102), None);
+        assert_eq!(Syscall::from_raw(103), None);
     }
 
     #[test]
