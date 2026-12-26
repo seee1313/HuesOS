@@ -213,3 +213,35 @@ pub fn system_iommu_status() -> Result<huesos_abi::pci_iommu::KernelIommuStatus>
     raw::decode(ret)?;
     Ok(status)
 }
+
+/// Allocate N contiguous interrupt remapping Handles for `lease` (Stage N.3).
+/// Returns base Handle to program in MSI address (remapped format).
+pub fn system_iommu_alloc_ir(
+    lease: &Handle,
+    pci_address_packed: u64,
+    expected_generation: u64,
+    base_vector: u32,
+    vector_count: u16,
+    destination_apic_id: u32,
+) -> Result<u16> {
+    let args = huesos_abi::pci_iommu::SystemIommuAllocIrArgs {
+        lease: lease.raw(),
+        pci_address_packed,
+        expected_generation,
+        base_vector,
+        vector_count,
+        destination_apic_id,
+        reserved: 0,
+    };
+    if !args.validate() {
+        return Err(crate::ErrorCode::InvalidArgs);
+    }
+    let mut out: u16 = 0;
+    let ret = raw::syscall2(
+        Syscall::SystemIommuAllocIr,
+        &args as *const huesos_abi::pci_iommu::SystemIommuAllocIrArgs as u64,
+        &mut out as *mut u16 as u64,
+    );
+    raw::decode(ret)?;
+    Ok(out)
+}
