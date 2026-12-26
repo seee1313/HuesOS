@@ -50,7 +50,8 @@ treating roadmaps as current feature claims.
   [ADR_ZSTD_BACKEND.md](design/ADR_ZSTD_BACKEND.md),
   [EXTENT_GENERATION_NONCE.md](design/EXTENT_GENERATION_NONCE.md),
   [HXFS_REPAIR_POLICY.md](design/HXFS_REPAIR_POLICY.md),
-  [INIT_BOOT_UX.md](design/INIT_BOOT_UX.md).
+  [INIT_BOOT_UX.md](design/INIT_BOOT_UX.md),
+  [HEXAGON_COMPOSITOR.md](design/HEXAGON_COMPOSITOR.md) — Hexagon Sparse Strips / TileBitset / HIVE `hexagon.hcr` compositor.
 
 ## Historical material
 
