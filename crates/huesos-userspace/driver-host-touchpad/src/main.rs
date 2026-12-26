@@ -478,7 +478,11 @@ fn run_platform(
         // On an interrupt (or with no IRQ at all) drain every pending report;
         // after a timeout do a single safety read in case a level IRQ was
         // coalesced or lost.
-        let budget = if irq_endpoint.is_none() || irq_fired { 8 } else { 1 };
+        let budget = if irq_endpoint.is_none() || irq_fired {
+            8
+        } else {
+            1
+        };
         let mut got = 0u32;
         while got < budget {
             match client.read_touch_frame() {
