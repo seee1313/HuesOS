@@ -33,6 +33,42 @@ pub const IRTA_S_256: u64 = 7;
 /// IRTA must be 4 KiB aligned; low 12 bits are `S` + reserved.
 pub const IRTA_ALIGN: u64 = PAGE_SIZE_4K;
 
+/// Remapped MSI Address (`u32`) and Data (`u32`) helpers.
+///
+/// When `IRE=1`, MSI/MSI-X must be programmed in Remapped format (Addr
+/// bit4=1). For single-vector use (`SHV=0`), `interrupt_index = Handle`.
+/// For multi-vector (N=2^n), `SHV=1` and `Data[log2 N -1:0]` carries sub-handle.
+pub const MSI_ADDRESS_BASE: u32 = 0xFEE0_0000;
+pub const REMAPPED_FMT_BIT: u32 = 1 << 4;
+pub const SHV_BIT: u32 = 1 << 3;
+
+/// Encode a Remapped-format MSI address for `handle` (IRTE index) and `shv`.
+/// `shv=true` indicates `Data` subhandle will carry vector offset (multi-MSI).
+pub const fn encode_remapped_msi_address(handle: u16, shv: bool) -> u32 {
+    let h = handle as u32;
+    let low_handle = (h & 0x7FFF) << 5;
+    let high_handle = ((h >> 15) & 1) << 2;
+    let shv_bit = if shv { SHV_BIT } else { 0 };
+    MSI_ADDRESS_BASE | low_handle | REMAPPED_FMT_BIT | shv_bit | high_handle
+}
+
+/// Encode MSI Data for remapped format: `0` when `SHV=0`, `subhandle` when `SHV=1`.
+pub const fn encode_remapped_msi_data(subhandle: u16, shv: bool) -> u32 {
+    if shv { subhandle as u32 } else { 0 }
+}
+
+/// Decode Handle from a remapped MSI address (inverse of `encode_remapped_msi_address`).
+pub const fn decode_remapped_handle(addr: u32) -> u16 {
+    let low = ((addr >> 5) & 0x7FFF) as u16;
+    let high = ((addr >> 2) & 1) as u16;
+    low | (high << 15)
+}
+
+/// True iff `addr` is in Remapped Format (bit4=1 and top is 0xFEE).
+pub const fn is_remapped_msi_address(addr: u32) -> bool {
+    (addr & 0xFFF0_0000) == 0xFEE0_0000 && (addr & REMAPPED_FMT_BIT) != 0
+}
+
 /// Encode `IRTA_REG` value for `base_phys` (4 KiB aligned) and `s` (`S` field).
 /// Returns `Err(InvalidAddress)` if misaligned or `S` out of range.
 pub const fn encode_irta(base_phys: u64, s: u64) -> Result<u64, VtdError> {
@@ -382,6 +418,22 @@ mod tests {
         assert_eq!(decode_irta_s(irta), 7);
         assert_eq!(irta_entry_count(7), 256);
         assert_eq!(irta_entry_count(15), 65536);
+    }
+
+    #[test]
+    fn remapped_msi_address_codec() {
+        // Single vector: SHV=0, handle=5
+        let addr = encode_remapped_msi_address(5, false);
+        assert!(is_remapped_msi_address(addr));
+        assert_eq!(decode_remapped_handle(addr), 5);
+        assert_eq!(encode_remapped_msi_data(0, false), 0);
+        // Multi-vector: handle=0x8000 (top bit set)
+        let addr2 = encode_remapped_msi_address(0x8000, true);
+        assert_eq!(decode_remapped_handle(addr2), 0x8000);
+        assert!(addr2 & SHV_BIT != 0);
+        assert_eq!(encode_remapped_msi_data(3, true), 3);
+        // Compatibility format is not remapped
+        assert!(!is_remapped_msi_address(0xFEE0_0000 | (1 << 12)));
     }
 
     #[test]

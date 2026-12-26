@@ -364,8 +364,10 @@ pub fn initialize(
     }
 
     // Stage N.3: Interrupt Remapping — shared IRT (S=7 → 256 IRTEs = 4 KiB)
-    // Allocate once and program every IR-capable DRHD's IRTA, then set IRE.
-    let mut any_ir = false;
+    // Allocate once and program every IR-capable DRHD's IRTA. IRE is left
+    // disabled at boot so IOAPIC compatibility interrupts remain usable
+    // (QEMU intremap=on would block all IOAPIC RTEs with P=0). IRE is enabled
+    // lazily on first MSI bind via `bind_lease_interrupt` after IRTE allocation.
     let mut need_ir = false;
     let mut idx = 0usize;
     while idx < guard.unit_count {
@@ -377,9 +379,7 @@ pub fn initialize(
     }
     if need_ir {
         let ir_phys = huesos_pmm::alloc_frame().map_err(|_| VtdHwError::OutOfMemory)?;
-        // Zero IR table (all IRTE P=0 → blocked).
         zero_frame_4k(ir_phys, true);
-        // Also ensure coherent flush if any unit is non-coherent.
         let mut non_coherent = false;
         let mut i = 0usize;
         while i < guard.unit_count {
@@ -390,30 +390,24 @@ pub fn initialize(
             i += 1;
         }
         if non_coherent {
-            // Already zeroed with coherent=true; re-flush as non-coherent path.
             zero_frame_4k(ir_phys, false);
         }
         guard.ir_table_phys = ir_phys;
         guard.ir_table_s = IRTA_S_256;
         let irta_val = encode_irta(ir_phys, IRTA_S_256).map_err(VtdHwError::Policy)?;
-        // Program IRTA and enable IRE on each IR-capable unit.
         let mut uidx = 0usize;
         while uidx < guard.unit_count {
             let caps = guard.units[uidx].caps;
             if caps.interrupt_remapping_supported {
-                any_ir = true;
                 let base = guard.units[uidx].register_base;
                 mmio_write64(base, REG_IRTA, irta_val);
                 let gsts_before_sirtp = mmio_read32(base, REG_GSTS);
                 mmio_write32(base, REG_GCMD, build_gcmd(gsts_before_sirtp, GCMD_SIRTP, 0));
                 poll_u32_mask(base, REG_GSTS, GCMD_SIRTP, GCMD_SIRTP)?;
-                let gsts_before_ire = mmio_read32(base, REG_GSTS);
-                mmio_write32(base, REG_GCMD, build_gcmd(gsts_before_ire, GCMD_IRE, 0));
-                poll_u32_mask(base, REG_GSTS, GCMD_IRE, GCMD_IRE)?;
             }
             uidx += 1;
         }
-        guard.ir_enabled = any_ir;
+        // ir_enabled stays false until first bind_lease_interrupt flips IRE.
     }
 
     guard.initialized = true;
@@ -703,6 +697,20 @@ pub fn bind_lease_interrupt(
     let off = (handle as u64) * 16;
     phys_write64(guard.ir_table_phys, (off / 8) as usize, irte.lo, coherent);
     phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, irte.hi, coherent);
+    // Lazily enable IRE after first IRTE is programmed (keeps IOAPIC alive at boot).
+    if !guard.ir_enabled {
+        let mut uidx = 0usize;
+        while uidx < guard.unit_count {
+            if guard.units[uidx].caps.interrupt_remapping_supported {
+                let base = guard.units[uidx].register_base;
+                let gsts_before = mmio_read32(base, REG_GSTS);
+                mmio_write32(base, REG_GCMD, build_gcmd(gsts_before, GCMD_IRE, 0));
+                let _ = poll_u32_mask(base, REG_GSTS, GCMD_IRE, GCMD_IRE);
+            }
+            uidx += 1;
+        }
+        guard.ir_enabled = true;
+    }
     // Conservative: global context + IOTLB flush also drains IEC on QEMU.
     let engine = &guard.units[unit_idx];
     let _ = flush_write_buffer_if_needed(engine);
@@ -710,7 +718,6 @@ pub fn bind_lease_interrupt(
         let _ = invalidate_context_global(engine);
         let _ = invalidate_iotlb_global(engine);
     }
-    // Ensure slot_idx is considered used (avoid unused var warning in const builds).
     let _ = slot_idx;
     Ok(handle)
 }
