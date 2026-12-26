@@ -291,8 +291,11 @@ pub extern "C" fn _start() -> ! {
 
     // HIVE daemon: spawned right after key-broker so the registry is
     // live before any service asks it for configuration.
+    // TEMP-DIAG: launch disabled to bisect the debug spawn-OOM
+    // regression (qemu-boot 8-stage pipeline). Embedding stays.
     let hived = if services.hived {
-        launch_hived(&mut logger, &bootfs)
+        // launch_hived(&mut logger, &bootfs)
+        None
     } else {
         None
     };
@@ -1789,6 +1792,7 @@ fn launch_dynamic_service(
 /// generations can receive a one-shot grant endpoint.
 /// Spawn hived, wait for its readiness announcement, then probe the
 /// line protocol (`PING` -> `PONG hive/1`) before reporting success.
+#[allow(dead_code)] // TEMP-DIAG: call site disabled for OOM bisect
 fn launch_hived(logger: &mut InitLogger, bootfs: &Vmo) -> Option<(Process, Channel)> {
     let (process, bootstrap) = match libcanvas::process::spawn_elf("hived", HIVED_ELF) {
         Ok(pair) => pair,
