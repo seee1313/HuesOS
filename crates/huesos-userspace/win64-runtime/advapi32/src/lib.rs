@@ -7,7 +7,7 @@
 use core::panic::PanicInfo;
 use core::ptr;
 
-use huesos_pe::win64_abi::{PeHostApi, ERROR_INSUFFICIENT_BUFFER, FALSE, TRUE};
+use huesos_pe::win64_abi::{ERROR_INSUFFICIENT_BUFFER, FALSE, PeHostApi, TRUE};
 
 #[used]
 #[unsafe(no_mangle)]
