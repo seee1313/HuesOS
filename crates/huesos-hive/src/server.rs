@@ -188,10 +188,21 @@ impl RegistryServer {
             return "ERR no-commits".to_string();
         }
         let mut lines: Vec<String> = Vec::new();
-        for (i, c) in self.file.commits.iter().enumerate() {
-            let marker = if i == self.file.head { "*" } else { " " };
-            let msg = if c.message.is_empty() { crate::hex(&c.hash) } else { c.message.clone() };
-            lines.push(format!("OK {}{} {} {}", marker, crate::hex(&c.hash), c.timestamp, msg));
+        for c in self.file.commits.iter() {
+            // Wire format (docs/HIVE_TRANSPORT.md): OK <hex> <ts> <msg>.
+            // Messages live only in daemon memory (v1 binary stores
+            // hashes/timestamps), so a reopened file logs the hash.
+            let msg = if c.message.is_empty() {
+                crate::hex(&c.hash)
+            } else {
+                c.message.clone()
+            };
+            lines.push(format!(
+                "OK {} {} {}",
+                crate::hex(&c.hash),
+                c.timestamp,
+                msg
+            ));
         }
         lines.join("\n")
     }
@@ -213,8 +224,12 @@ impl RegistryServer {
                 for (path, old, new) in &rows {
                     lines.push(format!(
                         "OK {path} {} -> {}",
-                        old.as_ref().map(format_value).unwrap_or_else(|| "-".to_string()),
-                        new.as_ref().map(format_value).unwrap_or_else(|| "-".to_string())
+                        old.as_ref()
+                            .map(format_value)
+                            .unwrap_or_else(|| "-".to_string()),
+                        new.as_ref()
+                            .map(format_value)
+                            .unwrap_or_else(|| "-".to_string())
                     ));
                 }
                 lines.join("\n")
@@ -246,7 +261,13 @@ pub fn format_value(v: &Value) -> String {
     match v {
         Value::Str(s) => s.clone(),
         Value::Int(n) => n.to_string(),
-        Value::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        Value::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
         Value::Bytes(b) => crate::hex(b),
         Value::HandleRef(s) | Value::Caps(s) => s.clone(),
         Value::Encrypted(b) => format!("encrypted:{}", crate::hex(b)),

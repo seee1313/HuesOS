@@ -26,9 +26,7 @@ use huesos_hive::TreeNode;
 
 fn genesis_server() -> RegistryServer {
     let mut server = RegistryServer::new_empty();
-    server
-        .file_mut()
-        .commit(TreeNode::new(""), 0, "genesis");
+    server.file_mut().commit(TreeNode::new(""), 0, "genesis");
     server
 }
 
@@ -43,8 +41,7 @@ mod host {
     use huesos_hive::transport::is_mutating;
 
     pub type SharedServer = Arc<Mutex<RegistryServer>>;
-    pub type Writers =
-        Arc<Mutex<Vec<(u64, Arc<Mutex<Box<dyn Write + Send>>>)>>>;
+    pub type Writers = Arc<Mutex<Vec<(u64, Arc<Mutex<Box<dyn Write + Send>>>)>>>;
 
     pub fn now_secs() -> u64 {
         match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -56,7 +53,9 @@ mod host {
     /// A duplex byte stream that can be split into a reader half and a
     /// shared writer half (TCP here, Unix socket on Linux).
     pub trait DuplexStream: Read + Write + Send + 'static {
-        fn dup(&self) -> io::Result<Self>;
+        fn dup(&self) -> io::Result<Self>
+        where
+            Self: Sized;
     }
 
     impl DuplexStream for std::net::TcpStream {
@@ -281,10 +280,11 @@ mod host {
         let next_id = AtomicU64::new(1);
         for stream in incoming {
             let Ok(stream) = stream else { continue };
-            let Ok(read_half) = stream.dup() else { continue };
+            let Ok(read_half) = stream.dup() else {
+                continue;
+            };
             let id = next_id.fetch_add(1, Ordering::SeqCst);
-            let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-                Arc::new(Mutex::new(Box::new(stream)));
+            let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(stream)));
             if let Ok(mut guard) = writers.lock() {
                 guard.retain(|(cid, _)| *cid != id);
                 guard.push((id, Arc::clone(&writer)));
@@ -305,7 +305,10 @@ fn main() {
     use std::sync::{Arc, Mutex};
 
     let args: Vec<String> = std::env::args().collect();
-    let file_path = args.get(1).cloned().unwrap_or_else(|| "services.hcr".to_string());
+    let file_path = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "services.hcr".to_string());
     // Endpoint: `tcp://host:port` (or bare `host:port`, the dev default),
     // `unix:///run/hived/hive.sock` (Linux production), `pipe:<name>`
     // (Windows, parsed here; see transport.rs), `huesos` (HuesOS build).
@@ -483,9 +486,7 @@ mod huesos {
         let mut label = [0u8; 64];
         // ~2 s at the 100 Hz tick: init sends immediately after spawn.
         let bootfs = match channel.read_optional_handle_timeout(&mut label, 200) {
-            Ok((n, Some(handle))) if &label[..n] == b"bootfs-vmo" => {
-                Some(Vmo::from_handle(handle))
-            }
+            Ok((n, Some(handle))) if &label[..n] == b"bootfs-vmo" => Some(Vmo::from_handle(handle)),
             _ => None,
         };
         if let Some(bootfs) = bootfs {

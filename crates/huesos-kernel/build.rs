@@ -265,14 +265,8 @@ fn main() {
     );
     // HIVE registry daemon (crates/huesos-userspace/hived): init spawns
     // it on the bootstrap channel right after key-broker.
-    let hived = build_userspace_program(
-        &userspace_root,
-        "hived",
-        "huesos-hived",
-        profile,
-        &[],
-        &[],
-    );
+    let hived =
+        build_userspace_program(&userspace_root, "hived", "huesos-hived", profile, &[], &[]);
     let ld_huesos = build_ld_huesos(&userspace_root, profile);
     let libcanvas_so = build_libcanvas_so(&userspace_root, profile);
     let ld_pe =
@@ -1325,7 +1319,8 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
     let mut files = vec![
         BootFsFile {
             path: "/welcome.txt",
-            data: b"Welcome to HuesOS BOOTFS\nTry: ls /, ls /manifests, cat /welcome.txt\n".to_vec(),
+            data: b"Welcome to HuesOS BOOTFS\nTry: ls /, ls /manifests, cat /welcome.txt\n"
+                .to_vec(),
         },
         BootFsFile {
             // HIVE boot configuration (hives/init.hrl -> init.hcr).
@@ -1333,10 +1328,7 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
             // see huesos-bootux::hive_config. Regenerate with
             // `python3 tools/hive/make_hives.py` or `hivectl compile`.
             path: "/etc/init.hcr",
-            data: read_build_input(
-                &manifest_dir.join("../../hives/init.hcr"),
-                "init.hcr",
-            ),
+            data: read_build_input(&manifest_dir.join("../../hives/init.hcr"), "init.hcr"),
         },
         BootFsFile {
             // HIVE service registry (hives/services/services.hrl).

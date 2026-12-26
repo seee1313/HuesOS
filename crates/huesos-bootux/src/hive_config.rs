@@ -198,7 +198,14 @@ pub fn for_each_hive_value<F: FnMut(&[u8], HiveValue<'_>)>(image: &[u8], mut f: 
     };
     let mut path = [0u8; MAX_PATH];
     let mut cb = |p: &[u8], kind: u8, data: &[u8], int_value: i64| {
-        f(p, HiveValue { kind, data, int_value });
+        f(
+            p,
+            HiveValue {
+                kind,
+                data,
+                int_value,
+            },
+        );
     };
     walk(&snap, 0, &mut path, 0, 0, &mut cb);
     true
@@ -220,16 +227,32 @@ fn walk<F: FnMut(&[u8], u8, &[u8], i64)>(
         if start != NONE_U32 {
             let mut vi = start;
             while vi < end {
-                if let Some(ValueView { name, kind, data, int_value }) = snap.value_entry(vi) {
+                if let Some(ValueView {
+                    name,
+                    kind,
+                    data,
+                    int_value,
+                }) = snap.value_entry(vi)
+                {
+                    // `path` is the owning node's path without a trailing
+                    // slash (empty for the root): value path is
+                    // `<path>/<name>`, or `/<name>` at the root.
                     let mut full = [0u8; MAX_PATH];
                     let mut n = 0usize;
-                    full[n] = b'/';
-                    n += 1;
-                    let mut i = 0;
-                    while i < path_len && n < MAX_PATH {
-                        full[n] = path[i];
+                    if path_len == 0 {
+                        full[n] = b'/';
                         n += 1;
-                        i += 1;
+                    } else {
+                        let mut i = 0;
+                        while i < path_len && n < MAX_PATH {
+                            full[n] = path[i];
+                            n += 1;
+                            i += 1;
+                        }
+                        if n < MAX_PATH {
+                            full[n] = b'/';
+                            n += 1;
+                        }
                     }
                     for &b in name {
                         if n < MAX_PATH {
@@ -306,18 +329,19 @@ fn render_int(v: i64, out: &mut [u8; 24]) -> &[u8] {
     &out[..o]
 }
 
-fn apply_hive_value(
-    config: &mut InitConfig,
-    path: &[u8],
-    kind: u8,
-    data: &[u8],
-    int_value: i64,
-) {
+fn apply_hive_value(config: &mut InitConfig, path: &[u8], kind: u8, data: &[u8], int_value: i64) {
     // Render the value to text once (small fixed buffer), then map the
     // path to the legacy text key and reuse `apply`.
     let mut num_buf = [0u8; 24];
     let (key, value): (&[u8], &[u8]) = match kind {
-        KIND_BOOL => (b"", if int_value != 0 { b"true" as &[u8] } else { b"false" }),
+        KIND_BOOL => (
+            b"",
+            if int_value != 0 {
+                b"true" as &[u8]
+            } else {
+                b"false"
+            },
+        ),
         KIND_INT => (b"", render_int(int_value, &mut num_buf)),
         KIND_STRING | KIND_HANDLE_REF | KIND_CAPS => (b"", data),
         _ => return,
@@ -385,7 +409,10 @@ mod tests {
         t.set("/init/log/screen", Value::Bool(true));
         t.set("/init/splash/top", Value::Str("#112233".to_string()));
         t.set("/init/stage/storage", Value::Int(42));
-        t.set("/init/stage/storage/label", Value::Str("Slow disk".to_string()));
+        t.set(
+            "/init/stage/storage/label",
+            Value::Str("Slow disk".to_string()),
+        );
         t.set("/init/timeout/default", Value::Int(99));
         huesos_hive::write_hcr(&t, 0)
     }
@@ -398,10 +425,7 @@ mod tests {
         assert!(config.log_screen);
         assert_eq!(config.top.r, 0x11);
         assert_eq!(config.default_timeout_secs, 99);
-        let storage = config
-            .stages()
-            .iter()
-            .find(|s| s.id.eq_bytes(b"storage"));
+        let storage = config.stages().iter().find(|s| s.id.eq_bytes(b"storage"));
         match storage {
             Some(s) => {
                 assert_eq!(s.weight, 42);
@@ -429,8 +453,7 @@ mod tests {
                 seen_bool = v.kind == KIND_BOOL && v.int_value == 0;
             }
             b"/drivers/input-host/caps/ioport" => {
-                seen_caps = v.kind == KIND_CAPS
-                    && v.data == b"@caps(Resource:ioport:96:1:excl)";
+                seen_caps = v.kind == KIND_CAPS && v.data == b"@caps(Resource:ioport:96:1:excl)";
             }
             b"/drivers/input-host/irq" => {
                 seen_int = v.kind == KIND_INT && v.int_value == 1;

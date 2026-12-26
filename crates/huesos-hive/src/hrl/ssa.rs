@@ -7,6 +7,7 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -240,16 +241,8 @@ pub fn constant_fold(blocks: &mut [SsaBlock]) {
                 SsaOp::Var(src) => consts.get(src).cloned(),
                 SsaOp::Select(_, pairs) => {
                     // If all arms are the same constant, fold to it.
-                    let first = pairs.first().map(|(_, v)| consts.get(v).cloned()).flatten();
-                    if let Some(f) = first {
-                        if pairs.iter().all(|(_, v)| consts.get(v) == Some(&f)) {
-                            Some(f)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    let first = pairs.first().and_then(|(_, v)| consts.get(v).cloned());
+                    first.filter(|f| pairs.iter().all(|(_, v)| consts.get(v) == Some(f)))
                 }
                 _ => None,
             };

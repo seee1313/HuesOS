@@ -11,9 +11,7 @@ use huesos_hive::caps::parse_caps;
 use huesos_hive::{HiveImage, Value};
 
 use crate::bootfs::BootFs;
-use crate::manifest::{
-    parse_resource_grant, DynamicDriverHostManifest, IoPortRange,
-};
+use crate::manifest::{parse_resource_grant, DynamicDriverHostManifest, IoPortRange};
 
 /// BOOTFS path of the compiled driver-manifest hive.
 pub const DRIVERS_HIVE_PATH: &str = "/manifests/drivers.hcr";
@@ -36,7 +34,11 @@ pub fn manifest_from_hive_image(image: &[u8], host: &str) -> Option<DynamicDrive
 
     let mut manifest = DynamicDriverHostManifest::empty();
     copy_capped(&mut manifest.name, &mut manifest.name_len, host.as_bytes());
-    copy_capped(&mut manifest.elf_path, &mut manifest.elf_path_len, elf.as_bytes());
+    copy_capped(
+        &mut manifest.elf_path,
+        &mut manifest.elf_path_len,
+        elf.as_bytes(),
+    );
 
     if let Ok(v) = img.get(&format!("{base}/critical")) {
         manifest.critical = v.as_bool().unwrap_or(false);

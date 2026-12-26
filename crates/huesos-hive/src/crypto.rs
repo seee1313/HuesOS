@@ -14,7 +14,9 @@
 use alloc::vec::Vec;
 
 use crate::error::{HiveError, Result};
-use crate::format::{KEY_LEN, NONCE_LEN, TAG_LEN};
+use crate::format::KEY_LEN;
+#[cfg(feature = "crypto")]
+use crate::format::{NONCE_LEN, TAG_LEN};
 
 #[cfg(feature = "crypto")]
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -98,6 +100,7 @@ pub fn build_aad(path: &str, generation: u64) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "crypto")]
     use super::*;
 
     #[test]

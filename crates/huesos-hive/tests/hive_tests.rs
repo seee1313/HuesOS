@@ -261,7 +261,7 @@ fn encrypted_value_roundtrip() {
         return;
     };
     match enc {
-        Value::Encrypted(raw) => match crypto::decrypt(&key, &aad, &raw) {
+        Value::Encrypted(ref raw) => match crypto::decrypt(&key, &aad, &raw) {
             Ok(pt) => assert_eq!(pt, b"correct horse"),
             Err(_) => assert!(false, "decrypt failed"),
         },
@@ -302,18 +302,24 @@ fn server_protocol_set_watch_rollback() {
         server.handle_line(1, "GET /services/wlan/channel", 104),
         "OK int 6"
     );
-    assert_eq!(
-        server.handle_line(1, "GET /nope", 104),
-        "ERR not-found"
+    assert_eq!(server.handle_line(1, "GET /nope", 104), "ERR not-found");
+    // Live LOG carries commit messages; after save+reopen the v1 binary
+    // has hashes only, so LOG falls back to the hash (docs/HIVE_FORMAT.md).
+    let live_log = server.handle_line(1, "LOG", 105);
+    assert!(
+        live_log.contains("set /services/wlan/ssid"),
+        "live LOG missing commit: {live_log}"
     );
-    // Persist + reopen; LOG shows both commits; rollback via protocol.
     let saved = server.save();
     let Some(mut server2) = must(RegistryServer::open(&saved)) else {
         assert!(false, "server reopen failed");
         return;
     };
     let log = server2.handle_line(1, "LOG", 105);
-    assert!(log.contains("set /services/wlan/ssid"), "LOG missing commit: {log}");
+    assert!(
+        log.contains(&hex(&server2.file().commits[0].hash)),
+        "reopened LOG missing genesis hash: {log}"
+    );
     // Rollback to genesis commit (first log line).
     let genesis_hex = hex(&server2.file().commits[0].hash);
     let rb = server2.handle_line(1, &format!("ROLLBACK {genesis_hex}"), 106);
@@ -338,8 +344,7 @@ fn server_protocol_set_watch_rollback() {
 #[test]
 fn transport_memory_roundtrip_and_endpoints() {
     use huesos_hive::transport::{
-        serve_one, Endpoint, MemoryTransport, DEFAULT_TCP_ADDR, UNIX_SOCKET_PATH,
-        WINDOWS_PIPE_PATH,
+        serve_one, Endpoint, MemoryTransport, DEFAULT_TCP_ADDR, UNIX_SOCKET_PATH, WINDOWS_PIPE_PATH,
     };
     let mut server = RegistryServer::new_empty();
     let mut conn = MemoryTransport::new(7);
@@ -374,7 +379,10 @@ fn transport_memory_roundtrip_and_endpoints() {
         Ok(Endpoint::WindowsPipe(p)) => assert_eq!(p, WINDOWS_PIPE_PATH),
         _ => assert!(false, "pipe endpoint parse failed"),
     }
-    assert!(matches!(Endpoint::parse("huesos"), Ok(Endpoint::HuesosBootstrap)));
+    assert!(matches!(
+        Endpoint::parse("huesos"),
+        Ok(Endpoint::HuesosBootstrap)
+    ));
     assert!(Endpoint::parse("nope").is_err());
 }
 
@@ -387,10 +395,7 @@ fn json_unicode_escapes() {
         assert!(false, "json unicode compile failed");
         return;
     };
-    assert_eq!(
-        tree.get("/greeting"),
-        Some(&Value::Str("Aé😀".to_string()))
-    );
+    assert_eq!(tree.get("/greeting"), Some(&Value::Str("Aé😀".to_string())));
     let bad = "{\"x\": \"a\\qb\"}";
     assert!(compile_json(bad).is_err());
 }

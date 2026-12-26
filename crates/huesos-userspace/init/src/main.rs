@@ -66,7 +66,10 @@ fn load_config(logger: &mut InitLogger, bootfs: &Vmo) -> (InitConfig, bool) {
             }
         }
         Err(_) => {
-            init_logln!(logger, "[init] config: /etc/init.hcr absent, using defaults");
+            init_logln!(
+                logger,
+                "[init] config: /etc/init.hcr absent, using defaults"
+            );
         }
     }
 
@@ -288,7 +291,7 @@ pub extern "C" fn _start() -> ! {
 
     // HIVE daemon: spawned right after key-broker so the registry is
     // live before any service asks it for configuration.
-    let mut hived = if services.hived {
+    let hived = if services.hived {
         launch_hived(&mut logger, &bootfs)
     } else {
         None
@@ -870,12 +873,7 @@ fn parse_hive_resource_grant(caps: &str) -> Option<libcanvas::manifest::Resource
     })
 }
 
-fn send_manifest_grants(
-    logger: &mut InitLogger,
-    dm_bootstrap: &Channel,
-    bootfs: &Vmo,
-    host: &str,
-) {
+fn send_manifest_grants(logger: &mut InitLogger, dm_bootstrap: &Channel, bootfs: &Vmo, host: &str) {
     use huesos_bootux::hive_config::{for_each_hive_value, KIND_BOOL, KIND_CAPS, KIND_INT};
     use libcanvas::manifest::{ResourceGrant, MAX_RESOURCE_GRANTS};
     use libcanvas::resource::Resource;

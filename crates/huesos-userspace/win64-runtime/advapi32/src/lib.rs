@@ -7,7 +7,7 @@
 use core::panic::PanicInfo;
 use core::ptr;
 
-use huesos_pe::win64_abi::{ERROR_INSUFFICIENT_BUFFER, FALSE, PeHostApi, TRUE};
+use huesos_pe::win64_abi::{PeHostApi, ERROR_INSUFFICIENT_BUFFER, FALSE, TRUE};
 
 #[used]
 #[unsafe(no_mangle)]
@@ -204,7 +204,12 @@ fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-fn render_value(kind: u8, data: &[u8], int_value: u64, out: &mut [u8; 512]) -> Option<(u32, usize)> {
+fn render_value(
+    kind: u8,
+    data: &[u8],
+    int_value: u64,
+    out: &mut [u8; 512],
+) -> Option<(u32, usize)> {
     match kind {
         KIND_STRING | KIND_HANDLE_REF | KIND_CAPS => {
             // REG_SZ: bytes + terminating NUL.
@@ -304,11 +309,7 @@ fn reg_open(hkey: usize, sub: &[u8]) -> Result<usize, i32> {
     Ok(node as usize + 1)
 }
 
-fn reg_query(
-    hkey: usize,
-    name: &[u8],
-    data_out: &mut [u8; 512],
-) -> Result<(u32, usize), i32> {
+fn reg_query(hkey: usize, name: &[u8], data_out: &mut [u8; 512]) -> Result<(u32, usize), i32> {
     let view = hive_view().ok_or(ERROR_FILE_NOT_FOUND)?;
     let node = node_for_handle(&view, hkey).ok_or(ERROR_FILE_NOT_FOUND)?;
     view.find_value(node, name, data_out)
@@ -510,20 +511,12 @@ pub extern "win64" fn RegQueryValueExW(
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn RegOpenKeyA(
-    hkey: usize,
-    sub_key: *const u8,
-    phk_result: *mut usize,
-) -> i32 {
+pub extern "win64" fn RegOpenKeyA(hkey: usize, sub_key: *const u8, phk_result: *mut usize) -> i32 {
     RegOpenKeyExA(hkey, sub_key, 0, 0, phk_result)
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn RegOpenKeyW(
-    hkey: usize,
-    sub_key: *const u16,
-    phk_result: *mut usize,
-) -> i32 {
+pub extern "win64" fn RegOpenKeyW(hkey: usize, sub_key: *const u16, phk_result: *mut usize) -> i32 {
     RegOpenKeyExW(hkey, sub_key, 0, 0, phk_result)
 }
 
@@ -534,7 +527,14 @@ pub extern "win64" fn RegQueryValueA(
     data: *mut u8,
     cb_data: *mut u32,
 ) -> i32 {
-    RegQueryValueExA(hkey, value_name, ptr::null_mut(), ptr::null_mut(), data, cb_data)
+    RegQueryValueExA(
+        hkey,
+        value_name,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        data,
+        cb_data,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -544,7 +544,14 @@ pub extern "win64" fn RegQueryValueW(
     data: *mut u8,
     cb_data: *mut u32,
 ) -> i32 {
-    RegQueryValueExW(hkey, value_name, ptr::null_mut(), ptr::null_mut(), data, cb_data)
+    RegQueryValueExW(
+        hkey,
+        value_name,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        data,
+        cb_data,
+    )
 }
 
 /// The embedded redirection hive is read-only.

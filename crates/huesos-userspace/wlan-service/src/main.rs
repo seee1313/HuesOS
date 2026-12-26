@@ -12,8 +12,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
@@ -863,7 +863,8 @@ fn mirror_profiles_to_hive(hxfs: &Hxfs, profiles: &[SavedPmkProfile]) -> bool {
     let _ = tmp.fsync();
     drop(tmp);
     let _ = hxfs.unlink(PROFILES_HIVE_PATH);
-    hxfs.rename(PROFILES_HIVE_TMP_PATH, PROFILES_HIVE_PATH).is_ok()
+    hxfs.rename(PROFILES_HIVE_TMP_PATH, PROFILES_HIVE_PATH)
+        .is_ok()
 }
 
 /// Regulatory domain from the HIVE service registry

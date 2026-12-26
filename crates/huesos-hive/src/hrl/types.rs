@@ -3,9 +3,11 @@
 //! Pragmatic, not academic: no inference, no typeclasses. Types are
 //! checked structurally; handle types are linear (move-only).
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::caps::is_linear_handle;
@@ -80,8 +82,11 @@ fn type_from_expr(te: &TypeExpr) -> Type {
 }
 
 /// Check a whole program (types + ownership). Returns `Ok` or first error.
+/// Function signature table: name -> (params, return type).
+type SigTable = BTreeMap<String, (Vec<(String, Type)>, Type)>;
+
 pub fn check_program(prog: &Program) -> Result<()> {
-    let mut fns: BTreeMap<String, (Vec<(String, Type)>, Type)> = BTreeMap::new();
+    let mut fns: SigTable = BTreeMap::new();
     collect_fns(&prog.decls, &mut fns);
     for decl in &prog.decls {
         check_decl(decl, &fns)?;
@@ -89,7 +94,7 @@ pub fn check_program(prog: &Program) -> Result<()> {
     Ok(())
 }
 
-fn collect_fns(decls: &[Decl], fns: &mut BTreeMap<String, (Vec<(String, Type)>, Type)>) {
+fn collect_fns(decls: &[Decl], fns: &mut SigTable) {
     for d in decls {
         match d {
             Decl::Fn {
@@ -107,7 +112,7 @@ fn collect_fns(decls: &[Decl], fns: &mut BTreeMap<String, (Vec<(String, Type)>, 
     }
 }
 
-fn check_decl(decl: &Decl, fns: &BTreeMap<String, (Vec<(String, Type)>, Type)>) -> Result<()> {
+fn check_decl(decl: &Decl, fns: &SigTable) -> Result<()> {
     match decl {
         Decl::Hive { body, .. } | Decl::Contract { body, .. } => {
             for d in body {
@@ -194,11 +199,7 @@ impl Env {
     }
 }
 
-fn check_expr(
-    e: &Expr,
-    env: &mut Env,
-    fns: &BTreeMap<String, (Vec<(String, Type)>, Type)>,
-) -> Result<Type> {
+fn check_expr(e: &Expr, env: &mut Env, fns: &SigTable) -> Result<Type> {
     match e {
         Expr::Int(_) => Ok(Type::Int),
         Expr::Str(_) => Ok(Type::Str),

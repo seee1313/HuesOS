@@ -15,7 +15,10 @@ use crate::value::Value;
 
 /// Compile modified-JSON source to a hive tree.
 pub fn compile_json(src: &str) -> Result<TreeNode> {
-    let mut p = JsonParser { src: src.as_bytes(), i: 0 };
+    let mut p = JsonParser {
+        src: src.as_bytes(),
+        i: 0,
+    };
     let v = p.parse_value()?;
     p.skip_ws_comments();
     if p.i != p.src.len() {
@@ -52,7 +55,10 @@ impl<'a> JsonParser<'a> {
             while self.i < self.src.len() && (self.src[self.i] as char).is_whitespace() {
                 self.i += 1;
             }
-            if self.i + 1 < self.src.len() && self.src[self.i] == b'/' && self.src[self.i + 1] == b'/' {
+            if self.i + 1 < self.src.len()
+                && self.src[self.i] == b'/'
+                && self.src[self.i + 1] == b'/'
+            {
                 while self.i < self.src.len() && self.src[self.i] != b'\n' {
                     self.i += 1;
                 }
@@ -91,7 +97,10 @@ impl<'a> JsonParser<'a> {
             self.i += lit.len();
             Ok(())
         } else {
-            Err(HiveError::Parse(format!("expected `{lit}` at byte {}", self.i)))
+            Err(HiveError::Parse(format!(
+                "expected `{lit}` at byte {}",
+                self.i
+            )))
         }
     }
 
@@ -131,7 +140,12 @@ impl<'a> JsonParser<'a> {
                 b'0'..=b'9' => u32::from(b - b'0'),
                 b'a'..=b'f' => u32::from(b - b'a' + 10),
                 b'A'..=b'F' => u32::from(b - b'A' + 10),
-                _ => return Err(HiveError::Parse(format!("bad hex digit in \\u escape at byte {}", self.i))),
+                _ => {
+                    return Err(HiveError::Parse(format!(
+                        "bad hex digit in \\u escape at byte {}",
+                        self.i
+                    )))
+                }
             };
             v = v * 16 + d;
             self.i += 1;
@@ -183,9 +197,7 @@ impl<'a> JsonParser<'a> {
                                     match char::from_u32(joined) {
                                         Some(ch) => s.push(ch),
                                         None => {
-                                            return Err(HiveError::Parse(
-                                                "bad \\u escape".into(),
-                                            ))
+                                            return Err(HiveError::Parse("bad \\u escape".into()))
                                         }
                                     }
                                 } else {
@@ -200,11 +212,7 @@ impl<'a> JsonParser<'a> {
                             } else {
                                 match char::from_u32(cp) {
                                     Some(ch) => s.push(ch),
-                                    None => {
-                                        return Err(HiveError::Parse(
-                                            "bad \\u escape".into(),
-                                        ))
-                                    }
+                                    None => return Err(HiveError::Parse("bad \\u escape".into())),
                                 }
                             }
                             continue;
@@ -225,7 +233,9 @@ impl<'a> JsonParser<'a> {
                     } else {
                         let rest = core::str::from_utf8(&self.src[self.i..])
                             .map_err(|_| HiveError::Parse("bad utf8".into()))?;
-                        let Some(ch) = rest.chars().next() else { return Err(HiveError::Parse("bad utf8".into())); };
+                        let Some(ch) = rest.chars().next() else {
+                            return Err(HiveError::Parse("bad utf8".into()));
+                        };
                         s.push(ch);
                         self.i += ch.len_utf8();
                     }
@@ -261,7 +271,10 @@ impl<'a> JsonParser<'a> {
                 self.i += 1;
                 break;
             }
-            return Err(HiveError::Parse(format!("expected `,` or `}}` at byte {}", self.i)));
+            return Err(HiveError::Parse(format!(
+                "expected `,` or `}}` at byte {}",
+                self.i
+            )));
         }
         Ok(Json::Object(entries))
     }
@@ -285,7 +298,10 @@ impl<'a> JsonParser<'a> {
                 self.i += 1;
                 break;
             }
-            return Err(HiveError::Parse(format!("expected `,` or `]` at byte {}", self.i)));
+            return Err(HiveError::Parse(format!(
+                "expected `,` or `]` at byte {}",
+                self.i
+            )));
         }
         Ok(Json::Array(items))
     }
@@ -322,7 +338,10 @@ impl<'a> JsonParser<'a> {
         } else if kw == "handle" {
             self.skip_ws_comments();
             let kind_start = self.i;
-            while matches!(self.peek(), Some(b'a'..=b'z') | Some(b'A'..=b'Z') | Some(b'0'..=b'9') | Some(b'_')) {
+            while matches!(
+                self.peek(),
+                Some(b'a'..=b'z') | Some(b'A'..=b'Z') | Some(b'0'..=b'9') | Some(b'_')
+            ) {
                 self.i += 1;
             }
             let kind = core::str::from_utf8(&self.src[kind_start..self.i])
@@ -338,7 +357,14 @@ impl<'a> JsonParser<'a> {
                 self.parse_string()?
             } else {
                 let s = self.i;
-                while matches!(self.peek(), Some(b'a'..=b'z') | Some(b'A'..=b'Z') | Some(b'0'..=b'9') | Some(b'_') | Some(b'-')) {
+                while matches!(
+                    self.peek(),
+                    Some(b'a'..=b'z')
+                        | Some(b'A'..=b'Z')
+                        | Some(b'0'..=b'9')
+                        | Some(b'_')
+                        | Some(b'-')
+                ) {
                     self.i += 1;
                 }
                 core::str::from_utf8(&self.src[s..self.i])
@@ -368,7 +394,7 @@ fn emit_json(v: &Json, path: &str, root: &mut TreeNode) -> Result<()> {
                         // Mark current dir encrypted.
                         if !path.is_empty() {
                             let parts = crate::tree::split_path(path);
-                            let mut cur = root;
+                            let mut cur = &mut *root;
                             for part in &parts {
                                 cur = cur.ensure_dir(part);
                             }
@@ -418,7 +444,11 @@ fn emit_json(v: &Json, path: &str, root: &mut TreeNode) -> Result<()> {
                     Json::Str(x) => s.push_str(x),
                     Json::Int(n) => s.push_str(&n.to_string()),
                     Json::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
-                    _ => return Err(HiveError::Parse("nested arrays/objects not supported".into())),
+                    _ => {
+                        return Err(HiveError::Parse(
+                            "nested arrays/objects not supported".into(),
+                        ))
+                    }
                 }
             }
             root.set(path, Value::Str(s));

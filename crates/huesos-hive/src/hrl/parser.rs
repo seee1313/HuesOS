@@ -1,5 +1,6 @@
 //! `.hrl` parser (recursive descent).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -327,12 +328,16 @@ impl Parser {
             TokenKind::True => Ok(Expr::Bool(true)),
             TokenKind::False => Ok(Expr::Bool(false)),
             TokenKind::At => {
-                // `@caps(Kind:arg:...)`
-                let kw = self.ident()?;
-                if kw != "caps" {
-                    return Err(HiveError::Parse(format!(
-                        "expected `caps` after `@`, found `{kw}`"
-                    )));
+                // `@caps(Kind:arg:...)` — the lexer maps the word `caps`
+                // to its own keyword token, so accept either form here.
+                match self.next().kind {
+                    TokenKind::Caps => {}
+                    TokenKind::Ident(s) if s == "caps" => {}
+                    other => {
+                        return Err(HiveError::Parse(format!(
+                            "expected `caps` after `@`, found `{other:?}`"
+                        )));
+                    }
                 }
                 self.expect_tok(&TokenKind::LParen)?;
                 let kind = self.ident()?;

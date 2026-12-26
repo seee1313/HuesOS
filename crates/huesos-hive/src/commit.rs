@@ -5,6 +5,7 @@
 //! Hash chain: `hash = Blake2b(parent_hash || merkle_root || timestamp || snapshot)`.
 
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{HiveError, Result};
@@ -30,6 +31,13 @@ impl Commit {
         decode_snapshot(&self.snapshot, self.node_count, self.value_count)
     }
 }
+
+/// One diff row: `(path, old, new)`; `None` means absent on that side.
+pub type DiffEntry = (
+    String,
+    Option<crate::value::Value>,
+    Option<crate::value::Value>,
+);
 
 /// A whole `.hcr` file: header + commit table + snapshots.
 #[derive(Debug, Clone)]
@@ -119,11 +127,8 @@ impl HiveFile {
     pub fn to_bytes(&self) -> Vec<u8> {
         let commit_count = self.commits.len() as u32;
         let table_len = (commit_count as usize) * COMMIT_SIZE;
-        let mut out = Vec::new();
-        // Header placeholder.
-        out.resize(HEADER_LEN, 0);
-        // Commit table placeholder.
-        out.resize(HEADER_LEN + table_len, 0);
+        // Header + commit-table placeholder, zero-filled.
+        let mut out = vec![0u8; HEADER_LEN + table_len];
         // Snapshots.
         let mut offsets: Vec<u64> = Vec::new();
         for c in &self.commits {
@@ -257,17 +262,7 @@ impl HiveFile {
     }
 
     /// Diff two commits: `(path, old, new)` where `None` means absent.
-    pub fn diff(
-        &self,
-        from: &[u8; HASH_LEN],
-        to: &[u8; HASH_LEN],
-    ) -> Result<
-        Vec<(
-            String,
-            Option<crate::value::Value>,
-            Option<crate::value::Value>,
-        )>,
-    > {
+    pub fn diff(&self, from: &[u8; HASH_LEN], to: &[u8; HASH_LEN]) -> Result<Vec<DiffEntry>> {
         let from_c = self
             .commits
             .iter()
