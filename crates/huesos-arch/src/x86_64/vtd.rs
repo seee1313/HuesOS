@@ -722,6 +722,182 @@ pub fn bind_lease_interrupt(
     Ok(handle)
 }
 
+/// Bind `vector_count` contiguous MSI vectors for `(lease_koid, generation)` (N.3 contiguous).
+/// Returns base Handle. `vector_count` must be power-of-two 1..=32.
+pub fn bind_lease_interrupt_n(
+    pci_address_packed: u64,
+    lease_koid: u64,
+    lease_generation: u64,
+    base_vector: u8,
+    vector_count: usize,
+    dest_apic_id: u32,
+) -> Result<u16, VtdHwError> {
+    if vector_count == 0 || vector_count > 32 || (vector_count & (vector_count - 1)) != 0 {
+        return Err(VtdHwError::Policy(VtdError::InvalidRange));
+    }
+    if vector_count == 1 {
+        return bind_lease_interrupt(pci_address_packed, lease_koid, lease_generation, base_vector, dest_apic_id);
+    }
+    if !is_active() {
+        return Ok(0);
+    }
+    let Some((segment, bus, device, function)) = unpack_pci_address(pci_address_packed) else {
+        return Err(VtdHwError::NoMatchingUnit);
+    };
+    let devfn = (device << 3) | function;
+    let bdf = (u16::from(bus) << 8) | u16::from(devfn);
+    let mut guard = VTD_STATE.lock();
+    if !guard.ir_enabled || guard.ir_table_phys == 0 {
+        return Ok(0);
+    }
+    let Some(unit_idx) = guard.select_unit(segment, bdf) else {
+        return Err(VtdHwError::NoMatchingUnit);
+    };
+    if !guard.units[unit_idx].caps.interrupt_remapping_supported {
+        return Ok(0);
+    }
+    let max_handles = 1usize << (guard.ir_table_s + 1);
+    let (slot_idx, base_handle, _) = guard
+        .ir_table
+        .allocate_n(lease_koid, lease_generation, bdf, base_vector, dest_apic_id, vector_count, max_handles)
+        .map_err(VtdHwError::Policy)?;
+    let coherent = guard.units[unit_idx].caps.page_walk_coherent;
+    let mut off_idx = 0usize;
+    while off_idx < vector_count {
+        let h = base_handle.wrapping_add(off_idx as u16);
+        let vec = base_vector.wrapping_add(off_idx as u8);
+        let irte = Irte::remapped(vec, dest_apic_id, bdf, SourceValidation::VerifySid)
+            .map_err(VtdHwError::Policy)?;
+        let off = (h as u64) * 16;
+        phys_write64(guard.ir_table_phys, (off / 8) as usize, irte.lo, coherent);
+        phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, irte.hi, coherent);
+        off_idx += 1;
+    }
+    if !guard.ir_enabled {
+        let mut uidx = 0usize;
+        while uidx < guard.unit_count {
+            if guard.units[uidx].caps.interrupt_remapping_supported {
+                let base = guard.units[uidx].register_base;
+                let gsts_before = mmio_read32(base, REG_GSTS);
+                mmio_write32(base, REG_GCMD, build_gcmd(gsts_before, GCMD_IRE, 0));
+                let _ = poll_u32_mask(base, REG_GSTS, GCMD_IRE, GCMD_IRE);
+            }
+            uidx += 1;
+        }
+        guard.ir_enabled = true;
+    }
+    let engine = &guard.units[unit_idx];
+    let _ = flush_write_buffer_if_needed(engine);
+    if engine.caps.caching_mode {
+        let _ = invalidate_context_global(engine);
+        let _ = invalidate_iotlb_global(engine);
+    }
+    let _ = slot_idx;
+    Ok(base_handle)
+}
+
+/// Dynamic IOAPIC GSI remapping (SVT=00, no BDF validation).
+pub fn bind_gsi_interrupt(gsi: u32, vector: u8, dest_apic_id: u32) -> Result<u16, VtdHwError> {
+    if !is_active() {
+        return Ok(0);
+    }
+    let mut guard = VTD_STATE.lock();
+    if guard.ir_table_phys == 0 {
+        return Ok(0);
+    }
+    // Check any unit supports IR
+    let mut any = false;
+    let mut idx = 0usize;
+    while idx < guard.unit_count {
+        if guard.units[idx].caps.interrupt_remapping_supported {
+            any = true;
+            break;
+        }
+        idx += 1;
+    }
+    if !any {
+        return Ok(0);
+    }
+    let max_handles = 1usize << (guard.ir_table_s + 1);
+    let (slot_idx, handle) = guard
+        .ir_table
+        .allocate_ioapic(gsi, vector, dest_apic_id, max_handles)
+        .map_err(VtdHwError::Policy)?;
+    // For IOAPIC find coherent flag from first active
+    let mut coherent = true;
+    let mut u = 0usize;
+    while u < guard.unit_count {
+        if guard.units[u].active {
+            coherent = guard.units[u].caps.page_walk_coherent;
+            break;
+        }
+        u += 1;
+    }
+    let irte = Irte::remapped(vector, dest_apic_id, 0, SourceValidation::None)
+        .map_err(VtdHwError::Policy)?;
+    let off = (handle as u64) * 16;
+    phys_write64(guard.ir_table_phys, (off / 8) as usize, irte.lo, coherent);
+    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, irte.hi, coherent);
+    if !guard.ir_enabled {
+        let mut uidx = 0usize;
+        while uidx < guard.unit_count {
+            if guard.units[uidx].caps.interrupt_remapping_supported {
+                let base = guard.units[uidx].register_base;
+                let gsts_before = mmio_read32(base, REG_GSTS);
+                mmio_write32(base, REG_GCMD, build_gcmd(gsts_before, GCMD_IRE, 0));
+                let _ = poll_u32_mask(base, REG_GSTS, GCMD_IRE, GCMD_IRE);
+            }
+            uidx += 1;
+        }
+        guard.ir_enabled = true;
+    }
+    let _ = slot_idx;
+    // Flush
+    if guard.unit_count > 0 {
+        let engine = &guard.units[0];
+        let _ = flush_write_buffer_if_needed(engine);
+        if engine.caps.caching_mode {
+            let _ = invalidate_context_global(engine);
+            let _ = invalidate_iotlb_global(engine);
+        }
+    }
+    Ok(handle)
+}
+
+pub fn teardown_gsi(gsi: u32) {
+    if !is_active() {
+        return;
+    }
+    let mut guard = VTD_STATE.lock();
+    let rec = match guard.ir_table.release_ioapic(gsi) {
+        Some(r) => r,
+        None => return,
+    };
+    if guard.ir_table_phys == 0 {
+        return;
+    }
+    let mut coherent = true;
+    let mut u = 0usize;
+    while u < guard.unit_count {
+        if guard.units[u].active {
+            coherent = guard.units[u].caps.page_walk_coherent;
+            break;
+        }
+        u += 1;
+    }
+    let off = (rec.handle as u64) * 16;
+    phys_write64(guard.ir_table_phys, (off / 8) as usize, Irte::EMPTY.lo, coherent);
+    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, Irte::EMPTY.hi, coherent);
+    if guard.unit_count > 0 {
+        let engine = &guard.units[0];
+        let _ = flush_write_buffer_if_needed(engine);
+        if engine.caps.caching_mode {
+            let _ = invalidate_context_global(engine);
+            let _ = invalidate_iotlb_global(engine);
+        }
+    }
+}
+
 /// Synchronously teardown the `IRTE` for `(lease_koid, generation)`.
 pub fn teardown_ir(pci_address_packed: u64, lease_koid: u64, lease_generation: u64) {
     if !is_active() {
@@ -735,9 +911,6 @@ pub fn teardown_ir(pci_address_packed: u64, lease_koid: u64, lease_generation: u
     if guard.ir_table_phys == 0 {
         return;
     }
-    // Clear IRTE (P=0) so any later MSI with that Handle faults.
-    let off = (rec.handle as u64) * 16;
-    // Need coherent flag from any unit; pick first active.
     let mut coherent = true;
     let mut u = 0usize;
     while u < guard.unit_count {
@@ -747,9 +920,15 @@ pub fn teardown_ir(pci_address_packed: u64, lease_koid: u64, lease_generation: u
         }
         u += 1;
     }
-    phys_write64(guard.ir_table_phys, (off / 8) as usize, Irte::EMPTY.lo, coherent);
-    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, Irte::EMPTY.hi, coherent);
-    // Flush caches.
+    // Clear N contiguous IRTEs (P=0)
+    let mut off_i = 0usize;
+    while off_i < rec.handle_count as usize {
+        let h = rec.handle.wrapping_add(off_i as u16);
+        let off = (h as u64) * 16;
+        phys_write64(guard.ir_table_phys, (off / 8) as usize, Irte::EMPTY.lo, coherent);
+        phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, Irte::EMPTY.hi, coherent);
+        off_i += 1;
+    }
     let Some((segment, bus, device, function)) = unpack_pci_address(pci_address_packed) else {
         return;
     };

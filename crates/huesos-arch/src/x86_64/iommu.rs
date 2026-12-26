@@ -55,8 +55,49 @@ pub fn bind_lease_dma(
 pub fn teardown_lease(pci_address_packed: u64, lease_koid: u64, lease_generation: u64) {
     if vtd::is_active() {
         vtd::teardown_lease(pci_address_packed, lease_koid, lease_generation);
+        vtd::teardown_ir(pci_address_packed, lease_koid, lease_generation);
     } else if amd_vi::is_active() {
         amd_vi::teardown_lease(pci_address_packed, lease_koid, lease_generation);
+    }
+}
+
+/// Allocate contiguous IR handles for MSI vectors via VT-d/AMD-Vi.
+pub fn alloc_ir(
+    pci_address_packed: u64,
+    lease_koid: u64,
+    lease_generation: u64,
+    base_vector: u8,
+    vector_count: usize,
+    dest_apic_id: u32,
+) -> Result<u16, VtdHwError> {
+    if vtd::is_active() {
+        vtd::bind_lease_interrupt_n(
+            pci_address_packed,
+            lease_koid,
+            lease_generation,
+            base_vector,
+            vector_count,
+            dest_apic_id,
+        )
+    } else if amd_vi::is_active() {
+        // AMD-Vi stub: no IR table yet, return 0 to stay compat until wired.
+        Ok(0)
+    } else {
+        Ok(0)
+    }
+}
+
+pub fn alloc_gsi(gsi: u32, vector: u8, dest_apic_id: u32) -> Result<u16, VtdHwError> {
+    if vtd::is_active() {
+        vtd::bind_gsi_interrupt(gsi, vector, dest_apic_id)
+    } else {
+        Ok(0)
+    }
+}
+
+pub fn teardown_gsi(gsi: u32) {
+    if vtd::is_active() {
+        vtd::teardown_gsi(gsi);
     }
 }
 

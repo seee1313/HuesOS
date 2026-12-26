@@ -243,21 +243,36 @@ impl Irte {
     }
 }
 
+/// Kind of interrupt source an IRTE validates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrSourceKind {
+    /// PCI MSI/MSI-X: `sid_bdf` validated with `SVT=01`.
+    Pci { bdf: u16 },
+    /// IOAPIC GSI: `SVT=00` (no BDF validation), `gsi` kept for diagnostics.
+    IoApic { gsi: u32 },
+}
+
 /// Per-lease Interrupt Remapping context tracked alongside DMA `DomainTable`.
 ///
 /// Each active `DeviceLease` that requested MSI/MSI-X gets one `IRTE` index
-/// (Handle `0..entries-1`). Host-side policy ensures distinct leases never
-/// alias the same `Handle` / `BDF` validation, and that `handle 0` is reserved
-/// for the blocked `IRTE::EMPTY`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// (Handle `0..entries-1`), or `N` contiguous indices for multi-vector MSI.
+/// For IOAPIC dynamic reservation (`dynamic_ioapic` policy) the record uses
+/// `source = IoApic` with `SVT=00`. Host-side policy ensures distinct leases
+/// never alias the same `Handle` / `BDF` validation, and that `handle 0` is
+/// reserved for the blocked `IRTE::EMPTY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IrRecord {
     pub active: bool,
     pub lease_koid: u64,
     pub lease_generation: u64,
     pub sid_bdf: u16,
-    pub handle: u16, // IRTE index (Handle)
-    pub vector: u8,
+    pub handle: u16,       // base IRTE index (Handle)
+    pub handle_count: u16, // N contiguous IRTEs (1..=32, power-of-two for MSI)
+    pub vector: u8,        // base vector
+    pub vector_count: u16,
     pub dest_apic_id: u32,
+    pub is_ioapic: bool,
+    pub ioapic_gsi: u32,
 }
 
 impl IrRecord {
@@ -267,9 +282,29 @@ impl IrRecord {
         lease_generation: 0,
         sid_bdf: 0,
         handle: 0,
+        handle_count: 0,
         vector: 0,
+        vector_count: 0,
         dest_apic_id: 0,
+        is_ioapic: false,
+        ioapic_gsi: 0,
     };
+    pub const fn source_kind(self) -> Option<IrSourceKind> {
+        if !self.active {
+            return None;
+        }
+        if self.is_ioapic {
+            Some(IrSourceKind::IoApic { gsi: self.ioapic_gsi })
+        } else {
+            Some(IrSourceKind::Pci { bdf: self.sid_bdf })
+        }
+    }
+}
+
+impl Default for IrRecord {
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 /// Fixed-capacity IR table state (mirrors `DomainTable` sizing).
@@ -317,16 +352,38 @@ impl IrTable {
         dest_apic_id: u32,
         max_handles: usize,
     ) -> Result<(usize, u16), VtdError> {
-        // unique BDF check
+        self.allocate_n(lease_koid, lease_generation, sid_bdf, vector, dest_apic_id, 1, max_handles)
+            .map(|(idx, base, _)| (idx, base))
+    }
+
+    /// Allocate `count` contiguous IR handles (power-of-two, `1..=32`) for
+    /// multi-vector MSI. Base handle is aligned to `count`. Returns
+    /// `(slot_index, base_handle, count)`.
+    pub fn allocate_n(
+        &mut self,
+        lease_koid: u64,
+        lease_generation: u64,
+        sid_bdf: u16,
+        vector: u8,
+        dest_apic_id: u32,
+        count: usize,
+        max_handles: usize,
+    ) -> Result<(usize, u16, usize), VtdError> {
+        if count == 0 || count > 32 || (count & (count - 1)) != 0 {
+            return Err(VtdError::InvalidRange);
+        }
+        if count > max_handles {
+            return Err(VtdError::DomainIdOutOfRange);
+        }
+        // unique BDF check (PCI only; IOAPIC uses separate allocate_ioapic)
         let mut i = 0;
         while i < MAX_ACTIVE_IR {
             let r = self.slots[i];
-            if r.active && r.sid_bdf == sid_bdf && (r.lease_koid != lease_koid || r.lease_generation != lease_generation) {
+            if r.active && !r.is_ioapic && r.sid_bdf == sid_bdf && (r.lease_koid != lease_koid || r.lease_generation != lease_generation) {
                 return Err(VtdError::IsolationGroupConflict);
             }
             i += 1;
         }
-        // find free slot
         let mut free = None;
         let mut j = 0;
         while j < MAX_ACTIVE_IR {
@@ -337,7 +394,117 @@ impl IrTable {
             j += 1;
         }
         let slot_idx = free.ok_or(VtdError::DomainTableFull)?;
-        // bump handle, skip 0
+        // bump handle, skip 0, keep base aligned to count
+        let mut attempts = 0usize;
+        let mut handle = self.next_handle;
+        loop {
+            if handle == 0 {
+                handle = 1;
+            }
+            // align base
+            let mis = (handle as usize) % count;
+            if mis != 0 {
+                handle = handle.wrapping_add((count - mis) as u16);
+                if handle == 0 {
+                    handle = count as u16;
+                }
+            }
+            if (handle as usize) + count > max_handles {
+                handle = count as u16; // wrap to first aligned
+                if handle == 0 {
+                    handle = 1;
+                }
+            }
+            // check N contiguous not in use (and not covering handle 0)
+            let mut ok = true;
+            if handle == 0 {
+                ok = false;
+            } else {
+                let mut off = 0usize;
+                while off < count {
+                    let h = handle.wrapping_add(off as u16);
+                    if h == 0 {
+                        ok = false;
+                        break;
+                    }
+                    let mut k = 0;
+                    while k < MAX_ACTIVE_IR {
+                        let rec = self.slots[k];
+                        if rec.active {
+                            let mut roff = 0usize;
+                            while roff < rec.handle_count as usize {
+                                if rec.handle.wrapping_add(roff as u16) == h {
+                                    ok = false;
+                                    break;
+                                }
+                                roff += 1;
+                            }
+                            if !ok { break; }
+                        }
+                        k += 1;
+                    }
+                    if !ok { break; }
+                    off += 1;
+                }
+            }
+            if ok {
+                break;
+            }
+            handle = handle.wrapping_add(count as u16);
+            attempts += 1;
+            if attempts > max_handles + MAX_ACTIVE_IR {
+                return Err(VtdError::DomainIdOutOfRange);
+            }
+        }
+        self.slots[slot_idx] = IrRecord {
+            active: true,
+            lease_koid,
+            lease_generation,
+            sid_bdf,
+            handle,
+            handle_count: count as u16,
+            vector,
+            vector_count: count as u16,
+            dest_apic_id,
+            is_ioapic: false,
+            ioapic_gsi: 0,
+        };
+        self.active_count = self.active_count.saturating_add(1);
+        self.next_handle = handle.wrapping_add(count as u16);
+        if self.next_handle == 0 {
+            self.next_handle = 1;
+        }
+        Ok((slot_idx, handle, count))
+    }
+
+    /// Dynamic IOAPIC GSI reservation (SVT=00, no BDF validation).
+    pub fn allocate_ioapic(
+        &mut self,
+        gsi: u32,
+        vector: u8,
+        dest_apic_id: u32,
+        max_handles: usize,
+    ) -> Result<(usize, u16), VtdError> {
+        // unique GSI check
+        let mut i = 0;
+        while i < MAX_ACTIVE_IR {
+            let r = self.slots[i];
+            if r.active && r.is_ioapic && r.ioapic_gsi == gsi {
+                return Err(VtdError::IsolationGroupConflict);
+            }
+            i += 1;
+        }
+        let mut free = None;
+        let mut j = 0;
+        while j < MAX_ACTIVE_IR {
+            if !self.slots[j].active {
+                free = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let slot_idx = free.ok_or(VtdError::DomainTableFull)?;
+        // bump single handle (IOAPIC always single)
         let mut attempts = 0usize;
         let mut handle = self.next_handle;
         loop {
@@ -347,13 +514,20 @@ impl IrTable {
             if (handle as usize) >= max_handles {
                 handle = 1;
             }
-            // check handle not in use
             let mut in_use = false;
             let mut k = 0;
             while k < MAX_ACTIVE_IR {
-                if self.slots[k].active && self.slots[k].handle == handle {
-                    in_use = true;
-                    break;
+                let rec = self.slots[k];
+                if rec.active {
+                    let mut off = 0usize;
+                    while off < rec.handle_count as usize {
+                        if rec.handle.wrapping_add(off as u16) == handle {
+                            in_use = true;
+                            break;
+                        }
+                        off += 1;
+                    }
+                    if in_use { break; }
                 }
                 k += 1;
             }
@@ -368,12 +542,16 @@ impl IrTable {
         }
         self.slots[slot_idx] = IrRecord {
             active: true,
-            lease_koid,
-            lease_generation,
-            sid_bdf,
+            lease_koid: 0xFFFF_FFFF_0000_0000 | u64::from(gsi),
+            lease_generation: 0,
+            sid_bdf: 0,
             handle,
+            handle_count: 1,
             vector,
+            vector_count: 1,
             dest_apic_id,
+            is_ioapic: true,
+            ioapic_gsi: gsi,
         };
         self.active_count = self.active_count.saturating_add(1);
         self.next_handle = handle.wrapping_add(1);
@@ -401,6 +579,20 @@ impl IrTable {
         self.slots[idx] = IrRecord::EMPTY;
         self.active_count = self.active_count.saturating_sub(1);
         Some(rec)
+    }
+
+    pub fn release_ioapic(&mut self, gsi: u32) -> Option<IrRecord> {
+        let mut i = 0;
+        while i < MAX_ACTIVE_IR {
+            let r = self.slots[i];
+            if r.active && r.is_ioapic && r.ioapic_gsi == gsi {
+                self.slots[i] = IrRecord::EMPTY;
+                self.active_count = self.active_count.saturating_sub(1);
+                return Some(r);
+            }
+            i += 1;
+        }
+        None
     }
 }
 
@@ -468,7 +660,23 @@ mod tests {
         let (_, h2) = tbl.allocate(101, 1, 0x0010, 0x31, 0, 256).unwrap();
         assert_eq!(h2, 2); // bumped
         assert_eq!(idx, 0);
-        // but handle bumped, not reused 1 until wrap
         let _ = h2;
+    }
+
+    #[test]
+    fn ir_table_alloc_contiguous() {
+        let mut tbl = IrTable::new();
+        // single then contiguous 4
+        let (_, h1) = tbl.allocate(10, 1, 0x0010, 0x30, 0, 256).unwrap();
+        assert_eq!(h1, 1);
+        let (_, base4, cnt) = tbl.allocate_n(11, 1, 0x0020, 0x40, 0, 4, 256).unwrap();
+        assert_eq!(cnt, 4);
+        assert_eq!(base4 % 4, 0);
+        assert!(base4 != 1);
+        // IOAPIC dynamic
+        let (_, h_io) = tbl.allocate_ioapic(1, 0x21, 0, 256).unwrap();
+        assert!(h_io != h1 && h_io != base4);
+        assert_eq!(tbl.release_ioapic(1).unwrap().handle, h_io);
+        assert_eq!(tbl.active_count(), 2);
     }
 }

@@ -48,6 +48,53 @@ pub const RUNTIME_FLAG_INTR_REMAP_HW: u8 = 1 << 1;
 /// [`KernelIommuStatus::runtime_flags`]: Interrupt Remapping is actively enabled.
 pub const RUNTIME_FLAG_INTR_REMAP_ACTIVE: u8 = 1 << 2;
 
+/// Arguments for [`crate::Syscall::SystemIommuAllocIr`] (Stage N.3).
+///
+/// Validates as: `vector_count` is a power of two `1..=32`, `base_vector`
+/// in `[0x20, 0xFE]`, `lease` is a live `DeviceLease`, and `pci_address_packed`
+/// matches the lease's address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SystemIommuAllocIrArgs {
+    /// `DeviceLease` handle with `WRITE` rights.
+    pub lease: crate::HandleValue,
+    /// Packed PCI address `(segment<<16)|(bus<<8)|devfn` matching the lease.
+    pub pci_address_packed: u64,
+    /// Expected lease generation.
+    pub expected_generation: u64,
+    /// Base IDT vector for the allocation (`0x20..=0xFE`).
+    pub base_vector: u32,
+    /// Number of contiguous vectors (`1,2,4,8,16,32`), power-of-two.
+    pub vector_count: u16,
+    /// Destination x2APIC ID.
+    pub destination_apic_id: u32,
+    /// Reserved, must be zero.
+    pub reserved: u32,
+}
+
+impl SystemIommuAllocIrArgs {
+    /// Validate wire invariants.
+    pub const fn validate(&self) -> bool {
+        if self.lease == 0 || self.pci_address_packed == 0 || self.expected_generation == 0 {
+            return false;
+        }
+        if self.reserved != 0 {
+            return false;
+        }
+        if self.vector_count == 0 || self.vector_count > 32 || (self.vector_count & (self.vector_count - 1)) != 0 {
+            return false;
+        }
+        if self.base_vector < 0x20 || self.base_vector > 0xFE {
+            return false;
+        }
+        // base_vector + count must not overflow 0xFF
+        if self.base_vector + self.vector_count as u32 > 0xFF {
+            return false;
+        }
+        true
+    }
+}
+
 /// Live Ring-0 IOMMU translation telemetry returned by
 /// [`crate::Syscall::SystemIommuStatus`] (Stage N.2).
 #[repr(C)]
