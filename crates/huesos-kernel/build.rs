@@ -926,7 +926,19 @@ fn build_userspace_program_for_target(
         "expected userspace binary at {}",
         bin_path.display()
     );
+    strip_userspace_binary(&bin_path);
     bin_path
+}
+
+/// Best-effort `strip` of a freshly built userspace ELF. The kernel
+/// loader only needs PT_LOAD segments, but every embedded or BOOTFS
+/// binary otherwise carries its full symtab into the boot image —
+/// enough dead weight to squeeze spawn headroom in 512M debug boots
+/// (concurrent spawns failing with "out of memory"). Hosts without
+/// `strip` (Windows runners) silently keep the unstripped binary;
+/// the loader handles both.
+fn strip_userspace_binary(path: &Path) {
+    let _ = std::process::Command::new("strip").arg(path).status();
 }
 
 fn build_ld_huesos(userspace_root: &Path, profile: &str) -> PathBuf {
@@ -954,6 +966,7 @@ fn build_ld_huesos(userspace_root: &Path, profile: &str) -> PathBuf {
         "expected ld-huesos binary at {}",
         bin_path.display()
     );
+    strip_userspace_binary(&bin_path);
     bin_path
 }
 
