@@ -2542,7 +2542,6 @@ pub extern "C" fn _start() -> ! {
                 RegDomainCode::Eu => "EU",
                 RegDomainCode::Jp => "JP",
                 RegDomainCode::Unlocked => "unlocked",
-                _ => "world",
             }
         );
     }
