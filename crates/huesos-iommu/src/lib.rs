@@ -24,6 +24,8 @@
 
 /// AMD-Vi (`IVRS`) Device Table, I/O Page Table, Command Ring, and Event Log codecs.
 pub mod amd_vi;
+/// Intel VT-d Interrupt Remapping codecs (`IRTA`, `IRTE`, per-lease `IrTable`).
+pub mod ir;
 
 /// Standard 4 KiB IOMMU page size.
 pub const PAGE_SIZE_4K: u64 = 4096;

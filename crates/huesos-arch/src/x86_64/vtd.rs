@@ -1,14 +1,16 @@
-//! Ring-0 Intel VT-d hardware DMA remapping engine (`Stage N.2`).
+//! Ring-0 Intel VT-d hardware DMA + Interrupt Remapping engine (`Stage N.2` + `N.3`).
 //!
 //! [`huesos_iommu`] holds the `#![forbid(unsafe_code)]` capability parser,
-//! Root/Context/SLPT codecs, command builders, fault decoder, and per-lease
-//! domain state machine. This module owns only the privileged hardware
-//! integration boundary:
+//! Root/Context/SLPT codecs, IRTA/IRTE codecs, command builders, fault
+//! decoder, and per-lease domain/IR state machines. This module owns only
+//! the privileged hardware integration boundary:
 //! - uncached MMIO mapping and register I/O for validated `DRHD` units,
 //! - physical 4 KiB frame allocation/reclamation via [`huesos_pmm`] with
 //!   explicit `clflush` + `mfence` eviction when `ECAP.C == 0`,
-//! - firmware `RMRR` unity pre-population prior to `GCMD.TE = 1`, and
-//! - synchronous `DeviceLease` DMA domain binding and teardown.
+//! - firmware `RMRR` unity pre-population prior to `GCMD.TE = 1`,
+//! - synchronous `DeviceLease` DMA domain binding and teardown,
+//! - Interrupt Remapping Table (`IRTA`) programming, `GCMD.IRE`
+//!   enablement, and per-lease `IRTE` source-validation (`SVT=01`).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use huesos_abi::pci_iommu::{
@@ -16,6 +18,7 @@ use huesos_abi::pci_iommu::{
     RUNTIME_FLAG_INTR_REMAP_HW,
 };
 use huesos_abi::pci_lease::unpack_pci_address;
+use huesos_iommu::ir::{encode_irta, IrTable, Irte, SourceValidation, GCMD_IRE, GCMD_SIRTP, REG_IRTA, IRTA_S_256};
 use huesos_iommu::{
     build_gcmd, ccmd_device_invalidate, ccmd_global_invalidate, derive_isolation_group,
     iova_level_index, AddressWidth, ContextEntry, DomainTable, FaultRecord, MappedDmaRange,
@@ -163,6 +166,14 @@ struct VtdManager {
     reserved_count: usize,
     reserved: [VtdReservedRegion; MAX_RESERVED_REGIONS],
     domains: DomainTable,
+    /// Global Interrupt Remapping Table physical base (4 KiB, 256 entries).
+    ir_table_phys: u64,
+    /// `S` field for `IRTA_REG` (7 → 256 entries).
+    ir_table_s: u64,
+    /// Per-lease interrupt remapping handles.
+    ir_table: IrTable,
+    /// Whether `GCMD.IRE` has been set on all IR-capable units.
+    ir_enabled: bool,
 }
 
 impl VtdManager {
@@ -174,6 +185,10 @@ impl VtdManager {
             reserved_count: 0,
             reserved: [VtdReservedRegion::EMPTY; MAX_RESERVED_REGIONS],
             domains: DomainTable::new(),
+            ir_table_phys: 0,
+            ir_table_s: IRTA_S_256,
+            ir_table: IrTable::new(),
+            ir_enabled: false,
         }
     }
 
@@ -225,11 +240,11 @@ pub fn status() -> KernelIommuStatus {
             if u.caps.caching_mode {
                 flags |= RUNTIME_FLAG_CACHING_MODE;
             }
-            if u.caps.interrupt_remapping_supported {
-                flags |= RUNTIME_FLAG_INTR_REMAP_HW;
-            }
         }
         i += 1;
+    }
+    if guard.ir_enabled {
+        flags |= RUNTIME_FLAG_INTR_REMAP_HW;
     }
     if active_units == 0 {
         return KernelIommuStatus::TRUSTED_INACTIVE;
@@ -346,6 +361,59 @@ pub fn initialize(
         bring_up_drhd_hardware(&engine)?;
         guard.units[idx] = engine;
         guard.unit_count += 1;
+    }
+
+    // Stage N.3: Interrupt Remapping — shared IRT (S=7 → 256 IRTEs = 4 KiB)
+    // Allocate once and program every IR-capable DRHD's IRTA, then set IRE.
+    let mut any_ir = false;
+    let mut need_ir = false;
+    let mut idx = 0usize;
+    while idx < guard.unit_count {
+        if guard.units[idx].caps.interrupt_remapping_supported {
+            need_ir = true;
+            break;
+        }
+        idx += 1;
+    }
+    if need_ir {
+        let ir_phys = huesos_pmm::alloc_frame().map_err(|_| VtdHwError::OutOfMemory)?;
+        // Zero IR table (all IRTE P=0 → blocked).
+        zero_frame_4k(ir_phys, true);
+        // Also ensure coherent flush if any unit is non-coherent.
+        let mut non_coherent = false;
+        let mut i = 0usize;
+        while i < guard.unit_count {
+            if !guard.units[i].caps.page_walk_coherent {
+                non_coherent = true;
+                break;
+            }
+            i += 1;
+        }
+        if non_coherent {
+            // Already zeroed with coherent=true; re-flush as non-coherent path.
+            zero_frame_4k(ir_phys, false);
+        }
+        guard.ir_table_phys = ir_phys;
+        guard.ir_table_s = IRTA_S_256;
+        let irta_val = encode_irta(ir_phys, IRTA_S_256).map_err(VtdHwError::Policy)?;
+        // Program IRTA and enable IRE on each IR-capable unit.
+        let mut uidx = 0usize;
+        while uidx < guard.unit_count {
+            let caps = guard.units[uidx].caps;
+            if caps.interrupt_remapping_supported {
+                any_ir = true;
+                let base = guard.units[uidx].register_base;
+                mmio_write64(base, REG_IRTA, irta_val);
+                let gsts_before_sirtp = mmio_read32(base, REG_GSTS);
+                mmio_write32(base, REG_GCMD, build_gcmd(gsts_before_sirtp, GCMD_SIRTP, 0));
+                poll_u32_mask(base, REG_GSTS, GCMD_SIRTP, GCMD_SIRTP)?;
+                let gsts_before_ire = mmio_read32(base, REG_GSTS);
+                mmio_write32(base, REG_GCMD, build_gcmd(gsts_before_ire, GCMD_IRE, 0));
+                poll_u32_mask(base, REG_GSTS, GCMD_IRE, GCMD_IRE)?;
+            }
+            uidx += 1;
+        }
+        guard.ir_enabled = any_ir;
     }
 
     guard.initialized = true;
@@ -588,6 +656,106 @@ pub fn teardown_lease(pci_address_packed: u64, lease_koid: u64, lease_generation
     }
 
     free_slpt_tree(removed.slpt_root_phys, levels);
+}
+
+/// Bind an MSI/MSI-X vector for `(lease_koid, generation)` through VT-d IR.
+///
+/// Programs one `IRTE` at `Handle = ir_index` in the shared IRT with
+/// `vector`, `dest_apic_id` and source-validated `SID = BDF` (`SVT=01`).
+/// Returns the allocated `Handle` (IRTE index) to be used in the MSI
+/// address `Handle[14:0]` + `SHV=0`. On `Trusted` (no VT-d or IR not
+/// enabled) this is a no-op returning `0` (compatibility format).
+pub fn bind_lease_interrupt(
+    pci_address_packed: u64,
+    lease_koid: u64,
+    lease_generation: u64,
+    vector: u8,
+    dest_apic_id: u32,
+) -> Result<u16, VtdHwError> {
+    if !is_active() {
+        return Ok(0);
+    }
+    let Some((segment, bus, device, function)) = unpack_pci_address(pci_address_packed) else {
+        return Err(VtdHwError::NoMatchingUnit);
+    };
+    let devfn = (device << 3) | function;
+    let bdf = (u16::from(bus) << 8) | u16::from(devfn);
+    let mut guard = VTD_STATE.lock();
+    if !guard.ir_enabled || guard.ir_table_phys == 0 {
+        // IR not active on this platform — caller should use compatibility format.
+        return Ok(0);
+    }
+    let Some(unit_idx) = guard.select_unit(segment, bdf) else {
+        return Err(VtdHwError::NoMatchingUnit);
+    };
+    if !guard.units[unit_idx].caps.interrupt_remapping_supported {
+        return Ok(0);
+    }
+    let max_handles = 1usize << (guard.ir_table_s + 1);
+    let (slot_idx, handle) = guard
+        .ir_table
+        .allocate(lease_koid, lease_generation, bdf, vector, dest_apic_id, max_handles)
+        .map_err(VtdHwError::Policy)?;
+    let irte = Irte::remapped(vector, dest_apic_id, bdf, SourceValidation::VerifySid)
+        .map_err(VtdHwError::Policy)?;
+    let coherent = guard.units[unit_idx].caps.page_walk_coherent;
+    // Write 128-bit IRTE at handle*16.
+    let off = (handle as u64) * 16;
+    phys_write64(guard.ir_table_phys, (off / 8) as usize, irte.lo, coherent);
+    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, irte.hi, coherent);
+    // Conservative: global context + IOTLB flush also drains IEC on QEMU.
+    let engine = &guard.units[unit_idx];
+    let _ = flush_write_buffer_if_needed(engine);
+    if engine.caps.caching_mode {
+        let _ = invalidate_context_global(engine);
+        let _ = invalidate_iotlb_global(engine);
+    }
+    // Ensure slot_idx is considered used (avoid unused var warning in const builds).
+    let _ = slot_idx;
+    Ok(handle)
+}
+
+/// Synchronously teardown the `IRTE` for `(lease_koid, generation)`.
+pub fn teardown_ir(pci_address_packed: u64, lease_koid: u64, lease_generation: u64) {
+    if !is_active() {
+        return;
+    }
+    let mut guard = VTD_STATE.lock();
+    let rec = match guard.ir_table.release(lease_koid, lease_generation) {
+        Some(r) => r,
+        None => return,
+    };
+    if guard.ir_table_phys == 0 {
+        return;
+    }
+    // Clear IRTE (P=0) so any later MSI with that Handle faults.
+    let off = (rec.handle as u64) * 16;
+    // Need coherent flag from any unit; pick first active.
+    let mut coherent = true;
+    let mut u = 0usize;
+    while u < guard.unit_count {
+        if guard.units[u].active {
+            coherent = guard.units[u].caps.page_walk_coherent;
+            break;
+        }
+        u += 1;
+    }
+    phys_write64(guard.ir_table_phys, (off / 8) as usize, Irte::EMPTY.lo, coherent);
+    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, Irte::EMPTY.hi, coherent);
+    // Flush caches.
+    let Some((segment, bus, device, function)) = unpack_pci_address(pci_address_packed) else {
+        return;
+    };
+    let devfn = (device << 3) | function;
+    let bdf = (u16::from(bus) << 8) | u16::from(devfn);
+    if let Some(unit_idx) = guard.select_unit(segment, bdf) {
+        let engine = &guard.units[unit_idx];
+        let _ = flush_write_buffer_if_needed(engine);
+        if engine.caps.caching_mode {
+            let _ = invalidate_context_global(engine);
+            let _ = invalidate_iotlb_global(engine);
+        }
+    }
 }
 
 /// Drain and RW1C-clear pending hardware Primary Fault Recording entries across
