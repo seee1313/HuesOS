@@ -4114,7 +4114,7 @@ fn run_driver_binding_and_handoff(
                         }
                     }
                 };
-                let irq_ctx = InterruptAllocatorContext {
+                let first_ctx = InterruptAllocatorContext {
                     destination_apic_id: local_apic_id(),
                     // Interrupt remapping is reported as inactive until the
                     // IR unit is actually initialised; the destination above
@@ -4128,7 +4128,7 @@ fn run_driver_binding_and_handoff(
                     next_base_vector,
                     remap_handle: None,
                 };
-                let irq_plan = match driver_binding::plan_interrupt_transaction(
+                let mut irq_plan = match driver_binding::plan_interrupt_transaction(
                     lease.address,
                     &policy,
                     gen_id,
@@ -4137,7 +4137,7 @@ fn run_driver_binding_and_handoff(
                     msix_info,
                     msi_info,
                     prt_info,
-                    irq_ctx,
+                    first_ctx,
                     current_command,
                 ) {
                     Ok(planned) => planned,
@@ -4154,6 +4154,77 @@ fn run_driver_binding_and_handoff(
                         continue;
                     }
                 };
+                // N.3: if IR is active and we landed on MSI/MSIX, try to allocate contiguous IR handle(s)
+                // and re-plan in Remapped Format (Addr bit4=1, Data=subhandle).
+                if first_ctx.interrupt_remapping_active {
+                    let wants_remap = matches!(
+                        irq_plan.mode,
+                        driver_binding::InterruptMode::Msi { .. } | driver_binding::InterruptMode::Msix { .. }
+                    );
+                    if wants_remap {
+                        let (base_vec, vec_cnt) = match irq_plan.mode {
+                            driver_binding::InterruptMode::Msi { base_vector, vector_count, .. } => (base_vector as u32, vector_count),
+                            driver_binding::InterruptMode::Msix { base_vector, vector_count, .. } => (base_vector, vector_count),
+                            _ => (0, 0),
+                        };
+                        if vec_cnt > 0 {
+                            if let Some(packed) = pack_pci_address(
+                                lease.address.segment(),
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                            ) {
+                                match libcanvas::device_lease::system_iommu_alloc_ir(
+                                    &lease.handle,
+                                    packed,
+                                    lease.generation,
+                                    base_vec,
+                                    vec_cnt,
+                                    local_apic_id(),
+                                ) {
+                                    Ok(handle) => {
+                                        let second_ctx = InterruptAllocatorContext {
+                                            remap_handle: Some(handle),
+                                            ..first_ctx
+                                        };
+                                        if let Ok(second_plan) = driver_binding::plan_interrupt_transaction(
+                                            lease.address,
+                                            &policy,
+                                            gen_id,
+                                            manifest,
+                                            plan,
+                                            msix_info,
+                                            msi_info,
+                                            prt_info,
+                                            second_ctx,
+                                            current_command,
+                                        ) {
+                                            println!(
+                                                "[pci-manager] obs i1-ir bdf={:02x}:{:02x}.{} vectors={} base_vec=0x{:x} handle={} status=remapped",
+                                                lease.address.bus(),
+                                                lease.address.device(),
+                                                lease.address.function(),
+                                                vec_cnt,
+                                                base_vec,
+                                                handle
+                                            );
+                                            irq_plan = second_plan;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        println!(
+                                            "[pci-manager] obs i1-ir bdf={:02x}:{:02x}.{} status=alloc-failed err={:?} fallback=compat",
+                                            lease.address.bus(),
+                                            lease.address.device(),
+                                            lease.address.function(),
+                                            e
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let all_writes_valid = irq_plan
                     .writes
