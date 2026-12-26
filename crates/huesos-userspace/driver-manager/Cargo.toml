@@ -27,6 +27,7 @@ huesos-blobfs = { path = "../../huesos-blobfs" }
 # the A/B attempt/confirm markers and flips limine.conf through this same
 # pure-Rust FAT32 implementation the installer uses. `#![forbid(unsafe_code)]`.
 huesos-fat = { path = "../../huesos-fat" }
+huesos-hive = { path = "../../huesos-hive", default-features = false }
 
 [profile.release]
 opt-level = 1

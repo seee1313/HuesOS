@@ -294,6 +294,9 @@ dependencies = [
 [[package]]
 name = "huesos-bootux"
 version = "0.1.0"
+dependencies = [
+ "huesos-hive",
+]
 
 [[package]]
 name = "huesos-bt"
@@ -349,6 +352,15 @@ dependencies = [
 [[package]]
 name = "huesos-handlemove"
 version = "0.1.0"
+
+[[package]]
+name = "huesos-hive"
+version = "0.1.0"
+dependencies = [
+ "aead",
+ "aes-gcm",
+ "huesos-blake2",
+]
 
 [[package]]
 name = "huesos-hsh"

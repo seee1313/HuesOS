@@ -82,6 +82,10 @@ const KEYS_DIR_ETC: &str = "/etc";
 const KEYS_DIR_BTL: &str = "/etc/btl";
 const KEYS_PATH: &str = "/etc/btl/link_keys.bin";
 const KEYS_TMP_PATH: &str = "/etc/btl/link_keys.tmp";
+/// Metadata-only HIVE mirror of the link-key store (count/version —
+/// key material and fingerprints never enter the hive).
+const KEYS_HIVE_PATH: &str = "/etc/btl/link_keys.hcr";
+const KEYS_HIVE_TMP_PATH: &str = "/etc/btl/link_keys.hcr.tmp";
 const KEYS_MAGIC: &[u8; 8] = b"HBTLK001";
 const KEY_RECORD_BYTES: usize = 28; // bd_addr(6) + key_type(1) + pad(1) + fp(4) + key(16)
 
@@ -277,7 +281,36 @@ fn save_keys_to_hxfs(hxfs: &Hxfs, keys: &[StoredLinkKey]) -> bool {
     let _ = tmp.fsync();
     drop(tmp);
     let _ = hxfs.unlink(KEYS_PATH);
-    hxfs.rename(KEYS_TMP_PATH, KEYS_PATH).is_ok()
+    let saved = hxfs.rename(KEYS_TMP_PATH, KEYS_PATH).is_ok();
+    if saved {
+        let _ = mirror_link_key_metadata(hxfs, keys.len());
+    }
+    saved
+}
+
+/// Mirror non-secret link-key metadata into `/etc/btl/link_keys.hcr`
+/// (same tmp+fsync+rename discipline as the store itself). Best-effort:
+/// the authoritative store stays `KEYS_PATH`.
+fn mirror_link_key_metadata(hxfs: &Hxfs, key_count: usize) -> bool {
+    let mut tree = huesos_hive::TreeNode::new("");
+    tree.set(
+        "/btl/link-keys/count",
+        huesos_hive::Value::Int(key_count as i64),
+    );
+    tree.set("/btl/link-keys/version", huesos_hive::Value::Int(1));
+    let blob = huesos_hive::write_hcr(&tree, 0);
+    let _ = hxfs.unlink(KEYS_HIVE_TMP_PATH);
+    let Ok(tmp) = hxfs.create_file(KEYS_HIVE_TMP_PATH) else {
+        return false;
+    };
+    if tmp.write_at(0, &blob).is_err() {
+        let _ = hxfs.unlink(KEYS_HIVE_TMP_PATH);
+        return false;
+    }
+    let _ = tmp.fsync();
+    drop(tmp);
+    let _ = hxfs.unlink(KEYS_HIVE_PATH);
+    hxfs.rename(KEYS_HIVE_TMP_PATH, KEYS_HIVE_PATH).is_ok()
 }
 
 fn read_bootfs_file(bootfs: &Vmo, target_path: &str) -> Option<Vec<u8>> {

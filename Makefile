@@ -15,7 +15,7 @@ CARGO_BUILD := cargo build -p huesos-boot $(CARGO_FLAGS) \
 
 ISO := build/huesos.iso
 
-.PHONY: all build build-release build-test build-test-release run run-release run-test run-test-release iso iso-release iso-test iso-test-release clean fmt fmt-check test test-hxfs-features migration-check image-check policy-check storage-gate audit audit-check bench-check clippy
+.PHONY: all hives build build-release build-test build-test-release run run-release run-test run-test-release iso iso-release iso-test iso-test-release clean fmt fmt-check test test-hxfs-features migration-check image-check policy-check storage-gate audit audit-check bench-check clippy
 
 all: build
 
@@ -59,6 +59,10 @@ run-test-release: iso-test-release
 test:
 	bash scripts/test-host.sh
 
+hives:
+	python3 tools/hive/make_hives.py
+	python3 tools/hive/make_hives.py --check
+
 # The ordinary host suite builds huesos-hxfs without optional engines. This
 # second gate is the production storage composition used by the encrypted
 # NVMe soak: encryption + compression + Hxblob must work together, not only as
@@ -94,6 +98,7 @@ storage-gate:
 
 audit-check:
 	python3 tools/check-safety-budget.py
+	python3 tools/hive/make_hives.py --check
 	python3 tools/check-lock-policy.py
 	python3 tools/check-policy-crates.py
 	python3 tools/check-hues-async-noalloc.py

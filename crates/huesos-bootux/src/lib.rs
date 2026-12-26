@@ -14,5 +14,6 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod config;
+pub mod hive_config;
 pub mod paint;
 pub mod progress;

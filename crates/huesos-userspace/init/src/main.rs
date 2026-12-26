@@ -27,9 +27,10 @@ macro_rules! init_logln {
 }
 pub(crate) use init_logln;
 
-/// Largest `/etc/init.conf` init will read. The shipped file is under
-/// 2 KiB; the cap bounds the stack buffer and rejects a corrupt BOOTFS
-/// entry claiming an absurd length rather than trusting it.
+/// Largest BOOTFS image init will read into a stack buffer
+/// (`init.hcr` / `services.hcr` / `drivers.hcr`, each ~1-2 KiB shipped).
+/// The cap bounds the stack buffer and rejects a corrupt BOOTFS entry
+/// claiming an absurd length rather than trusting it.
 const MAX_CONFIG_BYTES: usize = 4096;
 
 /// Load boot configuration from BOOTFS, then let the kernel command
@@ -45,24 +46,27 @@ fn load_config(logger: &mut InitLogger, bootfs: &Vmo) -> (InitConfig, bool) {
     let mut config = InitConfig::new().with_production_stages();
     let mut buf = [0u8; MAX_CONFIG_BYTES];
 
-    match find_bootfs_entry(bootfs, b"/etc/init.conf") {
+    // HIVE is the only shipped boot configuration (hard cutover:
+    // /etc/init.conf is neither read nor shipped any more). A missing
+    // or invalid init.hcr falls back to the built-in defaults; the
+    // kernel command line below still overrides everything.
+    match find_bootfs_entry(bootfs, b"/etc/init.hcr") {
         Ok(entry) => {
             let len = (entry.len as usize).min(MAX_CONFIG_BYTES);
             match bootfs.read(entry.offset, &mut buf[..len]) {
-                Ok(read) => {
-                    config.parse_file(&buf[..read]);
-                    init_logln!(logger, "[init] config: /etc/init.conf ({} bytes)", read);
+                Ok(read) if config.parse_hive_image(&buf[..read]) => {
+                    init_logln!(logger, "[init] config: /etc/init.hcr ({} bytes)", read);
                 }
-                Err(error) => {
-                    init_logln!(logger, "[init] config read failed: {}", error.as_str());
+                _ => {
+                    init_logln!(
+                        logger,
+                        "[init] config: /etc/init.hcr invalid, using defaults"
+                    );
                 }
             }
         }
         Err(_) => {
-            init_logln!(
-                logger,
-                "[init] config: /etc/init.conf absent, using defaults"
-            );
+            init_logln!(logger, "[init] config: /etc/init.hcr absent, using defaults");
         }
     }
 
@@ -104,6 +108,97 @@ fn load_config(logger: &mut InitLogger, bootfs: &Vmo) -> (InitConfig, bool) {
     (config, storage_off)
 }
 
+/// Launch registry read from `/etc/hives/services.hcr`: an explicit
+/// `/services/<name>/critical=false` disables that service's launch.
+/// Absent image or keys keep every service enabled (the shipped
+/// registry lists all of them critical=true).
+struct ServicesRegistry {
+    key_broker: bool,
+    hived: bool,
+    driver_manager: bool,
+    terminal: bool,
+    shutdown_broker: bool,
+}
+
+fn load_services_registry(logger: &mut InitLogger, bootfs: &Vmo) -> ServicesRegistry {
+    use huesos_bootux::hive_config::{for_each_hive_value, KIND_BOOL, KIND_INT};
+
+    let enabled_all = || ServicesRegistry {
+        key_broker: true,
+        hived: true,
+        driver_manager: true,
+        terminal: true,
+        shutdown_broker: true,
+    };
+    let mut registry = enabled_all();
+    let mut buf = [0u8; MAX_CONFIG_BYTES];
+    let entry = match find_bootfs_entry(bootfs, b"/etc/hives/services.hcr") {
+        Ok(entry) => entry,
+        Err(_) => {
+            init_logln!(
+                logger,
+                "[init] services registry: absent, all services enabled"
+            );
+            return registry;
+        }
+    };
+    if entry.len as usize > buf.len() {
+        init_logln!(
+            logger,
+            "[init] services registry: image too large, all services enabled"
+        );
+        return registry;
+    }
+    let read = match bootfs.read(entry.offset, &mut buf[..entry.len as usize]) {
+        Ok(n) => n,
+        Err(e) => {
+            init_logln!(
+                logger,
+                "[init] services registry: read failed: {}",
+                e.as_str()
+            );
+            return registry;
+        }
+    };
+    let ok = for_each_hive_value(&buf[..read], |path, v| {
+        let enabled = match v.kind {
+            KIND_BOOL | KIND_INT => v.int_value != 0,
+            _ => return,
+        };
+        match path {
+            b"/services/key-broker/critical" => registry.key_broker = enabled,
+            b"/services/hived/critical" => registry.hived = enabled,
+            b"/services/driver-manager/critical" => registry.driver_manager = enabled,
+            b"/services/terminal/critical" => registry.terminal = enabled,
+            b"/services/shutdown-broker/critical" => registry.shutdown_broker = enabled,
+            _ => {}
+        }
+    });
+    if !ok {
+        init_logln!(
+            logger,
+            "[init] services registry: invalid image, all services enabled"
+        );
+        return enabled_all();
+    }
+    for (name, enabled) in [
+        ("key-broker", registry.key_broker),
+        ("hived", registry.hived),
+        ("driver-manager", registry.driver_manager),
+        ("terminal", registry.terminal),
+        ("shutdown-broker", registry.shutdown_broker),
+    ] {
+        if !enabled {
+            init_logln!(
+                logger,
+                "[init] services registry: {} disabled (critical=false)",
+                name
+            );
+        }
+    }
+    registry
+}
+
 static DRIVER_MANAGER_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_MANAGER_PATH"));
 static TERMINAL_ELF: &[u8] = include_bytes!(env!("HUESOS_TERMINAL_PATH"));
 #[cfg(feature = "boot-selftest")]
@@ -114,6 +209,7 @@ static DYN_C_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_C_SMOKE_PATH"));
 static DYN_RUST_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_RUST_SMOKE_PATH"));
 static SHUTDOWN_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_SHUTDOWN_BROKER_PATH"));
 static KEY_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_KEY_BROKER_PATH"));
+static HIVED_ELF: &[u8] = include_bytes!(env!("HUESOS_HIVED_PATH"));
 
 /// Simulated-EC test service (PR-1 part 3); embedded only in
 /// `HUESOS_EC_SMOKE=1` builds (init `ec-sim` feature).
@@ -172,8 +268,14 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "boot-selftest")]
     selftests::run_boot_selftests(&mut ui, &mut logger, &bootfs);
 
+    let services = load_services_registry(&mut logger, &bootfs);
+
     ui.begin(b"key-broker", &mut logger);
-    let mut key_broker = launch_key_broker(&mut logger);
+    let mut key_broker = if services.key_broker {
+        launch_key_broker(&mut logger)
+    } else {
+        None
+    };
     ui.end(
         b"key-broker",
         if key_broker.is_some() {
@@ -184,8 +286,20 @@ pub extern "C" fn _start() -> ! {
         &mut logger,
     );
 
+    // HIVE daemon: spawned right after key-broker so the registry is
+    // live before any service asks it for configuration.
+    let mut hived = if services.hived {
+        launch_hived(&mut logger, &bootfs)
+    } else {
+        None
+    };
+
     ui.begin(b"driver-manager", &mut logger);
-    let driver_manager = launch_service(&mut logger, "driver-manager", DRIVER_MANAGER_ELF);
+    let driver_manager = if services.driver_manager {
+        launch_service(&mut logger, "driver-manager", DRIVER_MANAGER_ELF)
+    } else {
+        None
+    };
     if driver_manager.is_none() {
         ui.end(b"driver-manager", StageState::Failed, &mut logger);
     }
@@ -270,12 +384,7 @@ pub extern "C" fn _start() -> ! {
         send_acpi_broker(&mut logger, channel, acpi_broker);
         send_acpi_sci_irq(&mut logger, channel, acpi_sci_irq);
         ui.step(b"storage", 20);
-        send_manifest_grants(
-            &mut logger,
-            channel,
-            &bootfs,
-            b"/manifests/input-host.hdriver",
-        );
+        send_manifest_grants(&mut logger, channel, &bootfs, "input-host");
         ui.step(b"storage", 25);
         let nvme_dma_ok = send_boot_dma_pool_grant(&mut logger, channel, &storage_boot_info);
         if storage_off {
@@ -308,7 +417,11 @@ pub extern "C" fn _start() -> ! {
     // marks the broker critical so a broker crash before it delivers
     // the halt triggers the kernel-side critical-exit fallback.
     ui.begin(b"shutdown-broker", &mut logger);
-    let shutdown_broker = launch_shutdown_broker(&mut logger);
+    let shutdown_broker = if services.shutdown_broker {
+        launch_shutdown_broker(&mut logger)
+    } else {
+        None
+    };
     ui.end(
         b"shutdown-broker",
         if shutdown_broker.is_some() {
@@ -340,7 +453,11 @@ pub extern "C" fn _start() -> ! {
     let registry_pair = create_driver_manager_registry_channel(&mut logger, &driver_manager);
 
     ui.begin(b"terminal", &mut logger);
-    let terminal = launch_dynamic_service(&mut logger, "terminal", TERMINAL_ELF, &bootfs);
+    let terminal = if services.terminal {
+        launch_dynamic_service(&mut logger, "terminal", TERMINAL_ELF, &bootfs)
+    } else {
+        None
+    };
     if terminal.is_none() {
         ui.end(b"terminal", StageState::Failed, &mut logger);
     }
@@ -437,7 +554,7 @@ pub extern "C" fn _start() -> ! {
     let mut doom_process: Option<Process> = None;
     let mut pending_doom_audio: Option<Channel> = None;
     loop {
-        let _keep_services_alive = (&driver_manager, &key_broker);
+        let _keep_services_alive = (&driver_manager, &key_broker, &hived);
         if let Some((_, channel)) = &terminal {
             match channel.read_optional_handle(&mut supervisor_message) {
                 Ok((n, None)) if &supervisor_message[..n] == b"system:shutdown" => {
@@ -707,39 +824,88 @@ fn send_storage_boot_info_vmo(logger: &mut InitLogger, dm_bootstrap: &Channel, s
 /// See `docs/ARCHITECTURE_ROADMAP.md` §4: init is the root userspace
 /// supervisor for this MVP and thus the only process the kernel will
 /// accept `Syscall::ResourceCreate` from.
+fn parse_hive_u64(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => s.parse::<u64>().ok(),
+    }
+}
+
+/// Parse one `@caps(Resource:<kind>:<base>:<len>:<mode>)` grant value
+/// from drivers.hcr into the minting form init transfers.
+fn parse_hive_resource_grant(caps: &str) -> Option<libcanvas::manifest::ResourceGrant> {
+    use libcanvas::resource::ResourceKind;
+    let inner = caps.strip_prefix("@caps(")?.strip_suffix(')')?;
+    let mut parts = inner.split(':');
+    if parts.next()? != "Resource" {
+        return None;
+    }
+    let kind = match parts.next()? {
+        "ioport" => ResourceKind::IoPort,
+        "mmio" => ResourceKind::Mmio,
+        "irq" => ResourceKind::Irq,
+        "pwr" | "powercontrol" => ResourceKind::PowerControl,
+        "dma" | "dmapool" => ResourceKind::DmaPool,
+        "sysctl" | "systemcontrol" => ResourceKind::SystemControl,
+        _ => return None,
+    };
+    let base = parse_hive_u64(parts.next()?)?;
+    let len = parse_hive_u64(parts.next()?)?;
+    let exclusive = match parts.next()? {
+        "excl" | "exclusive" => true,
+        "shared" => false,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    if matches!(kind, ResourceKind::IoPort) && (base > 0xffff || len > 0xffff) {
+        return None;
+    }
+    Some(libcanvas::manifest::ResourceGrant {
+        kind,
+        base,
+        len,
+        exclusive,
+    })
+}
+
 fn send_manifest_grants(
     logger: &mut InitLogger,
     dm_bootstrap: &Channel,
     bootfs: &Vmo,
-    manifest_path: &[u8],
+    host: &str,
 ) {
-    use libcanvas::manifest::{parse_for_grants, MAX_RESOURCE_GRANTS};
+    use huesos_bootux::hive_config::{for_each_hive_value, KIND_BOOL, KIND_CAPS, KIND_INT};
+    use libcanvas::manifest::{ResourceGrant, MAX_RESOURCE_GRANTS};
     use libcanvas::resource::Resource;
 
-    // 1. Locate + read the manifest file.
-    let entry = match find_bootfs_entry(bootfs, manifest_path) {
+    let driver_name = host;
+    // 1. Read the HIVE driver manifests shipped in BOOTFS
+    // (/manifests/drivers.hcr — the only manifest source since the
+    // hard cutover; there is no .hdriver fallback).
+    let entry = match find_bootfs_entry(bootfs, b"/manifests/drivers.hcr") {
         Ok(entry) => entry,
         Err(e) => {
             init_logln!(
                 logger,
                 "[init] manifest grants: BOOTFS entry not found for {}: {}",
-                core::str::from_utf8(manifest_path).unwrap_or("?"),
+                host,
                 e.as_str()
             );
             return;
         }
     };
-    // Bounded static buffer: manifests are small (well under 1 KiB in MVP).
-    let mut buf = [0u8; 1024];
+    // Bounded stack buffer: the shipped drivers.hcr is ~2 KiB.
+    let mut buf = [0u8; MAX_CONFIG_BYTES];
     if entry.len as usize > buf.len() {
         init_logln!(
             logger,
-            "[init] manifest grants: manifest too large for bounded parser"
+            "[init] manifest grants: drivers.hcr too large for bounded parser"
         );
         return;
     }
-    let take = entry.len as usize;
-    let read = match bootfs.read(entry.offset, &mut buf[..take]) {
+    let read = match bootfs.read(entry.offset, &mut buf[..entry.len as usize]) {
         Ok(n) => n,
         Err(e) => {
             init_logln!(
@@ -750,9 +916,72 @@ fn send_manifest_grants(
             return;
         }
     };
-    let manifest = parse_for_grants(&buf[..read]);
-    let driver_name = manifest.name();
-    let grants = manifest.grants();
+
+    // 2. Collect grants from /drivers/<host>/caps/* (@caps values) and
+    // the critical flag. Fixed stack buffers keep init allocation-free.
+    let mut caps_prefix = [0u8; 64];
+    let mut plen = 0usize;
+    for &b in b"/drivers/" {
+        caps_prefix[plen] = b;
+        plen += 1;
+    }
+    for &b in host.as_bytes() {
+        if plen < caps_prefix.len() {
+            caps_prefix[plen] = b;
+            plen += 1;
+        }
+    }
+    let caps_len = plen;
+    for &b in b"/caps/" {
+        if plen < caps_prefix.len() {
+            caps_prefix[plen] = b;
+            plen += 1;
+        }
+    }
+    let mut critical_path = [0u8; 64];
+    let mut clen = caps_len;
+    critical_path[..caps_len].copy_from_slice(&caps_prefix[..caps_len]);
+    for &b in b"/critical" {
+        if clen < critical_path.len() {
+            critical_path[clen] = b;
+            clen += 1;
+        }
+    }
+    let caps_prefix = &caps_prefix[..plen];
+    let critical_path = &critical_path[..clen];
+
+    let mut grants = [ResourceGrant {
+        kind: libcanvas::resource::ResourceKind::IoPort,
+        base: 0,
+        len: 0,
+        exclusive: false,
+    }; MAX_RESOURCE_GRANTS];
+    let mut grant_count = 0usize;
+    let mut critical = false;
+    let ok = for_each_hive_value(&buf[..read], |path, v| {
+        if path == critical_path {
+            critical = matches!(v.kind, KIND_BOOL | KIND_INT) && v.int_value != 0;
+        } else if path.starts_with(caps_prefix)
+            && v.kind == KIND_CAPS
+            && grant_count < MAX_RESOURCE_GRANTS
+        {
+            if let Ok(s) = core::str::from_utf8(v.data) {
+                if let Some(grant) = parse_hive_resource_grant(s) {
+                    grants[grant_count] = grant;
+                    grant_count += 1;
+                }
+            }
+        }
+    });
+    if !ok {
+        init_logln!(
+            logger,
+            "[init] manifest grants: drivers.hcr invalid; sending barrier only"
+        );
+        grant_count = 0;
+        critical = false;
+    }
+    let grants = &grants[..grant_count];
     if grants.is_empty() {
         init_logln!(
             logger,
@@ -768,8 +997,8 @@ fn send_manifest_grants(
         );
     }
 
-    // 2. For each grant: mint + transfer. Bounded-loop iteration keeps
-    // us allocation-free even though the manifest is dynamically sized.
+    // 3. For each grant: mint + transfer. Bounded-loop iteration keeps
+    // us allocation-free, same as the previous text-manifest path.
     let mut sent = 0usize;
     let mut i = 0usize;
     while i < grants.len() && i < MAX_RESOURCE_GRANTS {
@@ -793,12 +1022,11 @@ fn send_manifest_grants(
         // Build the wire label into a bounded stack buffer.
         let mut label = [0u8; 96];
         let label_len = format_grant_label(&mut label, driver_name, &grant);
-        // SAFETY: label_len is set by format_grant_label to a value
-        // <= label.len(), so slicing is in-bounds. Guard against a
-        // future formatter bug by clamping.
+        // label_len is set by format_grant_label to a value <= label.len(),
+        // so slicing is in-bounds. Guard against a formatter bug by clamping.
         let label_slice = &label[..label_len.min(label.len())];
-        // Consume the Resource into an owned Handle and hand it to
-        // the transfer syscall. On failure, write_handle returns the still-owned
+        // Consume the Resource into an owned Handle and hand it to the
+        // transfer syscall. On failure, write_handle returns the still-owned
         // handle; this call drops it after logging, so no reservation leaks.
         match dm_bootstrap.write_handle(label_slice, resource.into_handle()) {
             Ok(()) => sent += 1,
@@ -820,13 +1048,13 @@ fn send_manifest_grants(
         grants.len()
     );
 
-    // 3. Critical flag: mark the eventual driver-host process critical
+    // 4. Critical flag: mark the eventual driver-host process critical
     // after driver-manager launches it. Currently we cannot mark it
     // from here because we don't own the driver-host process handle;
     // driver-manager does the mark_critical syscall when it spawns
     // the host. Signal our intent via a control message so driver-
     // manager knows to make the call.
-    if manifest.critical {
+    if critical {
         let mut label = [0u8; 64];
         let len = format_critical_label(&mut label, driver_name);
         let payload = &label[..len.min(label.len())];
@@ -845,7 +1073,7 @@ fn send_manifest_grants(
         }
     }
 
-    // 4. Grants-complete barrier: tell DriverManager it is now safe
+    // 5. Grants-complete barrier: tell DriverManager it is now safe
     // to spawn this DriverHost. Every `resource:*` transfer and any
     // `resource:mark-critical:*` control message queued before this
     // one is guaranteed by channel FIFO order to be observable by
@@ -1561,6 +1789,70 @@ fn launch_dynamic_service(
 /// it to atomically move the master key out of the kernel, while the manager
 /// channel is later moved into DriverManager so only supervised HxFS
 /// generations can receive a one-shot grant endpoint.
+/// Spawn hived, wait for its readiness announcement, then probe the
+/// line protocol (`PING` -> `PONG hive/1`) before reporting success.
+fn launch_hived(logger: &mut InitLogger, bootfs: &Vmo) -> Option<(Process, Channel)> {
+    let (process, bootstrap) = match libcanvas::process::spawn_elf("hived", HIVED_ELF) {
+        Ok(pair) => pair,
+        Err(error) => {
+            init_logln!(logger, "[init] hived: spawn failed: {}", error.as_str());
+            return None;
+        }
+    };
+    // Hand hived a duplicated BOOTFS VMO before it announces readiness
+    // (same `bootfs-vmo` label send_bootfs_vmo uses for DriverManager):
+    // hived loads /etc/hives/services.hcr from it and only then writes
+    // `hived:ready`.
+    match bootfs.duplicate(
+        libcanvas::rights::READ | libcanvas::rights::DUPLICATE | libcanvas::rights::TRANSFER,
+    ) {
+        Ok(vmo) => {
+            if let Err((error, _)) = bootstrap.write_handle(b"bootfs-vmo", vmo.into_handle()) {
+                init_logln!(
+                    logger,
+                    "[init] hived: BOOTFS VMO transfer failed: {}",
+                    error.as_str()
+                );
+            }
+        }
+        Err(error) => {
+            init_logln!(
+                logger,
+                "[init] hived: BOOTFS VMO duplicate failed: {}",
+                error.as_str()
+            );
+        }
+    }
+    let mut message = [0u8; 64];
+    match bootstrap.read_into_timeout(&mut message, 3_000) {
+        Ok(length) if &message[..length] == b"hived:ready" => {
+            init_logln!(logger, "[init] hived ready");
+        }
+        Ok(_) => {
+            init_logln!(logger, "[init] hived returned unexpected readiness");
+            return None;
+        }
+        Err(error) => {
+            init_logln!(logger, "[init] hived readiness failed: {}", error.as_str());
+            return None;
+        }
+    }
+    if bootstrap.write(b"PING").is_err() {
+        init_logln!(logger, "[init] hived protocol probe write failed");
+        return None;
+    }
+    match bootstrap.read_into_timeout(&mut message, 3_000) {
+        Ok(length) if &message[..length] == b"PONG hive/1" => {
+            init_logln!(logger, "[init] hived protocol OK");
+            Some((process, bootstrap))
+        }
+        _ => {
+            init_logln!(logger, "[init] hived protocol probe failed");
+            None
+        }
+    }
+}
+
 fn launch_key_broker(logger: &mut InitLogger) -> Option<(Process, Channel, Option<Channel>)> {
     use libcanvas::resource::{kind, Resource};
 

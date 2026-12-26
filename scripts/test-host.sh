@@ -54,6 +54,7 @@ run_host_tests() {
         -p huesos-scudo-fuzz \
         -p huesos-blobfs \
         -p huesos-bootux \
+        -p huesos-hive \
         -p huesos-lifecycle \
         -p huesos-sched \
         -p huesos-iommu \

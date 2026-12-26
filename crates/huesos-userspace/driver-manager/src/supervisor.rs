@@ -669,7 +669,7 @@ fn parse_nvme_boot_driver_spec(bytes: &[u8]) -> Option<BootDriverSpec> {
                 bytes.get(base + hbi_boot::PATH_BYTES..base + hbi_boot::PATH_BYTES * 2)?;
             spec.elf_path_len = copy_nul_terminated(elf, &mut spec.elf_path);
             spec.manifest_path_len = copy_nul_terminated(manifest, &mut spec.manifest_path);
-            if spec.manifest_path() == "/manifests/nvme.hdriver" {
+            if spec.manifest_path() == "/manifests/drivers.hcr" {
                 return Some(spec);
             }
         }
@@ -1041,27 +1041,21 @@ impl DriverManager {
             None => return,
         };
 
-        // 1. Read the manifest for input-host.
-        let mut manifest_buf = [0u8; 1024];
-        let manifest_path = "/manifests/input-host.hdriver";
-        let n = match bootfs.read_file(manifest_path, &mut manifest_buf) {
-            Ok(n) => n,
-            Err(e) => {
+        // 1. Read the manifest for input-host from HIVE
+        // (/manifests/drivers.hcr) — the only manifest source since
+        // the hard cutover; there is no .hdriver fallback.
+        let manifest = match crate::hive_manifest::load_manifest(bootfs, "input-host") {
+            Some(m) => {
                 println!(
-                    "[driver-manager] failed to read manifest {}: {}",
-                    manifest_path,
-                    e.as_str()
+                    "[driver-manager] manifest from HIVE drivers.hcr: host={} elf={}",
+                    m.name_as_str(),
+                    m.elf_path_as_str()
                 );
-                return;
+                m
             }
-        };
-
-        let manifest = match crate::manifest::parse_hdriver(&manifest_buf[..n]) {
-            Some(m) => m,
             None => {
                 println!(
-                    "[driver-manager] failed to parse manifest {}",
-                    manifest_path
+                    "[driver-manager] HIVE manifest missing for input-host (/manifests/drivers.hcr); not launching"
                 );
                 return;
             }
@@ -1191,22 +1185,24 @@ impl DriverManager {
         let Some(vmo) = self.fs.vmo() else {
             return;
         };
-        let mut manifest_buf = [0u8; 1024];
-        let manifest_path = spec.manifest_path();
-        let n = match bootfs.read_file(manifest_path, &mut manifest_buf) {
-            Ok(n) => n,
-            Err(error) => {
+        // HIVE only (see start_input_host): manifest comes from
+        // /manifests/drivers.hcr; the boot-driver spec supplies the
+        // ELF path inside BOOTFS.
+        let manifest = match crate::hive_manifest::load_manifest(bootfs, "driver-host-nvme") {
+            Some(m) => {
                 println!(
-                    "[driver-manager] failed to read NVMe manifest {}: {}",
-                    manifest_path,
-                    error.as_str()
+                    "[driver-manager] NVMe manifest from HIVE drivers.hcr: host={} elf={}",
+                    m.name_as_str(),
+                    m.elf_path_as_str()
+                );
+                m
+            }
+            None => {
+                println!(
+                    "[driver-manager] HIVE manifest missing for driver-host-nvme (/manifests/drivers.hcr); not launching"
                 );
                 return;
             }
-        };
-        let Some(manifest) = crate::manifest::parse_hdriver(&manifest_buf[..n]) else {
-            println!("[driver-manager] failed to parse NVMe manifest");
-            return;
         };
         if manifest.name_as_str().as_bytes() != NVME_DRIVER_NAME {
             println!("[driver-manager] NVMe manifest name mismatch");

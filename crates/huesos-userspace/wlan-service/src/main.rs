@@ -12,7 +12,9 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::collections::VecDeque;
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
@@ -62,6 +64,18 @@ const PROFILES_DIR_ETC: &str = "/etc";
 const PROFILES_DIR_WLAN: &str = "/etc/wlan";
 const PROFILES_PATH: &str = "/etc/wlan/profiles.conf";
 const PROFILES_TMP_PATH: &str = "/etc/wlan/profiles.tmp";
+/// HIVE service registry in BOOTFS (hives/services/services.hrl):
+/// regulatory domain and other non-secret wlan config live there.
+const SERVICES_HIVE_PATH: &str = "/etc/hives/services.hcr";
+/// HIVE mirror of profile *metadata* (ssid/security/autoconnect),
+/// written next to the PMK store on every save. It deliberately
+/// contains NO key material: PMKs stay exclusively in the HWLP0001
+/// store above (see the secret-isolation note at the top of this
+/// file). The hive is the enumeration/index surface for tooling
+/// (`hivectl ls /etc/wlan/profiles.hcr`); the PMK file remains the
+/// secret boundary until key-broker can issue wlan a hive key.
+const PROFILES_HIVE_PATH: &str = "/etc/wlan/profiles.hcr";
+const PROFILES_HIVE_TMP_PATH: &str = "/etc/wlan/profiles.hcr.tmp";
 const PROFILES_MAGIC: &[u8; 8] = b"HWLP0001";
 const PROFILE_RECORD_BYTES: usize = 72; // 1+1+1+1 + 4 + 32 + 32
 
@@ -803,7 +817,67 @@ fn save_profiles_to_hxfs(hxfs: &Hxfs, profiles: &[SavedPmkProfile]) -> bool {
     let _ = tmp.fsync();
     drop(tmp);
     let _ = hxfs.unlink(PROFILES_PATH);
-    hxfs.rename(PROFILES_TMP_PATH, PROFILES_PATH).is_ok()
+    let saved = hxfs.rename(PROFILES_TMP_PATH, PROFILES_PATH).is_ok();
+    if saved {
+        // Best-effort metadata mirror; failure never fails the save.
+        let _ = mirror_profiles_to_hive(hxfs, profiles);
+    }
+    saved
+}
+
+/// Write profile metadata (no PMKs, no fingerprints) as a HIVE tree.
+/// Returns false on any IO/format failure; callers treat it as advisory.
+fn mirror_profiles_to_hive(hxfs: &Hxfs, profiles: &[SavedPmkProfile]) -> bool {
+    let mut tree = huesos_hive::TreeNode::new("");
+    for (idx, p) in profiles.iter().enumerate() {
+        let base = format!("/profiles/{idx}");
+        let ssid_len = (p.ssid_len as usize).min(MAX_SSID_LEN);
+        tree.set(
+            &format!("{base}/ssid"),
+            huesos_hive::Value::Bytes(p.ssid[..ssid_len].to_vec()),
+        );
+        tree.set(
+            &format!("{base}/security"),
+            huesos_hive::Value::Str(
+                match p.security {
+                    SecurityMode::Open => "open",
+                    SecurityMode::Wpa2PskCcmp => "wpa2-psk",
+                }
+                .to_string(),
+            ),
+        );
+        tree.set(
+            &format!("{base}/autoconnect"),
+            huesos_hive::Value::Bool(p.autoconnect),
+        );
+    }
+    let blob = huesos_hive::write_hcr(&tree, 0);
+    let _ = hxfs.unlink(PROFILES_HIVE_TMP_PATH);
+    let Ok(tmp) = hxfs.create_file(PROFILES_HIVE_TMP_PATH) else {
+        return false;
+    };
+    if tmp.write_at(0, &blob).is_err() {
+        let _ = hxfs.unlink(PROFILES_HIVE_TMP_PATH);
+        return false;
+    }
+    let _ = tmp.fsync();
+    drop(tmp);
+    let _ = hxfs.unlink(PROFILES_HIVE_PATH);
+    hxfs.rename(PROFILES_HIVE_TMP_PATH, PROFILES_HIVE_PATH).is_ok()
+}
+
+/// Regulatory domain from the HIVE service registry
+/// (`/services/wlan/regulatory/country` in services.hcr).
+fn hive_reg_domain_from_image(image: &[u8]) -> Option<RegDomainCode> {
+    let img = huesos_hive::HiveImage::new(image).ok()?;
+    match img.get_str("/services/wlan/regulatory/country").ok()? {
+        "EU" => Some(RegDomainCode::Eu),
+        "RU" => Some(RegDomainCode::Ru),
+        "US" => Some(RegDomainCode::Us),
+        "JP" => Some(RegDomainCode::Jp),
+        "00" => Some(RegDomainCode::Unlocked),
+        _ => None,
+    }
 }
 
 // ============================================================================
@@ -2452,6 +2526,26 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    let hive_reg_domain = bootfs_vmo
+        .as_ref()
+        .and_then(|vmo| read_bootfs_file(vmo, SERVICES_HIVE_PATH))
+        .and_then(|bytes| hive_reg_domain_from_image(&bytes));
+    if let Some(domain) = hive_reg_domain {
+        println!(
+            "[wlan-service] regulatory domain from HIVE {}: {}",
+            SERVICES_HIVE_PATH,
+            match domain {
+                RegDomainCode::World => "world",
+                RegDomainCode::Ru => "RU",
+                RegDomainCode::Us => "US",
+                RegDomainCode::Eu => "EU",
+                RegDomainCode::Jp => "JP",
+                RegDomainCode::Unlocked => "unlocked",
+                _ => "world",
+            }
+        );
+    }
+
     let fw_blob = bootfs_vmo
         .as_ref()
         .and_then(|vmo| read_bootfs_file(vmo, FW_PATH));
@@ -2571,7 +2665,7 @@ pub extern "C" fn _start() -> ! {
         factory_mac,
         active_mac: factory_mac,
         mac_policy: MacPolicyMode::Factory,
-        reg_domain: RegDomainCode::World,
+        reg_domain: hive_reg_domain.unwrap_or(RegDomainCode::World),
         autoconnect: true,
         state: initial_state,
         state_deadline_ms: 0,

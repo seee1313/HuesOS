@@ -1,0 +1,26 @@
+[package]
+name = "huesos-hived"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "huesos-hived"
+path = "src/main.rs"
+
+[dependencies]
+huesos-hive = { path = "../../huesos-hive", default-features = false }
+
+# libcanvas only exists for the HuesOS ring-3 target; the same binary
+# builds as a plain std daemon on Linux/Windows/macOS hosts.
+[target.'cfg(target_os = "none")'.dependencies]
+libcanvas = { path = "../libcanvas" }
+
+[profile.release]
+opt-level = 1
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]
