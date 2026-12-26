@@ -116,8 +116,11 @@ Open items on this machine:
   live-tested on this laptop on a Linux live image (2026-12-24) — see
   [`EC_INFINIX_YL51A5.md`](EC_INFINIX_YL51A5.md). Brightness/hotkeys are
   deferred by tester decision (2026-12-22).
-- The I2C(-HID) touchpad does not work yet (USB mouse used today) — the next
-  hardware item after the completed EC work.
+- The I2C(-HID) touchpad path is implemented (ACPI discovery, leased
+  DesignWare MMIO window, zero-heap report-descriptor compiler, precision mode
+  and an integer 1-Euro pointer pipeline) and is queued for the tester's next
+  boot; USB HID remains the fallback. See
+  [`TOUCHPAD_I2C.md`](TOUCHPAD_I2C.md).
 - Native AMD Ryzen HD Audio speaker driver remains open.
 
 ### MSI Modern 15 B5M

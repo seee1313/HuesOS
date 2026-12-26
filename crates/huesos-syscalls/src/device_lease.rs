@@ -6,6 +6,7 @@ use huesos_abi::pci_lease::{
     DeviceLeaseMintResourceArgs,
 };
 use huesos_abi::{ErrorCode, HandleValue, ResourceKindAbi};
+use huesos_object::DeviceSource;
 use huesos_object::{
     current_process, unregister_object, DeviceLease, DeviceLeaseError, Handle, KernelObject,
     KernelObjectExt, Port, Resource, ResourceError, ResourceKind, Rights,
@@ -35,10 +36,14 @@ pub(crate) fn sys_device_lease_create(
     }
     let _auth_obj = require_resource_of_kind(args.authority, ResourceKind::DeviceLeaseAuthority)?;
 
-    let lease = DeviceLease::try_create(
+    let source = DeviceSource::from_raw(args.source).ok_or(ErrorCode::InvalidArgs)?;
+    let lease = DeviceLease::try_create_with_source(
         args.device_id,
         args.firmware_snapshot_id,
+        source,
         args.pci_address_packed,
+        args.requires_iommu(),
+        args.setup_mapping(),
     )
     .map_err(map_lease_error)?;
     let koid = lease.koid();
@@ -239,6 +244,8 @@ pub(crate) fn sys_device_lease_query(
         pci_address_packed: snap.pci_address_packed,
         state: snap.state as u32,
         revoked: u32::from(snap.revoked),
+        source: snap.source.as_u32(),
+        reserved: 0,
     };
     user_memory::write_value(out_info, &info)?;
     Ok(0)

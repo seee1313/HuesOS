@@ -23,6 +23,7 @@ members = [
     "crates/huesos-ec-vm",
     "crates/huesos-ec-proto",
     "crates/huesos-i2c-hid",
+    "crates/huesos-touch",
     "crates/huesos-decoder-fuzz",
     "crates/huesos-lifecycle",
     "crates/huesos-iommu",

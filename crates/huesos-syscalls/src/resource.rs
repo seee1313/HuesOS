@@ -169,6 +169,13 @@ pub(crate) fn sys_resource_map(args_ptr: *const ResourceMapArgs) -> SyscallResul
     if !resource.is_lease_active() {
         return Err(ErrorCode::AccessDenied);
     }
+    // Kernel-enforced IOMMU gate: a DMA-capable device cannot map its
+    // registers before the hardware domain is programmed. ACPI platform
+    // devices that are not DMA masters carry `requires_iommu == false` and
+    // pass this check (the polled DesignWare I2C exception).
+    if resource.kind() == ResourceKind::Mmio && !resource.is_mapping_allowed() {
+        return Err(ErrorCode::AccessDenied);
+    }
     let map = (*RESOURCE_MAP_FN.lock()).ok_or(ErrorCode::NotSupported)?;
     map(resource, args).map(|addr| addr as i64)
 }

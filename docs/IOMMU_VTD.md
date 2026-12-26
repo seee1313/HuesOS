@@ -92,3 +92,31 @@ Following the microkernel policy-crate split enforced by
   canary DMA, synchronous post-`revoke()` DMA blocking + fault capture, and full
   Ring-3 NVMe + `HxFS v7` + `virtio-net-pci,iommu_platform=on` bring-up under
   `mode=Isolated` on both Intel VT-d and AMD-Vi.
+
+## Lease MMIO gate (2026-12-25)
+
+`DeviceLease` now carries `requires_iommu` (`CREATE_FLAG_REQUIRE_IOMMU`).
+Every PCI lease created by `libcanvas::device_lease::create()` sets it, so the
+kernel refuses to **map** any `Mmio` resource bound to that lease until
+`attach_dma_range()` has installed the hardware domain:
+`Resource::is_mapping_allowed` is checked by `sys_resource_map`. Minting the
+handle earlier is deliberately allowed because `pci-manager` mints `Mmio`
+before DriverManager attaches the `DmaPool`; the driver only maps after the
+`resource:transfer-complete` sentinel, i.e. after the attach. `revoke()` and
+`DeviceLease::drop` clear the gate and tear the domain down synchronously, so a
+replacement generation cannot map before its own domain exists. On a platform
+without an active IOMMU the arch hook is a no-op success and the gate opens
+without claiming isolation (`Trusted` mode).
+
+The one pre-bind window is `CREATE_FLAG_SETUP_MAPPING`, set by `pci-manager`
+(through `libcanvas::device_lease::create_with_setup_mapping()`) on the leases
+it establishes: the manager has to program MSI-X table entries in the BAR
+while the function is still quiescent, before the driver process exists. The
+window is capability-gated (only a `DeviceLeaseAuthority` holder can create a
+lease) and the kernel clears the flag on the first successful DMA bind, so
+every mapping after handoff still needs the hardware domain.
+
+ACPI platform leases pass `false` only for polled, non-DMA-master controllers
+(DesignWare I2C); a platform lease that asks for the gate fails closed with
+`IommuBindFailed` until an ACPI-HID→DeviceID resolver exists. See
+`docs/TOUCHPAD_I2C.md` §6 and `docs/ACPI_RING3.md` §14.

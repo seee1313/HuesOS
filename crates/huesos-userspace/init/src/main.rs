@@ -120,9 +120,15 @@ static KEY_BROKER_ELF: &[u8] = include_bytes!(env!("HUESOS_KEY_BROKER_PATH"));
 #[cfg(feature = "ec-sim")]
 static EC_SIM_ELF: &[u8] = include_bytes!(env!("HUESOS_EC_SIM_PATH"));
 
-/// `HUESOS_TOUCHPAD_SMOKE=1` builds (init `touchpad-sim` feature).
-#[cfg(feature = "touchpad-sim")]
+/// I2C-HID touchpad driver, embedded in every image; init launches it when
+/// the ACPI archive exposes a DesignWare controller, and the `touchpad-sim`
+/// feature additionally launches it against the loopback IoPorts.
+#[cfg(feature = "touchpad-image")]
 static TOUCHPAD_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_TOUCHPAD_PATH"));
+/// Standalone `cargo build` of init (host tests, format-only builds) has no
+/// embedded driver; the ACPI platform path then degrades to "no touchpad".
+#[cfg(not(feature = "touchpad-image"))]
+static TOUCHPAD_ELF: &[u8] = &[];
 static DRIVER_HOST_EC_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_EC_PATH"));
 
 /// ROADMAP Part I.1: set when the kernel cmdline carries `install.auto=1`.
@@ -149,6 +155,12 @@ pub extern "C" fn _start() -> ! {
     let storage_boot_info = Vmo::take_init_storage_boot_info();
     let acpi_broker = libcanvas::Handle::take_init_acpi_broker();
     let acpi_sci_irq = libcanvas::Handle::take_init_acpi_sci_irq();
+    // The unique DeviceLeaseAuthority is consumed here for the platform
+    // touchpad lease and then delegated to DriverManager, so the platform
+    // device never depends on an unbound resource path.
+    let lease_authority = libcanvas::handle::Handle::take_init_device_lease_authority();
+    let mut touchpad_platform =
+        prepare_touchpad_platform(&mut logger, &acpi_tables, &lease_authority);
     init_logln!(logger, "[init] hello from ring3 userspace, via libcanvas");
 
     let (config, storage_off) = load_config(&mut logger, &bootfs);
@@ -217,8 +229,7 @@ pub extern "C" fn _start() -> ! {
                 error.as_str()
             ),
         }
-        let lease_auth = libcanvas::handle::Handle::take_init_device_lease_authority();
-        match dm_channel.write_handle(b"pci-lease-auth", lease_auth) {
+        match dm_channel.write_handle(b"pci-lease-auth", lease_authority) {
             Ok(()) => init_logln!(
                 logger,
                 "[init] delegated DeviceLeaseAuthority to DriverManager"
@@ -254,6 +265,7 @@ pub extern "C" fn _start() -> ! {
         send_hbi_vmo(&mut logger, channel);
         ui.step(b"storage", 10);
         send_acpi_tables_vmo(&mut logger, channel, &acpi_tables);
+        launch_touchpad_platform(&mut logger, &mut touchpad_platform, channel);
         ui.step(b"storage", 15);
         send_acpi_broker(&mut logger, channel, acpi_broker);
         send_acpi_sci_irq(&mut logger, channel, acpi_sci_irq);
@@ -1649,6 +1661,291 @@ fn launch_key_broker(logger: &mut InitLogger) -> Option<(Process, Channel, Optio
             None
         }
     }
+}
+
+/// Everything the touchpad driver needs, minted while init still holds the
+/// unique `DeviceLeaseAuthority`.
+struct PlatformTouchpad {
+    lease: libcanvas::Handle,
+    mmio: libcanvas::Handle,
+    irq: Option<libcanvas::Handle>,
+    irq_vector: Option<u16>,
+    mmio_base: u64,
+    mmio_len: u32,
+    slave_address: u8,
+}
+
+/// Stream the immutable ACPI archive looking for a DesignWare I2C
+/// controller plus a `PNP0C50` HID touchpad.
+///
+/// The archive is read through [`huesos_abi::acpi_archive`] in 16 KiB
+/// windows with a 4 KiB overlap, so a `_CRS` that straddles a window
+/// boundary is still seen; nothing is mapped and nothing is allocated.
+fn discover_i2c_touchpad(
+    tables: &Vmo,
+) -> Option<(
+    huesos_amlscan::platform::I2cController,
+    huesos_amlscan::platform::I2cHidDevice,
+    u64,
+)> {
+    use huesos_abi::acpi_archive;
+
+    let mut header = [0u8; acpi_archive::HEADER_BYTES];
+    if tables.read(0, &mut header).ok()? != header.len() {
+        return None;
+    }
+    let header = acpi_archive::decode_v2_header(&header).ok()?;
+    let snapshot_id = if header.firmware_snapshot_id == 0 {
+        1
+    } else {
+        header.firmware_snapshot_id
+    };
+    let mut controller = None;
+    let mut hid = None;
+    let entries = header.table_count.min(64);
+    let mut window = [0u8; 16 * 1024];
+    let mut index = 0u32;
+    while index < entries {
+        let mut entry_bytes = [0u8; acpi_archive::TABLE_ENTRY_BYTES];
+        let offset = header
+            .table_entries_offset
+            .checked_add(u64::from(index) * acpi_archive::TABLE_ENTRY_BYTES as u64)?;
+        if tables.read(offset, &mut entry_bytes).ok()? != entry_bytes.len() {
+            return None;
+        }
+        index += 1;
+        let Ok(entry) = acpi_archive::decode_v2_table_entry(&entry_bytes) else {
+            continue;
+        };
+        if &entry.signature != b"DSDT" && &entry.signature != b"SSDT" {
+            continue;
+        }
+        let table_len = u64::from(entry.length);
+        let mut cursor = 0u64;
+        while cursor < table_len {
+            let chunk = usize::try_from((table_len - cursor).min(window.len() as u64)).ok()?;
+            if tables
+                .read(entry.offset + cursor, &mut window[..chunk])
+                .ok()?
+                != chunk
+            {
+                break;
+            }
+            if controller.is_none() {
+                controller = huesos_amlscan::platform::find_i2c_controller(&window[..chunk]);
+            }
+            if hid.is_none() {
+                hid = huesos_amlscan::platform::find_i2c_hid(&window[..chunk]);
+            }
+            if let (Some(controller), Some(hid)) = (controller, hid) {
+                return Some((controller, hid, snapshot_id));
+            }
+            if chunk < window.len() {
+                break;
+            }
+            // 12 KiB step size leaves a 4 KiB overlap between windows.
+            cursor += 12 * 1024;
+        }
+    }
+    None
+}
+
+/// Discover the platform I2C touchpad and mint its `DeviceLease`, `Mmio`
+/// window and optional `Irq` before the unique lease authority is delegated
+/// to DriverManager.
+///
+/// The lease is an ACPI-platform lease with `requires_iommu = false`: the
+/// DesignWare driver runs in polled PIO mode, so the controller is not a DMA
+/// master. If it ever becomes one, the kernel refuses to map this window
+/// until a real IOMMU domain exists (`Resource::is_mapping_allowed`).
+fn prepare_touchpad_platform(
+    logger: &mut InitLogger,
+    tables: &Vmo,
+    authority: &libcanvas::Handle,
+) -> Option<PlatformTouchpad> {
+    use libcanvas::resource::kind;
+
+    if TOUCHPAD_ELF.is_empty() {
+        return None;
+    }
+    let (controller, hid, snapshot_id) = discover_i2c_touchpad(tables)?;
+    let device_id = (u64::from(hid.hid_code) << 32) | u64::from(hid.slave_address);
+    let lease = match libcanvas::device_lease::create_acpi_platform(
+        authority,
+        device_id,
+        snapshot_id,
+        hid.hid_code,
+        u32::from(hid.slave_address),
+        false,
+    ) {
+        Ok(lease) => lease,
+        Err(error) => {
+            init_logln!(
+                logger,
+                "[init] touchpad: platform lease failed: {}",
+                error.as_str()
+            );
+            return None;
+        }
+    };
+    let mmio = match libcanvas::device_lease::mint_resource(
+        &lease,
+        kind::MMIO,
+        1,
+        controller.mmio_base,
+        u64::from(controller.mmio_len),
+        true,
+    ) {
+        Ok(resource) => resource,
+        Err(error) => {
+            init_logln!(
+                logger,
+                "[init] touchpad: leased MMIO mint failed: {}",
+                error.as_str()
+            );
+            return None;
+        }
+    };
+    let irq = hid.irq.and_then(|vector| {
+        libcanvas::device_lease::mint_resource(&lease, kind::IRQ, 1, u64::from(vector), 1, true)
+            .map_err(|error| {
+                init_logln!(
+                    logger,
+                    "[init] touchpad: leased IRQ {} mint failed: {}",
+                    vector,
+                    error.as_str()
+                );
+            })
+            .ok()
+    });
+    init_logln!(
+        logger,
+        "[init] touchpad: DesignWare at {:#x}+{:#x} addr={:#04x} leased",
+        controller.mmio_base,
+        controller.mmio_len,
+        hid.slave_address
+    );
+    Some(PlatformTouchpad {
+        lease,
+        mmio,
+        irq,
+        irq_vector: hid.irq,
+        mmio_base: controller.mmio_base,
+        mmio_len: controller.mmio_len,
+        slave_address: hid.slave_address,
+    })
+}
+
+/// Launch the touchpad driver against a prepared platform lease.
+///
+/// Grants are deliberately narrow: the controller's `_CRS` memory window and
+/// the device's `_CRS` interrupt only, both minted under the platform
+/// `DeviceLease`. The driver's `'m'` stream goes to DriverManager over
+/// `touchpad-host`, which merges it with the USB HID mouse stream.
+fn launch_touchpad_platform(
+    logger: &mut InitLogger,
+    platform: &mut Option<PlatformTouchpad>,
+    dm_channel: &Channel,
+) {
+    use libcanvas::resource::kind;
+
+    let Some(platform) = platform.take() else {
+        return;
+    };
+    let (process, bootstrap) =
+        match libcanvas::process::spawn_elf("driver-host-touchpad", TOUCHPAD_ELF) {
+            Ok(pair) => pair,
+            Err(error) => {
+                init_logln!(logger, "[init] touchpad: spawn failed: {}", error.as_str());
+                return;
+            }
+        };
+    let _ = process;
+
+    let Ok((mouse_driver, mouse_manager)) = Channel::pair() else {
+        init_logln!(logger, "[init] touchpad: mouse channel pair failed");
+        return;
+    };
+    if let Err((error, _handle)) =
+        bootstrap.write_handle(b"mouse:submit", mouse_driver.into_handle())
+    {
+        init_logln!(
+            logger,
+            "[init] touchpad: mouse channel transfer failed: {}",
+            error.as_str()
+        );
+        return;
+    }
+    if let Err((error, _handle)) =
+        bootstrap.write_handle(b"driver-host-touchpad:lease", platform.lease)
+    {
+        init_logln!(
+            logger,
+            "[init] touchpad: lease transfer failed: {}",
+            error.as_str()
+        );
+        return;
+    }
+
+    let mmio_grant = libcanvas::manifest::ResourceGrant {
+        kind: kind::MMIO,
+        base: platform.mmio_base,
+        len: u64::from(platform.mmio_len),
+        exclusive: true,
+    };
+    let mut label = [0u8; 96];
+    let mmio_label_len = format_grant_label(&mut label, "driver-host-touchpad", &mmio_grant);
+    let mmio_label = &label[..mmio_label_len.min(label.len())];
+    if let Err((error, _handle)) = bootstrap.write_handle(mmio_label, platform.mmio) {
+        init_logln!(
+            logger,
+            "[init] touchpad: MMIO transfer failed: {}",
+            error.as_str()
+        );
+        return;
+    }
+    if let (Some(irq), Some(vector)) = (platform.irq, platform.irq_vector) {
+        let irq_grant = libcanvas::manifest::ResourceGrant {
+            kind: kind::IRQ,
+            base: u64::from(vector),
+            len: 1,
+            exclusive: true,
+        };
+        let irq_label_len = format_grant_label(&mut label, "driver-host-touchpad", &irq_grant);
+        let irq_label = &label[..irq_label_len.min(label.len())];
+        if let Err((error, _handle)) = bootstrap.write_handle(irq_label, irq) {
+            init_logln!(
+                logger,
+                "[init] touchpad: IRQ transfer failed: {}",
+                error.as_str()
+            );
+        }
+    }
+    let mut address = [0u8; 40];
+    let address_len = {
+        let mut writer = FixedWriter::new(&mut address);
+        let _ = writer.write_bytes(b"touchpad:platform:addr=0x");
+        let _ = writer.write_hex_u64(u64::from(platform.slave_address));
+        writer.len()
+    };
+    let _ = bootstrap.write(&address[..address_len]);
+    if let Err((error, _handle)) =
+        dm_channel.write_handle(b"touchpad-host", mouse_manager.into_handle())
+    {
+        init_logln!(
+            logger,
+            "[init] touchpad: host channel transfer failed: {}",
+            error.as_str()
+        );
+        return;
+    }
+    init_logln!(
+        logger,
+        "[init] touchpad: DesignWare at {:#x}+{:#x} addr={:#04x} launched",
+        platform.mmio_base,
+        platform.mmio_len,
+        platform.slave_address
+    );
 }
 
 /// Launch the I2C-HID touchpad smoke service and transfer its two

@@ -437,18 +437,17 @@ fn main() {
         &[],
         &[],
     );
-    let driver_host_touchpad = if touchpad_smoke {
-        Some(build_userspace_program(
-            &userspace_root,
-            "driver-host-touchpad",
-            "huesos-driver-host-touchpad",
-            profile,
-            &[],
-            &[],
-        ))
-    } else {
-        None
-    };
+    // The I2C-HID touchpad driver is part of the normal image: init launches
+    // it whenever the ACPI archive describes a DesignWare controller, and the
+    // QEMU `touchpad-sim` feature reuses the same ELF for the loopback smoke.
+    let driver_host_touchpad = build_userspace_program(
+        &userspace_root,
+        "driver-host-touchpad",
+        "huesos-driver-host-touchpad",
+        profile,
+        &[],
+        &[],
+    );
     let mut init_env: Vec<(&str, &OsStr)> = vec![
         ("HUESOS_DRIVER_HOST_EC_PATH", driver_host_ec.as_os_str()),
         ("HUESOS_DRIVER_MANAGER_PATH", driver_manager.as_os_str()),
@@ -464,9 +463,10 @@ fn main() {
     if let Some(ref es) = ec_sim {
         init_env.push(("HUESOS_EC_SIM_PATH", es.as_os_str()));
     }
-    if let Some(ref tp) = driver_host_touchpad {
-        init_env.push(("HUESOS_DRIVER_HOST_TOUCHPAD_PATH", tp.as_os_str()));
-    }
+    init_env.push((
+        "HUESOS_DRIVER_HOST_TOUCHPAD_PATH",
+        driver_host_touchpad.as_os_str(),
+    ));
     if let Some(ref fp) = fault_probe {
         init_env.push(("HUESOS_FAULT_PROBE_PATH", fp.as_os_str()));
     }
@@ -483,6 +483,9 @@ fn main() {
     if ec_smoke {
         init_features.push("ec-sim".to_string());
     }
+    // The driver ELF is embedded in every image (the platform path needs
+    // it); `touchpad-smoke` additionally selects the loopback launch.
+    init_features.push("touchpad-image".to_string());
     if touchpad_smoke {
         init_features.push("touchpad-sim".to_string());
     }

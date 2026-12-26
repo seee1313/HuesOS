@@ -8,7 +8,7 @@
 
 use crate::client::HidDescriptor;
 use crate::report::{encode_touchpad_report, TouchContact, TOUCHPAD_REPORT_LEN};
-use crate::{command, le16, power, I2cError, HID_DESCRIPTOR_LEN};
+use crate::{command, le16, power, report_type, I2cError, HID_DESCRIPTOR_LEN};
 
 /// Default I2C address of a touchpad (most Windows laptops use 0x2C).
 pub const DEFAULT_TOUCHPAD_ADDR: u8 = 0x2c;
@@ -26,6 +26,16 @@ pub struct SyntheticI2cHidTouchpad {
     demo_on_power: bool,
     /// Total input reports served (test observability).
     reports_served: u32,
+    /// Command awaiting its data-register argument (0 = none).
+    pending_command: u8,
+    /// Last feature report written by the host.
+    feature: [u8; 8],
+    /// Number of valid bytes in [`Self::feature`].
+    feature_len: u8,
+    /// Report ID of the last feature report.
+    feature_report_id: u8,
+    /// Digitizer `Input Mode` (0 = mouse, 3 = Windows Precision Touchpad).
+    input_mode: u8,
 }
 
 /// Fixed descriptor values of the synthetic pad. Register addresses
@@ -33,7 +43,7 @@ pub struct SyntheticI2cHidTouchpad {
 pub const SYNTHETIC_DESCRIPTOR: HidDescriptor = HidDescriptor {
     length: HID_DESCRIPTOR_LEN as u16,
     bcd_version: 0x0100,
-    report_desc_len: 0,
+    report_desc_len: SYNTHETIC_REPORT_DESCRIPTOR.len() as u16,
     report_desc_reg: 0x0002,
     input_reg: 0x0003,
     max_input_len: (TOUCHPAD_REPORT_LEN + 2) as u16,
@@ -45,6 +55,28 @@ pub const SYNTHETIC_DESCRIPTOR: HidDescriptor = HidDescriptor {
     product_id: 0x5678,
     version_id: 0x0001,
 };
+
+/// Report descriptor of the synthetic pad: two digitizer contacts with
+/// 12-bit X/Y, a contact count, three buttons, and an `Input Mode` feature
+/// report (max value 3, i.e. Windows Precision Touchpad capable).
+///
+/// Field layout of input report ID 1 (bits):
+/// `[0]` tip0, `[1]` in-range0, `[8..20]` x0, `[20..32]` y0,
+/// `[32..36]` id0, then the same 36-bit group for contact 1 starting at bit
+/// 40, then the 3-bit contact count and the 3 button bits.
+pub const SYNTHETIC_REPORT_DESCRIPTOR: &[u8] = &[
+    0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x22, 0xA1, 0x02, 0x09, 0x42, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x09, 0x32, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+    0x09, 0x51, 0x25, 0x0F, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
+    0x16, 0x00, 0x00, 0x26, 0xFF, 0x0F, 0x75, 0x0C, 0x95, 0x02, 0x81, 0x02, 0xC0, 0x09, 0x22, 0xA1,
+    0x02, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x09, 0x32, 0x81,
+    0x02, 0x95, 0x06, 0x81, 0x03, 0x09, 0x51, 0x25, 0x0F, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02, 0x05,
+    0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x00, 0x26, 0xFF, 0x0F, 0x75, 0x0C, 0x95, 0x02, 0x81,
+    0x02, 0xC0, 0x05, 0x0D, 0x09, 0x54, 0x25, 0x05, 0x75, 0x03, 0x95, 0x01, 0x81, 0x02, 0x95, 0x05,
+    0x81, 0x03, 0x05, 0x09, 0x09, 0x01, 0x09, 0x02, 0x09, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+    0x95, 0x03, 0x81, 0x02, 0x95, 0x05, 0x81, 0x03, 0x85, 0x03, 0x05, 0x0D, 0x09, 0x52, 0x15, 0x00,
+    0x25, 0x03, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, 0xC0,
+];
 
 impl Default for SyntheticI2cHidTouchpad {
     fn default() -> Self {
@@ -61,6 +93,11 @@ impl SyntheticI2cHidTouchpad {
             pending_contact: None,
             demo_on_power: false,
             reports_served: 0,
+            pending_command: 0,
+            feature: [0; 8],
+            feature_len: 0,
+            feature_report_id: 0,
+            input_mode: 0,
         }
     }
 
@@ -96,6 +133,39 @@ impl SyntheticI2cHidTouchpad {
         self.powered
     }
 
+    /// Digitizer `Input Mode` last written by the host.
+    pub fn input_mode(&self) -> u8 {
+        self.input_mode
+    }
+
+    /// Last feature report written by the host, if any.
+    pub fn feature_report(&self) -> Option<(u8, &[u8])> {
+        if self.feature_len == 0 {
+            None
+        } else {
+            Some((
+                self.feature_report_id,
+                &self.feature[..usize::from(self.feature_len)],
+            ))
+        }
+    }
+
+    fn apply_power_on(&mut self) {
+        self.powered = true;
+        if self.demo_on_power && self.pending_contact.is_none() {
+            self.pending_contact = Some(Self::demo_contact());
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.powered = false;
+        self.pending_contact = None;
+        self.pending_command = 0;
+        self.feature_len = 0;
+        self.feature_report_id = 0;
+        self.input_mode = 0;
+    }
+
     /// Handle a register read of `len` bytes starting at `reg`.
     pub fn read_reg(&mut self, reg: u16, buf: &mut [u8]) -> Result<(), I2cError> {
         if reg == crate::HID_DESCRIPTOR_REGISTER {
@@ -104,6 +174,17 @@ impl SyntheticI2cHidTouchpad {
             }
             let raw = self.descriptor.to_bytes();
             buf[..HID_DESCRIPTOR_LEN].copy_from_slice(&raw);
+            return Ok(());
+        }
+        if reg == self.descriptor.report_desc_reg
+            && self.descriptor.report_desc_len != 0
+            && !SYNTHETIC_REPORT_DESCRIPTOR.is_empty()
+        {
+            let len = usize::from(self.descriptor.report_desc_len);
+            if buf.len() < len {
+                return Err(I2cError::Malformed);
+            }
+            buf[..len].copy_from_slice(SYNTHETIC_REPORT_DESCRIPTOR);
             return Ok(());
         }
         if reg == self.descriptor.input_reg {
@@ -136,6 +217,11 @@ impl SyntheticI2cHidTouchpad {
     }
 
     /// Handle a register write of `data` at `reg`.
+    ///
+    /// HID-over-I2C command/data pairs are strictly ordered: the command
+    /// register write arms [`Self::pending_command`] and the data register
+    /// write commits it. A direct data write with no pending command is kept
+    /// for the legacy synthetic tests.
     pub fn write_reg(&mut self, reg: u16, data: &[u8]) -> Result<(), I2cError> {
         let Some(&byte) = data.first() else {
             return Err(I2cError::Malformed);
@@ -143,30 +229,54 @@ impl SyntheticI2cHidTouchpad {
         if reg == self.descriptor.command_reg {
             match byte {
                 command::RESET => {
-                    self.powered = false;
-                    self.pending_contact = None;
+                    self.reset_state();
                     Ok(())
                 }
-                command::SET_POWER => {
-                    // Power argument arrives on the data register; the
-                    // command register write is the commit point.
+                command::SET_POWER | command::SET_REPORT | command::GET_REPORT => {
+                    self.pending_command = byte;
                     Ok(())
                 }
                 _ => Err(I2cError::Malformed),
             }
         } else if reg == self.descriptor.data_reg {
-            match byte {
-                power::ON => {
-                    self.powered = true;
-                    if self.demo_on_power && self.pending_contact.is_none() {
-                        self.pending_contact = Some(Self::demo_contact());
+            let pending = self.pending_command;
+            self.pending_command = 0;
+            match pending {
+                command::SET_POWER => {
+                    match byte {
+                        power::ON => self.apply_power_on(),
+                        power::SLEEP => self.powered = false,
+                        _ => return Err(I2cError::Malformed),
                     }
                     Ok(())
                 }
-                power::SLEEP => {
-                    self.powered = false;
+                command::SET_REPORT => {
+                    if data.len() < 2 || data[0] != report_type::FEATURE {
+                        return Err(I2cError::Malformed);
+                    }
+                    let report_id = data[1];
+                    let payload = &data[2..];
+                    let len = payload.len().min(self.feature.len());
+                    self.feature[..len].copy_from_slice(&payload[..len]);
+                    self.feature_len = len as u8;
+                    self.feature_report_id = report_id;
+                    if report_id == 3 {
+                        self.input_mode = payload.first().copied().unwrap_or(0);
+                    }
                     Ok(())
                 }
+                command::GET_REPORT => Ok(()),
+                0 => match byte {
+                    power::ON => {
+                        self.apply_power_on();
+                        Ok(())
+                    }
+                    power::SLEEP => {
+                        self.powered = false;
+                        Ok(())
+                    }
+                    _ => Err(I2cError::Malformed),
+                },
                 _ => Err(I2cError::Malformed),
             }
         } else {

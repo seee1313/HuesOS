@@ -1,7 +1,12 @@
 //! HID-over-I2C register protocol client.
 
+use crate::decode::{decode_touch_frame, encode_field, TouchFrame};
+use crate::descriptor::{compile_report_descriptor, CompiledReportMap, FieldKind};
 use crate::report::{parse_touchpad_report, TouchContact};
-use crate::{command, le16, power, I2cBus, I2cError, HID_DESCRIPTOR_LEN, HID_DESCRIPTOR_REGISTER};
+use crate::{
+    command, le16, power, report_type, I2cBus, I2cError, HID_DESCRIPTOR_LEN,
+    HID_DESCRIPTOR_REGISTER,
+};
 
 /// Parsed 30-byte HID descriptor (Microsoft "HID over I2C" v1.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +100,8 @@ pub struct I2cHidClient<'a, B: I2cBus> {
     addr: u8,
     desc_reg: u16,
     descriptor: Option<HidDescriptor>,
+    /// Compiled report map, present after [`Self::bring_up_touchpad`].
+    report_map: Option<CompiledReportMap>,
 }
 
 /// Largest input report this client accepts (length prefix included).
@@ -113,6 +120,7 @@ impl<'a, B: I2cBus> I2cHidClient<'a, B> {
             addr,
             desc_reg,
             descriptor: None,
+            report_map: None,
         }
     }
 
@@ -133,12 +141,52 @@ impl<'a, B: I2cBus> I2cHidClient<'a, B> {
     }
 
     /// SET_POWER command (`power::ON` / `power::SLEEP`).
+    ///
+    /// HID-over-I2C orders the command first and the argument second: the
+    /// command register write arms the device, the data register write
+    /// commits. The synthetic model mirrors that state machine.
     pub fn set_power(&mut self, mode: u8) -> Result<(), I2cError> {
         let descriptor = self.descriptor.ok_or(I2cError::Malformed)?;
         self.bus
-            .write_reg(self.addr, descriptor.data_reg, &[mode])?;
+            .write_reg(self.addr, descriptor.command_reg, &[command::SET_POWER])?;
+        self.bus.write_reg(self.addr, descriptor.data_reg, &[mode])
+    }
+
+    /// Largest report descriptor this client will read (bytes).
+    pub const MAX_REPORT_DESCRIPTOR: usize = 512;
+
+    /// Read the HID report descriptor into `out`, returning its length.
+    ///
+    /// `out` must be at least `HidDescriptor::report_desc_len` bytes. The
+    /// caller compiles it with
+    /// [`crate::descriptor::compile_report_descriptor`].
+    pub fn read_report_descriptor(&mut self, out: &mut [u8]) -> Result<usize, I2cError> {
+        let descriptor = self.descriptor.ok_or(I2cError::Malformed)?;
+        let len = usize::from(descriptor.report_desc_len);
+        if len == 0 || len > Self::MAX_REPORT_DESCRIPTOR || out.len() < len {
+            return Err(I2cError::Malformed);
+        }
         self.bus
-            .write_reg(self.addr, descriptor.command_reg, &[command::SET_POWER])
+            .write_read(self.addr, descriptor.report_desc_reg, &mut out[..len])?;
+        Ok(len)
+    }
+
+    /// SET_REPORT (feature): write `data` as feature report `report_id`.
+    ///
+    /// The I2C-HID data register carries `[report_type, report_id, data..]`.
+    pub fn set_feature_report(&mut self, report_id: u8, data: &[u8]) -> Result<(), I2cError> {
+        let descriptor = self.descriptor.ok_or(I2cError::Malformed)?;
+        if data.len() + 2 > 34 {
+            return Err(I2cError::Malformed);
+        }
+        let mut payload = [0u8; 34];
+        payload[0] = report_type::FEATURE;
+        payload[1] = report_id;
+        payload[2..2 + data.len()].copy_from_slice(data);
+        self.bus
+            .write_reg(self.addr, descriptor.command_reg, &[command::SET_REPORT])?;
+        self.bus
+            .write_reg(self.addr, descriptor.data_reg, &payload[..2 + data.len()])
     }
 
     /// Full device bring-up: descriptor, RESET, power on.
@@ -161,6 +209,11 @@ impl<'a, B: I2cBus> I2cHidClient<'a, B> {
         self.bus
             .write_read(self.addr, descriptor.input_reg, &mut raw[..want])?;
         let total = le16(&raw, 0) as usize;
+        if total == 0 {
+            // HID-over-I2C answers "no report pending" with a zero length
+            // prefix; that is an idle poll, not a protocol error.
+            return Ok(0);
+        }
         if total < 2 || total > want {
             return Err(I2cError::Malformed);
         }
@@ -170,6 +223,70 @@ impl<'a, B: I2cBus> I2cHidClient<'a, B> {
         }
         out[..payload.len()].copy_from_slice(payload);
         Ok(payload.len())
+    }
+
+    /// Full touchpad bring-up: descriptor, report-descriptor compile,
+    /// RESET, power on, and Windows Precision Touchpad mode when the
+    /// firmware advertises `Input Mode` up to 3.
+    ///
+    /// `report_descriptor` is caller-owned scratch storage (at least
+    /// [`Self::MAX_REPORT_DESCRIPTOR`] bytes); nothing is heap-allocated.
+    /// Returns the compiled bit-slice map the poll loop decodes with.
+    pub fn bring_up_touchpad(
+        &mut self,
+        report_descriptor: &mut [u8],
+    ) -> Result<CompiledReportMap, I2cError> {
+        let _ = self.read_descriptor()?;
+        let len = self.read_report_descriptor(report_descriptor)?;
+        let map = compile_report_descriptor(&report_descriptor[..len])
+            .map_err(|_| I2cError::NotI2cHid)?;
+        if !map.is_touchpad() {
+            return Err(I2cError::NotI2cHid);
+        }
+        self.reset()?;
+        self.set_power(power::ON)?;
+        let input_mode_slot = if map.supports_precision_mode() {
+            map.field(FieldKind::InputMode)
+        } else {
+            None
+        };
+        if let Some(slot) = input_mode_slot {
+            let mut payload = [0u8; 8];
+            let report_id = slot.report_id;
+            if report_id != 0 {
+                payload[0] = report_id;
+            }
+            if encode_field(&mut payload, slot, 3) {
+                let value_start = usize::from(report_id != 0);
+                let bit_end = usize::from(slot.bit_offset) + usize::from(slot.bit_len);
+                let data_len = (value_start + bit_end.div_ceil(8)).min(payload.len());
+                self.set_feature_report(report_id, &payload[value_start..data_len])?;
+            }
+        }
+        self.report_map = Some(map);
+        Ok(map)
+    }
+
+    /// Compiled map from the last [`Self::bring_up_touchpad`].
+    pub const fn report_map(&self) -> Option<&CompiledReportMap> {
+        self.report_map.as_ref()
+    }
+
+    /// Poll one input report and decode it into a [`TouchFrame`].
+    ///
+    /// Requires a previous [`Self::bring_up_touchpad`]. `Ok(None)` means the
+    /// device had no report pending (an idle poll), not an error.
+    pub fn read_touch_frame(&mut self) -> Result<Option<TouchFrame>, I2cError> {
+        let map = self.report_map.ok_or(I2cError::Malformed)?;
+        let mut payload = [0u8; MAX_INPUT_REPORT];
+        let len = self.read_input_report(&mut payload)?;
+        if len == 0 {
+            return Ok(None);
+        }
+        // A report with an unexpected ID is treated as an idle poll: the
+        // descriptor was validated at bring-up, so this is stale/queued data
+        // rather than a configuration error.
+        Ok(decode_touch_frame(&map, &payload[..len]))
     }
 
     /// Poll one touchpad report and parse its first contact.

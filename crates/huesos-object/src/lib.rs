@@ -49,7 +49,7 @@ pub use channel::{
 };
 pub use device_lease::{
     set_iommu_lease_hooks, DeviceLease, DeviceLeaseError, DeviceLeaseSnapshot, DeviceLeaseState,
-    IommuBindDmaFn, IommuLeaseHooks, IommuTeardownFn, PORT_PACKET_DEVICE_GONE,
+    DeviceSource, IommuBindDmaFn, IommuLeaseHooks, IommuTeardownFn, PORT_PACKET_DEVICE_GONE,
 };
 pub use dma_pool::{
     dma_pool_range_owned, dynamic_slot_range_owned, range_overlaps_dynamic_area, set_boot_dma_pool,
