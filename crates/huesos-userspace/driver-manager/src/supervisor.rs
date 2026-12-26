@@ -747,6 +747,8 @@ impl DriverManager {
             active_keyboard_tx: None,
             ps2_kbd_rx: None,
             active_mouse_tx: None,
+            keyboard_requested: false,
+            mouse_requested: false,
             touchpad_rx: None,
             net_wlan_bridged: false,
             net_eth_bridged: false,
@@ -1297,6 +1299,16 @@ impl DriverManager {
             self.poll_eth_host();
             self.poll_keyboard_mux();
             self.poll_mouse_mux();
+            // Attach keyboard/mouse sources that came online after
+            // the client's one-shot open request (see
+            // `keyboard_requested`). Steady state is a few presence
+            // checks per tick: every source is already attached.
+            if self.keyboard_requested {
+                self.attach_available_keyboard_sources();
+            }
+            if self.mouse_requested {
+                self.attach_available_mouse_sources();
+            }
             self.poll_nvme_host();
             self.poll_hxfs_service();
             // Health window: count the iterations the HxFS root stays up;
@@ -5387,47 +5399,25 @@ impl DriverManager {
     }
 
     fn open_keyboard_service(&mut self) {
-        if !self.keyboard_ready() {
-            println!("[driver-manager] keyboard service requested before ready");
-            return;
-        }
-        if self.input_host.is_none() && self.xhci_slots.iter().all(|s| s.host.is_none()) {
-            return;
-        }
         if self.registry_channel.is_none() {
             return;
+        }
+        if !self.keyboard_ready() {
+            // Not fatal any more: the request is latched below and
+            // sources attach as they come online. (Previously this
+            // dropped the request outright; terminal sends it once
+            // and times out, so on machines where USB enumeration
+            // finished after terminal's request the keyboard — and
+            // with it the session — was lost for the whole boot.)
+            println!(
+                "[driver-manager] keyboard requested before any source online; attaching as sources appear"
+            );
         }
         let Ok((client_end, app_tx)) = Channel::pair() else {
             return;
         };
-        let mut any_attached = false;
-        if let Some(input_host) = self.input_host.as_ref() {
-            if let Ok((ps2_rx, ps2_tx)) = Channel::pair() {
-                if input_host
-                    .bootstrap
-                    .write_handle(
-                        protocol::ATTACH_KEYBOARD_CLIENT.as_bytes(),
-                        ps2_tx.into_handle(),
-                    )
-                    .is_ok()
-                {
-                    self.ps2_kbd_rx = Some(ps2_rx);
-                    any_attached = true;
-                }
-            }
-        }
-        for idx in 0..MAX_XHCI_SLOTS {
-            if self.xhci_slots[idx].host.is_some() {
-                self.attach_usb_keyboard_stream(idx);
-                if self.xhci_slots[idx].kbd_rx.is_some() {
-                    any_attached = true;
-                }
-            }
-        }
-        if !any_attached {
-            println!("[driver-manager] failed to attach any keyboard source");
-            return;
-        }
+        self.keyboard_requested = true;
+        self.attach_available_keyboard_sources();
         let Some(registry) = self.registry_channel.as_ref() else {
             return;
         };
@@ -5443,6 +5433,44 @@ impl DriverManager {
         }
         self.active_keyboard_tx = Some(app_tx);
         println!("[driver-manager] opened multiplexed PS/2 + USB HID keyboard channel");
+    }
+
+    /// Attach every keyboard source that exists but is not attached
+    /// yet: the PS/2 input host and each xHCI host's HID stream.
+    /// Called on open and then every tick while a keyboard client
+    /// is registered, so sources that appear (or finish launching)
+    /// after the client's one-shot request still get attached.
+    fn attach_available_keyboard_sources(&mut self) {
+        if self.ps2_kbd_rx.is_none() {
+            if let Some(input_host) = self.input_host.as_ref() {
+                if let Ok((ps2_rx, ps2_tx)) = Channel::pair() {
+                    if input_host
+                        .bootstrap
+                        .write_handle(
+                            protocol::ATTACH_KEYBOARD_CLIENT.as_bytes(),
+                            ps2_tx.into_handle(),
+                        )
+                        .is_ok()
+                    {
+                        self.ps2_kbd_rx = Some(ps2_rx);
+                    }
+                }
+            }
+        }
+        for idx in 0..MAX_XHCI_SLOTS {
+            if self.xhci_slots[idx].host.is_some() && self.xhci_slots[idx].kbd_rx.is_none() {
+                self.attach_usb_keyboard_stream(idx);
+            }
+        }
+    }
+
+    /// Mouse counterpart of [`Self::attach_available_keyboard_sources`].
+    fn attach_available_mouse_sources(&mut self) {
+        for idx in 0..MAX_XHCI_SLOTS {
+            if self.xhci_slots[idx].host.is_some() && self.xhci_slots[idx].mouse_rx.is_none() {
+                self.attach_usb_mouse_stream(idx);
+            }
+        }
     }
 
     fn poll_keyboard_mux(&mut self) {

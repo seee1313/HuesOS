@@ -25,8 +25,12 @@ hive init {
     key "/splash/accent" = "#5AC8FF";
 
     hive stage {
-        key "/selftest" = 5;
-        key "/selftest/label" = "Checking kernel interfaces";
+        // NOTE: no "/selftest" stage here. Mentioning a stage in
+        // config *declares* it (stage_index appends on first use),
+        // and production builds (no boot-selftest feature) never
+        // begin the selftest stage, leaving it Pending forever —
+        // which wedges init's drain wait. The selftest stage table
+        // entry comes from with_default_stages() in those builds.
         key "/driver-manager" = 10;
         key "/storage" = 30;
         key "/storage/label" = "Probing storage controller";
