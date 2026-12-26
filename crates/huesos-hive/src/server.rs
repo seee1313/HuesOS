@@ -21,6 +21,7 @@
 //! `save()`, and queues `CHANGED <path>` notifications for watchers.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 

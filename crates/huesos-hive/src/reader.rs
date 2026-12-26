@@ -109,7 +109,9 @@ impl<'a> HiveImage<'a> {
     fn pool_str(&self, off: u32, len: u16) -> Result<&'a str> {
         let snap = self.snapshot();
         let start = off as usize;
-        let end = start.checked_add(len as usize).ok_or(HiveError::OutOfBounds)?;
+        let end = start
+            .checked_add(len as usize)
+            .ok_or(HiveError::OutOfBounds)?;
         if end > snap.len() {
             return Err(HiveError::OutOfBounds);
         }
@@ -119,7 +121,9 @@ impl<'a> HiveImage<'a> {
     fn pool_bytes(&self, off: u32, len: u32) -> Result<&'a [u8]> {
         let snap = self.snapshot();
         let start = off as usize;
-        let end = start.checked_add(len as usize).ok_or(HiveError::OutOfBounds)?;
+        let end = start
+            .checked_add(len as usize)
+            .ok_or(HiveError::OutOfBounds)?;
         if end > snap.len() {
             return Err(HiveError::OutOfBounds);
         }
@@ -217,15 +221,22 @@ impl<'a> HiveImage<'a> {
     pub fn get(&self, path: &str) -> Result<Value> {
         let (ve, _) = self.lookup(path)?;
         match ve.kind {
-            KIND_STRING => Ok(Value::Str(self.pool_str(ve.data_offset, ve.data_len as u16)?.to_string())),
+            KIND_STRING => Ok(Value::Str(
+                self.pool_str(ve.data_offset, ve.data_len as u16)?
+                    .to_string(),
+            )),
             KIND_INT => Ok(Value::Int(ve.int_value)),
             KIND_BOOL => Ok(Value::Bool(ve.int_value != 0)),
-            KIND_BYTES => Ok(Value::Bytes(self.pool_bytes(ve.data_offset, ve.data_len)?.to_vec())),
+            KIND_BYTES => Ok(Value::Bytes(
+                self.pool_bytes(ve.data_offset, ve.data_len)?.to_vec(),
+            )),
             KIND_HANDLE_REF => Ok(Value::HandleRef(
-                self.pool_str(ve.data_offset, ve.data_len as u16)?.to_string(),
+                self.pool_str(ve.data_offset, ve.data_len as u16)?
+                    .to_string(),
             )),
             KIND_CAPS => Ok(Value::Caps(
-                self.pool_str(ve.data_offset, ve.data_len as u16)?.to_string(),
+                self.pool_str(ve.data_offset, ve.data_len as u16)?
+                    .to_string(),
             )),
             KIND_ENCRYPTED => Ok(Value::Encrypted(
                 self.pool_bytes(ve.data_offset, ve.data_len)?.to_vec(),
@@ -274,7 +285,10 @@ impl<'a> HiveImage<'a> {
         if node.first_child != NONE_U32 {
             for i in 0..node.child_count {
                 let child = self.node(node.first_child + i)?;
-                out.push(self.pool_str(child.name_offset, child.name_len)?.to_string());
+                out.push(
+                    self.pool_str(child.name_offset, child.name_len)?
+                        .to_string(),
+                );
             }
         }
         let (start, end) = self.value_range(cur)?;

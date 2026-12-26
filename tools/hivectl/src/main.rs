@@ -59,7 +59,9 @@ fn take_timestamp(args: &mut Vec<String>) -> u64 {
             if i + 1 >= args.len() {
                 fail("--timestamp needs a value");
             }
-            let v: u64 = args[i + 1].parse().unwrap_or_else(|_| fail("bad --timestamp"));
+            let v: u64 = args[i + 1]
+                .parse()
+                .unwrap_or_else(|_| fail("bad --timestamp"));
             args.remove(i);
             args.remove(i);
             return v;
@@ -129,7 +131,11 @@ fn cmd_compile(args: &[String]) {
     if let Err(e) = std::fs::write(out, &bytes) {
         fail(&format!("cannot write {out}: {e}"));
     }
-    println!("compiled {src} -> {out} ({} bytes, {} keys)", bytes.len(), tree.flatten().len());
+    println!(
+        "compiled {src} -> {out} ({} bytes, {} keys)",
+        bytes.len(),
+        tree.flatten().len()
+    );
 }
 
 /// Encrypt string values under nodes marked encrypted (JSON `"encrypted": true`).
@@ -218,7 +224,11 @@ fn cmd_ls(args: &[String]) {
         Ok(i) => i,
         Err(e) => fail(&format!("{}: {e}", args[0])),
     };
-    let path = if args.len() > 1 { args[1].as_str() } else { "/" };
+    let path = if args.len() > 1 {
+        args[1].as_str()
+    } else {
+        "/"
+    };
     match img.ls(path) {
         Ok(names) => {
             for n in names {
@@ -237,7 +247,11 @@ fn cmd_log(file: &str) {
     }
     for (i, c) in hf.commits.iter().enumerate() {
         let marker = if i == hf.head { "*" } else { " " };
-        let msg = if c.message.is_empty() { "(loaded)" } else { &c.message };
+        let msg = if c.message.is_empty() {
+            "(loaded)"
+        } else {
+            &c.message
+        };
         println!("{marker}{} {} {}", hex(&c.hash), c.timestamp, msg);
     }
 }
@@ -261,8 +275,14 @@ fn cmd_diff(file: &str, a: &str, b: &str) {
                 println!("(no changes)");
             }
             for (path, old, new) in &rows {
-                let o = old.as_ref().map(format_value).unwrap_or_else(|| "-".to_string());
-                let n = new.as_ref().map(format_value).unwrap_or_else(|| "-".to_string());
+                let o = old
+                    .as_ref()
+                    .map(format_value)
+                    .unwrap_or_else(|| "-".to_string());
+                let n = new
+                    .as_ref()
+                    .map(format_value)
+                    .unwrap_or_else(|| "-".to_string());
                 println!("{path}: {o} -> {n}");
             }
         }

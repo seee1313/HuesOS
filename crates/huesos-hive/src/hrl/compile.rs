@@ -6,6 +6,7 @@
 //! depth-capped); `concat`/`upper`/`lower` are builtins.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -43,7 +44,9 @@ pub fn compile_program(prog: &Program) -> Result<TreeNode> {
 fn collect_fns(decls: &[Decl], fns: &mut FnTable) {
     for d in decls {
         match d {
-            Decl::Fn { name, params, body, .. } => {
+            Decl::Fn {
+                name, params, body, ..
+            } => {
                 let names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
                 fns.insert(name.clone(), (names, body.clone()));
             }
@@ -88,14 +91,11 @@ fn eval_expr(e: &Expr, fns: &FnTable) -> Result<Value> {
     eval(e, &mut env, fns, 0)
 }
 
-fn eval(
-    e: &Expr,
-    env: &mut BTreeMap<String, Value>,
-    fns: &FnTable,
-    depth: u32,
-) -> Result<Value> {
+fn eval(e: &Expr, env: &mut BTreeMap<String, Value>, fns: &FnTable, depth: u32) -> Result<Value> {
     if depth > MAX_CALL_DEPTH {
-        return Err(HiveError::TypeError("call depth exceeded (recursion?)".into()));
+        return Err(HiveError::TypeError(
+            "call depth exceeded (recursion?)".into(),
+        ));
     }
     match e {
         Expr::Int(v) => Ok(Value::Int(*v)),
@@ -211,8 +211,18 @@ fn eval(
                     if let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) {
                         // String concatenation wins when either side is text.
                         if l.as_str().is_some() || r.as_str().is_some() {
-                            let ls = l.as_str().map(|s| s.to_string()).unwrap_or_else(|| match l.as_i64() { Some(n) => n.to_string(), None => String::new() });
-                            let rs = r.as_str().map(|s| s.to_string()).unwrap_or_else(|| match r.as_i64() { Some(n) => n.to_string(), None => String::new() });
+                            let ls = l.as_str().map(|s| s.to_string()).unwrap_or_else(|| {
+                                match l.as_i64() {
+                                    Some(n) => n.to_string(),
+                                    None => String::new(),
+                                }
+                            });
+                            let rs = r.as_str().map(|s| s.to_string()).unwrap_or_else(|| {
+                                match r.as_i64() {
+                                    Some(n) => n.to_string(),
+                                    None => String::new(),
+                                }
+                            });
                             let _ = (a, b);
                             Ok(Value::Str(format!("{ls}{rs}")))
                         } else {
@@ -227,11 +237,19 @@ fn eval(
                         Err(HiveError::TypeError("bad operands for +".into()))
                     }
                 }
-                BinOp::Sub => match l.as_i64().zip(r.as_i64()).and_then(|(a, b)| a.checked_sub(b)) {
+                BinOp::Sub => match l
+                    .as_i64()
+                    .zip(r.as_i64())
+                    .and_then(|(a, b)| a.checked_sub(b))
+                {
                     Some(v) => Ok(Value::Int(v)),
                     None => Err(HiveError::TypeError("integer overflow in `-`".into())),
                 },
-                BinOp::Mul => match l.as_i64().zip(r.as_i64()).and_then(|(a, b)| a.checked_mul(b)) {
+                BinOp::Mul => match l
+                    .as_i64()
+                    .zip(r.as_i64())
+                    .and_then(|(a, b)| a.checked_mul(b))
+                {
                     Some(v) => Ok(Value::Int(v)),
                     None => Err(HiveError::TypeError("integer overflow in `*`".into())),
                 },

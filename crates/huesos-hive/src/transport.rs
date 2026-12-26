@@ -25,6 +25,7 @@
 //! `CHANGED` lines via their connection table instead.
 
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -120,10 +121,7 @@ impl Endpoint {
 /// by the transport after handling — see `RegistryServer::save`).
 pub fn is_mutating(line: &str) -> bool {
     let line = line.trim();
-    line.starts_with("SET ")
-        || line.starts_with("ROLLBACK ")
-        || line == "SET"
-        || line == "ROLLBACK"
+    line.starts_with("SET ") || line.starts_with("ROLLBACK ") || line == "SET" || line == "ROLLBACK"
 }
 
 /// Serve one connection until EOF: read line → handle → write response
@@ -173,7 +171,11 @@ pub struct MemoryTransport {
 
 impl MemoryTransport {
     pub fn new(id: u64) -> Self {
-        Self { id, incoming: VecDeque::new(), outgoing: Vec::new() }
+        Self {
+            id,
+            incoming: VecDeque::new(),
+            outgoing: Vec::new(),
+        }
     }
 
     pub fn push_incoming(&mut self, line: &str) {

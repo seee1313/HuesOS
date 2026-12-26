@@ -4,6 +4,7 @@
 //! checked structurally; handle types are linear (move-only).
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -44,8 +45,17 @@ impl Type {
             Type::Handle(k) => k.clone(),
             Type::Caps(k) => format!("@caps({k})"),
             Type::List(t) => format!("[{}]", t.name()),
-            Type::Tuple(ts) => format!("({})", ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")),
-            Type::Record(fs) => format!("{{ {} }}", fs.iter().map(|(n, t)| format!("{n}: {}", t.name())).collect::<Vec<_>>().join(", ")),
+            Type::Tuple(ts) => format!(
+                "({})",
+                ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
+            ),
+            Type::Record(fs) => format!(
+                "{{ {} }}",
+                fs.iter()
+                    .map(|(n, t)| format!("{n}: {}", t.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Type::Enum(n) => n.clone(),
             Type::Unknown => "_".into(),
         }
@@ -82,9 +92,13 @@ pub fn check_program(prog: &Program) -> Result<()> {
 fn collect_fns(decls: &[Decl], fns: &mut BTreeMap<String, (Vec<(String, Type)>, Type)>) {
     for d in decls {
         match d {
-            Decl::Fn { name, params, ret, .. } => {
-                let ps: Vec<(String, Type)> =
-                    params.iter().map(|(n, t)| (n.clone(), type_from_expr(t))).collect();
+            Decl::Fn {
+                name, params, ret, ..
+            } => {
+                let ps: Vec<(String, Type)> = params
+                    .iter()
+                    .map(|(n, t)| (n.clone(), type_from_expr(t)))
+                    .collect();
                 fns.insert(name.clone(), (ps, type_from_expr(ret)));
             }
             Decl::Hive { body, .. } | Decl::Contract { body, .. } => collect_fns(body, fns),
@@ -134,17 +148,27 @@ struct Binding {
 
 impl Env {
     fn new() -> Self {
-        Self { bindings: BTreeMap::new() }
+        Self {
+            bindings: BTreeMap::new(),
+        }
     }
 
     fn bind(&mut self, name: String, ty: Type) {
-        self.bindings.insert(name, Binding { ty, moved: false, used: false });
+        self.bindings.insert(
+            name,
+            Binding {
+                ty,
+                moved: false,
+                used: false,
+            },
+        );
     }
 
     fn use_var(&mut self, name: &str) -> Result<Type> {
-        let b = self.bindings.get_mut(name).ok_or_else(|| {
-            HiveError::TypeError(format!("unbound variable `{name}`"))
-        })?;
+        let b = self
+            .bindings
+            .get_mut(name)
+            .ok_or_else(|| HiveError::TypeError(format!("unbound variable `{name}`")))?;
         if b.moved {
             return Err(HiveError::Ownership(format!(
                 "use of moved handle `{name}` (linear type: moved values cannot be reused)"
@@ -231,7 +255,10 @@ fn check_expr(
             if !fns.contains_key(name) && !matches!(name.as_str(), "concat" | "upper" | "lower") {
                 return Err(HiveError::TypeError(format!("unknown function `{name}`")));
             }
-            let (params, ret) = fns.get(name).cloned().unwrap_or((Vec::new(), Type::Unknown));
+            let (params, ret) = fns
+                .get(name)
+                .cloned()
+                .unwrap_or((Vec::new(), Type::Unknown));
             for (i, arg) in args.iter().enumerate() {
                 let at = check_expr(arg, env, fns)?;
                 if let Some((_, pt)) = params.get(i) {

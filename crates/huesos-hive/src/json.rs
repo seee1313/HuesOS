@@ -5,6 +5,7 @@
 //! on objects (values underneath are stored as [`Value::Encrypted`] by
 //! the caller with a key — the parser itself only marks them).
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 

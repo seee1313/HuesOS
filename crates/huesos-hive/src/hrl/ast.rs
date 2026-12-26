@@ -78,11 +78,22 @@ pub enum Decl {
     /// `type Name = Type;`
     TypeAlias { name: String, ty: TypeExpr },
     /// `enum Name { Variant(Type, ...), ... }`
-    Enum { name: String, variants: Vec<(String, Vec<TypeExpr>)> },
+    Enum {
+        name: String,
+        variants: Vec<(String, Vec<TypeExpr>)>,
+    },
     /// `struct Name { field: Type, ... }`
-    Struct { name: String, fields: Vec<(String, TypeExpr)> },
+    Struct {
+        name: String,
+        fields: Vec<(String, TypeExpr)>,
+    },
     /// `fn name(x: T, ...) -> R = expr;`
-    Fn { name: String, params: Vec<(String, TypeExpr)>, ret: TypeExpr, body: Expr },
+    Fn {
+        name: String,
+        params: Vec<(String, TypeExpr)>,
+        ret: TypeExpr,
+        body: Expr,
+    },
     /// `contract name { ... }` — IPC contract (channels, quotas, handles).
     Contract { name: String, body: Vec<Decl> },
 }

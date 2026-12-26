@@ -1,6 +1,8 @@
 //! `.hrl` parser (recursive descent).
 
+use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{HiveError, Result};
@@ -56,7 +58,9 @@ impl Parser {
     fn ident(&mut self) -> Result<String> {
         match self.next().kind {
             TokenKind::Ident(s) => Ok(s),
-            other => Err(HiveError::Parse(format!("expected identifier, found {other:?}"))),
+            other => Err(HiveError::Parse(format!(
+                "expected identifier, found {other:?}"
+            ))),
         }
     }
 
@@ -168,7 +172,12 @@ impl Parser {
                 self.expect_tok(&TokenKind::Eq)?;
                 let body = self.parse_expr()?;
                 self.expect_tok(&TokenKind::Semi)?;
-                Ok(Decl::Fn { name, params, ret, body })
+                Ok(Decl::Fn {
+                    name,
+                    params,
+                    ret,
+                    body,
+                })
             }
             TokenKind::Contract => {
                 self.next();
@@ -185,7 +194,9 @@ impl Parser {
                 self.expect_tok(&TokenKind::Semi)?;
                 Ok(Decl::Contract { name, body })
             }
-            other => Err(HiveError::Parse(format!("unexpected {other:?} at top level"))),
+            other => Err(HiveError::Parse(format!(
+                "unexpected {other:?} at top level"
+            ))),
         }
     }
 
@@ -210,7 +221,10 @@ impl Parser {
                 }
                 self.expect_tok(&TokenKind::RParen)?;
                 if parts.len() == 1 {
-                    match parts.into_iter().next() { Some(x) => Ok(x), None => Err(HiveError::Parse("empty type tuple".into())) }
+                    match parts.into_iter().next() {
+                        Some(x) => Ok(x),
+                        None => Err(HiveError::Parse("empty type tuple".into())),
+                    }
                 } else {
                     Ok(TypeExpr::Tuple(parts))
                 }
@@ -294,10 +308,17 @@ impl Parser {
             TokenKind::Minus => {
                 // Unary minus: -literal or 0 - expr.
                 match self.peek().clone() {
-                    TokenKind::IntLit(v) => { self.next(); Ok(Expr::Int(-v)) }
+                    TokenKind::IntLit(v) => {
+                        self.next();
+                        Ok(Expr::Int(-v))
+                    }
                     _ => {
                         let inner = self.parse_atom()?;
-                        Ok(Expr::BinOp(BinOp::Sub, Box::new(Expr::Int(0)), Box::new(inner)))
+                        Ok(Expr::BinOp(
+                            BinOp::Sub,
+                            Box::new(Expr::Int(0)),
+                            Box::new(inner),
+                        ))
                     }
                 }
             }
@@ -309,7 +330,9 @@ impl Parser {
                 // `@caps(Kind:arg:...)`
                 let kw = self.ident()?;
                 if kw != "caps" {
-                    return Err(HiveError::Parse(format!("expected `caps` after `@`, found `{kw}`")));
+                    return Err(HiveError::Parse(format!(
+                        "expected `caps` after `@`, found `{kw}`"
+                    )));
                 }
                 self.expect_tok(&TokenKind::LParen)?;
                 let kind = self.ident()?;
@@ -322,9 +345,7 @@ impl Parser {
                         TokenKind::IntLit(v) => args.push(v.to_string()),
                         TokenKind::StringLit(s) => args.push(s),
                         other => {
-                            return Err(HiveError::Parse(format!(
-                                "bad @caps argument: {other:?}"
-                            )))
+                            return Err(HiveError::Parse(format!("bad @caps argument: {other:?}")))
                         }
                     }
                 }
@@ -339,9 +360,7 @@ impl Parser {
                     TokenKind::StringLit(s) => s,
                     TokenKind::IntLit(v) => v.to_string(),
                     TokenKind::Ident(s) => s,
-                    other => {
-                        return Err(HiveError::Parse(format!("bad handle id: {other:?}")))
-                    }
+                    other => return Err(HiveError::Parse(format!("bad handle id: {other:?}"))),
                 };
                 self.expect_tok(&TokenKind::RParen)?;
                 Ok(Expr::Handle(kind, id))
@@ -414,7 +433,12 @@ impl Parser {
                     self.expect_tok(&TokenKind::RParen)?;
                     // Heuristic: uppercase first letter => variant, else call.
                     // Both are represented; typechecker resolves.
-                    if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    if name
+                        .chars()
+                        .next()
+                        .map(|c| c.is_uppercase())
+                        .unwrap_or(false)
+                    {
                         Ok(Expr::Variant(name, args))
                     } else {
                         Ok(Expr::Call(name, args))
@@ -430,7 +454,9 @@ impl Parser {
                     Ok(e)
                 }
             }
-            other => Err(HiveError::Parse(format!("expected expression, found {other:?}"))),
+            other => Err(HiveError::Parse(format!(
+                "expected expression, found {other:?}"
+            ))),
         }
     }
 
@@ -465,7 +491,9 @@ impl Parser {
             TokenKind::StringLit(s) => Ok(Pattern::Str(s)),
             TokenKind::True => Ok(Pattern::Bool(true)),
             TokenKind::False => Ok(Pattern::Bool(false)),
-            other => Err(HiveError::Parse(format!("expected pattern, found {other:?}"))),
+            other => Err(HiveError::Parse(format!(
+                "expected pattern, found {other:?}"
+            ))),
         }
     }
 }

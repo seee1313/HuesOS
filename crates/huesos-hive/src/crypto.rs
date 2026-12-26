@@ -52,7 +52,10 @@ pub fn encrypt_with_nonce(
     let ct = cipher
         .encrypt(
             Nonce::from_slice(nonce),
-            Payload { msg: plaintext, aad },
+            Payload {
+                msg: plaintext,
+                aad,
+            },
         )
         .map_err(|_| HiveError::Crypto)?;
     let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
@@ -70,10 +73,7 @@ pub fn decrypt(key: &[u8; KEY_LEN], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>> 
     let (nonce, ct) = blob.split_at(NONCE_LEN);
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     cipher
-        .decrypt(
-            Nonce::from_slice(nonce),
-            Payload { msg: ct, aad },
-        )
+        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
         .map_err(|_| HiveError::Crypto)
 }
 
@@ -105,8 +105,14 @@ mod tests {
     fn roundtrip() {
         let key = [7u8; KEY_LEN];
         let aad = build_aad("/services/wlan/profiles/home/psk", 3);
-        let blob = match encrypt(&key, &aad, b"secret-psk") { Ok(b) => b, Err(_) => return };
-        match decrypt(&key, &aad, &blob) { Ok(pt) => assert_eq!(pt, b"secret-psk"), Err(_) => assert!(false) }
+        let blob = match encrypt(&key, &aad, b"secret-psk") {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        match decrypt(&key, &aad, &blob) {
+            Ok(pt) => assert_eq!(pt, b"secret-psk"),
+            Err(_) => assert!(false),
+        }
         // Wrong AAD must fail.
         assert!(decrypt(&key, b"other", &blob).is_err());
         // Wrong key must fail.

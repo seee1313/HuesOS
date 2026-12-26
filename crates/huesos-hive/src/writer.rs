@@ -11,6 +11,7 @@
 //! run is `[first_value, next node's first_value)` (or `value_count`).
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::commit::HiveFile;
@@ -54,8 +55,11 @@ pub(crate) fn encode_snapshot(tree: &TreeNode) -> (Vec<u8>, u32, u32) {
         let (node, parent) = queue[head];
         head += 1;
         let idx = flat.len() as u32;
-        let mut values: Vec<(String, Value)> =
-            node.values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut values: Vec<(String, Value)> = node
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         values.sort_by(|a, b| a.0.cmp(&b.0));
         flat.push(FlatNode {
             name: node.name.clone(),
@@ -279,7 +283,11 @@ fn build_node(
     let name = read_pool_str(snapshot, entry.name_offset, entry.name_len as usize)?;
     let mut node = TreeNode::new(&name);
     if entry.data_len > 0 {
-        node.caps = Some(read_pool_str(snapshot, entry.data_offset, entry.data_len as usize)?);
+        node.caps = Some(read_pool_str(
+            snapshot,
+            entry.data_offset,
+            entry.data_len as usize,
+        )?);
     }
     node.encrypted = (entry.flags & NODE_ENCRYPTED) != 0;
 
@@ -289,13 +297,33 @@ fn build_node(
             let ve = &values[vi as usize];
             let vname = read_pool_str(snapshot, ve.name_offset, ve.name_len as usize)?;
             let value = match ve.kind {
-                KIND_STRING => Value::Str(read_pool_str(snapshot, ve.data_offset, ve.data_len as usize)?),
+                KIND_STRING => Value::Str(read_pool_str(
+                    snapshot,
+                    ve.data_offset,
+                    ve.data_len as usize,
+                )?),
                 KIND_INT => Value::Int(ve.int_value),
                 KIND_BOOL => Value::Bool(ve.int_value != 0),
-                KIND_BYTES => Value::Bytes(read_pool_bytes(snapshot, ve.data_offset, ve.data_len as usize)?),
-                KIND_HANDLE_REF => Value::HandleRef(read_pool_str(snapshot, ve.data_offset, ve.data_len as usize)?),
-                KIND_CAPS => Value::Caps(read_pool_str(snapshot, ve.data_offset, ve.data_len as usize)?),
-                KIND_ENCRYPTED => Value::Encrypted(read_pool_bytes(snapshot, ve.data_offset, ve.data_len as usize)?),
+                KIND_BYTES => Value::Bytes(read_pool_bytes(
+                    snapshot,
+                    ve.data_offset,
+                    ve.data_len as usize,
+                )?),
+                KIND_HANDLE_REF => Value::HandleRef(read_pool_str(
+                    snapshot,
+                    ve.data_offset,
+                    ve.data_len as usize,
+                )?),
+                KIND_CAPS => Value::Caps(read_pool_str(
+                    snapshot,
+                    ve.data_offset,
+                    ve.data_len as usize,
+                )?),
+                KIND_ENCRYPTED => Value::Encrypted(read_pool_bytes(
+                    snapshot,
+                    ve.data_offset,
+                    ve.data_len as usize,
+                )?),
                 _ => return Err(HiveError::TypeMismatch),
             };
             node.values.insert(vname, value);

@@ -261,7 +261,13 @@ impl HiveFile {
         &self,
         from: &[u8; HASH_LEN],
         to: &[u8; HASH_LEN],
-    ) -> Result<Vec<(String, Option<crate::value::Value>, Option<crate::value::Value>)>> {
+    ) -> Result<
+        Vec<(
+            String,
+            Option<crate::value::Value>,
+            Option<crate::value::Value>,
+        )>,
+    > {
         let from_c = self
             .commits
             .iter()

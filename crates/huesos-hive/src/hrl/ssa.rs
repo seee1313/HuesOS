@@ -5,7 +5,9 @@
 //! (constants, vars, binops, calls, records, lists, tuples, caps/handles).
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::hrl::ast::{BinOp, Expr, Pattern};
@@ -47,7 +49,10 @@ pub fn lower(e: &Expr) -> (Vec<SsaBlock>, String) {
     let mut counter: usize = 0;
     let mut instrs: Vec<(String, SsaOp)> = Vec::new();
     let result = lower_expr(e, &mut instrs, &mut counter);
-    blocks.push(SsaBlock { instrs, result: result.clone() });
+    blocks.push(SsaBlock {
+        instrs,
+        result: result.clone(),
+    });
     (blocks, result)
 }
 
@@ -109,7 +114,10 @@ fn lower_expr(e: &Expr, instrs: &mut Vec<(String, SsaOp)>, counter: &mut usize) 
             let t = lower_expr(then, instrs, counter);
             let f = lower_expr(els, instrs, counter);
             let d = fresh(counter);
-            instrs.push((d.clone(), SsaOp::Select(c, vec![(t.clone(), t), (f.clone(), f)])));
+            instrs.push((
+                d.clone(),
+                SsaOp::Select(c, vec![(t.clone(), t), (f.clone(), f)]),
+            ));
             d
         }
         Expr::Match(scrut, arms) => {
@@ -273,10 +281,7 @@ pub fn dead_code_eliminate(blocks: &mut [SsaBlock]) {
         }
         block.instrs.retain(|(dest, op)| {
             used.contains_key(dest)
-                || matches!(
-                    op,
-                    SsaOp::Call(..) | SsaOp::Caps(..) | SsaOp::Handle(..)
-                )
+                || matches!(op, SsaOp::Call(..) | SsaOp::Caps(..) | SsaOp::Handle(..))
         });
     }
 }

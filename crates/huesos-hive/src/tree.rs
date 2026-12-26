@@ -1,6 +1,7 @@
 //! In-memory hive tree builder (used by compiler, `hived`, `hivectl`).
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 

@@ -1,5 +1,6 @@
 //! `.hrl` lexer.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -90,32 +91,125 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
         }
         let pos = i;
         match c {
-            '{' => { out.push(Token { kind: TokenKind::LBrace, pos }); i += 1; }
-            '}' => { out.push(Token { kind: TokenKind::RBrace, pos }); i += 1; }
-            '(' => { out.push(Token { kind: TokenKind::LParen, pos }); i += 1; }
-            ')' => { out.push(Token { kind: TokenKind::RParen, pos }); i += 1; }
-            '[' => { out.push(Token { kind: TokenKind::LBracket, pos }); i += 1; }
-            ']' => { out.push(Token { kind: TokenKind::RBracket, pos }); i += 1; }
-            ',' => { out.push(Token { kind: TokenKind::Comma, pos }); i += 1; }
-            ';' => { out.push(Token { kind: TokenKind::Semi, pos }); i += 1; }
-            '.' => { out.push(Token { kind: TokenKind::Dot, pos }); i += 1; }
-            ':' => { out.push(Token { kind: TokenKind::Colon, pos }); i += 1; }
-            '|' => { out.push(Token { kind: TokenKind::Pipe, pos }); i += 1; }
-            '+' => { out.push(Token { kind: TokenKind::Plus, pos }); i += 1; }
-            '*' => { out.push(Token { kind: TokenKind::Star, pos }); i += 1; }
-            '@' => { out.push(Token { kind: TokenKind::At, pos }); i += 1; }
+            '{' => {
+                out.push(Token {
+                    kind: TokenKind::LBrace,
+                    pos,
+                });
+                i += 1;
+            }
+            '}' => {
+                out.push(Token {
+                    kind: TokenKind::RBrace,
+                    pos,
+                });
+                i += 1;
+            }
+            '(' => {
+                out.push(Token {
+                    kind: TokenKind::LParen,
+                    pos,
+                });
+                i += 1;
+            }
+            ')' => {
+                out.push(Token {
+                    kind: TokenKind::RParen,
+                    pos,
+                });
+                i += 1;
+            }
+            '[' => {
+                out.push(Token {
+                    kind: TokenKind::LBracket,
+                    pos,
+                });
+                i += 1;
+            }
+            ']' => {
+                out.push(Token {
+                    kind: TokenKind::RBracket,
+                    pos,
+                });
+                i += 1;
+            }
+            ',' => {
+                out.push(Token {
+                    kind: TokenKind::Comma,
+                    pos,
+                });
+                i += 1;
+            }
+            ';' => {
+                out.push(Token {
+                    kind: TokenKind::Semi,
+                    pos,
+                });
+                i += 1;
+            }
+            '.' => {
+                out.push(Token {
+                    kind: TokenKind::Dot,
+                    pos,
+                });
+                i += 1;
+            }
+            ':' => {
+                out.push(Token {
+                    kind: TokenKind::Colon,
+                    pos,
+                });
+                i += 1;
+            }
+            '|' => {
+                out.push(Token {
+                    kind: TokenKind::Pipe,
+                    pos,
+                });
+                i += 1;
+            }
+            '+' => {
+                out.push(Token {
+                    kind: TokenKind::Plus,
+                    pos,
+                });
+                i += 1;
+            }
+            '*' => {
+                out.push(Token {
+                    kind: TokenKind::Star,
+                    pos,
+                });
+                i += 1;
+            }
+            '@' => {
+                out.push(Token {
+                    kind: TokenKind::At,
+                    pos,
+                });
+                i += 1;
+            }
             '-' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-                    out.push(Token { kind: TokenKind::Arrow, pos });
+                    out.push(Token {
+                        kind: TokenKind::Arrow,
+                        pos,
+                    });
                     i += 2;
                 } else {
-                    out.push(Token { kind: TokenKind::Minus, pos });
+                    out.push(Token {
+                        kind: TokenKind::Minus,
+                        pos,
+                    });
                     i += 1;
                 }
             }
             '!' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(Token { kind: TokenKind::Ne, pos });
+                    out.push(Token {
+                        kind: TokenKind::Ne,
+                        pos,
+                    });
                     i += 2;
                 } else {
                     return Err(HiveError::Parse(format!("unexpected '!' at byte {pos}")));
@@ -123,21 +217,37 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
             }
             '=' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(Token { kind: TokenKind::EqEq, pos });
+                    out.push(Token {
+                        kind: TokenKind::EqEq,
+                        pos,
+                    });
                     i += 2;
                 } else {
-                    out.push(Token { kind: TokenKind::Eq, pos });
+                    out.push(Token {
+                        kind: TokenKind::Eq,
+                        pos,
+                    });
                     i += 1;
                 }
             }
-            '/' => { out.push(Token { kind: TokenKind::Slash, pos }); i += 1; }
+            '/' => {
+                out.push(Token {
+                    kind: TokenKind::Slash,
+                    pos,
+                });
+                i += 1;
+            }
             '"' => {
                 i += 1;
                 let mut s = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
                     match bytes[i] {
-                        b'"' => { closed = true; i += 1; break; }
+                        b'"' => {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
                         b'\\' => {
                             i += 1;
                             if i >= bytes.len() {
@@ -169,14 +279,20 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                     }
                 }
                 if !closed {
-                    return Err(HiveError::Parse(format!("unterminated string at byte {pos}")));
+                    return Err(HiveError::Parse(format!(
+                        "unterminated string at byte {pos}"
+                    )));
                 }
-                out.push(Token { kind: TokenKind::StringLit(s), pos });
+                out.push(Token {
+                    kind: TokenKind::StringLit(s),
+                    pos,
+                });
             }
             '0'..='9' => {
                 let start = i;
                 // Hex?
-                if c == '0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+                if c == '0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+                {
                     i += 2;
                     while i < bytes.len() && (bytes[i] as char).is_ascii_hexdigit() {
                         i += 1;
@@ -184,7 +300,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                     let text = &src[start..i];
                     let v = i64::from_str_radix(&text[2..], 16)
                         .map_err(|_| HiveError::Parse(format!("bad hex literal at byte {pos}")))?;
-                    out.push(Token { kind: TokenKind::IntLit(v), pos });
+                    out.push(Token {
+                        kind: TokenKind::IntLit(v),
+                        pos,
+                    });
                 } else {
                     while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
                         i += 1;
@@ -193,7 +312,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                     let v: i64 = text
                         .parse()
                         .map_err(|_| HiveError::Parse(format!("bad int literal at byte {pos}")))?;
-                    out.push(Token { kind: TokenKind::IntLit(v), pos });
+                    out.push(Token {
+                        kind: TokenKind::IntLit(v),
+                        pos,
+                    });
                 }
             }
             _ if c.is_alphabetic() || c == '_' => {
@@ -246,6 +368,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
             }
         }
     }
-    out.push(Token { kind: TokenKind::Eof, pos: src.len() });
+    out.push(Token {
+        kind: TokenKind::Eof,
+        pos: src.len(),
+    });
     Ok(out)
 }
