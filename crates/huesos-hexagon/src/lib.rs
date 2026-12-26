@@ -22,7 +22,7 @@ pub mod tile;
 /// Re-export for `huesos-abi` / `huesos-fb` consumers.
 pub use bump::BumpArena;
 pub use planner::{CompositePlan, Layer, MpoDecision, Overlay};
-pub use strip::{Strip, StripSequence, MAX_FILL_GAP, MAX_ALPHA_IDX};
+pub use strip::{Strip, StripSequence, MAX_ALPHA_IDX, MAX_FILL_GAP};
 pub use tile::{TileBitset, TileCoord, TILE_32, TILE_64};
 
 #[cfg(test)]

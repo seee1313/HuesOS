@@ -147,8 +147,14 @@ mod tests {
 
     #[test]
     fn blend_alpha() {
-        assert_eq!(blend_premultiplied(0xFF_000000, 0xFF_FF0000, 0), 0xFF_000000);
-        assert_eq!(blend_premultiplied(0xFF_000000, 0xFF_FF0000, 255), 0xFF_FF0000);
+        assert_eq!(
+            blend_premultiplied(0xFF_000000, 0xFF_FF0000, 0),
+            0xFF_000000
+        );
+        assert_eq!(
+            blend_premultiplied(0xFF_000000, 0xFF_FF0000, 255),
+            0xFF_FF0000
+        );
         // 50% red over black → ~0x7F red
         let out = blend_premultiplied(0xFF_000000, 0xFF_FF0000, 128);
         assert!((out >> 16) & 0xFF >= 0x7F);

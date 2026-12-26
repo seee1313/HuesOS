@@ -148,10 +148,16 @@ impl<'a> StripSequence<'a> {
             let prev = self.buf[write - 1];
             let cur = self.buf[read];
             // Same row and previous was a gap-only strip? merge.
-            if prev.y == cur.y && prev.alpha_idx() == 0 && cur.x == prev.x + (prev.fill_gap() as u16) {
+            if prev.y == cur.y
+                && prev.alpha_idx() == 0
+                && cur.x == prev.x + (prev.fill_gap() as u16)
+            {
                 // widen gap of cur into prev's gap + 1 pixel for cur itself? For the
                 // pure RLE case we just accumulate fill_gap. Keep alpha of cur.
-                let merged_gap = prev.fill_gap().saturating_add(1).saturating_add(cur.fill_gap());
+                let merged_gap = prev
+                    .fill_gap()
+                    .saturating_add(1)
+                    .saturating_add(cur.fill_gap());
                 self.buf[write - 1] = Strip::new(prev.x, prev.y, cur.alpha_idx(), merged_gap);
             } else {
                 if write != read {
