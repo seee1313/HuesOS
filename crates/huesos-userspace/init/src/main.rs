@@ -293,9 +293,8 @@ pub extern "C" fn _start() -> ! {
     // live before any service asks it for configuration.
     // TEMP-DIAG: launch disabled to bisect the debug spawn-OOM
     // regression (qemu-boot 8-stage pipeline). Embedding stays.
-    let hived = if services.hived {
-        // launch_hived(&mut logger, &bootfs)
-        None
+    let hived = if services.hived && !HIVED_LAUNCH_DISABLED {
+        launch_hived(&mut logger, &bootfs)
     } else {
         None
     };
@@ -1790,9 +1789,12 @@ fn launch_dynamic_service(
 /// it to atomically move the master key out of the kernel, while the manager
 /// channel is later moved into DriverManager so only supervised HxFS
 /// generations can receive a one-shot grant endpoint.
+/// TEMP-DIAG: hived launch gate for the debug spawn-OOM bisect.
+/// Remove (set false) once diagnosed.
+const HIVED_LAUNCH_DISABLED: bool = true;
+
 /// Spawn hived, wait for its readiness announcement, then probe the
 /// line protocol (`PING` -> `PONG hive/1`) before reporting success.
-#[allow(dead_code)] // TEMP-DIAG: call site disabled for OOM bisect
 fn launch_hived(logger: &mut InitLogger, bootfs: &Vmo) -> Option<(Process, Channel)> {
     let (process, bootstrap) = match libcanvas::process::spawn_elf("hived", HIVED_ELF) {
         Ok(pair) => pair,
