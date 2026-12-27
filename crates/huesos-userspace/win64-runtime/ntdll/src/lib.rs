@@ -318,16 +318,20 @@ pub unsafe extern "win64" fn RtlAcquireSRWLockExclusive(lock: *mut RtlSrwLock) {
     let w = unsafe { srw_word(lock) };
     loop {
         let cur = w.load(Ordering::Relaxed);
-        if cur == 0
-            && w.compare_exchange_weak(
+        if cur == 0 {
+            if w.compare_exchange(
                 0,
                 SRW_EXCLUSIVE_LOCKED,
                 Ordering::Acquire,
                 Ordering::Relaxed,
             )
             .is_ok()
-        {
-            return;
+            {
+                return;
+            }
+            // Retry immediately: sleeping on `cur == 0` when the lock is free
+            // (after a lost CAS or release+wake) would deadlock forever.
+            continue;
         }
         if let Some(h) = host() {
             let _ = (h.futex_wait)(w as *const AtomicU32 as *const u32, cur, INFINITE);
@@ -373,11 +377,14 @@ pub unsafe extern "win64" fn RtlAcquireSRWLockShared(lock: *mut RtlSrwLock) {
     let w = unsafe { srw_word(lock) };
     loop {
         let cur = w.load(Ordering::Relaxed);
-        if cur < SRW_EXCLUSIVE_LOCKED - 1
-            && w.compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed)
+        if cur < SRW_EXCLUSIVE_LOCKED - 1 {
+            if w.compare_exchange(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
-        {
-            return;
+            {
+                return;
+            }
+            // Retry immediately instead of sleeping on a stale reader count or 0.
+            continue;
         }
         if let Some(h) = host() {
             let _ = (h.futex_wait)(w as *const AtomicU32 as *const u32, cur, INFINITE);
