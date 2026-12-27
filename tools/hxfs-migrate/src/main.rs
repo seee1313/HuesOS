@@ -225,7 +225,7 @@ fn parse_compression_policy(text: &str) -> Result<CompressionPolicy, String> {
         Some("lz4") => COMPRESSION_LZ4,
         Some("zstd") => COMPRESSION_ZSTD,
         Some("hxc") => COMPRESSION_HXC,
-        _ => return Err("compression algorithm must be lz4 or zstd".to_string()),
+        _ => return Err("compression algorithm must be lz4, zstd, or hxc".to_string()),
     };
     let min_size_bytes = parse_u32(
         fields

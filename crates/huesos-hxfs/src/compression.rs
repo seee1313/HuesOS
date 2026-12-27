@@ -59,6 +59,35 @@ pub struct CompressionPolicy {
     pub min_size_bytes: u32,
 }
 
+impl CompressionPolicy {
+    /// Uncompressed policy descriptor (`COMPRESSION_NONE`).
+    pub const fn none(policy_id: u32) -> Self {
+        Self {
+            policy_id,
+            algorithm: COMPRESSION_NONE,
+            min_size_bytes: 0,
+        }
+    }
+
+    /// LZ4 policy descriptor (`COMPRESSION_LZ4`).
+    pub const fn lz4(policy_id: u32, min_size_bytes: u32) -> Self {
+        Self {
+            policy_id,
+            algorithm: COMPRESSION_LZ4,
+            min_size_bytes,
+        }
+    }
+
+    /// HxC v1 policy descriptor (`COMPRESSION_HXC`).
+    pub const fn hxc(policy_id: u32, min_size_bytes: u32) -> Self {
+        Self {
+            policy_id,
+            algorithm: COMPRESSION_HXC,
+            min_size_bytes,
+        }
+    }
+}
+
 /// Compression validation error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompressionError {

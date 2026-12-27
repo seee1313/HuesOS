@@ -40,6 +40,9 @@ pub const POLICY_ID: u32 = 7;
 /// Compression policy id used by synthetic-key volumes (LZ4).
 pub const COMPRESSION_POLICY_ID: u32 = crate::compression::COMPRESSION_LZ4;
 
+/// Compression policy id used by opt-in HxC synthetic-key volumes.
+pub const HXC_COMPRESSION_POLICY_ID: u32 = crate::compression::COMPRESSION_HXC;
+
 /// Name of the seed file the image tool writes and the service
 /// self-check reads.
 pub const SEED_FILE_NAME: &str = "seed.bin";
@@ -60,9 +63,11 @@ pub const fn encryption_policy() -> EncryptionPolicy {
 /// Compression policy descriptor: LZ4 with a 1-byte minimum so
 /// every written block is considered for compression.
 pub const fn compression_policy() -> CompressionPolicy {
-    CompressionPolicy {
-        policy_id: COMPRESSION_POLICY_ID,
-        algorithm: crate::compression::COMPRESSION_LZ4,
-        min_size_bytes: 1,
-    }
+    CompressionPolicy::lz4(COMPRESSION_POLICY_ID, 1)
+}
+
+/// Compression policy descriptor: HxC v1 with a 1-byte minimum so
+/// every written block is considered for HxC compression.
+pub const fn hxc_compression_policy() -> CompressionPolicy {
+    CompressionPolicy::hxc(HXC_COMPRESSION_POLICY_ID, 1)
 }
