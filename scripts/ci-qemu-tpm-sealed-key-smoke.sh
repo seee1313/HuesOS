@@ -71,8 +71,19 @@ stop_qemu_tpm() {
 
 # Probe exactly the final kernel/BOOTFS/cmdline/platform set, but without a
 # sealed-key HBI module. The kernel prints the resulting PCR values.
+base_cmdline="init_args=foo"
+if [[ "$profile" == "debug" ]]; then
+    # Debug hxfs-service (opt-level=0) takes >60s for its 16 MiB self-check on
+    # CI runners; raise init's storage timeout via the signed HBI cmdline for
+    # both probe and unseal (so PCR12 matches) without altering hives/init.hrl.
+    base_cmdline="init_args=foo init.timeout.storage=${TPM_SMOKE_STORAGE_TIMEOUT:-180}"
+    if [[ "$seconds" -lt 240 ]]; then
+        echo "[tpm-smoke] raising debug QEMU window from ${seconds}s to 240s"
+        seconds=240
+    fi
+fi
 rm -f build/cmdline.txt
-printf 'init_args=foo\n' > build/cmdline.txt
+printf '%s\n' "$base_cmdline" > build/cmdline.txt
 HUESOS_BOOT_SELFTEST=1 \
 HUESOS_HXFS_SERVICE_FEATURES=synthetic-key CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" \
     make iso PROFILE="$profile"
@@ -139,7 +150,7 @@ done
 
 # Change only the signed command line. Signature remains valid, PCR12 changes,
 # and the same sealed object must refuse unseal.
-printf 'init_args=foo measurement_mismatch=1\n' > build/cmdline.txt
+printf '%s measurement_mismatch=1\n' "$base_cmdline" > build/cmdline.txt
 HUESOS_BOOT_SELFTEST=1 \
 HUESOS_SEALED_KEY_MODULE="$work/sealed-key.bin" \
 HUESOS_HXFS_SERVICE_FEATURES=synthetic-key \

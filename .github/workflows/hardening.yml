@@ -928,7 +928,7 @@ jobs:
             hbi-signature) bash scripts/ci-qemu-hbi-signature-smoke.sh debug 120 ;;
             smep-smap) bash scripts/ci-qemu-smep-smap-smoke.sh release 120 ;;
             key-broker-crash) bash scripts/ci-qemu-key-broker-fail-smoke.sh debug 180 ;;
-            tpm-sealed-key) bash scripts/ci-qemu-tpm-sealed-key-smoke.sh debug 120 ;;
+            tpm-sealed-key) bash scripts/ci-qemu-tpm-sealed-key-smoke.sh debug 240 ;;
             secure-boot) bash scripts/ci-qemu-secure-boot-smoke.sh debug 45 ;;
           esac
       - name: Upload serial logs
