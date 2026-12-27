@@ -20,7 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -28,21 +32,21 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal --component clippy
           rustup default nightly-2026-03-01
-      - name: Test huesos-hxc
-        run: cargo test -p huesos-hxc --offline
+      - name: Test huesos-hxc (isolated from root kernel workspace)
+        run: cargo test --manifest-path tools/hxc/Cargo.toml -p huesos-hxc --offline --target ${{ matrix.target }}
       - name: Test & build hxc CLI
         run: |
-          cargo test --manifest-path tools/hxc/Cargo.toml
-          cargo build --manifest-path tools/hxc/Cargo.toml --release
+          cargo test --manifest-path tools/hxc/Cargo.toml --offline --target ${{ matrix.target }}
+          cargo build --manifest-path tools/hxc/Cargo.toml --release --offline --target ${{ matrix.target }}
       - name: Test hsh-core
-        run: cargo test --manifest-path hsh/Cargo.toml -p hsh-core
+        run: cargo test --manifest-path hsh/Cargo.toml -p hsh-core --offline --target ${{ matrix.target }}
       - name: Test & build hsh-linux (Linux)
         if: runner.os == 'Linux'
         run: |
-          cargo test --manifest-path hsh/Cargo.toml -p hsh-linux
-          cargo build --manifest-path hsh/Cargo.toml -p hsh-linux --release
+          cargo test --manifest-path hsh/Cargo.toml -p hsh-linux --offline --target ${{ matrix.target }}
+          cargo build --manifest-path hsh/Cargo.toml -p hsh-linux --release --offline --target ${{ matrix.target }}
       - name: Test & build hsh-windows (Windows)
         if: runner.os == 'Windows'
         run: |
-          cargo test --manifest-path hsh/Cargo.toml -p hsh-windows
-          cargo build --manifest-path hsh/Cargo.toml -p hsh-windows --release
+          cargo test --manifest-path hsh/Cargo.toml -p hsh-windows --offline --target ${{ matrix.target }}
+          cargo build --manifest-path hsh/Cargo.toml -p hsh-windows --release --offline --target ${{ matrix.target }}

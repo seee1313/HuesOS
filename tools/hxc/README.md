@@ -6,7 +6,7 @@ Standalone zero-dependency CLI wrapping `crates/huesos-hxc` (`#![no_std]`, `#![f
 
 ### Linux
 ```bash
-cargo build --manifest-path tools/hxc/Cargo.toml --release
+cargo build --manifest-path tools/hxc/Cargo.toml --release --target x86_64-unknown-linux-gnu
 ```
 
 ### Windows (MSVC or GNU)
@@ -15,6 +15,8 @@ cargo build --manifest-path tools/hxc/Cargo.toml --release --target x86_64-pc-wi
 # or
 cargo build --manifest-path tools/hxc/Cargo.toml --release --target x86_64-pc-windows-gnu
 ```
+
+> Note: pass `--target` when building inside the HuesOS repo so Cargo overrides the root `.cargo/config.toml` default (`x86_64-huesos.json`).
 
 ## Usage
 ```bash
