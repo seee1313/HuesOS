@@ -1,4 +1,6 @@
-use huesos_hxfs::compression::{CompressionPolicy, COMPRESSION_LZ4, COMPRESSION_ZSTD};
+use huesos_hxfs::compression::{
+    CompressionPolicy, COMPRESSION_HXC, COMPRESSION_LZ4, COMPRESSION_ZSTD,
+};
 use huesos_hxfs::crypto::{EncryptionPolicy, KeyProvider, ALGORITHM_AES_XTS, DATA_UNIT_BYTES_4K};
 use huesos_hxfs::fixed_writer::FixedHxfsWriter;
 use huesos_hxfs::format::{BLOCK_SIZE, FORMAT_VERSION, LEGACY_FORMAT_VERSION};
@@ -222,6 +224,7 @@ fn parse_compression_policy(text: &str) -> Result<CompressionPolicy, String> {
     let algorithm = match fields.next() {
         Some("lz4") => COMPRESSION_LZ4,
         Some("zstd") => COMPRESSION_ZSTD,
+        Some("hxc") => COMPRESSION_HXC,
         _ => return Err("compression algorithm must be lz4 or zstd".to_string()),
     };
     let min_size_bytes = parse_u32(

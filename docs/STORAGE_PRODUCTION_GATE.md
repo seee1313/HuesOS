@@ -187,13 +187,17 @@ a snapshot is never handed out while that snapshot lives.
 
 Current format: **HxFS v7**. **HxFS v6** volumes are supported read-only
 and require explicit migration with `hxfs-migrate` before mutation.
+**HxFS v8** and the first-party zero-heap **`HxC`** codec (`crates/huesos-hxc`,
+`COMPRESSION_HXC = 3`) are staged (`docs/design/HXFS_V8_HXC.md`);
+`FORMAT_VERSION` stays `7` until the owner-approved v8 cutover.
 
 Freeze status:
 
 ```text
 current linear format: v7
 legacy read-only format: v6
-v7 production freeze: not approved
+staged next format: v8 (HxC v1 codec linked behind COMPRESSION_HXC=3)
+v7/v8 production freeze: not approved
 storage production-ready: false
 ```
 

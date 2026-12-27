@@ -1490,8 +1490,8 @@ pub(crate) const LEGACY_EXTENT_RECORD_BYTES_V2: usize = 40;
 /// `CompressionError::BadChecksum` instead of garbage bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ExtentCompressionMeta {
-    /// Codec algorithm id ([`compression::COMPRESSION_LZ4`] or
-    /// [`compression::COMPRESSION_ZSTD`]).
+    /// Codec algorithm id ([`compression::COMPRESSION_LZ4`],
+    /// [`compression::COMPRESSION_ZSTD`], or [`compression::COMPRESSION_HXC`]).
     pub algorithm: u32,
     /// Compressed payload length in bytes. The payload is the
     /// prefix of the (decrypted) on-disk block.
@@ -1547,7 +1547,9 @@ pub(crate) fn parse_extent_record_v2(
     let meta = if compressed {
         if !matches!(
             algorithm,
-            compression::COMPRESSION_LZ4 | compression::COMPRESSION_ZSTD
+            compression::COMPRESSION_LZ4
+                | compression::COMPRESSION_ZSTD
+                | compression::COMPRESSION_HXC
         ) || compressed_bytes == 0
             || compressed_bytes as usize > BLOCK_SIZE
         {
@@ -2083,6 +2085,22 @@ fn decompress_into<'a>(
                 Ok(&output[..])
             }
             #[cfg(not(feature = "compression-engines"))]
+            {
+                let _ = (input, output);
+                Err(HxfsError::Compression)
+            }
+        }
+        compression::COMPRESSION_HXC => {
+            #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+            {
+                let written = compression::decompress_hxc(input, output)
+                    .map_err(|_| HxfsError::Compression)?;
+                if written != BLOCK_SIZE {
+                    return Err(HxfsError::Compression);
+                }
+                Ok(&output[..])
+            }
+            #[cfg(not(any(feature = "compression-hxc", feature = "compression-engines")))]
             {
                 let _ = (input, output);
                 Err(HxfsError::Compression)

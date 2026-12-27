@@ -9,13 +9,15 @@ default = []
 writer = []
 crypto-aes = ["dep:aes", "dep:cipher"]
 crypto-aes-gcm = ["dep:aes-gcm", "dep:hkdf", "dep:sha2", "aes-gcm/aes", "aes-gcm/alloc"]
-compression-engines = ["dep:lz4_flex"]
+compression-engines = ["dep:lz4_flex", "dep:huesos-hxc"]
+compression-hxc = ["dep:huesos-hxc"]
 page-cache = []
 # Stage F: Hxblob immutable object store (SHA-256 content hashes).
 hxblob = ["dep:sha2"]
 
 [dependencies]
 huesos-abi = { path = "../huesos-abi" }
+huesos-hxc = { path = "../huesos-hxc", optional = true }
 aes = { version = "0.8", default-features = false, optional = true }
 cipher = { version = "0.4", default-features = false, optional = true }
 aes-gcm = { version = "0.10", default-features = false, optional = true }

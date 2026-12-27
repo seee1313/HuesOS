@@ -35,12 +35,18 @@ use crate::format::BLOCK_SIZE_U64;
 pub const COMPRESSION_NONE: u32 = 0;
 /// LZ4 fast compression policy id.
 pub const COMPRESSION_LZ4: u32 = 1;
-/// Zstd high-ratio compression policy id.
+/// Zstd high-ratio compression policy id (reserved / disabled; superseded by HxC).
 pub const COMPRESSION_ZSTD: u32 = 2;
+/// HxC (Hues Compression) v1 policy id: zero-heap no_std codec combining an
+/// OpenZL-inspired transform DAG, TCA-TBE triple-bitmap tiles, ZXC-style split
+/// sequences, and PivCo canonical Huffman (`docs/design/HXFS_V8_HXC.md`).
+pub const COMPRESSION_HXC: u32 = 3;
 /// Audited LZ4 crate selected for engine integration.
 pub const AUDITED_LZ4_CRATE: &str = "lz4_flex";
-/// Audited Zstd crate selected for engine integration.
+/// Audited Zstd crate name (retained for legacy reference; never linked).
 pub const AUDITED_ZSTD_CRATE: &str = "zstd";
+/// First-party zero-dep `#![forbid(unsafe_code)]` HxC crate.
+pub const AUDITED_HXC_CRATE: &str = "huesos-hxc";
 
 /// Compression policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,7 +115,7 @@ pub fn validate_policy(policy: CompressionPolicy) -> Result<(), CompressionError
                 return Err(CompressionError::InvalidPolicy);
             }
         }
-        COMPRESSION_LZ4 | COMPRESSION_ZSTD => {
+        COMPRESSION_LZ4 | COMPRESSION_ZSTD | COMPRESSION_HXC => {
             if policy.min_size_bytes == 0 {
                 return Err(CompressionError::InvalidPolicy);
             }
@@ -135,8 +141,10 @@ pub fn plan_compression(
 
 /// Validate a compressed extent descriptor.
 pub fn validate_compressed_extent(extent: CompressedExtent) -> Result<(), CompressionError> {
-    if !matches!(extent.algorithm, COMPRESSION_LZ4 | COMPRESSION_ZSTD)
-        || extent.uncompressed_bytes == 0
+    if !matches!(
+        extent.algorithm,
+        COMPRESSION_LZ4 | COMPRESSION_ZSTD | COMPRESSION_HXC
+    ) || extent.uncompressed_bytes == 0
         || extent.compressed_bytes == 0
         || u64::from(extent.uncompressed_bytes) > BLOCK_SIZE_U64
         || u64::from(extent.compressed_bytes) > BLOCK_SIZE_U64
@@ -160,10 +168,43 @@ pub const fn engine_available(algorithm: u32) -> bool {
     match algorithm {
         COMPRESSION_NONE => true,
         COMPRESSION_LZ4 => cfg!(feature = "compression-engines"),
-        // Reserved on-disk id with no engine behind it, by decision.
+        // Reserved on-disk id with no engine behind it, by decision (superseded by HxC).
         COMPRESSION_ZSTD => false,
+        COMPRESSION_HXC => cfg!(any(
+            feature = "compression-hxc",
+            feature = "compression-engines"
+        )),
         _ => false,
     }
+}
+
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+/// Feature-gated HxC v1 block compression adapter using `huesos-hxc` (zero-heap).
+pub fn compress_hxc(input: &[u8], out: &mut [u8]) -> Result<usize, CompressionError> {
+    if input.len() > COMPRESSED_BLOCK_LIMIT {
+        return Err(CompressionError::BadExtent);
+    }
+    let mut work = [0u8; COMPRESSED_BLOCK_LIMIT * 3];
+    match huesos_hxc::compress_block(input, huesos_hxc::CompressionDict::NONE, &mut work, out) {
+        Ok(written) if written > 0 && written < input.len() => Ok(written),
+        Ok(_) | Err(huesos_hxc::HxcError::Incompressible) => Err(CompressionError::Incompressible),
+        Err(_) => Err(CompressionError::BadExtent),
+    }
+}
+
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+/// Feature-gated HxC v1 block decompression adapter using `huesos-hxc` (zero-heap).
+pub fn decompress_hxc(input: &[u8], out: &mut [u8]) -> Result<usize, CompressionError> {
+    if out.len() > COMPRESSED_BLOCK_LIMIT {
+        return Err(CompressionError::BadExtent);
+    }
+    let mut work = [0u8; COMPRESSED_BLOCK_LIMIT * 2];
+    huesos_hxc::decompress_block(input, huesos_hxc::CompressionDict::NONE, &mut work, out).map_err(
+        |err| match err {
+            huesos_hxc::HxcError::BadChecksum => CompressionError::BadChecksum,
+            _ => CompressionError::BadExtent,
+        },
+    )
 }
 
 #[cfg(feature = "compression-engines")]
@@ -277,6 +318,17 @@ pub fn decompress_block(
             // through `engine_available`.
             return Err(CompressionError::EngineUnavailable);
         }
+        COMPRESSION_HXC => {
+            #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+            {
+                decompress_hxc(payload, &mut out[..extent.uncompressed_bytes as usize])?
+            }
+            #[cfg(not(any(feature = "compression-hxc", feature = "compression-engines")))]
+            {
+                let _ = payload;
+                return Err(CompressionError::EngineUnavailable);
+            }
+        }
         _ => return Err(CompressionError::UnknownAlgorithm),
     };
     if written != extent.uncompressed_bytes as usize {
@@ -364,6 +416,27 @@ pub fn compress_block<'a>(
                     // loudly rather than silently storing a plain
                     // extent that the read path cannot decode.
                     Err(CompressionError::EngineUnavailable)
+                }
+                COMPRESSION_HXC => {
+                    #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+                    {
+                        match compress_hxc(input, scratch) {
+                            Ok(written) if written > 0 && written < input.len() => {
+                                let payload = &scratch[..written];
+                                Ok(CompressOutcome::Compressed {
+                                    payload,
+                                    algorithm: COMPRESSION_HXC,
+                                    payload_crc32c: crc32c(payload),
+                                })
+                            }
+                            _ => Ok(CompressOutcome::Plain),
+                        }
+                    }
+                    #[cfg(not(any(feature = "compression-hxc", feature = "compression-engines")))]
+                    {
+                        let _ = scratch;
+                        Err(CompressionError::EngineUnavailable)
+                    }
                 }
                 _ => Err(CompressionError::UnknownAlgorithm),
             }
@@ -818,6 +891,134 @@ mod tests {
                     "decompress_block failed after compress_block: {:?}",
                     error
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hxc_policy_validation_and_engine_flag_agree() {
+        assert_eq!(
+            validate_policy(CompressionPolicy {
+                policy_id: 3,
+                algorithm: COMPRESSION_HXC,
+                min_size_bytes: 4096,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            engine_available(COMPRESSION_HXC),
+            cfg!(any(
+                feature = "compression-hxc",
+                feature = "compression-engines"
+            ))
+        );
+    }
+
+    #[cfg(feature = "compression-engines")]
+    #[test]
+    fn hxc_roundtrips_and_beats_lz4_on_structured_blocks() {
+        let hxc_pol = CompressionPolicy {
+            policy_id: 3,
+            algorithm: COMPRESSION_HXC,
+            min_size_bytes: 1,
+        };
+        let lz4_pol = lz4_policy(1);
+
+        // 1) Zero page (sparse metadata)
+        let zeros = [0u8; 4096];
+        // 2) Monotonic u64 table (LBAs / timestamps / generations)
+        let mut u64_table = [0u8; 4096];
+        for i in 0..512usize {
+            let v: u64 = 0x0000_0001_0000_0000 + (i as u64) * 4096;
+            u64_table[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        // 3) Sparse clustered u16 tile array (TCA-TBE showcase)
+        let mut u16_tiles = [0u8; 4096];
+        let pal: [u16; 7] = [0x0000, 0x0010, 0x0020, 0x1000, 0x1234, 0x3C00, 0x3E00];
+        for i in 0..2048usize {
+            let v = if i % 29 == 0 {
+                0xBEEFu16.wrapping_add(i as u16)
+            } else {
+                pal[(i * 5 + 3) % pal.len()]
+            };
+            u16_tiles[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        // 4) Realistic config/text block
+        let mut text = [0u8; 4096];
+        let sample = b"service=huesos-hxfs-service policy=hxc encryption=aes-256-gcm \
+checkpoint_lba=0x1040 generation=42 mount=journal,scrub\n";
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let n = sample.len().min(text.len() - pos);
+            text[pos..pos + n].copy_from_slice(&sample[..n]);
+            pos += n;
+        }
+        // 5) High-entropy pseudo-random block
+        let mut rng: u64 = 0xA5A5_5A5A_DEAD_BEEF;
+        let mut random = [0u8; 4096];
+        for b in random.iter_mut() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = (rng >> 24) as u8;
+        }
+
+        let cases: [(&str, &[u8; 4096]); 5] = [
+            ("zeros", &zeros),
+            ("u64_monotonic", &u64_table),
+            ("u16_sparse_tbe", &u16_tiles),
+            ("config_text", &text),
+            ("random", &random),
+        ];
+
+        for (name, input) in cases {
+            let mut lz4_scratch = [0u8; 4096 + 512];
+            let mut hxc_scratch = [0u8; 4096 + 512];
+            let lz4_len = match compress_block(lz4_pol, input, &mut lz4_scratch) {
+                Ok(CompressOutcome::Compressed { payload, .. }) => payload.len(),
+                _ => input.len(),
+            };
+            let hxc_res = compress_block(hxc_pol, input, &mut hxc_scratch);
+            let hxc_len = match hxc_res {
+                Ok(CompressOutcome::Compressed {
+                    payload,
+                    algorithm,
+                    payload_crc32c,
+                }) => {
+                    assert_eq!(algorithm, COMPRESSION_HXC);
+                    let ext = CompressedExtent {
+                        logical_block: 0,
+                        physical_block: 7,
+                        uncompressed_bytes: input.len() as u32,
+                        compressed_bytes: payload.len() as u32,
+                        algorithm,
+                        payload_crc32c,
+                    };
+                    let mut out = [0u8; 4096];
+                    assert_eq!(decompress_block(&ext, payload, &mut out), Ok(()));
+                    assert_eq!(&out, input, "round-trip mismatch for {name}");
+                    payload.len()
+                }
+                Ok(CompressOutcome::Plain) => input.len(),
+                Err(e) => {
+                    assert!(false, "hxc failed on {name}: {e:?}");
+                    return;
+                }
+            };
+            eprintln!(
+                "HxC-vs-LZ4 bench [{name:14}]: raw={} lz4={} hxc={}",
+                input.len(),
+                lz4_len,
+                hxc_len
+            );
+            if name == "u64_monotonic" || name == "u16_sparse_tbe" {
+                assert!(
+                    hxc_len < lz4_len,
+                    "{name}: expected HxC ({hxc_len}) to strictly beat LZ4 ({lz4_len})"
+                );
+            }
+            if name == "random" {
+                assert_eq!(hxc_len, input.len(), "random must fall back to Plain");
             }
         }
     }

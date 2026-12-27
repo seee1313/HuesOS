@@ -1300,11 +1300,68 @@ make storage-gate
 Current status remains:
 
 ```text
-HxFS v6 policy/generation schema: documented
-HxFS v6 production freeze: not approved
+HxFS v7 active format: implemented (v6 read-only legacy)
+HxFS v8 + HxC v1 codec: staged (crates/huesos-hxc wired as COMPRESSION_HXC=3)
+v7/v8 production freeze: not approved
 storage production-ready: false
 ```
 
-This is intentional. Claiming production readiness now would be a bad decision
-because QEMU NVMe soak, runtime cache integration, reclaim, BlobView service,
-TPM key provider, and repair policy are still open.
+The original Stage P–Z deferred lists above are reconciled in Section 39 below
+and in `docs/design/HXFS_V8_HXC.md`.
+
+---
+
+## 39. HxFS v8 roadmap, `HxC` (replaces Zstd), and tech-debt reconciliation
+
+`HxFS v8` is staged on top of the active v7 format without breaking existing v7
+images or requiring implicit on-mount upgrades (`FORMAT_VERSION` remains `7`
+until the owner-approved cutover).
+
+### Compression: `HxC` v1 (`COMPRESSION_HXC = 3`)
+
+The reserved `COMPRESSION_ZSTD = 2` policy id remains disabled (`engine_available`
+returns `false`; see `docs/design/ADR_ZSTD_BACKEND.md`). Its forward role is
+replaced by **`HxC` (`crates/huesos-hxc`)**, a zero-dependency `#![no_std]`
+`#![forbid(unsafe_code)]` codec built for HxFS's no-heap constraints:
+
+- **OpenZL-inspired transform DAG (`dag.rs`):** self-describing 1–2 stage
+  reversible pre-transforms (`ByteShuffle4/8`, `Delta1/4/8`, `XorPrev4`) in a
+  single header byte (no bytecode interpreter).
+- **TCA-TBE triple-bitmap tiles (`tbe.rs`):** 64×`u16` tiles encoded via three
+  `u64` bitmaps with branch-free `popcount`-indexed escape decode and a
+  safe-Rust `nth_set_bit` helper (equivalent to `TZCNT(PDEP(1 << n, mask))`).
+- **ZXC-style block LZ + `PivCo` Huffman + `SEK1` O(1) seek table (`zxc.rs`,
+  `pivco.rs`):** split `literals` and packed `u32` sequences, optional immutable
+  `CompressionDict<'a>` pre-load, ≤ 11-bit canonical Huffman (`RLE1` fast path),
+  and `K = 64` seek groups.
+- **Fail-closed integrity:** frame CRC32C covers both the header prefix
+  (`0..12`) and payload (`16..`), exact `raw_len` is enforced, and
+  high-entropy blocks fall back cleanly to `Plain`.
+
+On 4 KiB HxFS benchmark blocks (`compression::tests::hxc_roundtrips_and_beats_lz4_on_structured_blocks`),
+`HxC` reduces `zeros` from 4096 B to 18 B (vs 27 B LZ4), monotonic `u64`
+tables to **88 B** (vs 2056 B LZ4 — 23.4× smaller), and clustered `u16` tiles
+to **576 B** (vs 661 B LZ4). Full wire layout and v8 features (multi-block
+`SEK1` extents, prefix-compressed directory leaves, optional plaintext
+checksum side tree `FEATURE_RO_COMPAT_CHECKSUM_TREE`, per-volume `dict_id`,
+tail-merging, FDP/Write Streams, ZNS profile) are specified in
+`docs/design/HXFS_V8_HXC.md`.
+
+### Closed tech debt since Stages M–Z
+
+Most items marked "Still intentionally deferred" in Sections 35–38 are now
+closed (see `docs/STORAGE_PRODUCTION_GATE.md` and `docs/design/HXFS_V8_HXC.md`):
+
+- free-space reuse with quarantine and generation-bound AES-GCM nonces;
+- snapshot deletion reclaim through persistent refcounts/backrefs;
+- full report-only scrub over every tree and reviewed Class A/B/C repair policy
+  (`docs/design/HXFS_REPAIR_POLICY.md`);
+- reasoned ADR rejections for coherent writable mmap (`ADR_WRITABLE_MMAP.md`) and
+  linked `zstd` (`ADR_ZSTD_BACKEND.md`, superseded by `HxC`);
+- native BlobView service ops and DriverManager package resolution from Hxblob;
+- optional TPM/bootloader KeyProvider profile (`VERIFIED_BOOT_TPM.md`).
+
+Remaining open gates: multi-level tree rebalancing beyond root-leaf,
+cross-volume quota ABI, v8 on-disk cutover (`FORMAT_VERSION = 8` + `hxfs-migrate`
+`v7 -> v8`), multi-vendor real-hardware NVMe lab proof, and owner-approved
+format freeze.

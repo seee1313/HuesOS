@@ -144,12 +144,17 @@ name = "huesos-abi"
 version = "0.1.0"
 
 [[package]]
+name = "huesos-hxc"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-hxfs"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "hkdf",
  "huesos-abi",
+ "huesos-hxc",
  "lz4_flex",
  "sha2",
 ]
