@@ -147,17 +147,27 @@ impl<const N: usize> TileBitset<N> {
 
     /// Build from a pixel rect `x,y,w,h` on a screen `screen_w×screen_h`
     /// tiled `tile = 32`. Clamps.
-    pub fn from_rect(&mut self, x: u16, y: u16, w: u16, h: u16, screen_w: u16, screen_h: u16, tile: usize) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_rect(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        screen_w: u16,
+        screen_h: u16,
+        tile: usize,
+    ) {
         self.clear();
         if w == 0 || h == 0 {
             return;
         }
-        let tiles_x = (screen_w as usize + tile - 1) / tile;
-        let tiles_y = (screen_h as usize + tile - 1) / tile;
+        let tiles_x = (screen_w as usize).div_ceil(tile);
+        let tiles_y = (screen_h as usize).div_ceil(tile);
         let x0 = (x as usize) / tile;
         let y0 = (y as usize) / tile;
-        let x1 = ((x as usize + w as usize + tile - 1) / tile).min(tiles_x);
-        let y1 = ((y as usize + h as usize + tile - 1) / tile).min(tiles_y);
+        let x1 = ((x as usize + w as usize).div_ceil(tile)).min(tiles_x);
+        let y1 = ((y as usize + h as usize).div_ceil(tile)).min(tiles_y);
         let mut ty = y0;
         while ty < y1 {
             let mut tx = x0;
@@ -216,10 +226,7 @@ impl<'a, const N: usize> Iterator for TileBitIter<'a, N> {
 ///
 /// `layers` are in z-order front→back. Returns per-layer `visible` bitsets
 /// (what of that layer is not covered by any layer in front of it).
-pub fn occlusion_walk<const N: usize>(
-    layers: &[TileBitset<N>],
-    out_visible: &mut [TileBitset<N>],
-) {
+pub fn occlusion_walk<const N: usize>(layers: &[TileBitset<N>], out_visible: &mut [TileBitset<N>]) {
     assert!(out_visible.len() >= layers.len());
     let mut occluded = TileBitset::<N>::new();
     let mut i = 0;

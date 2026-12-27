@@ -215,6 +215,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-core"
+version = "0.1.0"
+dependencies = [
+ "hive-reader",
+]
+
+[[package]]
+name = "hive-reader"
+version = "0.1.0"
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,6 +309,10 @@ dependencies = [
 [[package]]
 name = "huesos-bootux"
 version = "0.1.0"
+dependencies = [
+ "hive-reader",
+ "huesos-hive",
+]
 
 [[package]]
 name = "huesos-bt"
@@ -368,6 +383,17 @@ version = "0.1.0"
 [[package]]
 name = "huesos-hexagon"
 version = "0.1.0"
+
+[[package]]
+name = "huesos-hive"
+version = "0.1.0"
+dependencies = [
+ "aead",
+ "aes-gcm",
+ "hive-core",
+ "hive-reader",
+ "huesos-blake2",
+]
 
 [[package]]
 name = "huesos-hsh"

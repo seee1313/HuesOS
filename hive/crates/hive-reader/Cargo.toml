@@ -1,0 +1,9 @@
+[package]
+name = "hive-reader"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-allocation, dependency-free .hcr v1 reader (#![no_std], #![forbid(unsafe_code)]) shared by HuesOS boot/drivers, Win64 advapi32, and hive-core"
+
+[dependencies]

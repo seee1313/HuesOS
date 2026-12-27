@@ -13,6 +13,7 @@ boot-selftest = []
 
 [dependencies]
 libcanvas = { path = "../libcanvas" }
+huesos-hive = { path = "../../huesos-hive", default-features = false }
 huesos-abi = { path = "../../huesos-abi" }
 huesos-bt = { path = "../../huesos-bt" }
 

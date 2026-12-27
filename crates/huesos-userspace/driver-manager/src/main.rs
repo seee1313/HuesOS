@@ -22,6 +22,7 @@ mod bootfs;
 mod devfs_service;
 mod esp_state;
 mod fs_service;
+mod hive_manifest;
 mod manifest;
 mod package_resolver;
 mod protocol;

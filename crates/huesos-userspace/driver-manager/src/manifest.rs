@@ -155,85 +155,7 @@ impl DynamicDriverHostManifest {
     }
 }
 
-/// Simple parser for .hdriver files (key=value).
-pub fn parse_hdriver(data: &[u8]) -> Option<DynamicDriverHostManifest> {
-    let mut manifest = DynamicDriverHostManifest::empty();
-    let mut line_start = 0;
-
-    while line_start < data.len() {
-        let mut line_end = line_start;
-        while line_end < data.len() && data[line_end] != b'\n' {
-            line_end += 1;
-        }
-
-        let line = &data[line_start..line_end];
-        if let Some(pos) = line.iter().position(|&b| b == b'=') {
-            let key = &line[..pos];
-            let val = &line[pos + 1..];
-
-            if key == b"name" {
-                let len = val.len().min(32);
-                manifest.name[..len].copy_from_slice(&val[..len]);
-                manifest.name_len = len;
-            } else if key == b"elf" {
-                let len = val.len().min(64);
-                manifest.elf_path[..len].copy_from_slice(&val[..len]);
-                manifest.elf_path_len = len;
-            } else if key == b"irq" {
-                if manifest.irq_count < 8 {
-                    if let Ok(irq) = core::str::from_utf8(val).ok()?.parse::<u32>() {
-                        manifest.irqs[manifest.irq_count] = irq;
-                        manifest.irq_count += 1;
-                    }
-                }
-            } else if key == b"ioport" {
-                if manifest.io_port_count < 8 {
-                    if let Some(colon_pos) = val.iter().position(|&b| b == b':') {
-                        let base_str = core::str::from_utf8(&val[..colon_pos]).ok()?;
-                        let len_str = core::str::from_utf8(&val[colon_pos + 1..]).ok()?;
-
-                        let base = if let Some(hex) = base_str.strip_prefix("0x") {
-                            u16::from_str_radix(hex, 16).ok()?
-                        } else {
-                            base_str.parse::<u16>().ok()?
-                        };
-                        let len = len_str.parse::<u16>().ok()?;
-
-                        manifest.io_ports[manifest.io_port_count] = IoPortRange { base, len };
-                        manifest.io_port_count += 1;
-                    }
-                }
-            } else if key == b"provides" && manifest.service_count < 8 {
-                let len = val.len().min(32);
-                manifest.services[manifest.service_count].name[..len].copy_from_slice(&val[..len]);
-                manifest.services[manifest.service_count].name_len = len;
-                manifest.services[manifest.service_count].required = true;
-                manifest.service_count += 1;
-            } else if key == b"critical" {
-                // Accept a small allow-list of truthy tokens; anything
-                // else leaves the default `false` in place. Keeps the
-                // parser strict without pulling in a full bool parser.
-                manifest.critical = matches!(val, b"true" | b"1" | b"yes" | b"on");
-            } else if key == b"resource" && manifest.resource_count < 8 {
-                // Format: <kind>:<base>:<len>:<mode>
-                //   kind := "ioport" | "mmio" | "irq"
-                //   base := decimal or 0x-prefixed hex
-                //   len  := decimal
-                //   mode := "excl" | "shared"
-                if let Some(grant) = parse_resource_grant(val) {
-                    manifest.resources[manifest.resource_count] = grant;
-                    manifest.resource_count += 1;
-                }
-            }
-        }
-
-        line_start = line_end + 1;
-    }
-
-    Some(manifest)
-}
-
-fn parse_resource_grant(val: &[u8]) -> Option<ResourceGrantManifest> {
+pub(crate) fn parse_resource_grant(val: &[u8]) -> Option<ResourceGrantManifest> {
     let mut parts = val.split(|&b| b == b':');
     let kind_bytes = parts.next()?;
     let base_bytes = parts.next()?;
@@ -328,8 +250,8 @@ pub const NET_ETH_SERVICE: ServiceManifest = ServiceManifest {
 
 /// Input DriverHost manifest.
 ///
-/// 8042 port ownership split (kept in sync with the BOOTFS-embedded
-/// `.hdriver` in `huesos-kernel/build.rs`): 0x60 (data) belongs to
+/// 8042 port ownership split (kept in sync with the HIVE manifest in
+/// `hives/drivers/drivers.hrl`): 0x60 (data) belongs to
 /// this driver, 0x64 (status/command) belongs to `shutdown-broker`.
 /// Granting 0x64 to both hosts would fail as `Resource::Conflict`.
 pub const INPUT_HOST: DriverHostManifest = DriverHostManifest {
@@ -354,8 +276,8 @@ pub const INPUT_HOST: DriverHostManifest = DriverHostManifest {
     critical: false,
 };
 
-/// NVMe DriverHost manifest shell. The actual `.hdriver` is enumerated from
-/// `/storage/boot-drivers.manifest`; this static entry reserves the service
+/// NVMe DriverHost manifest shell. The actual manifest is enumerated from
+/// `/storage/boot-drivers.manifest` (ELF path) + `/manifests/drivers.hcr`; this static entry reserves the service
 /// registry name before on-target PCI discovery is wired through.
 pub const NVME_HOST: DriverHostManifest = DriverHostManifest {
     name: "driver-host-nvme",

@@ -78,7 +78,7 @@ run_clippy_suite() {
     # supplied by huesos-kernel/build.rs. Clippy only type-checks these
     # binaries, so empty, short-lived placeholders are sufficient and avoid
     # rebuilding all dependency ELFs merely to lint source.
-    for name in driver-manager terminal doom fault-probe dyn-c-smoke dyn-rust-smoke bootfs input-host nvme-host hxfs-service acpi-manager shutdown-broker key-broker driver-host-ec; do
+    for name in driver-manager terminal doom fault-probe dyn-c-smoke dyn-rust-smoke bootfs input-host nvme-host hxfs-service acpi-manager shutdown-broker key-broker driver-host-ec hived; do
         : > "$TMP/$name"
     done
 
@@ -103,6 +103,7 @@ run_clippy_suite() {
         HUESOS_SHUTDOWN_BROKER_PATH="$TMP/shutdown-broker" \
         HUESOS_KEY_BROKER_PATH="$TMP/key-broker" \
         HUESOS_DRIVER_HOST_EC_PATH="$TMP/driver-host-ec" \
+        HUESOS_HIVED_PATH="$TMP/hived" \
             cargo clippy --release -- -D warnings
         HUESOS_DRIVER_MANAGER_PATH="$TMP/driver-manager" \
         HUESOS_TERMINAL_PATH="$TMP/terminal" \
@@ -113,6 +114,7 @@ run_clippy_suite() {
         HUESOS_SHUTDOWN_BROKER_PATH="$TMP/shutdown-broker" \
         HUESOS_KEY_BROKER_PATH="$TMP/key-broker" \
         HUESOS_DRIVER_HOST_EC_PATH="$TMP/driver-host-ec" \
+        HUESOS_HIVED_PATH="$TMP/hived" \
             cargo clippy --release --features boot-selftest -- -D warnings
     ) || suite_rc=1
 

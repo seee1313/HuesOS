@@ -55,9 +55,10 @@ members = [
     "crates/huesos-eth",
     "crates/huesos-klog",
     "crates/huesos-hexagon",
+    "crates/huesos-hive",
 ]
 resolver = "2"
-exclude = ["tools", "hsh"]
+exclude = ["tools", "hsh", "hive"]
 default-members = ["crates/huesos-kernel"]
 
 # NOTE: crates/huesos-userspace/init is intentionally NOT a member of this

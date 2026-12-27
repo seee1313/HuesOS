@@ -380,6 +380,25 @@ impl BootUi {
                             self.end(id.as_bytes(), StageState::Failed, logger);
                         }
                     }
+                    // A stage still Pending here was declared by config
+                    // but never begun. Init's launch phase is over by
+                    // the time drain runs, so nothing will ever start
+                    // it — and deadline expiry only applies to Running
+                    // stages, so without settling it here the drain
+                    // would spin forever on a stage nobody is driving.
+                    let any_running = self
+                        .progress
+                        .stages()
+                        .iter()
+                        .any(|stage| stage.state == StageState::Running);
+                    if !any_running {
+                        for index in 0..self.progress.stages().len() {
+                            if matches!(self.progress.stages()[index].state, StageState::Pending) {
+                                let id = self.progress.stages()[index].id;
+                                self.end(id.as_bytes(), StageState::Skipped, logger);
+                            }
+                        }
+                    }
                 }
                 None if spins >= POLL_BUDGET => {
                     crate::init_logln!(logger, "[init] drain exhausted (no clock)");

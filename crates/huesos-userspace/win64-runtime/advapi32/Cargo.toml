@@ -9,3 +9,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 huesos-pe = { path = "../../../huesos-pe" }
+hive-reader = { path = "../../../../hive/crates/hive-reader" }

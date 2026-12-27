@@ -284,7 +284,7 @@ impl InitConfig {
         self.apply(key, value);
     }
 
-    fn apply(&mut self, key: &[u8], value: &[u8]) {
+    pub(crate) fn apply(&mut self, key: &[u8], value: &[u8]) {
         match key {
             b"log.screen" => match parse_bool(value) {
                 Some(on) => self.log_screen = on,

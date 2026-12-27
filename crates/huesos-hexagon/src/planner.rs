@@ -66,6 +66,12 @@ impl<const N: usize> CompositePlan<N> {
     }
 }
 
+impl<const N: usize> Default for CompositePlan<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Plan one frame.
 ///
 /// * `layers` — front→back, ≤16.

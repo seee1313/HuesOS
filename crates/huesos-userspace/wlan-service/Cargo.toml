@@ -18,6 +18,7 @@ huesos-ieee80211 = { path = "../../huesos-ieee80211" }
 huesos-wpa = { path = "../../huesos-wpa" }
 huesos-rtw88 = { path = "../../huesos-rtw88" }
 huesos-net = { path = "../../huesos-net" }
+huesos-hive = { path = "../../huesos-hive", default-features = false }
 
 
 [profile.release]

@@ -184,7 +184,7 @@ fn entry_path_len(entry: &[u8; ENTRY_SIZE as usize]) -> usize {
 
 fn trusted_boot_path(path: &[u8]) -> bool {
     path.ends_with(b".elf")
-        || path.ends_with(b".hdriver")
+        || path == b"/manifests/drivers.hcr"
         || path == b"/storage/boot-drivers.manifest"
 }
 

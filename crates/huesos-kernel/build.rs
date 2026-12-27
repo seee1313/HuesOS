@@ -263,6 +263,10 @@ fn main() {
         &[],
         &key_broker_args_refs,
     );
+    // HIVE registry daemon (crates/huesos-userspace/hived): init spawns
+    // it on the bootstrap channel right after key-broker.
+    let hived =
+        build_userspace_program(&userspace_root, "hived", "huesos-hived", profile, &[], &[]);
     let ld_huesos = build_ld_huesos(&userspace_root, profile);
     let libcanvas_so = build_libcanvas_so(&userspace_root, profile);
     let ld_pe =
@@ -459,6 +463,7 @@ fn main() {
         ("HUESOS_ACPI_MANAGER_PATH", acpi_manager.as_os_str()),
         ("HUESOS_SHUTDOWN_BROKER_PATH", shutdown_broker.as_os_str()),
         ("HUESOS_KEY_BROKER_PATH", key_broker.as_os_str()),
+        ("HUESOS_HIVED_PATH", hived.as_os_str()),
     ];
     if let Some(ref es) = ec_sim {
         init_env.push(("HUESOS_EC_SIM_PATH", es.as_os_str()));
@@ -619,6 +624,7 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "doom",
         "fdisk",
         "install",
+        "hived",
         "hsh-bin",
         "coreutils",
         "huesos-std",
@@ -664,6 +670,14 @@ fn track_userspace_inputs(userspace_root: &Path) {
         userspace_root.join("libcanvas").join("c").display()
     );
     if let Some(repo_root) = userspace_root.parent().and_then(Path::parent) {
+        // Compiled .hcr hives ship in BOOTFS / advapi32; a regenerated
+        // hive must rebuild the image.
+        println!(
+            "cargo:rerun-if-changed={}",
+            repo_root.join("hives").display()
+        );
+    }
+    if let Some(repo_root) = userspace_root.parent().and_then(Path::parent) {
         println!(
             "cargo:rerun-if-changed={}",
             repo_root.join("third_party").join("scudo").display()
@@ -687,6 +701,9 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "crates/huesos-rtw88",
         "crates/huesos-scudo",
         "crates/huesos-hsh",
+        "crates/huesos-hive",
+        "hive/crates/hive-reader",
+        "hive/crates/hive-core",
         "crates/huesos-gpt",
         "crates/huesos-rtw88",
         "crates/huesos-tls",
@@ -912,7 +929,43 @@ fn build_userspace_program_for_target(
         "expected userspace binary at {}",
         bin_path.display()
     );
+    strip_userspace_binary(&bin_path);
     bin_path
+}
+
+/// Best-effort `strip` of a freshly built userspace ELF. The kernel
+/// loader only needs PT_LOAD segments, but every embedded or BOOTFS
+/// binary otherwise carries its full symtab into the boot image —
+/// enough dead weight to squeeze spawn headroom in 512M debug boots
+/// (concurrent spawns failing with "out of memory"). Hosts without
+/// `strip` (Windows runners) silently keep the unstripped binary;
+/// the loader handles both.
+fn strip_userspace_binary(path: &Path) {
+    // Prefer rustc's bundled `llvm-strip` so Windows hosts also strip ELFs
+    // cleanly; fall back to `strip` on PATH if unavailable.
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsStr::new("rustc").to_os_string());
+    if let Ok(output) = Command::new(&rustc)
+        .args(["--print", "target-libdir"])
+        .output()
+    {
+        if output.status.success() {
+            let libdir = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let bin_dir = Path::new(&libdir).parent().map(|p| p.join("bin"));
+            if let Some(dir) = bin_dir {
+                for name in ["llvm-strip", "llvm-strip.exe"] {
+                    let cand = dir.join(name);
+                    if cand.exists() {
+                        if let Ok(st) = Command::new(&cand).arg(path).status() {
+                            if st.success() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::process::Command::new("strip").arg(path).status();
 }
 
 fn build_ld_huesos(userspace_root: &Path, profile: &str) -> PathBuf {
@@ -940,6 +993,7 @@ fn build_ld_huesos(userspace_root: &Path, profile: &str) -> PathBuf {
         "expected ld-huesos binary at {}",
         bin_path.display()
     );
+    strip_userspace_binary(&bin_path);
     bin_path
 }
 
@@ -1062,6 +1116,8 @@ fn build_libcanvas_so(userspace_root: &Path, profile: &str) -> PathBuf {
             .arg(&so_path),
         "linking libcanvas.so with rust-lld",
     );
+
+    strip_userspace_binary(&so_path);
 
     // Stage a `libcanvas.so` copy at the `-L` directory referenced by
     // dynamic applications' `.cargo/config.toml` (`#[link(name = "canvas")]`).
@@ -1305,106 +1361,42 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
     let mut files = vec![
         BootFsFile {
             path: "/welcome.txt",
-            data: b"Welcome to HuesOS BOOTFS\nTry: ls /, ls /manifests, cat /welcome.txt\n".to_vec(),
+            data: b"Welcome to HuesOS BOOTFS\nTry: ls /, ls /manifests, cat /welcome.txt\n"
+                .to_vec(),
         },
         BootFsFile {
-            // Boot UX configuration. Shipped with every value commented
-            // out: the built-in defaults are the intended experience,
-            // and the file exists so an operator can see what is
-            // tunable without reading the source. Kernel command-line
-            // `init.` keys override anything set here.
-            path: "/etc/init.conf",
-            data: br#"# HuesOS init boot configuration.
-#
-# Every setting below is shown at its built-in default. Uncomment to
-# change. Kernel command-line keys of the form init.<key>=<value>
-# override this file, which is the escape hatch when a machine will
-# not boot far enough to rebuild an image.
-#
-# Serial (UART) logging is always full and is deliberately not
-# configurable here: it is the only channel that survives a machine
-# that dies before the terminal starts, and CI greps it.
-
-# Show technical log text on screen instead of the splash.
-# log.screen = off
-
-# Draw the graphical splash. Turning it off implies log.screen=on,
-# because a blank screen with no diagnostics helps nobody.
-# splash = on
-# splash.spinner = on
-
-# Gradient and accent colours, #RRGGBB or RRGGBB.
-# splash.top = #0A0E22
-# splash.bottom = #04060E
-# splash.accent = #5AC8FF
-
-# Progress weights. Relative, not percentages: the bar divides its
-# width in proportion to these. Storage dominates because NVMe
-# enumeration plus the Hxfs mount takes longer than everything else
-# combined, and an unweighted bar would stall mid-boot then jump.
-# stage.selftest = 5
-# stage.driver-manager = 10
-# stage.storage = 30
-# stage.shutdown-broker = 8
-# stage.terminal = 12
-
-# Labels shown under the bar.
-# stage.storage.label = Probing storage controller
-
-# Per-stage deadlines in seconds. On expiry the stage is marked
-# failed, the indicator turns red, and the boot continues visibly
-# rather than hanging in silence.
-# timeout.default = 30
-# timeout.storage = 60
-
-# A stage that is not listed above can be declared here and it will
-# appear on the bar with no code change:
-# stage.network = 20
-# stage.network.label = Bringing up network
-# timeout.network = 45
-"#
-            .to_vec(),
+            // HIVE boot configuration (hives/init.hrl -> init.hcr).
+            // init's only shipped boot configuration (hard cutover);
+            // see huesos-bootux::hive_config. Regenerate with
+            // `python3 tools/hive/make_hives.py` or `hivectl compile`.
+            path: "/etc/init.hcr",
+            data: read_build_input(&manifest_dir.join("../../hives/init.hcr"), "init.hcr"),
         },
         BootFsFile {
-            path: "/manifests/input-host.hdriver",
-            // Legacy `irq=`/`ioport=` fields are retained for parser
-            // back-compat during the manifest-driven-grants rollout;
-            // the new `resource=` lines are the source of truth for
-            // the kernel-minted Resource handles. `critical=false` is
-            // the default; explicit here for review clarity.
-            //
-            // 8042 port map (see IBM PS/2 spec):
-            //   0x60 — data port (scancodes + keyboard replies)
-            //   0x64 — status + command port
-            // The input driver reads scancodes off 0x60 and only
-            // *observes* 0x64's status bits to know when a byte is
-            // ready; it never issues an 8042 command itself. That's
-            // why we grant IoPort 0x60 exclusive (data belongs to
-            // the driver) but leave 0x64 to shutdown-broker (which
-            // is the sole issuer of 8042 commands). Granting 0x64
-            // to both hosts would collide as `Resource::Conflict`.
-            data: b"name=input-host\nkind=driver-host\nprovides=keyboard\nirq=1\nioport=0x60:1\nresource=ioport:0x60:1:excl\nresource=irq:1:1:excl\ncritical=false\nelf=/drivers/input-host.elf\nheartbeat=true\n".to_vec(),
+            // HIVE service registry (hives/services/services.hrl).
+            path: "/etc/hives/services.hcr",
+            data: read_build_input(
+                &manifest_dir.join("../../hives/services/services.hcr"),
+                "services.hcr",
+            ),
         },
         BootFsFile {
-            path: "/manifests/shutdown-broker.hdriver",
-            // shutdown-broker owns the 8042 command port (0x64) and a
-            // PowerControl resource. `critical=true` so a broker crash
-            // before it delivers the atomic halt triggers the kernel's
-            // critical-exit fallback (docs/ARCHITECTURE_ROADMAP.md §3).
-            // IoPort 0x60 is intentionally not granted: only the
-            // command port is needed for quiesce.
-            data: b"name=shutdown-broker\nkind=service\nresource=ioport:0x64:1:excl\nresource=pwr:0x0:0x0:excl\ncritical=true\nelf=/services/shutdown-broker.elf\n".to_vec(),
+            // HIVE driver manifests (hives/drivers/drivers.hrl) -
+            // the only manifest source (hard cutover).
+            path: "/manifests/drivers.hcr",
+            data: read_build_input(
+                &manifest_dir.join("../../hives/drivers/drivers.hcr"),
+                "drivers.hcr",
+            ),
         },
         BootFsFile {
-            path: "/manifests/nvme.hdriver",
-            // Stage-A NVMe resources are dynamic (PCI BAR, IRQ metadata, and
-            // reserved DMA pool) so init mints them from the kernel-produced
-            // storage boot-info VMO rather than static resource= lines.
-            data: b"name=driver-host-nvme\nkind=driver-host\nprovides=block:nvme\ncritical=false\nelf=/drivers/driver-host-nvme.elf\nheartbeat=false\n".to_vec(),
-        },
-        BootFsFile {
-            path: "/manifests/xhci.hdriver",
-            data: b"name=driver-host-xhci\nkind=driver-host\nprovides=usb:hid\nprovides=block:usb\ncritical=false\nelf=/drivers/driver-host-xhci.elf\nheartbeat=false\n".to_vec(),
+            // Win64 registry redirection hive (hives/win64/win64.hrl);
+            // also embedded into advapi32 at PE-runtime build time.
+            path: "/etc/hives/win64.hcr",
+            data: read_build_input(
+                &manifest_dir.join("../../hives/win64/win64.hcr"),
+                "win64.hcr",
+            ),
         },
         BootFsFile {
             path: "/storage/boot-drivers.manifest",
@@ -1838,7 +1830,7 @@ fn build_bootfs_hash_manifest(files: &[BootFsFile]) -> Vec<u8> {
             || file.path.ends_with(".so")
             || file.path.ends_with(".dll")
             || file.path.ends_with(".exe")
-            || file.path.ends_with(".hdriver")
+            || file.path.ends_with(".hcr")
             || file.path == "/lib/firmware/rtw88/rtw8821c_fw.bin"
             || file.path == "/etc/ssl/certs.pem"
             || file.path == "/storage/boot-drivers.manifest";
@@ -1871,7 +1863,7 @@ fn build_boot_driver_manifest() -> Vec<u8> {
     write_padded_path(&mut entry[..PATH_BYTES], b"/drivers/driver-host-nvme.elf");
     write_padded_path(
         &mut entry[PATH_BYTES..PATH_BYTES * 2],
-        b"/manifests/nvme.hdriver",
+        b"/manifests/drivers.hcr",
     );
     entry[PATH_BYTES * 2..PATH_BYTES * 2 + 4].copy_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&entry);

@@ -234,6 +234,15 @@ pub struct DriverManager {
     active_keyboard_tx: Option<Channel>,
     ps2_kbd_rx: Option<Channel>,
     active_mouse_tx: Option<Channel>,
+    /// A client asked for the keyboard service; keep (re)attaching
+    /// sources as they appear instead of dropping the one-shot
+    /// request when no source is online yet. Terminal sends
+    /// `open:keyboard` exactly once at startup and gives up after a
+    /// bounded timeout, so a dropped request here is unrecoverable
+    /// for that boot — reply first, attach as sources come online.
+    keyboard_requested: bool,
+    /// Same latch for the mouse service (`open:mouse`).
+    mouse_requested: bool,
     /// I2C-HID touchpad packet stream from init (`'m'` frames).
     touchpad_rx: Option<Channel>,
     net_wlan_bridged: bool,
@@ -669,7 +678,7 @@ fn parse_nvme_boot_driver_spec(bytes: &[u8]) -> Option<BootDriverSpec> {
                 bytes.get(base + hbi_boot::PATH_BYTES..base + hbi_boot::PATH_BYTES * 2)?;
             spec.elf_path_len = copy_nul_terminated(elf, &mut spec.elf_path);
             spec.manifest_path_len = copy_nul_terminated(manifest, &mut spec.manifest_path);
-            if spec.manifest_path() == "/manifests/nvme.hdriver" {
+            if spec.manifest_path() == "/manifests/drivers.hcr" {
                 return Some(spec);
             }
         }
@@ -747,6 +756,8 @@ impl DriverManager {
             active_keyboard_tx: None,
             ps2_kbd_rx: None,
             active_mouse_tx: None,
+            keyboard_requested: false,
+            mouse_requested: false,
             touchpad_rx: None,
             net_wlan_bridged: false,
             net_eth_bridged: false,
@@ -1041,27 +1052,21 @@ impl DriverManager {
             None => return,
         };
 
-        // 1. Read the manifest for input-host.
-        let mut manifest_buf = [0u8; 1024];
-        let manifest_path = "/manifests/input-host.hdriver";
-        let n = match bootfs.read_file(manifest_path, &mut manifest_buf) {
-            Ok(n) => n,
-            Err(e) => {
+        // 1. Read the manifest for input-host from HIVE
+        // (/manifests/drivers.hcr) — the only manifest source since
+        // the hard cutover; there is no .hdriver fallback.
+        let manifest = match crate::hive_manifest::load_manifest(bootfs, "input-host") {
+            Some(m) => {
                 println!(
-                    "[driver-manager] failed to read manifest {}: {}",
-                    manifest_path,
-                    e.as_str()
+                    "[driver-manager] manifest from HIVE drivers.hcr: host={} elf={}",
+                    m.name_as_str(),
+                    m.elf_path_as_str()
                 );
-                return;
+                m
             }
-        };
-
-        let manifest = match crate::manifest::parse_hdriver(&manifest_buf[..n]) {
-            Some(m) => m,
             None => {
                 println!(
-                    "[driver-manager] failed to parse manifest {}",
-                    manifest_path
+                    "[driver-manager] HIVE manifest missing for input-host (/manifests/drivers.hcr); not launching"
                 );
                 return;
             }
@@ -1191,22 +1196,24 @@ impl DriverManager {
         let Some(vmo) = self.fs.vmo() else {
             return;
         };
-        let mut manifest_buf = [0u8; 1024];
-        let manifest_path = spec.manifest_path();
-        let n = match bootfs.read_file(manifest_path, &mut manifest_buf) {
-            Ok(n) => n,
-            Err(error) => {
+        // HIVE only (see start_input_host): manifest comes from
+        // /manifests/drivers.hcr; the boot-driver spec supplies the
+        // ELF path inside BOOTFS.
+        let manifest = match crate::hive_manifest::load_manifest(bootfs, "driver-host-nvme") {
+            Some(m) => {
                 println!(
-                    "[driver-manager] failed to read NVMe manifest {}: {}",
-                    manifest_path,
-                    error.as_str()
+                    "[driver-manager] NVMe manifest from HIVE drivers.hcr: host={} elf={}",
+                    m.name_as_str(),
+                    m.elf_path_as_str()
+                );
+                m
+            }
+            None => {
+                println!(
+                    "[driver-manager] HIVE manifest missing for driver-host-nvme (/manifests/drivers.hcr); not launching"
                 );
                 return;
             }
-        };
-        let Some(manifest) = crate::manifest::parse_hdriver(&manifest_buf[..n]) else {
-            println!("[driver-manager] failed to parse NVMe manifest");
-            return;
         };
         if manifest.name_as_str().as_bytes() != NVME_DRIVER_NAME {
             println!("[driver-manager] NVMe manifest name mismatch");
@@ -1301,6 +1308,16 @@ impl DriverManager {
             self.poll_eth_host();
             self.poll_keyboard_mux();
             self.poll_mouse_mux();
+            // Attach keyboard/mouse sources that came online after
+            // the client's one-shot open request (see
+            // `keyboard_requested`). Steady state is a few presence
+            // checks per tick: every source is already attached.
+            if self.keyboard_requested {
+                self.attach_available_keyboard_sources();
+            }
+            if self.mouse_requested {
+                self.attach_available_mouse_sources();
+            }
             self.poll_nvme_host();
             self.poll_hxfs_service();
             // Health window: count the iterations the HxFS root stays up;
@@ -5391,47 +5408,25 @@ impl DriverManager {
     }
 
     fn open_keyboard_service(&mut self) {
-        if !self.keyboard_ready() {
-            println!("[driver-manager] keyboard service requested before ready");
-            return;
-        }
-        if self.input_host.is_none() && self.xhci_slots.iter().all(|s| s.host.is_none()) {
-            return;
-        }
         if self.registry_channel.is_none() {
             return;
+        }
+        if !self.keyboard_ready() {
+            // Not fatal any more: the request is latched below and
+            // sources attach as they come online. (Previously this
+            // dropped the request outright; terminal sends it once
+            // and times out, so on machines where USB enumeration
+            // finished after terminal's request the keyboard — and
+            // with it the session — was lost for the whole boot.)
+            println!(
+                "[driver-manager] keyboard requested before any source online; attaching as sources appear"
+            );
         }
         let Ok((client_end, app_tx)) = Channel::pair() else {
             return;
         };
-        let mut any_attached = false;
-        if let Some(input_host) = self.input_host.as_ref() {
-            if let Ok((ps2_rx, ps2_tx)) = Channel::pair() {
-                if input_host
-                    .bootstrap
-                    .write_handle(
-                        protocol::ATTACH_KEYBOARD_CLIENT.as_bytes(),
-                        ps2_tx.into_handle(),
-                    )
-                    .is_ok()
-                {
-                    self.ps2_kbd_rx = Some(ps2_rx);
-                    any_attached = true;
-                }
-            }
-        }
-        for idx in 0..MAX_XHCI_SLOTS {
-            if self.xhci_slots[idx].host.is_some() {
-                self.attach_usb_keyboard_stream(idx);
-                if self.xhci_slots[idx].kbd_rx.is_some() {
-                    any_attached = true;
-                }
-            }
-        }
-        if !any_attached {
-            println!("[driver-manager] failed to attach any keyboard source");
-            return;
-        }
+        self.keyboard_requested = true;
+        self.attach_available_keyboard_sources();
         let Some(registry) = self.registry_channel.as_ref() else {
             return;
         };
@@ -5447,6 +5442,44 @@ impl DriverManager {
         }
         self.active_keyboard_tx = Some(app_tx);
         println!("[driver-manager] opened multiplexed PS/2 + USB HID keyboard channel");
+    }
+
+    /// Attach every keyboard source that exists but is not attached
+    /// yet: the PS/2 input host and each xHCI host's HID stream.
+    /// Called on open and then every tick while a keyboard client
+    /// is registered, so sources that appear (or finish launching)
+    /// after the client's one-shot request still get attached.
+    fn attach_available_keyboard_sources(&mut self) {
+        if self.ps2_kbd_rx.is_none() {
+            if let Some(input_host) = self.input_host.as_ref() {
+                if let Ok((ps2_rx, ps2_tx)) = Channel::pair() {
+                    if input_host
+                        .bootstrap
+                        .write_handle(
+                            protocol::ATTACH_KEYBOARD_CLIENT.as_bytes(),
+                            ps2_tx.into_handle(),
+                        )
+                        .is_ok()
+                    {
+                        self.ps2_kbd_rx = Some(ps2_rx);
+                    }
+                }
+            }
+        }
+        for idx in 0..MAX_XHCI_SLOTS {
+            if self.xhci_slots[idx].host.is_some() && self.xhci_slots[idx].kbd_rx.is_none() {
+                self.attach_usb_keyboard_stream(idx);
+            }
+        }
+    }
+
+    /// Mouse counterpart of [`Self::attach_available_keyboard_sources`].
+    fn attach_available_mouse_sources(&mut self) {
+        for idx in 0..MAX_XHCI_SLOTS {
+            if self.xhci_slots[idx].host.is_some() && self.xhci_slots[idx].mouse_rx.is_none() {
+                self.attach_usb_mouse_stream(idx);
+            }
+        }
     }
 
     fn poll_keyboard_mux(&mut self) {
@@ -5509,11 +5542,8 @@ impl DriverManager {
             let _ = registry.write(protocol::MOUSE_UNAVAILABLE.as_bytes());
             return;
         };
-        for idx in 0..MAX_XHCI_SLOTS {
-            if self.xhci_slots[idx].host.is_some() && self.xhci_slots[idx].mouse_rx.is_none() {
-                self.attach_usb_mouse_stream(idx);
-            }
-        }
+        self.mouse_requested = true;
+        self.attach_available_mouse_sources();
         let Some(registry) = self.registry_channel.as_ref() else {
             return;
         };

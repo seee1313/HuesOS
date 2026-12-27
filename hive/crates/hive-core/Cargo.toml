@@ -1,0 +1,15 @@
+[package]
+name = "hive-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "HIVE (.hcr v1) DAG commit graph, .hrl/JSON compilers, and hardened line-protocol server (#![no_std], #![forbid(unsafe_code)])"
+
+[features]
+default = ["compiler"]
+std = []
+compiler = []
+
+[dependencies]
+hive-reader = { path = "../hive-reader" }
