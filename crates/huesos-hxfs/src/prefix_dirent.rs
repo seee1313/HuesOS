@@ -378,7 +378,8 @@ mod tests {
     use alloc::vec::Vec;
 
     #[test]
-    fn encodes_hierarchical_names_with_high_density_and_o_log_n_lookup() {
+    fn encodes_hierarchical_names_with_high_density_and_o_log_n_lookup(
+    ) -> Result<(), PrefixDirentError> {
         let names: Vec<String> = (0..80)
             .map(|i| format!("packages/org.huesos.driver.nvme.v1/component-{i:03}.hxp"))
             .collect();
@@ -394,31 +395,32 @@ mod tests {
             .collect();
 
         let mut block = [0u8; BLOCK_SIZE];
-        let encoded_bytes = encode_prefix_dirent_leaf(&inputs, &mut block).expect("encode leaf");
+        let encoded_bytes = encode_prefix_dirent_leaf(&inputs, &mut block)?;
         let flat_bytes: usize = inputs.iter().map(|e| e.name.len() + 12).sum();
         assert!(
             encoded_bytes * 2 < flat_bytes,
             "expected >2x density win on hierarchical names: prefix={encoded_bytes}, flat={flat_bytes}"
         );
 
-        let leaf = PrefixDirentLeaf::decode(&block).expect("decode leaf");
+        let leaf = PrefixDirentLeaf::decode(&block)?;
         assert_eq!(leaf.entry_count(), 80);
         assert_eq!(leaf.restart_count(), 10);
 
         // Hit every entry across restart boundaries.
         for (i, s) in names.iter().enumerate() {
-            let found = leaf.lookup(s.as_bytes()).expect("lookup").expect("present");
+            let found = leaf
+                .lookup(s.as_bytes())?
+                .ok_or(PrefixDirentError::Corrupt)?;
             assert_eq!(found.object_id, 1000 + i as u64);
             assert_eq!(found.flags, (i & 0x0f) as u8);
         }
         // Miss before first, between entries, and after last.
-        assert_eq!(leaf.lookup(b"aaa").expect("miss before"), None);
+        assert_eq!(leaf.lookup(b"aaa")?, None);
         assert_eq!(
-            leaf.lookup(b"packages/org.huesos.driver.nvme.v1/component-007a.hxp")
-                .expect("miss middle"),
+            leaf.lookup(b"packages/org.huesos.driver.nvme.v1/component-007a.hxp")?,
             None
         );
-        assert_eq!(leaf.lookup(b"zzz").expect("miss after"), None);
+        assert_eq!(leaf.lookup(b"zzz")?, None);
 
         // Full iteration matches order and count.
         let mut seen = 0usize;
@@ -426,18 +428,18 @@ mod tests {
             assert_eq!(name, names[seen].as_bytes());
             assert_eq!(entry.object_id, 1000 + seen as u64);
             seen += 1;
-        })
-        .expect("for_each");
+        })?;
         assert_eq!(seen, 80);
+        Ok(())
     }
 
     #[test]
-    fn rejects_empty_leaf_unsorted_inputs_and_bit_flips() {
+    fn rejects_empty_leaf_unsorted_inputs_and_bit_flips() -> Result<(), PrefixDirentError> {
         let mut empty = [0u8; BLOCK_SIZE];
-        encode_prefix_dirent_leaf(&[], &mut empty).expect("empty leaf");
-        let view = PrefixDirentLeaf::decode(&empty).expect("decode empty");
+        encode_prefix_dirent_leaf(&[], &mut empty)?;
+        let view = PrefixDirentLeaf::decode(&empty)?;
         assert_eq!(view.entry_count(), 0);
-        assert_eq!(view.lookup(b"x").expect("lookup empty"), None);
+        assert_eq!(view.lookup(b"x")?, None);
 
         let unsorted = [
             PrefixDirentInput {
@@ -460,11 +462,12 @@ mod tests {
         );
 
         let valid = [unsorted[1], unsorted[0]];
-        encode_prefix_dirent_leaf(&valid, &mut block).expect("valid");
+        encode_prefix_dirent_leaf(&valid, &mut block)?;
         block[PREFIX_DIRENT_HEADER_BYTES + 12] ^= 0x01;
         assert_eq!(
             PrefixDirentLeaf::decode(&block).unwrap_err(),
             PrefixDirentError::BadChecksum
         );
+        Ok(())
     }
 }

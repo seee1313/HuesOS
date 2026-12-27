@@ -255,7 +255,7 @@ mod tests {
     use crate::reader::SliceBlockReader;
 
     #[test]
-    fn encodes_looks_up_and_scrubs_plaintext_bit_rot() {
+    fn encodes_looks_up_and_scrubs_plaintext_bit_rot() -> Result<(), ChecksumTreeError> {
         let mut disk = [0u8; BLOCK_SIZE * 8];
         disk[BLOCK_SIZE * 2..BLOCK_SIZE * 3].fill(0x11);
         disk[BLOCK_SIZE * 3..BLOCK_SIZE * 4].fill(0x22);
@@ -281,8 +281,8 @@ mod tests {
         ];
 
         let mut leaf_block = [0u8; BLOCK_SIZE];
-        encode_checksum_leaf(&entries, &mut leaf_block).expect("encode checksum leaf");
-        let leaf = ChecksumLeaf::decode(&leaf_block).expect("decode checksum leaf");
+        encode_checksum_leaf(&entries, &mut leaf_block)?;
+        let leaf = ChecksumLeaf::decode(&leaf_block)?;
         assert_eq!(leaf.entry_count(), 2);
         assert_eq!(
             leaf.verify_extent(2, 7, &disk[BLOCK_SIZE * 2..BLOCK_SIZE * 4]),
@@ -320,10 +320,11 @@ mod tests {
                 io_errors: 0,
             }
         );
+        Ok(())
     }
 
     #[test]
-    fn rejects_overlapping_and_corrupt_leaf() {
+    fn rejects_overlapping_and_corrupt_leaf() -> Result<(), ChecksumTreeError> {
         let overlap = [
             ExtentChecksumEntry {
                 physical_lba: 10,
@@ -344,11 +345,12 @@ mod tests {
             Err(ChecksumTreeError::UnsortedOrOverlapping)
         );
 
-        encode_checksum_leaf(&overlap[..1], &mut block).expect("valid");
+        encode_checksum_leaf(&overlap[..1], &mut block)?;
         block[CHECKSUM_LEAF_HEADER_BYTES] ^= 0x01;
         assert_eq!(
             ChecksumLeaf::decode(&block).unwrap_err(),
             ChecksumTreeError::BadChecksum
         );
+        Ok(())
     }
 }
