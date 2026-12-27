@@ -13,5 +13,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.cargo/bin:$PATH"
 
+# Allow benchmark harnesses (e.g. tools/storage-bench.py) to invoke a
+# pre-built binary directly so timings measure the seed tool instead of
+# repeated `cargo run` startup/fingerprint jitter.
+if [[ -n "${HUESOS_HXFS_SEED_BIN:-}" && -x "${HUESOS_HXFS_SEED_BIN}" ]]; then
+    exec "$HUESOS_HXFS_SEED_BIN" "$@"
+fi
+
 exec cargo run --quiet --manifest-path "$ROOT/tools/hxfs-seed/Cargo.toml" \
     --bin huesos-hxfs-seed --target x86_64-unknown-linux-gnu -- "$@"
