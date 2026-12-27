@@ -18,6 +18,7 @@ use crate::builtins::{
     builtin_caps_table, builtin_env_table, builtin_help, builtin_ls, builtin_ps,
     ls_args_are_structured, BUILTIN_NAMES,
 };
+use crate::job::{policy_from_env, JobObject};
 use crate::paths;
 
 const HISTORY_MAX_ENTRIES: usize = 1000;
@@ -33,6 +34,7 @@ pub struct JobEntry {
     pub command: String,
     pub state: JobState,
     children: Vec<Child>,
+    job: Option<JobObject>,
 }
 
 pub struct WindowsHost {
@@ -108,6 +110,18 @@ impl WindowsHost {
 
     pub fn exported_var(&self, key: &str) -> Option<&str> {
         paths::get_env_ci(&self.exported_vars, key).map(String::as_str)
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    fn current_job_object(&self) -> JobObject {
+        let policy = policy_from_env(
+            self.exported_var("HSH_WINDOWS_JOB_MEM"),
+            self.exported_var("HSH_WINDOWS_JOB_PROCS"),
+        );
+        JobObject::create(policy)
     }
 
     pub fn take_notifications(&mut self) -> Vec<String> {
@@ -268,6 +282,9 @@ impl WindowsHost {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(win_job) = job.job.take() {
+            let _ = win_job.terminate(1);
+        }
         job.children.clear();
         job.state = JobState::Done(1);
         ExecOutcome::ok_text("")
@@ -340,6 +357,15 @@ impl ShellHost for WindowsHost {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return ExecOutcome::err(126, format!("hsh: failed to spawn '{name}': {e}")),
+        };
+        let _job_guard = {
+            let j = self.current_job_object();
+            if j.is_active() {
+                let _ = j.assign_pid(child.id());
+                Some(j)
+            } else {
+                None
+            }
         };
 
         if let Some(in_val) = stdin {
@@ -444,6 +470,17 @@ impl ShellHost for WindowsHost {
         }
 
         if background {
+            let win_job = {
+                let j = self.current_job_object();
+                if j.is_active() {
+                    for child in &children {
+                        let _ = j.assign_pid(child.id());
+                    }
+                    Some(j)
+                } else {
+                    None
+                }
+            };
             let id = self.next_job_id;
             self.next_job_id += 1;
             let command = stages
@@ -462,6 +499,7 @@ impl ShellHost for WindowsHost {
                 command,
                 state: JobState::Running,
                 children,
+                job: win_job,
             });
             return Some(ExecOutcome::ok_text(format!("[{id}] started")));
         }
@@ -531,6 +569,9 @@ impl ShellHost for WindowsHost {
 
     fn shutdown_background_jobs(&mut self) {
         for job in &mut self.jobs {
+            if let Some(win_job) = job.job.take() {
+                let _ = win_job.terminate(1);
+            }
             for child in &mut job.children {
                 let _ = child.kill();
                 let _ = child.wait();

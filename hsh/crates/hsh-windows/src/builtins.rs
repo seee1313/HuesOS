@@ -96,8 +96,12 @@ pub fn builtin_caps_table() -> ExecOutcome {
         ],
         vec![
             String::from("process"),
-            String::from("Windows Job Objects (process tree limits)"),
-            String::from("planned"),
+            String::from("Windows Job Objects (kill-on-close, memory & proc caps)"),
+            if cfg!(windows) {
+                String::from("active")
+            } else {
+                String::from("host-non-windows")
+            },
         ],
         vec![
             String::from("console"),
