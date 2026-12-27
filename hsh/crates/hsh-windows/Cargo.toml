@@ -1,0 +1,17 @@
+[package]
+name = "hsh-windows"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native Windows host for the hsh capability-first structured shell"
+
+[lib]
+name = "hsh_windows"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hsh"
+path = "src/main.rs"
+
+[dependencies]
+hsh-core = { path = "../hsh-core" }

@@ -1,0 +1,17 @@
+[package]
+name = "hxc-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-platform CLI for Hues Compression (HxC) v1 seekable containers (Linux & Windows)"
+
+[[bin]]
+name = "hxc"
+path = "src/main.rs"
+
+[dependencies]
+huesos-hxc = { path = "../../crates/huesos-hxc" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

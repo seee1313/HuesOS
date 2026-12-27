@@ -53,6 +53,18 @@ elif [[ "$inject" == "4" ]]; then
     # (stress-ok) for sustained NVMe/page-cache load.
     export HUESOS_HXFS_SERVICE_FEATURES=synthetic-key
     seed_args=()
+    # In debug builds (opt-level=0), the 3x 16 MiB self-check exceeds the
+    # production 60 s init storage timeout on CI runners (~180 I/O/s). Raise
+    # the timeout via the HBI cmdline for this soak only so hives/init.hrl
+    # stays at 60 s for real boots.
+    if [[ "$profile" == "debug" ]]; then
+        storage_timeout="${SOAK_STORAGE_TIMEOUT:-180}"
+        export HUESOS_EXTRA_CMDLINE="${HUESOS_EXTRA_CMDLINE:+${HUESOS_EXTRA_CMDLINE} }init.timeout.storage=${storage_timeout}"
+        if [[ "${SOAK_ALLOW_SHORT:-0}" != "1" && "$seconds" -lt 300 ]]; then
+            echo "[soak] raising debug inject=4 QEMU window from ${seconds}s to 300s (storage timeout=${storage_timeout}s)"
+            seconds=300
+        fi
+    fi
 elif [[ "$inject" == "6" ]]; then
     # Mode 6: NO-TPM gate. A clean plain (unencrypted) volume on a
     # machine with no TPM and no bootloader key blob. Most real

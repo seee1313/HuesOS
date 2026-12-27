@@ -12,3 +12,10 @@ version = "0.1.0"
 dependencies = [
  "hsh-core",
 ]
+
+[[package]]
+name = "hsh-windows"
+version = "0.1.0"
+dependencies = [
+ "hsh-core",
+]

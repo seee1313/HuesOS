@@ -38,6 +38,28 @@ use huesos_hxfs::HxfsError;
 /// plus a final partial block (~404 KiB).
 const MAX_SEED_BYTES: usize = 100 * 4096 + 4096;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompressionKind {
+    Lz4,
+    Hxc,
+}
+
+impl CompressionKind {
+    fn policy(self) -> huesos_hxfs::compression::CompressionPolicy {
+        match self {
+            Self::Lz4 => synthetic_key::compression_policy(),
+            Self::Hxc => synthetic_key::hxc_compression_policy(),
+        }
+    }
+
+    fn policy_id(self) -> u32 {
+        match self {
+            Self::Lz4 => synthetic_key::COMPRESSION_POLICY_ID,
+            Self::Hxc => synthetic_key::HXC_COMPRESSION_POLICY_ID,
+        }
+    }
+}
+
 struct Args {
     output: PathBuf,
     empty: bool,
@@ -55,6 +77,7 @@ struct Args {
     /// plain volume that is intact, to prove a machine with no key
     /// still mounts and serves normally.
     plain: bool,
+    compression: CompressionKind,
     seed_blob_file: Option<std::path::PathBuf>,
 }
 
@@ -62,7 +85,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: huesos-hxfs-seed --output PATH [--blocks N] [--instance-uuid HEX] \
          [--volume-uuid HEX] [--seed-file NAME] [--seed-size BYTES] \
-         [--inject-bad-gcm-tag] [--inject-bad-crc] [--plain] [--empty]"
+         [--compression lz4|hxc] [--inject-bad-gcm-tag] [--inject-bad-crc] [--plain] [--empty]"
     );
     std::process::exit(2);
 }
@@ -92,6 +115,7 @@ fn parse_args() -> Args {
     let mut inject_bad_gcm_tag = false;
     let mut inject_bad_crc = false;
     let mut plain = false;
+    let mut compression = CompressionKind::Lz4;
     let mut seed_blob_file: Option<std::path::PathBuf> = None;
     let mut index = 1usize;
     let args: Vec<String> = std::env::args().collect();
@@ -151,6 +175,17 @@ fn parse_args() -> Args {
                         std::process::exit(2);
                     });
             }
+            "--compression" => {
+                index += 1;
+                compression = match args.get(index).map(String::as_str) {
+                    Some("lz4") => CompressionKind::Lz4,
+                    Some("hxc") => CompressionKind::Hxc,
+                    _ => {
+                        eprintln!("--compression must be lz4 or hxc");
+                        std::process::exit(2);
+                    }
+                };
+            }
             "--inject-bad-gcm-tag" => inject_bad_gcm_tag = true,
             "--inject-bad-crc" => inject_bad_crc = true,
             "--plain" => plain = true,
@@ -209,6 +244,7 @@ fn parse_args() -> Args {
         inject_bad_gcm_tag,
         inject_bad_crc,
         plain,
+        compression,
         seed_blob_file,
     }
 }
@@ -575,6 +611,75 @@ mod tests {
         );
         assert_eq!(fs.bad_extents().len(), 1, "the bad extent must be marked");
     }
+
+    #[test]
+    fn seeded_hxc_image_mounts_from_disk_and_round_trips() {
+        let path = std::env::temp_dir().join(format!("huesos-seed-hxc-{}.img", std::process::id()));
+        let store = FileStore::create(&path, 1024).expect("create hxc store");
+        let mut store = RecordingStore {
+            inner: store,
+            recording: false,
+            ranges: Vec::new(),
+        };
+        let boot_image = huesos_hxfs::synthetic_image::build_boot_image(
+            [0x11; 16],
+            [0x22; 16],
+            true,
+            synthetic_key::POLICY_ID,
+            synthetic_key::HXC_COMPRESSION_POLICY_ID,
+        );
+        store
+            .write_blocks(0, BOOT_IMAGE_BLOCKS as u32, &boot_image)
+            .expect("boot write");
+        let policies = [synthetic_key::encryption_policy()];
+        let comps = [synthetic_key::hxc_compression_policy()];
+        let mut writer = FixedHxfsWriter::<RecordingStore, 16, 32, 128>::mount_with_policies(
+            store,
+            &policies,
+            &comps,
+            Some(&synthetic_key::VOLUME_KEY),
+        )
+        .expect("mount hxc writer");
+        let root = writer.root_directory();
+        let file = writer
+            .open_child_file(root, synthetic_key::SEED_FILE_NAME)
+            .expect("open seed.bin");
+        let mut chunk = [0u8; 4096];
+        fill_compressible_chunk(&mut chunk, 0);
+        writer
+            .write_file_at(file, 0, &chunk[..3584])
+            .expect("write hxc seed");
+        writer.publish_checkpoint().expect("publish hxc checkpoint");
+        let mut store = writer.into_store();
+        store.flush().expect("flush hxc image");
+        let image = std::fs::read(&path).expect("read hxc image");
+        let _ = std::fs::remove_file(&path);
+
+        // Remount via mount_from_disk (the exact path hxfs-service uses at boot).
+        let remount_path = std::env::temp_dir().join(format!(
+            "huesos-seed-hxc-remount-{}.img",
+            std::process::id()
+        ));
+        let mut remount_store = FileStore::create(&remount_path, 1024).expect("create remount");
+        let blocks = (image.len() / 4096) as u32;
+        remount_store
+            .write_blocks(0, blocks, &image)
+            .expect("copy image");
+        let mut mounted = FixedHxfsWriter::<FileStore, 16, 32, 128>::mount_from_disk(
+            remount_store,
+            Some(&synthetic_key::VOLUME_KEY),
+        )
+        .expect("mount_from_disk on HxC encrypted volume");
+        let root = mounted.root_directory();
+        let file = mounted
+            .open_child_file(root, synthetic_key::SEED_FILE_NAME)
+            .expect("open seed.bin after remount");
+        let mut buf = [0u8; 4096];
+        let n = mounted.read_file(file, &mut buf).expect("read hxc seed");
+        let _ = std::fs::remove_file(&remount_path);
+        assert_eq!(n, 3584, "hxc seed length must match");
+        assert_eq!(&buf[..3584], &chunk[..3584], "hxc seed bytes must match");
+    }
 }
 
 fn main() {
@@ -632,14 +737,14 @@ fn main() {
         } else {
             0
         },
-        synthetic_key::COMPRESSION_POLICY_ID,
+        args.compression.policy_id(),
     );
     if let Err(e) = store.write_blocks(0, BOOT_IMAGE_BLOCKS as u32, &boot_image) {
         fail(&format!("boot image write failed: {e:?}"));
     }
 
     let policies = [synthetic_key::encryption_policy()];
-    let comps = [synthetic_key::compression_policy()];
+    let comps = [args.compression.policy()];
     let mut writer = match FixedHxfsWriter::<RecordingStore, 16, 32, 128>::mount_with_policies(
         store,
         &policies,
