@@ -13,11 +13,14 @@ use crate::error::{HiveError, Result};
 use crate::tree::TreeNode;
 use crate::value::Value;
 
+const MAX_JSON_DEPTH: usize = 64;
+
 /// Compile modified-JSON source to a hive tree.
 pub fn compile_json(src: &str) -> Result<TreeNode> {
     let mut p = JsonParser {
         src: src.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let v = p.parse_value()?;
     p.skip_ws_comments();
@@ -47,6 +50,7 @@ enum Json {
 struct JsonParser<'a> {
     src: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -73,23 +77,31 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Json> {
-        self.skip_ws_comments();
-        match self.peek() {
-            Some(b'"') => Ok(Json::Str(self.parse_string()?)),
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'@') => self.parse_at(),
-            Some(b't') | Some(b'f') => self.parse_bool(),
-            Some(b'n') => {
-                self.expect_lit("null")?;
-                Ok(Json::Null)
-            }
-            Some(b'-') | Some(b'0'..=b'9') => Ok(Json::Int(self.parse_int()?)),
-            other => Err(HiveError::Parse(format!(
-                "unexpected JSON value {other:?} at byte {}",
-                self.i
-            ))),
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(HiveError::Parse("json nesting too deep".into()));
         }
+        self.depth += 1;
+        let res = (|| {
+            self.skip_ws_comments();
+            match self.peek() {
+                Some(b'"') => Ok(Json::Str(self.parse_string()?)),
+                Some(b'{') => self.parse_object(),
+                Some(b'[') => self.parse_array(),
+                Some(b'@') => self.parse_at(),
+                Some(b't') | Some(b'f') => self.parse_bool(),
+                Some(b'n') => {
+                    self.expect_lit("null")?;
+                    Ok(Json::Null)
+                }
+                Some(b'-') | Some(b'0'..=b'9') => Ok(Json::Int(self.parse_int()?)),
+                other => Err(HiveError::Parse(format!(
+                    "unexpected JSON value {other:?} at byte {}",
+                    self.i
+                ))),
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn expect_lit(&mut self, lit: &str) -> Result<()> {

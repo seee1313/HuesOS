@@ -10,9 +10,9 @@ pub enum Value {
     Int(i64),
     Bool(bool),
     Bytes(Vec<u8>),
-    /// Reference to a kernel handle, e.g. `DeviceLease:3`, `MmioPartitionCap:0x1000:0x1000`.
+    /// Reference to a kernel handle, e.g. `DeviceLease:3`.
     HandleRef(String),
-    /// `@caps(...)` annotation, e.g. `@caps(MmioPartitionCap:0x1000:0x1000)`.
+    /// `@caps(...)` annotation, e.g. `@caps(Resource:ioport:96:1:excl)`.
     Caps(String),
     /// AES-256-GCM encrypted blob (`nonce||ct||tag`).
     Encrypted(Vec<u8>),
@@ -33,8 +33,7 @@ impl Value {
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Value::Str(s) => Some(s),
-            Value::HandleRef(s) | Value::Caps(s) => Some(s),
+            Value::Str(s) | Value::HandleRef(s) | Value::Caps(s) => Some(s),
             _ => None,
         }
     }

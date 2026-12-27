@@ -126,13 +126,27 @@ fn check_decl(decl: &Decl, fns: &SigTable) -> Result<()> {
             env.finish()?;
             Ok(())
         }
-        Decl::Fn { params, body, .. } => {
+        Decl::Fn {
+            name,
+            params,
+            ret,
+            body,
+            ..
+        } => {
             let mut env = Env::new();
-            for (name, ty) in params {
-                env.bind(name.clone(), type_from_expr(ty));
+            for (pname, ty) in params {
+                env.bind(pname.clone(), type_from_expr(ty))?;
             }
-            check_expr(body, &mut env, fns)?;
+            let actual = check_expr(body, &mut env, fns)?;
             env.finish()?;
+            let expected = type_from_expr(ret);
+            if expected != actual && expected != Type::Unknown && actual != Type::Unknown {
+                return Err(HiveError::TypeError(format!(
+                    "fn `{name}` declared return {}, found {}",
+                    expected.name(),
+                    actual.name()
+                )));
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -140,6 +154,7 @@ fn check_decl(decl: &Decl, fns: &SigTable) -> Result<()> {
 }
 
 /// Ownership environment: tracks linear handle bindings.
+#[derive(Clone)]
 struct Env {
     bindings: BTreeMap<String, Binding>,
 }
@@ -158,7 +173,14 @@ impl Env {
         }
     }
 
-    fn bind(&mut self, name: String, ty: Type) {
+    fn bind(&mut self, name: String, ty: Type) -> Result<()> {
+        if let Some(old) = self.bindings.get(&name) {
+            if old.ty.is_linear() && !old.moved && !old.used {
+                return Err(HiveError::Ownership(format!(
+                    "shadowing unconsumed handle `{name}` leaks it"
+                )));
+            }
+        }
         self.bindings.insert(
             name,
             Binding {
@@ -167,6 +189,66 @@ impl Env {
                 used: false,
             },
         );
+        Ok(())
+    }
+
+    fn bind_scoped(&mut self, name: String, ty: Type) -> Result<Option<Binding>> {
+        let prev = self.bindings.get(&name).cloned();
+        if let Some(ref old) = prev {
+            if old.ty.is_linear() && !old.moved && !old.used {
+                return Err(HiveError::Ownership(format!(
+                    "shadowing unconsumed handle `{name}` leaks it"
+                )));
+            }
+        }
+        self.bindings.insert(
+            name,
+            Binding {
+                ty,
+                moved: false,
+                used: false,
+            },
+        );
+        Ok(prev)
+    }
+
+    fn restore_scoped(&mut self, name: &str, prev: Option<Binding>) -> Result<()> {
+        if let Some(cur) = self.bindings.remove(name) {
+            if cur.ty.is_linear() && !cur.moved && !cur.used {
+                return Err(HiveError::Ownership(format!(
+                    "leaked handle `{name}` (linear type must be moved, returned, or consumed)"
+                )));
+            }
+        }
+        if let Some(old) = prev {
+            self.bindings.insert(name.to_string(), old);
+        }
+        Ok(())
+    }
+
+    fn merge_branches(&mut self, branches: &[Env]) -> Result<()> {
+        let Some(first) = branches.first() else {
+            return Ok(());
+        };
+        for (name, binding) in self.bindings.iter_mut() {
+            if !binding.ty.is_linear() || binding.moved {
+                continue;
+            }
+            let first_moved = first.bindings.get(name).is_some_and(|b| b.moved);
+            for other in &branches[1..] {
+                let other_moved = other.bindings.get(name).is_some_and(|b| b.moved);
+                if other_moved != first_moved {
+                    return Err(HiveError::Ownership(format!(
+                        "linear handle `{name}` moved inconsistently across branches"
+                    )));
+                }
+            }
+            if first_moved {
+                binding.moved = true;
+                binding.used = true;
+            }
+        }
+        Ok(())
     }
 
     fn use_var(&mut self, name: &str) -> Result<Type> {
@@ -209,19 +291,23 @@ fn check_expr(e: &Expr, env: &mut Env, fns: &SigTable) -> Result<Type> {
         Expr::Handle(kind, _) => Ok(Type::Handle(kind.clone())),
         Expr::Let(name, bound, body) => {
             let ty = check_expr(bound, env, fns)?;
-            env.bind(name.clone(), ty);
-            check_expr(body, env, fns)
+            let prev = env.bind_scoped(name.clone(), ty)?;
+            let res = check_expr(body, env, fns)?;
+            env.restore_scoped(name, prev)?;
+            Ok(res)
         }
         Expr::If(cond, then, els) => {
             let ct = check_expr(cond, env, fns)?;
-            if ct != Type::Bool {
+            if ct != Type::Bool && ct != Type::Unknown {
                 return Err(HiveError::TypeError(format!(
                     "if condition must be Bool, found {}",
                     ct.name()
                 )));
             }
-            let tt = check_expr(then, env, fns)?;
-            let et = check_expr(els, env, fns)?;
+            let mut then_env = env.clone();
+            let mut els_env = env.clone();
+            let tt = check_expr(then, &mut then_env, fns)?;
+            let et = check_expr(els, &mut els_env, fns)?;
             if tt != et && tt != Type::Unknown && et != Type::Unknown {
                 return Err(HiveError::TypeError(format!(
                     "if branches disagree: {} vs {}",
@@ -229,14 +315,27 @@ fn check_expr(e: &Expr, env: &mut Env, fns: &SigTable) -> Result<Type> {
                     et.name()
                 )));
             }
-            Ok(tt)
+            env.merge_branches(&[then_env, els_env])?;
+            Ok(if tt == Type::Unknown { et } else { tt })
         }
         Expr::Match(scrut, arms) => {
             let st = check_expr(scrut, env, fns)?;
             let mut result: Option<Type> = None;
+            let mut arm_envs = Vec::with_capacity(arms.len());
             for (pat, body) in arms {
-                bind_pattern(pat, &st, env)?;
-                let bt = check_expr(body, env, fns)?;
+                let mut arm_env = env.clone();
+                let mut bound_names = Vec::new();
+                bind_pattern(pat, &st, &mut arm_env, &mut bound_names)?;
+                let bt = check_expr(body, &mut arm_env, fns)?;
+                for bn in &bound_names {
+                    if let Some(b) = arm_env.bindings.get(bn) {
+                        if b.ty.is_linear() && !b.moved && !b.used {
+                            return Err(HiveError::Ownership(format!(
+                                "leaked handle `{bn}` bound in match arm"
+                            )));
+                        }
+                    }
+                }
                 match &result {
                     None => result = Some(bt),
                     Some(prev) => {
@@ -249,7 +348,9 @@ fn check_expr(e: &Expr, env: &mut Env, fns: &SigTable) -> Result<Type> {
                         }
                     }
                 }
+                arm_envs.push(arm_env);
             }
+            env.merge_branches(&arm_envs)?;
             Ok(result.unwrap_or(Type::Unknown))
         }
         Expr::Call(name, args) => {
@@ -327,11 +428,17 @@ fn check_expr(e: &Expr, env: &mut Env, fns: &SigTable) -> Result<Type> {
     }
 }
 
-fn bind_pattern(pat: &Pattern, ty: &Type, env: &mut Env) -> Result<()> {
+fn bind_pattern(
+    pat: &Pattern,
+    ty: &Type,
+    env: &mut Env,
+    bound_names: &mut Vec<String>,
+) -> Result<()> {
     match pat {
         Pattern::Wildcard => Ok(()),
         Pattern::Var(name) => {
-            env.bind(name.clone(), ty.clone());
+            env.bind(name.clone(), ty.clone())?;
+            bound_names.push(name.clone());
             Ok(())
         }
         Pattern::Int(_) => {
@@ -354,13 +461,13 @@ fn bind_pattern(pat: &Pattern, ty: &Type, env: &mut Env) -> Result<()> {
         }
         Pattern::Variant(_, args) => {
             for a in args {
-                bind_pattern(a, &Type::Unknown, env)?;
+                bind_pattern(a, &Type::Unknown, env, bound_names)?;
             }
             Ok(())
         }
         Pattern::Record(fields) => {
             for (_, p) in fields {
-                bind_pattern(p, &Type::Unknown, env)?;
+                bind_pattern(p, &Type::Unknown, env, bound_names)?;
             }
             Ok(())
         }

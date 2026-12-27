@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 
 use crate::error::{HiveError, Result};
 use crate::hrl::ast::{BinOp, Decl, Expr, Program};
-use crate::hrl::ssa::{lower, optimize};
 use crate::hrl::types::check_program;
 use crate::tree::TreeNode;
 use crate::value::Value;
@@ -85,8 +84,6 @@ fn emit_decl(decl: &Decl, root: &mut TreeNode, fns: &FnTable) -> Result<()> {
 }
 
 fn eval_expr(e: &Expr, fns: &FnTable) -> Result<Value> {
-    let (mut blocks, _result) = lower(e);
-    optimize(&mut blocks);
     let mut env: BTreeMap<String, Value> = BTreeMap::new();
     eval(e, &mut env, fns, 0)
 }
@@ -209,27 +206,9 @@ fn eval(e: &Expr, env: &mut BTreeMap<String, Value>, fns: &FnTable, depth: u32) 
             match op {
                 BinOp::Add => {
                     if let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) {
-                        // String concatenation wins when either side is text.
-                        if l.as_str().is_some() || r.as_str().is_some() {
-                            let ls = l.as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-                                match l.as_i64() {
-                                    Some(n) => n.to_string(),
-                                    None => String::new(),
-                                }
-                            });
-                            let rs = r.as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-                                match r.as_i64() {
-                                    Some(n) => n.to_string(),
-                                    None => String::new(),
-                                }
-                            });
-                            let _ = (a, b);
-                            Ok(Value::Str(format!("{ls}{rs}")))
-                        } else {
-                            match a.checked_add(b) {
-                                Some(v) => Ok(Value::Int(v)),
-                                None => Err(HiveError::TypeError("integer overflow in `+`".into())),
-                            }
+                        match a.checked_add(b) {
+                            Some(v) => Ok(Value::Int(v)),
+                            None => Err(HiveError::TypeError("integer overflow in `+`".into())),
                         }
                     } else if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
                         Ok(Value::Str(format!("{a}{b}")))

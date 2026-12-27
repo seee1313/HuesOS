@@ -1,32 +1,42 @@
 # HIVE transports and the `hived` daemon
 
 All semantics live in the transport-agnostic core
-(`huesos_hive::server::RegistryServer`); transports only move lines.
-The protocol is one request per line, one response per line:
+(`hive_core::server::RegistryServer`, re-exported via `huesos_hive::server`);
+transports only move bounded UTF-8 lines (`MAX_LINE_BYTES = 16 KiB`).
+
+Hardened framing rules:
+- Raw `\r`, `\n`, or `\0` inside a request line is rejected (`ERR bad-request`).
+- String, handle, and caps values escape `\`, `\n`, and `\r` as `\\`, `\n`, and `\r`.
+- Multi-line responses (`LOG`, `DIFF`) always terminate with a literal `END` line.
+- `WATCH` matches whole path boundaries (`/services/wlan` matches `/services/wlan` and `/services/wlan/x`, never `/services/wlan2`).
+- Oversized requests return `ERR line-too-long` and drain safely without disconnecting.
 
 ```text
 PING                          -> PONG hive/1
 HEAD                          -> OK <commit-hex>
-GET /services/wlan/ssid       -> OK string <value>   ERR not-found
-SET /p str=HomeNet            -> OK <new-commit-hex>   (kind=value;
-SET /p int=6 | bool=true | hex=.. | handle=.. | caps=..)
-LS /services/wlan             -> OK ssid,channel,...
-WATCH /services/wlan          -> OK watching   (then CHANGED <path> lines)
-LOG                           -> OK <hex> <ts> <msg>   (one line per commit)
-DIFF <hexA> <hexB>            -> OK <path> <old> -> <new>
+GET /services/wlan/ssid       -> OK str=<escaped>   | ERR not-found
+SET /p str=HomeNet            -> OK <new-commit-hex>   (type=value: str|int|bool|bytes|handle|caps|enc)
+LS /services/wlan             -> OK <name1> <name2> ...
+WATCH /services/wlan          -> OK watching   (then CHANGED <path> <type>=<escaped>)
+LOG                           -> OK *|- <hex> <ts> <parent8> <msg> ...  \nEND
+DIFF <hexA> <hexB>            -> OK <path> <old> -> <new> ...           \nEND
 ROLLBACK <hex>                -> OK <hex>
 ```
 
-`SET`/`ROLLBACK` append a commit and persist the `.hcr` file before the
-reply is sent.
+On host daemons (`hive-host::hived`), `SET`/`ROLLBACK` persist atomically
+(sibling `0600` temp file + `sync_all` + `rename` + parent-dir `fsync`). If
+persistence fails, the in-memory DAG is rolled back, queued notifications are
+dropped, and the client receives `ERR persist-failed`. On HuesOS ring 3, the
+BOOTFS-loaded hive is currently in-memory only (volatile across reboot) until
+HxFS backing is wired.
 
 ## Transports
 
 | Platform | Transport | Entry point |
 |----------|-----------|-------------|
-| HuesOS | bootstrap `Channel` (message-oriented); init spawns hived after key-broker, hands it the BOOTFS VMO (`bootfs-vmo`) so hived loads `services.hcr`, waits for `hived:ready`, probes `PING` | `crates/huesos-userspace/hived` (`cfg(target_os = "none")`) |
-| Linux | Unix socket (`unix:///run/hived/hive.sock`, production) / TCP loopback (dev default `127.0.0.1:7717`) | same binary, `hived [file.hcr] [endpoint]` |
-| Windows | Named Pipe (`pipe:\\.\pipe\hive`, message mode via `CreateNamedPipeW` in hived) / TCP loopback | same binary |
+| HuesOS | bootstrap `Channel` (message-oriented, 4 KiB heap buffer); init spawns hived after key-broker, hands it the BOOTFS VMO (`bootfs-vmo`) so hived loads `services.hcr`, waits for `hived:ready`, probes `PING` | `crates/huesos-userspace/hived` (`cfg(target_os = "none")`) |
+| Linux | Unix socket (`0600`, `unix:///run/hived/hive.sock`) / TCP loopback (`tcp://127.0.0.1:7717`) | `hive/crates/hive-host` (`hived`) / `crates/huesos-userspace/hived` |
+| Windows | Named Pipe (`pipe:\\.\pipe\hive`, owner+SYSTEM SDDL DACL, non-deadlocking `PeekNamedPipe` loop) / TCP loopback | same binary |
 
 Per-service client channels on HuesOS are handed out by init the same
 way key-broker's manager channel is delegated (init → service

@@ -24,10 +24,15 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 
 /// Encrypt `plaintext` under `key` (32 bytes). `aad` is bound into the tag.
-/// Returns `nonce||ct||tag`. Nonce is derived deterministically from
-/// `(aad, plaintext_len, key)` via Blake2b so callers do not need an RNG —
-/// uniqueness comes from the caller including a generation/sequence in `aad`.
-/// For production use with random nonces, use [`encrypt_with_nonce`].
+/// Returns `nonce||ct||tag`.
+///
+/// **Security note (deterministic AEAD tradeoff):** the nonce is derived
+/// deterministically from `(key, aad, plaintext_len, plaintext)` via BLAKE2b
+/// so callers without an RNG cannot accidentally reuse a zero nonce. However,
+/// encrypting the *same* plaintext under the *same* `(key, aad)` twice will
+/// produce identical ciphertext, leaking equality across writes. Callers must
+/// include a monotonic generation/sequence number in `aad` (via [`build_aad`]),
+/// or supply a fresh CSPRNG nonce via [`encrypt_with_nonce`].
 #[cfg(feature = "crypto")]
 pub fn encrypt(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; NONCE_LEN];

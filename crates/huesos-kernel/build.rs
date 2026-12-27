@@ -701,6 +701,9 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "crates/huesos-rtw88",
         "crates/huesos-scudo",
         "crates/huesos-hsh",
+        "crates/huesos-hive",
+        "hive/crates/hive-reader",
+        "hive/crates/hive-core",
         "crates/huesos-gpt",
         "crates/huesos-rtw88",
         "crates/huesos-tls",
@@ -938,6 +941,30 @@ fn build_userspace_program_for_target(
 /// `strip` (Windows runners) silently keep the unstripped binary;
 /// the loader handles both.
 fn strip_userspace_binary(path: &Path) {
+    // Prefer rustc's bundled `llvm-strip` so Windows hosts also strip ELFs
+    // cleanly; fall back to `strip` on PATH if unavailable.
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsStr::new("rustc").to_os_string());
+    if let Ok(output) = Command::new(&rustc)
+        .args(["--print", "target-libdir"])
+        .output()
+    {
+        if output.status.success() {
+            let libdir = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let bin_dir = Path::new(&libdir).parent().map(|p| p.join("bin"));
+            if let Some(dir) = bin_dir {
+                for name in ["llvm-strip", "llvm-strip.exe"] {
+                    let cand = dir.join(name);
+                    if cand.exists() {
+                        if let Ok(st) = Command::new(&cand).arg(path).status() {
+                            if st.success() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let _ = std::process::Command::new("strip").arg(path).status();
 }
 
@@ -1089,6 +1116,8 @@ fn build_libcanvas_so(userspace_root: &Path, profile: &str) -> PathBuf {
             .arg(&so_path),
         "linking libcanvas.so with rust-lld",
     );
+
+    strip_userspace_binary(&so_path);
 
     // Stage a `libcanvas.so` copy at the `-L` directory referenced by
     // dynamic applications' `.cargo/config.toml` (`#[link(name = "canvas")]`).
@@ -1801,7 +1830,7 @@ fn build_bootfs_hash_manifest(files: &[BootFsFile]) -> Vec<u8> {
             || file.path.ends_with(".so")
             || file.path.ends_with(".dll")
             || file.path.ends_with(".exe")
-            || file.path == "/manifests/drivers.hcr"
+            || file.path.ends_with(".hcr")
             || file.path == "/lib/firmware/rtw88/rtw8821c_fw.bin"
             || file.path == "/etc/ssl/certs.pem"
             || file.path == "/storage/boot-drivers.manifest";

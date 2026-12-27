@@ -9,6 +9,7 @@ description = "HIVE registry CLI: compile .hrl/.json to .hcr, get/set/ls/log/dif
 
 [dependencies]
 huesos-hive = { path = "../../crates/huesos-hive", features = ["std"] }
+hive-host = { path = "../../hive/crates/hive-host" }
 
 [profile.release]
 opt-level = 2

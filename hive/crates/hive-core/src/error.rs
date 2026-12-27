@@ -1,6 +1,7 @@
 //! Error types for HIVE.
 
 use alloc::string::String;
+use hive_reader::ReadError;
 
 /// All HIVE failures. No panics on malformed input — every parse/lookup
 /// path returns one of these so `hived` and drivers fail closed.
@@ -10,11 +11,12 @@ pub enum HiveError {
     BadMagic,
     /// Unsupported format version.
     UnsupportedVersion(u32),
-    /// Offset/length out of bounds.
+    /// Offset/length out of bounds or integer overflow.
     OutOfBounds,
     /// Path not found.
     NotFound,
-    /// Path exists but is a directory where a value was expected (or vice versa).
+    /// Path exists but is a directory where a value was expected (or vice versa),
+    /// or invalid UTF-8 where UTF-8 is required.
     TypeMismatch,
     /// Malformed `.hrl` / modified-JSON source.
     Parse(String),
@@ -26,14 +28,31 @@ pub enum HiveError {
     Crypto,
     /// Encrypted value but no key supplied.
     NoKey,
-    /// Commit graph corruption (bad hash chain, missing parent).
+    /// Commit graph or snapshot corruption (bad hash chain/DAG, bad Merkle root, duplicate entry).
     CorruptGraph,
     /// Rollback target not found.
     NoSuchCommit,
+    /// Request line exceeded `MAX_LINE_BYTES`.
+    LineTooLong,
+    /// Persistence failed; mutating operation was rolled back in memory.
+    PersistFailed(String),
     /// IO error (std feature only, stringified).
     Io(String),
     /// Watch/transport error.
     Transport(String),
+}
+
+impl From<ReadError> for HiveError {
+    fn from(err: ReadError) -> Self {
+        match err {
+            ReadError::BadMagic => HiveError::BadMagic,
+            ReadError::UnsupportedVersion(v) => HiveError::UnsupportedVersion(v),
+            ReadError::OutOfBounds => HiveError::OutOfBounds,
+            ReadError::NotFound => HiveError::NotFound,
+            ReadError::TypeMismatch => HiveError::TypeMismatch,
+            ReadError::CorruptGraph => HiveError::CorruptGraph,
+        }
+    }
 }
 
 impl core::fmt::Display for HiveError {
@@ -51,6 +70,8 @@ impl core::fmt::Display for HiveError {
             HiveError::NoKey => write!(f, "encrypted value requires a key"),
             HiveError::CorruptGraph => write!(f, "corrupt commit graph"),
             HiveError::NoSuchCommit => write!(f, "no such commit"),
+            HiveError::LineTooLong => write!(f, "line too long"),
+            HiveError::PersistFailed(m) => write!(f, "persist failed: {m}"),
             HiveError::Io(m) => write!(f, "io: {m}"),
             HiveError::Transport(m) => write!(f, "transport: {m}"),
         }

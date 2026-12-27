@@ -1,9 +1,4 @@
 //! `@caps` and handle-reference parsing.
-//!
-//! Syntax: `@caps(<Kind>:<arg>[:<arg>...])` e.g.
-//! `@caps(MmioPartitionCap:0x1000:0x1000)`, `@caps(IrqMintCap:12)`,
-//! `@caps(DeviceLease:3)`, `@caps(key-broker:wifi)`.
-//! Handle refs: `<Kind>:<id>` e.g. `DeviceLease:3`.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

@@ -1,0 +1,19 @@
+[package]
+name = "hive-host"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Cross-platform HIVE daemon (hived) and CLI (hivectl) with atomic persistence, hardened line framing, 0600 Unix sockets, and DACL-protected Windows named pipes"
+
+[[bin]]
+name = "hived"
+path = "src/bin/hived.rs"
+
+[[bin]]
+name = "hivectl"
+path = "src/bin/hivectl.rs"
+
+[dependencies]
+hive-reader = { path = "../hive-reader" }
+hive-core = { path = "../hive-core", features = ["std", "compiler"] }

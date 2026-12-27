@@ -86,23 +86,45 @@ class Node:
         return out
 
     def merkle_root(self) -> bytes:
-        h = hashlib.blake2b(digest_size=64)
-        h.update(b"hive-merkle-v1")
-        for path, (kind, payload) in self.flatten():
-            h.update(path.encode())
-            h.update(b"\0")
-            h.update(KIND_NAMES[kind].encode())
-            h.update(b"\0")
-            if kind == KIND_INT:
-                h.update(struct.pack("<q", payload))
-            elif kind == KIND_BOOL:
-                h.update(bytes([1 if payload else 0]))
-            elif kind in (KIND_STRING, KIND_HANDLE, KIND_CAPS):
-                h.update(str(payload).encode())
+        """Canonical, domain-separated, length-prefixed Blake2b-512/256 Merkle root
+        matching hive/crates/hive-core/src/tree.rs byte-for-byte."""
+        buf = bytearray()
+        buf += b"hive-merkle-v1"
+
+        def push_bytes(b: bytes) -> None:
+            buf.extend(struct.pack("<I", len(b)))
+            buf.extend(b)
+
+        def hash_into(node: Node, path: str) -> None:
+            buf.append(ord("D"))
+            push_bytes(path.encode("utf-8"))
+            buf.append(1 if node.encrypted else 0)
+            if node.caps is not None:
+                buf.append(1)
+                push_bytes(node.caps.encode("utf-8"))
             else:
-                h.update(bytes(payload))
-            h.update(b"\0")
-        return h.digest()[:HASH_LEN]
+                buf.append(0)
+            buf.extend(struct.pack("<I", len(node.values)))
+            for vname in sorted(node.values):
+                kind, payload = node.values[vname]
+                buf.append(ord("V"))
+                push_bytes(vname.encode("utf-8"))
+                buf.append(kind)
+                if kind == KIND_INT:
+                    buf.extend(struct.pack("<q", payload))
+                elif kind == KIND_BOOL:
+                    buf.append(1 if payload else 0)
+                elif kind in (KIND_STRING, KIND_HANDLE, KIND_CAPS):
+                    push_bytes(str(payload).encode("utf-8"))
+                else:
+                    push_bytes(bytes(payload))
+            buf.extend(struct.pack("<I", len(node.children)))
+            for cname in sorted(node.children):
+                cpath = f"{path}/{cname}" if path else f"/{cname}"
+                hash_into(node.children[cname], cpath)
+
+        hash_into(self, "")
+        return hashlib.blake2b(buf, digest_size=64).digest()[:HASH_LEN]
 
 
 KIND_NAMES = {0: "string", 1: "int", 2: "bool", 3: "bytes", 4: "handle", 5: "caps", 6: "encrypted"}
@@ -330,14 +352,30 @@ def u64(b: bytes, off: int) -> int:
 
 
 def read_image(data: bytes):
-    """Independent reader: returns flat dict path->(kind,payload)."""
+    """Independent reader: validates DAG commit table and returns flat dict + merkle."""
+    assert len(data) >= HEADER_LEN, "truncated header"
     assert data[:8] == MAGIC, "bad magic"
     assert u32(data, 8) == VERSION, "bad version"
     commit_count = u32(data, 28)
     head = u32(data, 32)
-    assert commit_count == 1 and head == 0
+    assert commit_count >= 1, "no commits"
+    assert head < commit_count, "head_commit out of range"
+    table_end = HEADER_LEN + commit_count * COMMIT_SIZE
+    assert len(data) >= table_end, "truncated commit table"
+    seen: set[bytes] = set()
+    for ci in range(commit_count):
+        cb = HEADER_LEN + ci * COMMIT_SIZE
+        chash = data[cb:cb + HASH_LEN]
+        phash = data[cb + 32:cb + 64]
+        if ci == 0:
+            assert phash == bytes(HASH_LEN), "genesis parent must be zero"
+        else:
+            assert phash in seen, "parent_hash missing from earlier commits"
+        assert chash not in seen, "duplicate commit hash"
+        seen.add(chash)
     cbase = HEADER_LEN + head * COMMIT_SIZE
     snap_off, snap_len = u64(data, cbase + 104), u64(data, cbase + 112)
+    assert snap_off >= table_end and snap_off + snap_len <= len(data), "snapshot out of bounds"
     node_count, value_count = u32(data, cbase + 120), u32(data, cbase + 124)
     snap = data[snap_off:snap_off + snap_len]
     nodes = []

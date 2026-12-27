@@ -46,7 +46,7 @@ fn load_hive(path: &str) -> HiveFile {
 }
 
 fn save_hive(path: &str, file: &HiveFile) {
-    if let Err(e) = std::fs::write(path, file.to_bytes()) {
+    if let Err(e) = hive_host::atomic_write(std::path::Path::new(path), &file.to_bytes()) {
         fail(&format!("cannot write {path}: {e}"));
     }
 }
@@ -128,7 +128,7 @@ fn cmd_compile(args: &[String]) {
         clear_encrypted_markers(&mut tree);
     }
     let bytes = huesos_hive::write_hcr_with_commit(&tree, ts, "genesis");
-    if let Err(e) = std::fs::write(out, &bytes) {
+    if let Err(e) = hive_host::atomic_write(std::path::Path::new(out), &bytes) {
         fail(&format!("cannot write {out}: {e}"));
     }
     println!(

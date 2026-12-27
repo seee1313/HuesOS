@@ -292,23 +292,23 @@ fn server_protocol_set_watch_rollback() {
     assert_eq!(notes.len(), 1);
     if let Some((conn, line)) = notes.first() {
         assert_eq!(*conn, 2);
-        assert_eq!(line, "CHANGED /services/wlan/channel");
+        assert_eq!(line, "CHANGED /services/wlan/channel int=6");
     }
     assert_eq!(
         server.handle_line(1, "GET /services/wlan/ssid", 104),
-        "OK string HomeNet"
+        "OK str=HomeNet"
     );
     assert_eq!(
         server.handle_line(1, "GET /services/wlan/channel", 104),
-        "OK int 6"
+        "OK int=6"
     );
     assert_eq!(server.handle_line(1, "GET /nope", 104), "ERR not-found");
-    // Live LOG carries commit messages; after save+reopen the v1 binary
-    // has hashes only, so LOG falls back to the hash (docs/HIVE_FORMAT.md).
+    // Live LOG carries commit messages and ends with END; after save+reopen
+    // the v1 binary has hashes only.
     let live_log = server.handle_line(1, "LOG", 105);
     assert!(
-        live_log.contains("set /services/wlan/ssid"),
-        "live LOG missing commit: {live_log}"
+        live_log.contains("set /services/wlan/ssid") && live_log.ends_with("\nEND"),
+        "live LOG missing commit/END: {live_log}"
     );
     let saved = server.save();
     let Some(mut server2) = must(RegistryServer::open(&saved)) else {
@@ -317,8 +317,8 @@ fn server_protocol_set_watch_rollback() {
     };
     let log = server2.handle_line(1, "LOG", 105);
     assert!(
-        log.contains(&hex(&server2.file().commits[0].hash)),
-        "reopened LOG missing genesis hash: {log}"
+        log.contains(&hex(&server2.file().commits[0].hash)) && log.ends_with("\nEND"),
+        "reopened LOG missing genesis hash/END: {log}"
     );
     // Rollback to genesis commit (first log line).
     let genesis_hex = hex(&server2.file().commits[0].hash);
@@ -332,7 +332,7 @@ fn server_protocol_set_watch_rollback() {
     );
     assert_eq!(
         server2.handle_line(1, "GET /services/wlan/ssid", 107),
-        "OK string HomeNet"
+        "OK str=HomeNet"
     );
     // unhex sanity (commit hashes round-trip through hex).
     match unhex(&genesis_hex) {
@@ -364,7 +364,7 @@ fn transport_memory_roundtrip_and_endpoints() {
         assert!(second.starts_with("OK "), "SET failed: {second}");
     }
     if let Some(third) = out.get(2) {
-        assert_eq!(third, "OK string HomeNet");
+        assert_eq!(third, "OK str=HomeNet");
     }
     // Endpoint parsing (all platforms accept the same spellings).
     match Endpoint::parse("unix:///run/hived/hive.sock") {

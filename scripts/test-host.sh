@@ -101,6 +101,11 @@ run_host_tests() {
         cd "$ROOT/hsh"
         cargo test --workspace --no-fail-fast --target x86_64-unknown-linux-gnu
     )
+
+    (
+        cd "$ROOT/hive"
+        cargo test --workspace --no-fail-fast --target x86_64-unknown-linux-gnu
+    )
 }
 
 if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then

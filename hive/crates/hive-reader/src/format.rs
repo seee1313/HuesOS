@@ -1,4 +1,5 @@
-//! Binary `.hcr` format v1 — see `docs/HIVE_FORMAT.md` for the full spec.
+//! Binary `.hcr` format v1 — single source of truth shared by
+//! `hive-reader`, `hive-core`, HuesOS `bootux`, and Win64 `advapi32`.
 //!
 //! All integers are little-endian. All offsets inside nodes/values are
 //! relative to the start of their commit snapshot, so a snapshot can be
@@ -50,6 +51,23 @@ pub const VALUE_ENCRYPTED: u8 = 1 << 0;
 /// Sentinel for "no value / no child".
 pub const NONE_U32: u32 = u32::MAX;
 
+/// Decode error returned by the zero-allocation reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// Bad magic bytes or file shorter than `HEADER_LEN`.
+    BadMagic,
+    /// Unsupported `.hcr` version number.
+    UnsupportedVersion(u32),
+    /// Offset, length, or index out of bounds / integer overflow.
+    OutOfBounds,
+    /// Path or directory not found.
+    NotFound,
+    /// Directory/value kind mismatch or invalid UTF-8 string.
+    TypeMismatch,
+    /// Malformed commit table or snapshot structure.
+    CorruptGraph,
+}
+
 /// FNV-1a 64-bit hash for key lookup (fast, no crypto needed for lookup).
 pub fn fnv1a(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -60,15 +78,39 @@ pub fn fnv1a(data: &[u8]) -> u64 {
     h
 }
 
-/// Blake2b-512 truncated to 32 bytes (commit / Merkle hashes).
-pub fn hash32(data: &[u8]) -> [u8; HASH_LEN] {
-    let full = huesos_blake2::blake2b512(data);
-    let mut out = [0u8; HASH_LEN];
-    out.copy_from_slice(&full[..HASH_LEN]);
-    out
+#[inline]
+pub(crate) fn read_u16_le(data: &[u8], off: usize) -> Result<u16, ReadError> {
+    let end = off.checked_add(2).ok_or(ReadError::OutOfBounds)?;
+    let s = data.get(off..end).ok_or(ReadError::OutOfBounds)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
-/// Parsed file header (mirrors bytes 0..96).
+#[inline]
+pub(crate) fn read_u32_le(data: &[u8], off: usize) -> Result<u32, ReadError> {
+    let end = off.checked_add(4).ok_or(ReadError::OutOfBounds)?;
+    let s = data.get(off..end).ok_or(ReadError::OutOfBounds)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline]
+pub(crate) fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ReadError> {
+    let end = off.checked_add(8).ok_or(ReadError::OutOfBounds)?;
+    let s = data.get(off..end).ok_or(ReadError::OutOfBounds)?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+#[inline]
+pub(crate) fn read_hash(data: &[u8], off: usize) -> Result<[u8; HASH_LEN], ReadError> {
+    let end = off.checked_add(HASH_LEN).ok_or(ReadError::OutOfBounds)?;
+    let s = data.get(off..end).ok_or(ReadError::OutOfBounds)?;
+    let mut out = [0u8; HASH_LEN];
+    out.copy_from_slice(s);
+    Ok(out)
+}
+
+/// Parsed file header (mirrors bytes `0..96`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub version: u32,
@@ -99,29 +141,28 @@ impl Header {
         out[88..96].copy_from_slice(&0u64.to_le_bytes());
     }
 
-    pub fn decode(data: &[u8]) -> crate::error::Result<Self> {
-        if data.len() < HEADER_LEN {
-            return Err(crate::error::HiveError::BadMagic);
+    pub fn decode(data: &[u8]) -> Result<Self, ReadError> {
+        if data.len() < HEADER_LEN || data.get(0..8) != Some(&MAGIC[..]) {
+            return Err(ReadError::BadMagic);
         }
-        if data.get(0..8) != Some(&MAGIC[..]) {
-            return Err(crate::error::HiveError::BadMagic);
-        }
-        let version = u32::from_le_bytes(data[8..12].try_into().unwrap_or_default());
+        let version = read_u32_le(data, 8)?;
         if version != VERSION {
-            return Err(crate::error::HiveError::UnsupportedVersion(version));
+            return Err(ReadError::UnsupportedVersion(version));
         }
-        let mut merkle_root = [0u8; HASH_LEN];
-        merkle_root.copy_from_slice(&data[56..88]);
+        let header_len = read_u32_le(data, 16)? as usize;
+        if header_len != HEADER_LEN {
+            return Err(ReadError::CorruptGraph);
+        }
         Ok(Self {
             version,
-            flags: u32::from_le_bytes(data[12..16].try_into().unwrap_or_default()),
-            node_count: u32::from_le_bytes(data[20..24].try_into().unwrap_or_default()),
-            value_count: u32::from_le_bytes(data[24..28].try_into().unwrap_or_default()),
-            commit_count: u32::from_le_bytes(data[28..32].try_into().unwrap_or_default()),
-            head_commit: u32::from_le_bytes(data[32..36].try_into().unwrap_or_default()),
-            generation: u64::from_le_bytes(data[40..48].try_into().unwrap_or_default()),
-            timestamp: u64::from_le_bytes(data[48..56].try_into().unwrap_or_default()),
-            merkle_root,
+            flags: read_u32_le(data, 12)?,
+            node_count: read_u32_le(data, 20)?,
+            value_count: read_u32_le(data, 24)?,
+            commit_count: read_u32_le(data, 28)?,
+            head_commit: read_u32_le(data, 32)?,
+            generation: read_u64_le(data, 40)?,
+            timestamp: read_u64_le(data, 48)?,
+            merkle_root: read_hash(data, 56)?,
         })
     }
 }
@@ -151,25 +192,19 @@ impl CommitEntry {
         out[124..128].copy_from_slice(&self.value_count.to_le_bytes());
     }
 
-    pub fn decode(data: &[u8]) -> crate::error::Result<Self> {
+    pub fn decode(data: &[u8]) -> Result<Self, ReadError> {
         if data.len() < COMMIT_SIZE {
-            return Err(crate::error::HiveError::OutOfBounds);
+            return Err(ReadError::OutOfBounds);
         }
-        let mut hash = [0u8; HASH_LEN];
-        let mut parent_hash = [0u8; HASH_LEN];
-        let mut merkle_root = [0u8; HASH_LEN];
-        hash.copy_from_slice(&data[0..32]);
-        parent_hash.copy_from_slice(&data[32..64]);
-        merkle_root.copy_from_slice(&data[64..96]);
         Ok(Self {
-            hash,
-            parent_hash,
-            merkle_root,
-            timestamp: u64::from_le_bytes(data[96..104].try_into().unwrap_or_default()),
-            snapshot_offset: u64::from_le_bytes(data[104..112].try_into().unwrap_or_default()),
-            snapshot_len: u64::from_le_bytes(data[112..120].try_into().unwrap_or_default()),
-            node_count: u32::from_le_bytes(data[120..124].try_into().unwrap_or_default()),
-            value_count: u32::from_le_bytes(data[124..128].try_into().unwrap_or_default()),
+            hash: read_hash(data, 0)?,
+            parent_hash: read_hash(data, 32)?,
+            merkle_root: read_hash(data, 64)?,
+            timestamp: read_u64_le(data, 96)?,
+            snapshot_offset: read_u64_le(data, 104)?,
+            snapshot_len: read_u64_le(data, 112)?,
+            node_count: read_u32_le(data, 120)?,
+            value_count: read_u32_le(data, 124)?,
         })
     }
 }
@@ -204,21 +239,21 @@ impl NodeEntry {
         out[40..64].fill(0);
     }
 
-    pub fn decode(data: &[u8]) -> crate::error::Result<Self> {
+    pub fn decode(data: &[u8]) -> Result<Self, ReadError> {
         if data.len() < NODE_SIZE {
-            return Err(crate::error::HiveError::OutOfBounds);
+            return Err(ReadError::OutOfBounds);
         }
         Ok(Self {
-            key_hash: u64::from_le_bytes(data[0..8].try_into().unwrap_or_default()),
-            name_offset: u32::from_le_bytes(data[8..12].try_into().unwrap_or_default()),
-            name_len: u16::from_le_bytes(data[12..14].try_into().unwrap_or_default()),
-            flags: u16::from_le_bytes(data[14..16].try_into().unwrap_or_default()),
-            first_value: u32::from_le_bytes(data[16..20].try_into().unwrap_or_default()),
-            first_child: u32::from_le_bytes(data[20..24].try_into().unwrap_or_default()),
-            child_count: u32::from_le_bytes(data[24..28].try_into().unwrap_or_default()),
-            parent: u32::from_le_bytes(data[28..32].try_into().unwrap_or_default()),
-            data_offset: u32::from_le_bytes(data[32..36].try_into().unwrap_or_default()),
-            data_len: u32::from_le_bytes(data[36..40].try_into().unwrap_or_default()),
+            key_hash: read_u64_le(data, 0)?,
+            name_offset: read_u32_le(data, 8)?,
+            name_len: read_u16_le(data, 12)?,
+            flags: read_u16_le(data, 14)?,
+            first_value: read_u32_le(data, 16)?,
+            first_child: read_u32_le(data, 20)?,
+            child_count: read_u32_le(data, 24)?,
+            parent: read_u32_le(data, 28)?,
+            data_offset: read_u32_le(data, 32)?,
+            data_len: read_u32_le(data, 36)?,
         })
     }
 }
@@ -248,19 +283,19 @@ impl ValueEntry {
         out[24..32].copy_from_slice(&self.key_hash.to_le_bytes());
     }
 
-    pub fn decode(data: &[u8]) -> crate::error::Result<Self> {
+    pub fn decode(data: &[u8]) -> Result<Self, ReadError> {
         if data.len() < VALUE_SIZE {
-            return Err(crate::error::HiveError::OutOfBounds);
+            return Err(ReadError::OutOfBounds);
         }
         Ok(Self {
-            name_offset: u32::from_le_bytes(data[0..4].try_into().unwrap_or_default()),
-            name_len: u16::from_le_bytes(data[4..6].try_into().unwrap_or_default()),
+            name_offset: read_u32_le(data, 0)?,
+            name_len: read_u16_le(data, 4)?,
             kind: data[6],
             flags: data[7],
-            data_offset: u32::from_le_bytes(data[8..12].try_into().unwrap_or_default()),
-            data_len: u32::from_le_bytes(data[12..16].try_into().unwrap_or_default()),
-            int_value: i64::from_le_bytes(data[16..24].try_into().unwrap_or_default()),
-            key_hash: u64::from_le_bytes(data[24..32].try_into().unwrap_or_default()),
+            data_offset: read_u32_le(data, 8)?,
+            data_len: read_u32_le(data, 12)?,
+            int_value: read_u64_le(data, 16)? as i64,
+            key_hash: read_u64_le(data, 24)?,
         })
     }
 }

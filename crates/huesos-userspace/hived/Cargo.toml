@@ -10,10 +10,14 @@ path = "src/main.rs"
 [dependencies]
 huesos-hive = { path = "../../huesos-hive", default-features = false }
 
-# libcanvas only exists for the HuesOS ring-3 target; the same binary
-# builds as a plain std daemon on Linux/Windows/macOS hosts.
+# libcanvas only exists for the HuesOS ring-3 target; on host OSes hived
+# delegates directly to the hardened standalone `hive-host` daemon.
 [target.'cfg(target_os = "none")'.dependencies]
 libcanvas = { path = "../libcanvas" }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+hive-host = { path = "../../../hive/crates/hive-host" }
+hive-core = { path = "../../../hive/crates/hive-core", features = ["std", "compiler"] }
 
 [profile.release]
 opt-level = 1

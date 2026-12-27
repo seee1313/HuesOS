@@ -6,9 +6,13 @@ format for HuesOS, Linux, and Windows. Sources are `.hrl`
 single `.hcr` file. One hive maps to one read-only `VMO` on HuesOS and is
 read zero-heap by ring-3 drivers (`huesos-hive::HiveImage`).
 
-Reference implementation: `crates/huesos-hive` (`format.rs`, `writer.rs`,
-`reader.rs`, `commit.rs`). `tools/hive/make_hives.py` is an independent
-Python implementation used to regenerate/check the shipped hives.
+Reference implementation: standalone `hive/` subtree (`hive/crates/hive-reader`
+for zero-alloc `#![no_std]` decoding shared by `huesos-bootux`, Win64 `advapi32`,
+and `hive-core`; `hive/crates/hive-core` for the DAG, Merkle root, compilers,
+and protocol core; `hive/crates/hive-host` for `hived`/`hivectl`).
+`crates/huesos-hive` is a thin workspace facade adding the optional `crypto`
+feature. `tools/hive/make_hives.py` is an independent Python implementation
+used to regenerate/check the shipped hives.
 
 ## File layout
 
@@ -98,17 +102,39 @@ directory nodes. Example: `/services/wlan/ssid` = value `ssid` on node
 
 ### Merkle root
 
-`Blake2b-512("hive-merkle-v1" || for each (path, value) sorted by path:
-path || 0 || kind_name || 0 || payload || 0)[..32]`, where payload is the
-string bytes, the i64 LE bytes, one bool byte, or the raw byte string.
+Canonical, domain-separated, length-prefixed Blake2b-512/256 over the tree
+starting at root (`""`):
 
-## Versioning
+```text
+"hive-merkle-v1" || node("")
+node(path) = 'D' || u32_le(len(path)) || path
+                  || u8(encrypted)
+                  || (0 | 1 || u32_le(len(caps)) || caps)
+                  || u32_le(len(values)) || for (name, val) sorted: value(name, val)
+                  || u32_le(len(children)) || for (name, child) sorted: node(path + "/" + name)
+value(name, val) = 'V' || u32_le(len(name)) || name || u8(kind) || payload
+```
 
-Every `SET` appends a commit (full snapshot, copy-on-write by generation);
-`HEAD` is an index. Rollback is O(1) (move HEAD). `hivectl log|diff|rollback`
-and the `LOG`/`DIFF`/`ROLLBACK` daemon commands operate on the graph.
-Commit messages are kept by the daemon in memory; the v1 binary format
-stores hashes/timestamps only (see `commit.rs`).
+where `payload` is `i64_le` for `int`, `u8(0|1)` for `bool`, and
+`u32_le(len(bytes)) || bytes` for `string`, `handle`, `caps`, `bytes`, and
+`encrypted`. Empty directories, `encrypted` flags, and directory `caps` are
+all cryptographically bound into the root.
+
+## Versioning (DAG commit graph)
+
+Every `SET` appends a commit (full snapshot, copy-on-write by generation) whose
+`parent_hash` points to the current `HEAD` commit; `HEAD` is an index into the
+commit table (`head_commit < commit_count`). Commit `0` is the genesis commit
+with `parent_hash == [0; 32]`; every subsequent commit `i > 0` may reference
+**any strictly earlier commit `j < i`**, forming a true acyclic DAG. Rolling
+back to an older commit and committing a new value creates a sibling branch
+that serializes and verifies cleanly under `HiveFile::from_bytes`.
+
+Rollback is O(1) (move `HEAD`). `hivectl log|diff|rollback` and the
+`LOG`/`DIFF`/`ROLLBACK` daemon commands operate on the graph. Commit messages
+are kept by the daemon in memory; the v1 binary format stores hashes and
+timestamps only (commit hashes are computed over
+`Blake2b-512("hive-commit-v1" || parent_hash || merkle_root || timestamp_le || snapshot)[..32]`).
 
 ## Shipped hives
 

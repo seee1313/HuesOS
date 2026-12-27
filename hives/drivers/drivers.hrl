@@ -1,10 +1,11 @@
 // DriverHost manifests (HIVE source) -> /manifests/drivers.hcr.
 //
-// Mirrors the .hdriver files packaged into BOOTFS by huesos-kernel's
-// build.rs (single source of truth going forward: edit here, run
-// `hivectl compile`, BOOTFS ships the .hcr). Resource grants are
-// `@caps(...)` values so init/driver-manager can mint kernel handles
-// from typed capabilities instead of parsing free-form text lines.
+// Single source of truth for DriverHost manifests (hard cutover: legacy
+// `/manifests/*.hdriver` files are no longer shipped or read). Edit here
+// and regenerate with `python3 tools/hive/make_hives.py` or
+// `hivectl compile --timestamp 0`. Resource grants are `@caps(...)` values
+// so init/driver-manager can mint kernel handles from typed capabilities
+// instead of parsing free-form text lines.
 
 hive drivers {
     hive input-host {

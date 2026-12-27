@@ -3,16 +3,18 @@ name = "huesos-hive"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "HIVE — HuesOS Compiled Registry (.hcr): cross-platform registry/config/IPC-contract format, .hrl compiler, zero-heap reader, commit graph"
+description = "HIVE — HuesOS Compiled Registry (.hcr): thin workspace facade over standalone hive/crates/hive-core with optional AES-256-GCM crypto"
 
 [features]
 default = ["crypto", "compiler"]
-std = []
-crypto = ["dep:aes-gcm", "dep:aead"]
-compiler = []
+std = ["hive-core/std"]
+crypto = ["dep:aes-gcm", "dep:aead", "dep:huesos-blake2"]
+compiler = ["hive-core/compiler"]
 
 [dependencies]
-huesos-blake2 = { path = "../huesos-blake2" }
+hive-reader = { path = "../../hive/crates/hive-reader" }
+hive-core = { path = "../../hive/crates/hive-core", default-features = false }
+huesos-blake2 = { path = "../huesos-blake2", optional = true }
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"], optional = true }
 aead = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 
