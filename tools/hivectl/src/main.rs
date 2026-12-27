@@ -1,5 +1,10 @@
 //! `hivectl` — HIVE registry command line tool (Linux/Windows/macOS/HuesOS host).
 //!
+//! This workspace wrapper adds optional AES-256-GCM branch encryption (`--key`)
+//! via `huesos-hive`'s `crypto` feature. For the zero-dependency standalone CLI
+//! shipped with the exportable `hive/` subtree, see
+//! `hive/crates/hive-host/src/bin/hivectl.rs`.
+//!
 //! ```text
 //! hivectl compile <src.hrl|src.json> <out.hcr> [--timestamp N] [--key <64-hex>]
 //! hivectl get     <file.hcr> <path>

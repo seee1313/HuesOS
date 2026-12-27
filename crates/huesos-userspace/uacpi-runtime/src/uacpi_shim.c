@@ -2123,6 +2123,8 @@ static uacpi_iteration_decision hues_census_tz_cb(
  */
 static void hues_log_namespace_census(void)
 {
+    static int logged_once = 0;
+    static struct HuesNamespaceCensus last = { 0, 0, 0, 0 };
     struct HuesNamespaceCensus census = { 0, 0, 0, 0 };
     (void)uacpi_namespace_for_each_child(
         uacpi_namespace_root(),
@@ -2138,12 +2140,20 @@ static void hues_log_namespace_census(void)
         UACPI_OBJECT_THERMAL_ZONE_BIT,
         UACPI_MAX_DEPTH_ANY,
         &census);
-    uacpi_info(
-        "hues: namespace census: devices=%u battery_methods=%u ac_methods=%u tz=%u\n",
-        (unsigned)census.devices,
-        (unsigned)census.battery_methods,
-        (unsigned)census.ac_methods,
-        (unsigned)census.thermal_zones);
+    if (!logged_once
+        || census.devices != last.devices
+        || census.battery_methods != last.battery_methods
+        || census.ac_methods != last.ac_methods
+        || census.thermal_zones != last.thermal_zones) {
+        logged_once = 1;
+        last = census;
+        uacpi_info(
+            "hues: namespace census: devices=%u battery_methods=%u ac_methods=%u tz=%u\n",
+            (unsigned)census.devices,
+            (unsigned)census.battery_methods,
+            (unsigned)census.ac_methods,
+            (unsigned)census.thermal_zones);
+    }
 }
 
 int hues_uacpi_collect_power(
@@ -2219,12 +2229,30 @@ int hues_uacpi_collect_power(
         UACPI_MAX_DEPTH_ANY,
         out);
 
-    uacpi_info(
-        "hues: power snapshot collected: ac=%u/%u bat=%u tz=%u ec_active=%u\n",
-        (unsigned)out->ac_present,
-        (unsigned)out->ac_online,
-        (unsigned)out->battery_count,
-        (unsigned)out->thermal_count,
-        (unsigned)out->ec_active);
+    {
+        static int power_logged_once = 0;
+        static uacpi_u32 last_ac_present = 0, last_ac_online = 0;
+        static uacpi_u32 last_bat = 0, last_tz = 0, last_ec = 0;
+        if (!power_logged_once
+            || out->ac_present != last_ac_present
+            || out->ac_online != last_ac_online
+            || out->battery_count != last_bat
+            || out->thermal_count != last_tz
+            || out->ec_active != last_ec) {
+            power_logged_once = 1;
+            last_ac_present = out->ac_present;
+            last_ac_online = out->ac_online;
+            last_bat = out->battery_count;
+            last_tz = out->thermal_count;
+            last_ec = out->ec_active;
+            uacpi_info(
+                "hues: power snapshot collected: ac=%u/%u bat=%u tz=%u ec_active=%u\n",
+                (unsigned)out->ac_present,
+                (unsigned)out->ac_online,
+                (unsigned)out->battery_count,
+                (unsigned)out->thermal_count,
+                (unsigned)out->ec_active);
+        }
+    }
     return (int)UACPI_STATUS_OK;
 }

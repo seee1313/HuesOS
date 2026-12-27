@@ -1,8 +1,8 @@
 # Hexagon Compositor — Sparse Strips, TileBitset & HIVE-Driven Composition
 
 Status: **draft (agreed with contributor, 2026-12-26)**
-Scope: `crates/huesos-hexagon` (pure math, `#![no_std]` `#![forbid(unsafe_code)]`),
-`crates/huesos-hive` (`hives/hexagon.hrl` → `hexagon.hcr` shared VMO),
+Scope: `crates/huesos-hexagon` (planned pure math, `#![no_std]` `#![forbid(unsafe_code)]`),
+`hive/` / `crates/huesos-hive` (planned `hives/hexagon.hrl` → `hexagon.hcr` shared VMO),
 future `huesos-arch` MPO / Timeline backends
 Related: `docs/HIVE_FORMAT.md`, `docs/FRAMEBUFFER_POLICY.md`, `docs/TERMINAL_RENDERING.md`
 

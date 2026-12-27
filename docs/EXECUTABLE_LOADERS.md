@@ -101,7 +101,8 @@ Shipped native `x86_64-huesos-pe64` DLLs under `/lib/`:
 
 - **`ntdll.dll` & `kernel32.dll`:** process heaps (`RtlAllocateHeap`), W^X
   virtual memory (`VirtualAlloc` / `VirtualProtect` / `VirtualFree`), Win32
-  threads, futex-backed synchronization (`CRITICAL_SECTION`, `SRWLOCK`,
+  threads, futex-backed synchronization (`CRITICAL_SECTION`, `SRWLOCK` — core
+  state machine in `huesos_pe::srwlock` with host concurrency stress tests —
   `CONDITION_VARIABLE`, `WaitOnAddress`), FLS/TLS, SEH dispatch, command-line /
   environment blocks, console stdio, and `HxFS`-backed Win32 file/directory I/O.
 - **`ucrtbase.dll` & `msvcrt.dll`:** C runtime startup (`_initterm`), stdio,
@@ -109,8 +110,10 @@ Shipped native `x86_64-huesos-pe64` DLLs under `/lib/`:
   binaries.
 - **`ws2_32.dll`:** Winsock2 TCP/UDP/DNS client API bridged to `net-service`.
 - **`bcrypt.dll`, `bcryptprimitives.dll`, `advapi32.dll`:** `BCryptGenRandom` /
-  `RtlGenRandom` CSPRNG and basic Win32 crypto/registry stub surfaces expected by
-  standard Rust/C Windows toolchains.
+  `RtlGenRandom` CSPRNG, `GetUserNameA`/`W`, and read-only Win32 registry
+  redirection (`RegOpenKeyEx*`/`RegQueryValueEx*`, `REG_SZ`/`REG_DWORD`/
+  `REG_QWORD`/`REG_BINARY`) backed by the embedded `hives/win64/win64.hcr`
+  image decoded via the shared zero-alloc `hive_reader::HiveImage`.
 
 Production ISOs package only `/lib/ld-pe.so` and the system DLLs; Win64 smoke
 executables (`win-apps`) are built only for test/selftest verification.

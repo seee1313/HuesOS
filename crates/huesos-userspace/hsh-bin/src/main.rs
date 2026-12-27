@@ -1155,17 +1155,8 @@ impl InteractiveShell {
         {
             println!("[hsh] KOID job-control + 8-stage PeerClosed pipeline OK");
         } else {
-            // TEMP-DIAG: bisect the 8-stage failure by stage count.
-            // Remove once the root cause is fixed.
-            let diag0 = smoke_env.eval_script("seq 1 20 | wc -l", &mut self.host);
-            let diag1 = smoke_env.eval_script("seq 1 20 | cat", &mut self.host);
-            let diag2 = smoke_env.eval_script("seq 1 20 | cat | cat | wc -l", &mut self.host);
-            let diag3 = smoke_env.eval_script(
-                "seq 1 20 | cat | cat | cat | cat | cat | cat | wc -l",
-                &mut self.host,
-            );
             println!(
-                "[hsh] KOID job-control + 8-stage PeerClosed pipeline FAILED (koid_job_ok={koid_job_ok}, bp={pipe_backpressure:?}, p8={pipe_eight_stage:?}, diag0={diag0:?}, diag1={diag1:?}, diag2={diag2:?}, diag3={diag3:?})"
+                "[hsh] KOID job-control + 8-stage PeerClosed pipeline FAILED (koid_job_ok={koid_job_ok}, bp={pipe_backpressure:?}, p8={pipe_eight_stage:?})"
             );
         }
 

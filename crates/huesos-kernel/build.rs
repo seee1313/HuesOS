@@ -705,7 +705,6 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "hive/crates/hive-reader",
         "hive/crates/hive-core",
         "crates/huesos-gpt",
-        "crates/huesos-rtw88",
         "crates/huesos-tls",
         "crates/huesos-pci",
         "crates/huesos-nvme",

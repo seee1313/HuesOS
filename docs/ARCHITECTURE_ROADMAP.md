@@ -248,13 +248,14 @@ with full shared/exclusive semantics (all kinds `IoPort|Mmio|Irq`
 declared, only IoPort used in MVP). No syscalls. Host-testable
 containment, kind equality, overlap detection.
 
-**PR-C** — `manifest-driven-resource-grants`. Extend `.hdriver` proto-manifest
-with `resource_kind=... base=... len=... exclusive=...` grammar (this
-is proto-.cm; when HMC exists it will *emit* this format, then evolve).
-Add `sys_process_spawn_with_grants` syscall gated on init KOID. Add
+**PR-C** — `manifest-driven-resource-grants` (historically `.hdriver`, now
+compiled into `/manifests/drivers.hcr` from `hives/drivers/drivers.hrl`). Extend
+the driver manifest with `resource_kind=... base=... len=... exclusive=...`
+grammar (this is proto-.cm; when HMC exists it will *emit* this format, then
+evolve). Add `sys_process_spawn_with_grants` syscall gated on init KOID. Add
 `critical=true` manifest field, immutable after spawn. `driver-manager`
-(proto-component_manager) reads the manifest, calls the syscall,
-kernel mints Resources and installs them at declared handle slots.
+(proto-component_manager) reads the manifest, calls the syscall, kernel mints
+Resources and installs them at declared handle slots.
 
 **PR-D** — `userspace-shutdown-broker` + `sys-hard-halt` + `critical-process`.
 New `shutdown-broker` component with `resource_kind=ioport base=0x64
@@ -265,8 +266,8 @@ removed. Terminal `shutdown` message flows: terminal → init →
 shutdown-broker → 8042 quiesce → `sys_hard_halt()`. Fallback: critical
 flag triggers kernel hard-halt on abnormal broker exit.
 
-**PR-E** — `arch-drop-ps2-module`. Delete `crates/huesos-arch/src/x86_64/keyboard.rs`
-entirely; no one references it after PR-D. Micropatch.
+**PR-E** — `arch-drop-ps2-module` — **landed**. The legacy
+`crates/huesos-arch/src/x86_64/keyboard.rs` module has been deleted.
 
 **PR-F (deferred)** — `acpi-broker-uses-resources`. Refactor `AcpiBroker`
 `system_io: Vec<SystemIoGrant>` into `Vec<Koid>` referencing Resources.

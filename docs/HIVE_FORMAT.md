@@ -146,4 +146,5 @@ timestamps only (commit hashes are computed over
 | `hives/win64/win64.hrl` | `hives/win64/win64.hcr` | `/etc/hives/win64.hcr` + embedded in `advapi32.dll` | Win64 registry redirection |
 
 Regenerate with `python3 tools/hive/make_hives.py` (byte-identical to
-`hivectl compile --timestamp 0`) or with `hivectl compile`.
+`hivectl compile --timestamp 0`); verify with `python3 tools/hive/make_hives.py --check`
+or `hivectl verify <file.hcr>`.

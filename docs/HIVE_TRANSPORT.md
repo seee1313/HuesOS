@@ -75,4 +75,8 @@ way key-broker's manager channel is delegated (init → service
 - **hived** is built by `huesos-kernel/build.rs` into init
   (`HUESOS_HIVED_PATH`) and launched at boot.
 
-Offline inspection/mutation: `hivectl` (`tools/hivectl`).
+Offline inspection/mutation: standalone zero-dependency `hivectl`
+(`hive/crates/hive-host/src/bin/hivectl.rs`, syntax
+`compile <in> -o <out> [--timestamp <n>]`) or the HuesOS workspace wrapper
+(`tools/hivectl`, which adds optional `--key <64-hex>` AES-256-GCM encryption
+via `huesos-hive`'s `crypto` feature).

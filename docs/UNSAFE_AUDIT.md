@@ -894,7 +894,8 @@ supervisor (init KOID) via
 `Process` gains an immutable-after-set `critical: AtomicBool` (Fuchsia
 "critical to root job" analogue). Userspace: `libcanvas::resource`
 (safe wrapper), `libcanvas::manifest` (proto-`.hml`/`.cm` parser), and
-init-side `send_manifest_grants` reading `/manifests/input-host.hdriver`
+init-side `send_manifest_grants` reading the historical `/manifests/input-host.hdriver`
+(later migrated to `/manifests/drivers.hcr`)
 from BOOTFS, minting the declared resources, and transferring them to
 DriverManager as named handles over its bootstrap channel.
 

@@ -30,7 +30,11 @@ HuesOS provides two Ring-3 Rust layers depending on what you are building:
 | Target | Recommended crate | Heap / runtime | Typical examples |
 |---|---|---|---|
 | CLI utilities, TUI apps, file/network tools (`/bin/*.elf`) | [`huesos-std`](../crates/huesos-userspace/huesos-std) | `ScudoHeap` + `huesos_std::entry!` + streaming `auxv` stdio/VFS/net handles | `coreutils` (`ls`, `grep`, `tar`, `curl`, `pci`, `btop`), `fdisk` |
-| Bootstrap supervisors, DriverHosts, low-level daemons (`/services/*.elf`, `/drivers/*.elf`) | [`libcanvas`](../crates/huesos-userspace/libcanvas) directly (optionally no-`alloc`) | Explicit `_start`, raw `Channel`/`Port`/`WaitSet`/`Vmo`/`Vmar`/`Resource`/`DeviceLease` | `init`, `driver-manager`, `pci-manager`, `acpi-manager`, `driver-host-nvme` |
+| Bootstrap supervisors, DriverHosts, low-level daemons (`/services/*.elf`, `/drivers/*.elf`) | [`libcanvas`](../crates/huesos-userspace/libcanvas) directly (optionally no-`alloc`) | Explicit `_start`, raw `Channel`/`Port`/`WaitSet`/`Vmo`/`Vmar`/`Resource`/`DeviceLease` | `init`, `hived`, `driver-manager`, `pci-manager`, `acpi-manager`, `driver-host-nvme` |
+
+For compiled configuration and service manifests (`.hcr` v1), use `hive-reader`
+for zero-alloc `#![no_std]` walking or `huesos-hive` (`HiveImage`) — see
+[HIVE_FORMAT.md](HIVE_FORMAT.md) and [HIVE_TRANSPORT.md](HIVE_TRANSPORT.md).
 
 ---
 

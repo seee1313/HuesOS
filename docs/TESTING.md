@@ -21,6 +21,18 @@ This runs, e.g.:
 - `huesos-pmm`: allocate/free frames against a fake physical backing buffer,
   OOM behavior, `reserve_range`.
 - `huesos-elf`: malformed input, alignment helpers, optional real init ELF.
+- `huesos-pe`: PE32+ parsing, relocation/import/export resolution, `.pdata`/
+  `.xdata` virtual unwinding, and `huesos_pe::srwlock` (deadlock-free
+  `RTL_SRWLOCK` futex state machine with deterministic lost-CAS checks plus
+  8-thread contended exclusive and mixed shared/exclusive stress tests).
+- `huesos-hive` & standalone `hive/` (`hive-reader`, `hive-core`, `hive-host`):
+  zero-alloc `.hcr` v1 decoding, canonical Merkle root, DAG commits, rollback,
+  `.hrl`/modified-JSON compilers (including linear handle ownership), hardened
+  line-protocol server, atomic persistence, `0600` Unix sockets, and AES-256-GCM
+  encryption (`crypto` feature on `huesos-hive`). `scripts/test-host.sh` runs
+  both `hsh/` and `hive/` workspace suites alongside the root workspace.
+- `huesos-bootux`: boot UX config, progress weighting, gradient painting, and
+  zero-alloc `hive_config` decoding over `hive-reader`.
 - `huesos-object`: VMO R/W, OOM without panic, handle tables, channel peer
   delivery regression.
 - `huesos-fat` / `huesos-alloc`: exercised in the same pinned-toolchain host
@@ -107,18 +119,19 @@ ranges are limited to ABI-bound rejection; fault recovery still needs QEMU.
 
 ## Static gates (`make audit-check`)
 
-Nine repository checks run before every PR and in CI. They exist because
+Ten repository checks run before every PR and in CI. They exist because
 each one encodes a rule that a reviewer had already failed to enforce by
 reading:
 
 ```bash
-make audit-check     # all nine
+make audit-check     # all ten
 make fmt-check       # the last one on its own
 ```
 
 | Gate | Rule it enforces |
 |------|------------------|
 | `check-safety-budget.py` | `unsafe` count per crate may not exceed the pinned budget in `safety-budget.json`; raising it is a deliberate, reviewed act |
+| `tools/hive/make_hives.py --check` | shipped `.hcr` hives in `hives/` match their `.hrl` sources byte-for-byte with valid `hive-merkle-v1` roots and DAG commits |
 | `check-lock-policy.py` | kernel, arch and uACPI use ranked locks, so lock order stays checkable |
 | `check-policy-crates.py` | every policy crate is a workspace member, forbids `unsafe`, has host tests and a current design doc |
 | `check-hues-async-noalloc.py` | `crates/hues-async/**` never allocates — no `alloc`, no heap collection, tests included |
