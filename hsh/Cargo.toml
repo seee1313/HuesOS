@@ -2,6 +2,7 @@
 members = [
     "crates/hsh-core",
     "crates/hsh-linux",
+    "crates/hsh-windows",
 ]
 default-members = ["crates/hsh-linux"]
 resolver = "2"
