@@ -108,7 +108,12 @@ impl HiveFile {
     /// v1 `CommitEntry` table; `from_bytes` therefore hashes with `""`. To
     /// guarantee serialized DAG commits always verify byte-for-byte after
     /// reload, `commit()` hashes the on-disk canonical form (message `""`).
-    pub fn commit(&mut self, tree: TreeNode, timestamp: u64, message: impl Into<String>) -> [u8; HASH_LEN] {
+    pub fn commit(
+        &mut self,
+        tree: TreeNode,
+        timestamp: u64,
+        message: impl Into<String>,
+    ) -> [u8; HASH_LEN] {
         let parent_hash = self
             .commits
             .get(self.head)

@@ -21,7 +21,9 @@ fn main() -> ExitCode {
             "--endpoint" => match args.next().and_then(|s| Endpoint::parse(&s)) {
                 Some(ep) => endpoint = ep,
                 None => {
-                    eprintln!("hived: bad --endpoint (expected unix://..., pipe:..., or tcp://...)");
+                    eprintln!(
+                        "hived: bad --endpoint (expected unix://..., pipe:..., or tcp://...)"
+                    );
                     return ExitCode::from(2);
                 }
             },

@@ -210,7 +210,7 @@ fn cmd_set(args: &[String]) {
         Err(e) => fail(&format!("{file}: {e}")),
     };
     tree.set(path, value);
-    let hash = hf.commit(tree, ts, &format!("set {path}"));
+    let hash = hf.commit(tree, ts, format!("set {path}"));
     save_hive(file, &hf);
     println!("OK {}", hex(&hash));
 }

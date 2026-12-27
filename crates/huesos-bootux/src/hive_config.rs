@@ -16,9 +16,7 @@
 
 use crate::config::InitConfig;
 
-pub use hive_reader::{
-    KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_HANDLE_REF, KIND_INT, KIND_STRING,
-};
+pub use hive_reader::{KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_HANDLE_REF, KIND_INT, KIND_STRING};
 
 const MAX_PATH: usize = 160;
 

@@ -38,7 +38,10 @@ fn main() {
                     std::process::exit(2);
                 }
             }
-            "--endpoint" => match args.next().and_then(|s| hive_core::transport::Endpoint::parse(&s)) {
+            "--endpoint" => match args
+                .next()
+                .and_then(|s| hive_core::transport::Endpoint::parse(&s))
+            {
                 Some(ep) => endpoint = ep,
                 None => {
                     eprintln!("hived: bad --endpoint (expected unix://.., pipe:.., or tcp://..)");

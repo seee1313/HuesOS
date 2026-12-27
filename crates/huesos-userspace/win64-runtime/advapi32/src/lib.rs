@@ -9,7 +9,7 @@ use core::panic::PanicInfo;
 use core::ptr;
 
 use hive_reader::{
-    HiveImage, ValueView, KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_HANDLE_REF, KIND_INT, KIND_STRING,
+    HiveImage, KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_HANDLE_REF, KIND_INT, KIND_STRING, ValueView,
 };
 use huesos_pe::win64_abi::{ERROR_INSUFFICIENT_BUFFER, FALSE, PeHostApi, TRUE};
 
@@ -133,9 +133,7 @@ fn resolve_subkey(img: &HiveImage<'static>, base: u32, sub: &[u8]) -> Option<u32
         while i < sub.len() && sub[i] != b'\\' && sub[i] != b'/' {
             i += 1;
         }
-        cur = img
-            .child_dir_ignore_ascii_case(cur, &sub[start..i])
-            .ok()?;
+        cur = img.child_dir_ignore_ascii_case(cur, &sub[start..i]).ok()?;
     }
     Some(cur)
 }

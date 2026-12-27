@@ -30,7 +30,11 @@ pub mod transport;
 pub use writer::write_hcr;
 
 /// Single-commit `.hcr` writer matching the historical `huesos-hive` helper signature.
-pub fn write_hcr_with_commit(root: &TreeNode, timestamp: u64, message: &str) -> alloc::vec::Vec<u8> {
+pub fn write_hcr_with_commit(
+    root: &TreeNode,
+    timestamp: u64,
+    message: &str,
+) -> alloc::vec::Vec<u8> {
     let mut hive = HiveFile::new();
     hive.commit(root.clone(), timestamp, message);
     hive.to_bytes()

@@ -352,17 +352,26 @@ pub fn run_daemon(hive_path: &Path, endpoint: &Endpoint, create: bool) -> io::Re
     match endpoint {
         Endpoint::Tcp(addr) => {
             let listener = TcpListener::bind(addr)?;
-            eprintln!("[hived] listening on tcp://{addr} (hive: {})", hive_path.display());
+            eprintln!(
+                "[hived] listening on tcp://{addr} (hive: {})",
+                hive_path.display()
+            );
             serve_tcp_listener(listener, state, shutdown)
         }
         #[cfg(unix)]
         Endpoint::UnixSocket(path) => {
-            eprintln!("[hived] listening on unix://{path} (mode 0600, hive: {})", hive_path.display());
+            eprintln!(
+                "[hived] listening on unix://{path} (mode 0600, hive: {})",
+                hive_path.display()
+            );
             serve_unix_path(Path::new(path), state, shutdown)
         }
         #[cfg(windows)]
         Endpoint::NamedPipe(name) => {
-            eprintln!("[hived] listening on pipe:{name} (owner+SYSTEM DACL, hive: {})", hive_path.display());
+            eprintln!(
+                "[hived] listening on pipe:{name} (owner+SYSTEM DACL, hive: {})",
+                hive_path.display()
+            );
             win_pipe::serve_named_pipe(name, state, shutdown)
         }
         other => Err(io::Error::new(
@@ -505,7 +514,8 @@ mod win_pipe {
             }
             if buf.len() >= max_len {
                 // Drain until newline.
-                while unsafe { ReadFile(pipe, byte.as_mut_ptr(), 1, &mut read, ptr::null_mut()) } != 0
+                while unsafe { ReadFile(pipe, byte.as_mut_ptr(), 1, &mut read, ptr::null_mut()) }
+                    != 0
                     && read == 1
                     && byte[0] != b'\n'
                 {}

@@ -80,7 +80,10 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 let s = args
                     .get(i + 1)
                     .ok_or_else(|| "compile: missing --timestamp value".to_string())?;
-                ts = Some(s.parse::<u64>().map_err(|_| "compile: bad --timestamp".to_string())?);
+                ts = Some(
+                    s.parse::<u64>()
+                        .map_err(|_| "compile: bad --timestamp".to_string())?,
+                );
                 i += 2;
             }
             other => return Err(format!("compile: unknown flag `{other}`")),
@@ -108,7 +111,9 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     }
     let raw = fs::read(&args[0]).map_err(|e| format!("read {}: {e}", args[0]))?;
     let img = HiveImage::new(&raw).map_err(|e| format!("open {}: {e}", args[0]))?;
-    let val = img.get(&args[1]).map_err(|e| format!("get {}: {e}", args[1]))?;
+    let val = img
+        .get(&args[1])
+        .map_err(|e| format!("get {}: {e}", args[1]))?;
     println!("{}", format_value(&val));
     Ok(())
 }
@@ -119,7 +124,9 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
     }
     let mut hive = load_hive(&args[0])?;
     let val = parse_typed_value(&args[2]).ok_or_else(|| "bad value spec".to_string())?;
-    let mut tree = hive.head_tree().unwrap_or_else(|_| hive_core::TreeNode::new(""));
+    let mut tree = hive
+        .head_tree()
+        .unwrap_or_else(|_| hive_core::TreeNode::new(""));
     tree.set(&args[1], val);
     let hash = hive.commit(tree, now_ts(), format!("set {}", args[1]));
     save_hive(&args[0], &hive)?;
@@ -179,8 +186,14 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let b = parse_hash(&args[2])?;
     let rows = hive.diff(&a, &b).map_err(|e| format!("diff: {e}"))?;
     for (path, old, new) in rows {
-        let o = old.as_ref().map(format_value).unwrap_or_else(|| "none".into());
-        let n = new.as_ref().map(format_value).unwrap_or_else(|| "none".into());
+        let o = old
+            .as_ref()
+            .map(format_value)
+            .unwrap_or_else(|| "none".into());
+        let n = new
+            .as_ref()
+            .map(format_value)
+            .unwrap_or_else(|| "none".into());
         println!("{path}: {o} -> {n}");
     }
     Ok(())

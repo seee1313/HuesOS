@@ -75,18 +75,27 @@ fn rejects_corrupt_dag_and_forward_parent() {
     // Flip head_commit in header past commit_count -> CorruptGraph.
     let mut bad_head = f.to_bytes();
     bad_head[32..36].copy_from_slice(&5u32.to_le_bytes());
-    assert_eq!(HiveFile::from_bytes(&bad_head).err(), Some(HiveError::CorruptGraph));
+    assert_eq!(
+        HiveFile::from_bytes(&bad_head).err(),
+        Some(HiveError::CorruptGraph)
+    );
     assert!(HiveImage::new(&bad_head).is_err());
 
     // Flip header merkle_root -> mismatch with HEAD commit.
     let mut bad_merkle = f.to_bytes();
     bad_merkle[56] ^= 1;
-    assert_eq!(HiveFile::from_bytes(&bad_merkle).err(), Some(HiveError::CorruptGraph));
+    assert_eq!(
+        HiveFile::from_bytes(&bad_merkle).err(),
+        Some(HiveError::CorruptGraph)
+    );
 
     // Genesis commit with non-zero parent -> CorruptGraph.
     let mut bad_root = f.to_bytes();
     bad_root[HEADER_LEN + 32] ^= 1;
-    assert_eq!(HiveFile::from_bytes(&bad_root).err(), Some(HiveError::CorruptGraph));
+    assert_eq!(
+        HiveFile::from_bytes(&bad_root).err(),
+        Some(HiveError::CorruptGraph)
+    );
     let _ = h1;
 }
 
@@ -129,8 +138,14 @@ fn server_hardened_framing_and_watch_boundaries() {
     let got = srv.handle_line(1, "GET /msg/text", 11);
     assert_eq!(got, r"OK str=line1\nline2\r\\ok");
     // Unrecognized escape or raw embedded newline rejected.
-    assert_eq!(srv.handle_line(1, "GET /msg/text\nPING", 12), "ERR bad-request");
-    assert_eq!(srv.handle_line(1, r"SET /msg/bad str=oops\q", 12), "ERR bad-value");
+    assert_eq!(
+        srv.handle_line(1, "GET /msg/text\nPING", 12),
+        "ERR bad-request"
+    );
+    assert_eq!(
+        srv.handle_line(1, r"SET /msg/bad str=oops\q", 12),
+        "ERR bad-value"
+    );
 
     // Oversize line rejected.
     let huge = format!("GET /{}", "a".repeat(MAX_LINE_BYTES + 10));
@@ -144,7 +159,10 @@ fn server_hardened_framing_and_watch_boundaries() {
     assert_eq!(diff, "END");
 
     // WATCH prefix boundary: /services/wlan must NOT match /services/wlan2.
-    assert_eq!(srv.handle_line(2, "WATCH /services/wlan", 16), "OK watching");
+    assert_eq!(
+        srv.handle_line(2, "WATCH /services/wlan", 16),
+        "OK watching"
+    );
     let _ = srv.handle_line(1, "SET /services/wlan2/x int=1", 17);
     assert!(srv.drain_notifications().is_empty());
     let _ = srv.handle_line(1, "SET /services/wlan/x int=2", 18);
@@ -169,7 +187,9 @@ fn serve_one_rolls_back_on_persist_failure() {
     // Persist fails -> reply ERR persist-failed and state MUST roll back!
     let mut fail_io = MemoryTransport::with_lines(&["SET /k str=should_rollback"]);
     assert_eq!(
-        serve_one(&mut srv, 1, &mut fail_io, 2, |_| Err(HiveError::Io("disk full".into()))),
+        serve_one(&mut srv, 1, &mut fail_io, 2, |_| Err(HiveError::Io(
+            "disk full".into()
+        ))),
         Ok(true)
     );
     assert_eq!(fail_io.outgoing, vec!["ERR persist-failed"]);

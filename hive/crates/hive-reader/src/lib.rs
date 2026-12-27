@@ -14,7 +14,7 @@ pub use format::{
     fnv1a, CommitEntry, Header, NodeEntry, ReadError, ValueEntry, COMMIT_SIZE, FLAG_COMMIT_GRAPH,
     FLAG_ENCRYPTED, HASH_LEN, HEADER_LEN, KEY_LEN, KIND_BOOL, KIND_BYTES, KIND_CAPS,
     KIND_ENCRYPTED, KIND_HANDLE_REF, KIND_INT, KIND_STRING, MAGIC, NODE_ENCRYPTED, NODE_HAS_CAPS,
-    NODE_IS_DIR, NODE_SIZE, NONE_U32, NONCE_LEN, TAG_LEN, VALUE_ENCRYPTED, VALUE_SIZE, VERSION,
+    NODE_IS_DIR, NODE_SIZE, NONCE_LEN, NONE_U32, TAG_LEN, VALUE_ENCRYPTED, VALUE_SIZE, VERSION,
 };
 pub use image::{for_each_value, HiveImage, ValueView, MAX_WALK_DEPTH, MAX_WALK_PATH};
 
@@ -101,7 +101,10 @@ mod tests {
     fn rejects_bad_head_commit_and_overflow() {
         let mut buf = [0u8; 512];
         let len = write_minimal_hcr(&mut buf, 1, 1);
-        assert_eq!(HiveImage::new(&buf[..len]).err(), Some(ReadError::CorruptGraph));
+        assert_eq!(
+            HiveImage::new(&buf[..len]).err(),
+            Some(ReadError::CorruptGraph)
+        );
 
         let len = write_minimal_hcr(&mut buf, 0, 0);
         assert_eq!(HiveImage::new(&buf[..len]).err(), Some(ReadError::NotFound));
@@ -110,13 +113,17 @@ mod tests {
         let mut buf2 = [0u8; 512];
         let len2 = write_minimal_hcr(&mut buf2, 0, 1);
         buf2[HEADER_LEN + 104..HEADER_LEN + 112].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(HiveImage::new(&buf2[..len2]).err(), Some(ReadError::OutOfBounds));
+        assert_eq!(
+            HiveImage::new(&buf2[..len2]).err(),
+            Some(ReadError::OutOfBounds)
+        );
 
         // Corrupt child_count / first_child to cause u32 overflow.
         let mut buf3 = [0u8; 512];
         let len3 = write_minimal_hcr(&mut buf3, 0, 1);
         let snap_off = HEADER_LEN + COMMIT_SIZE;
-        buf3[snap_off + 20..snap_off + 24].copy_from_slice(&u32::MAX.checked_sub(1).unwrap_or(0).to_le_bytes());
+        buf3[snap_off + 20..snap_off + 24]
+            .copy_from_slice(&u32::MAX.checked_sub(1).unwrap_or(0).to_le_bytes());
         buf3[snap_off + 24..snap_off + 28].copy_from_slice(&5u32.to_le_bytes());
         let img = HiveImage::new(&buf3[..len3]);
         assert!(img.is_ok());
@@ -153,7 +160,10 @@ mod tests {
         let mut buf = [0u8; 512];
         let len = write_minimal_hcr(&mut buf, 0, 1);
         buf[HEADER_LEN + 104..HEADER_LEN + 112].copy_from_slice(&(HEADER_LEN as u64).to_le_bytes());
-        assert_eq!(HiveImage::new(&buf[..len]).err(), Some(ReadError::CorruptGraph));
+        assert_eq!(
+            HiveImage::new(&buf[..len]).err(),
+            Some(ReadError::CorruptGraph)
+        );
     }
 
     #[test]
@@ -161,7 +171,10 @@ mod tests {
         let mut buf = [0u8; 512];
         let len = write_minimal_hcr(&mut buf, 0, 1);
         buf[16..20].copy_from_slice(&64u32.to_le_bytes());
-        assert_eq!(HiveImage::new(&buf[..len]).err(), Some(ReadError::CorruptGraph));
+        assert_eq!(
+            HiveImage::new(&buf[..len]).err(),
+            Some(ReadError::CorruptGraph)
+        );
         assert_eq!(HiveImage::new(&buf[..10]).err(), Some(ReadError::BadMagic));
     }
 }

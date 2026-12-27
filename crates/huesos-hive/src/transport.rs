@@ -42,15 +42,15 @@ impl Endpoint {
     pub fn default_for_platform() -> Self {
         #[cfg(target_os = "none")]
         {
-            return Self::HuesosBootstrap;
+            Self::HuesosBootstrap
         }
         #[cfg(target_os = "windows")]
         {
-            return Self::WindowsPipe(WINDOWS_PIPE_PATH.to_string());
+            Self::WindowsPipe(WINDOWS_PIPE_PATH.to_string())
         }
         #[cfg(all(not(target_os = "none"), not(target_os = "windows")))]
         {
-            return Self::UnixSocket(UNIX_SOCKET_PATH.to_string());
+            Self::UnixSocket(UNIX_SOCKET_PATH.to_string())
         }
     }
 
@@ -105,14 +105,12 @@ pub fn serve_one<T: LineTransport>(
             None
         };
         let response = server.handle_line(transport.id(), &line, now_secs());
-        if mutating && response.starts_with("OK ") {
-            if persist(server).is_err() {
-                if let Some(cp) = cp {
-                    server.restore_checkpoint(cp);
-                }
-                transport.write_line("ERR persist-failed")?;
-                continue;
+        if mutating && response.starts_with("OK ") && persist(server).is_err() {
+            if let Some(cp) = cp {
+                server.restore_checkpoint(cp);
             }
+            transport.write_line("ERR persist-failed")?;
+            continue;
         }
         for part in response.split('\n') {
             transport.write_line(part)?;

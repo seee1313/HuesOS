@@ -203,7 +203,5 @@ fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Split a path on `/` and `\`, skipping empty segments.
 pub fn split_path(path: &str) -> Vec<&str> {
-    path.split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .collect()
+    path.split(['/', '\\']).filter(|s| !s.is_empty()).collect()
 }

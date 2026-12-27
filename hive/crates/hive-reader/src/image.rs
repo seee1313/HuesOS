@@ -180,7 +180,10 @@ impl<'a> HiveImage<'a> {
         let rel = (idx as usize)
             .checked_mul(VALUE_SIZE)
             .ok_or(ReadError::OutOfBounds)?;
-        let off = self.nodes_end.checked_add(rel).ok_or(ReadError::OutOfBounds)?;
+        let off = self
+            .nodes_end
+            .checked_add(rel)
+            .ok_or(ReadError::OutOfBounds)?;
         let end = off.checked_add(VALUE_SIZE).ok_or(ReadError::OutOfBounds)?;
         let bytes = self.snapshot.get(off..end).ok_or(ReadError::OutOfBounds)?;
         ValueEntry::decode(bytes)
@@ -450,7 +453,10 @@ impl<'a> HiveImage<'a> {
     ///
     /// Paths longer than `MAX_WALK_PATH` bytes are skipped (never truncated
     /// into a colliding path!). Returns `Err` if snapshot structure is invalid.
-    pub fn for_each_value<F: FnMut(&[u8], ValueView<'a>)>(&self, mut f: F) -> Result<(), ReadError> {
+    pub fn for_each_value<F: FnMut(&[u8], ValueView<'a>)>(
+        &self,
+        mut f: F,
+    ) -> Result<(), ReadError> {
         if self.node_count == 0 {
             return Ok(());
         }

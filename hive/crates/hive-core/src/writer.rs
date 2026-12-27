@@ -339,7 +339,9 @@ fn build_node(
                 }
                 KIND_INT => Value::Int(ve.int_value),
                 KIND_BOOL => Value::Bool(ve.int_value != 0),
-                KIND_BYTES => Value::Bytes(pool_slice(snapshot, ve.data_offset, ve.data_len)?.to_vec()),
+                KIND_BYTES => {
+                    Value::Bytes(pool_slice(snapshot, ve.data_offset, ve.data_len)?.to_vec())
+                }
                 KIND_HANDLE_REF => {
                     Value::HandleRef(pool_utf8(snapshot, ve.data_offset, ve.data_len)?.to_string())
                 }

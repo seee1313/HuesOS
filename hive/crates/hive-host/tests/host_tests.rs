@@ -13,16 +13,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hive_core::server::MAX_LINE_BYTES;
 use hive_core::HiveFile;
-use hive_host::{
-    atomic_write, read_line_bounded, serve_tcp_listener, LineRead, SharedDaemon,
-};
+use hive_host::{atomic_write, read_line_bounded, serve_tcp_listener, LineRead, SharedDaemon};
 
 fn unique_tmp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("hive-host-test-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "hive-host-test-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -66,7 +67,10 @@ fn atomic_write_replaces_cleanly_without_leftover_tmp() {
     let path = dir.join("test.hcr");
     assert!(atomic_write(&path, b"first").is_ok());
     assert!(atomic_write(&path, b"second-payload").is_ok());
-    assert_eq!(fs::read(&path).ok().as_deref(), Some(&b"second-payload"[..]));
+    assert_eq!(
+        fs::read(&path).ok().as_deref(),
+        Some(&b"second-payload"[..])
+    );
     let entries: Vec<String> = fs::read_dir(&dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -114,7 +118,10 @@ fn tcp_daemon_dag_watch_framing_and_restart() {
             return;
         }
     };
-    let state = Arc::new(Mutex::new(SharedDaemon::new(HiveFile::new(), hive_path.clone())));
+    let state = Arc::new(Mutex::new(SharedDaemon::new(
+        HiveFile::new(),
+        hive_path.clone(),
+    )));
     let shutdown = Arc::new(AtomicBool::new(false));
     let st = Arc::clone(&state);
     let sd = Arc::clone(&shutdown);
@@ -161,7 +168,10 @@ fn tcp_daemon_dag_watch_framing_and_restart() {
     let h2 = s2.trim_start_matches("OK ").to_string();
 
     // Rollback to h1, then commit a sibling branch h3 -> valid DAG on disk!
-    assert_eq!(send_cmd(&mut c1, &mut r1, &format!("ROLLBACK {h1}")), format!("OK {h1}"));
+    assert_eq!(
+        send_cmd(&mut c1, &mut r1, &format!("ROLLBACK {h1}")),
+        format!("OK {h1}")
+    );
     let s3 = send_cmd(&mut c1, &mut r1, "SET /svc/ch int=36");
     assert!(s3.starts_with("OK "), "{s3}");
     let h3 = s3.trim_start_matches("OK ").to_string();
@@ -174,12 +184,17 @@ fn tcp_daemon_dag_watch_framing_and_restart() {
 
     let diff_lines = send_multiline(&mut c1, &mut r1, &format!("DIFF {h2} {h3}"));
     assert_eq!(diff_lines.last().map(|s| s.as_str()), Some("END"));
-    assert!(diff_lines.iter().any(|l| l.contains("/svc/ch int=11 -> int=36")));
+    assert!(diff_lines
+        .iter()
+        .any(|l| l.contains("/svc/ch int=11 -> int=36")));
 
     // Oversize line returns ERR line-too-long without disconnecting!
     let huge = format!("GET /{}", "a".repeat(MAX_LINE_BYTES + 32));
     assert_eq!(send_cmd(&mut c1, &mut r1, &huge), "ERR line-too-long");
-    assert_eq!(send_cmd(&mut c1, &mut r1, "GET /svc/msg"), r"OK str=hello\nworld");
+    assert_eq!(
+        send_cmd(&mut c1, &mut r1, "GET /svc/msg"),
+        r"OK str=hello\nworld"
+    );
 
     drop(c1);
     drop(c2);

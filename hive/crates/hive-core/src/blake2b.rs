@@ -15,8 +15,6 @@
 //! no allocation required by the core API (the convenience helpers use
 //! `alloc` behind the default feature set, mirroring sibling crates).
 
-
-
 use alloc::vec::Vec;
 
 /// Digest size of BLAKE2b-512 in bytes.
