@@ -1,14 +1,16 @@
 # `.hrl` — HIVE Registry Lang
 
 `.hrl` is the source language compiled to `.hcr`
-([HIVE_FORMAT.md](HIVE_FORMAT.md)) by `hivectl compile` (or the
-`huesos-hive` crate). It is Haskell-*like* in feel — algebraic types,
+([HIVE_FORMAT.md](HIVE_FORMAT.md)) by `hivectl compile` (standalone
+`hive/crates/hive-host` or workspace `tools/hivectl`), `hive-core`, or the
+`huesos-hive` facade crate. It is Haskell-*like* in feel — algebraic types,
 pattern matching, pure functions, `let ... in`, `match ... with` — but
 deliberately pragmatic: strict evaluation, no GC, no lazy semantics, no
 monads, no typeclasses, no higher-kinded types. No academic nonsense.
 
-Implementation: `crates/huesos-hive/src/hrl/` (lexer → parser → type &
-ownership checker → SSA lowering + optimizer → constant evaluator).
+Implementation: `hive/crates/hive-core/src/hrl/` (lexer → parser → type &
+linear-ownership checker → direct constant evaluator; re-exported as
+`huesos_hive::hrl` behind the `compiler` feature).
 
 ## Declarations
 
@@ -74,10 +76,12 @@ errors (`Ownership`). Returning the handle counts as the move.
 
 ## Pipeline
 
-`parse → check_program (types + ownership) → SSA lower → constant fold →
-dead-code elimination → string interning → evaluate → TreeNode → .hcr`.
-The SSA passes run on every key expression; non-constant expressions
-(operator/call trees over literals) are folded before evaluation.
+`lex → parse → check_program (types + linear ownership) → eval_expr → TreeNode → .hcr`.
+Functions are inlined directly during evaluation (depth-capped at 64). Linear
+handle ownership checks branch-cloned `if`/`match` arms, detects shadowing
+leaks, and validates `fn` return types. `hive/crates/hive-core/src/hrl/ssa.rs`
+remains in tree as an optional standalone IR module and is not wired into
+`compile_hrl`.
 
 ## Examples in tree
 

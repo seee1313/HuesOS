@@ -806,11 +806,11 @@ claims about the whole kernel.
 - `2118719`: added `TaskDirectory::published_id(slot)` so inbox-drain paths
   can recover the full TaskId from a slot number without a prior locate call.
 
-- `scripts/restore-arena-env.sh` is kept OUT of the repository per owner
-  request; the copy used in this workspace lives at
-  `~/workspace-tools/restore-arena-env.sh` and restores rustup, cargo tools,
-  system packages, git metadata, executable bits, and the persistent SSH key
-  from `$HOME/.ssh/huesos_deploy`.
+- `scripts/restore-dev-env.sh` is checked into the repository and restores
+  the pinned `nightly-2026-03-01` toolchain, `rust-src`/`rustfmt`/`clippy`/
+  `llvm-tools`, optional QEMU/ISO/TPM packages, cargo-audit/cargo-fuzz, and
+  executable bits (it supersedes the older external `restore-arena-env.sh`
+  helper).
 
 - Remote operation inbox integration (replacing the synchronous token protocol
   with allocation-free async bitmap wake/kill/policy operations).

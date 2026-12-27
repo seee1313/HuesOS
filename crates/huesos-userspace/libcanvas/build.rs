@@ -70,7 +70,9 @@ fn main() {
         .flag("-fvisibility=hidden")
         .flag("-Wno-unused-parameter")
         .flag("-Wno-missing-field-initializers")
-        .flag("-Wno-attributes");
+        .flag("-Wno-attributes")
+        // Upstream Scudo checks `if (&computeHardwareCRC32 && ...)` for weak hooks.
+        .flag("-Wno-address");
 
     if let Some(inc) = gcc_include {
         build.flag("-isystem").flag(inc);

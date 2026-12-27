@@ -11,6 +11,7 @@
 #[cfg(test)]
 extern crate alloc;
 
+pub mod srwlock;
 pub mod unwind;
 pub mod win64_abi;
 

@@ -3,6 +3,20 @@
 
 #include <stdint.h>
 
+#if defined(__LP64__)
+#ifndef PRId64
+#define PRId64 "ld"
+#endif
+#ifndef PRIu64
+#define PRIu64 "lu"
+#endif
+#ifndef PRIx64
+#define PRIx64 "lx"
+#endif
+#ifndef PRIX64
+#define PRIX64 "lX"
+#endif
+#else
 #ifndef PRId64
 #define PRId64 "lld"
 #endif
@@ -14,6 +28,7 @@
 #endif
 #ifndef PRIX64
 #define PRIX64 "llX"
+#endif
 #endif
 #ifndef PRId32
 #define PRId32 "d"

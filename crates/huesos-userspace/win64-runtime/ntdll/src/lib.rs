@@ -277,8 +277,6 @@ pub unsafe extern "win64" fn RtlDeleteCriticalSection(cs: *mut RtlCriticalSectio
 // Slim Reader/Writer Lock (`RTL_SRWLOCK`) & Condition Variable
 // ============================================================================
 
-const SRW_EXCLUSIVE_LOCKED: u32 = 0xffff_ffff;
-
 #[inline]
 unsafe fn srw_word(lock: *mut RtlSrwLock) -> &'static AtomicU32 {
     // SAFETY: `RtlSrwLock` is 8-byte aligned (`usize`), so its low 32 bits are 4-byte aligned.
@@ -299,15 +297,7 @@ pub unsafe extern "win64" fn RtlTryAcquireSRWLockExclusive(lock: *mut RtlSrwLock
         return 0;
     }
     let w = unsafe { srw_word(lock) };
-    u8::from(
-        w.compare_exchange(
-            0,
-            SRW_EXCLUSIVE_LOCKED,
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        )
-        .is_ok(),
-    )
+    u8::from(huesos_pe::srwlock::try_acquire_exclusive(w))
 }
 
 #[unsafe(no_mangle)]
@@ -316,29 +306,13 @@ pub unsafe extern "win64" fn RtlAcquireSRWLockExclusive(lock: *mut RtlSrwLock) {
         return;
     }
     let w = unsafe { srw_word(lock) };
-    loop {
-        let cur = w.load(Ordering::Relaxed);
-        if cur == 0 {
-            if w.compare_exchange(
-                0,
-                SRW_EXCLUSIVE_LOCKED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-            {
-                return;
-            }
-            // Retry immediately: sleeping on `cur == 0` when the lock is free
-            // (after a lost CAS or release+wake) would deadlock forever.
-            continue;
-        }
+    huesos_pe::srwlock::acquire_exclusive(w, |atom, expected| {
         if let Some(h) = host() {
-            let _ = (h.futex_wait)(w as *const AtomicU32 as *const u32, cur, INFINITE);
+            let _ = (h.futex_wait)(atom as *const AtomicU32 as *const u32, expected, INFINITE);
         } else {
             core::hint::spin_loop();
         }
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -347,10 +321,11 @@ pub unsafe extern "win64" fn RtlReleaseSRWLockExclusive(lock: *mut RtlSrwLock) {
         return;
     }
     let w = unsafe { srw_word(lock) };
-    w.store(0, Ordering::Release);
-    if let Some(h) = host() {
-        let _ = (h.futex_wake)(w as *const AtomicU32 as *const u32, u32::MAX);
-    }
+    huesos_pe::srwlock::release_exclusive(w, |atom| {
+        if let Some(h) = host() {
+            let _ = (h.futex_wake)(atom as *const AtomicU32 as *const u32, u32::MAX);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -359,14 +334,7 @@ pub unsafe extern "win64" fn RtlTryAcquireSRWLockShared(lock: *mut RtlSrwLock) -
         return 0;
     }
     let w = unsafe { srw_word(lock) };
-    let mut cur = w.load(Ordering::Relaxed);
-    while cur < SRW_EXCLUSIVE_LOCKED - 1 {
-        match w.compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return 1,
-            Err(actual) => cur = actual,
-        }
-    }
-    0
+    u8::from(huesos_pe::srwlock::try_acquire_shared(w))
 }
 
 #[unsafe(no_mangle)]
@@ -375,23 +343,13 @@ pub unsafe extern "win64" fn RtlAcquireSRWLockShared(lock: *mut RtlSrwLock) {
         return;
     }
     let w = unsafe { srw_word(lock) };
-    loop {
-        let cur = w.load(Ordering::Relaxed);
-        if cur < SRW_EXCLUSIVE_LOCKED - 1 {
-            if w.compare_exchange(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
-            }
-            // Retry immediately instead of sleeping on a stale reader count or 0.
-            continue;
-        }
+    huesos_pe::srwlock::acquire_shared(w, |atom, expected| {
         if let Some(h) = host() {
-            let _ = (h.futex_wait)(w as *const AtomicU32 as *const u32, cur, INFINITE);
+            let _ = (h.futex_wait)(atom as *const AtomicU32 as *const u32, expected, INFINITE);
         } else {
             core::hint::spin_loop();
         }
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -400,11 +358,11 @@ pub unsafe extern "win64" fn RtlReleaseSRWLockShared(lock: *mut RtlSrwLock) {
         return;
     }
     let w = unsafe { srw_word(lock) };
-    if w.fetch_sub(1, Ordering::Release) == 1
-        && let Some(h) = host()
-    {
-        let _ = (h.futex_wake)(w as *const AtomicU32 as *const u32, u32::MAX);
-    }
+    huesos_pe::srwlock::release_shared(w, |atom| {
+        if let Some(h) = host() {
+            let _ = (h.futex_wake)(atom as *const AtomicU32 as *const u32, u32::MAX);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]

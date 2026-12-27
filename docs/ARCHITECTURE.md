@@ -58,9 +58,10 @@ storage:       huesos-hxfs, huesos-hxfs-proto, huesos-blobfs,
 net/bt/web:    huesos-net, huesos-tls, huesos-ieee80211,
                huesos-wpa, huesos-rtw88, huesos-bt, huesos-audio,
                huesos-eth, huesos-web
-loaders/shell: huesos-elf, huesos-pe, huesos-scudo, huesos-hsh
+loaders/shell: huesos-elf, huesos-pe, huesos-scudo, huesos-hsh, huesos-hive
+subtrees:      hsh/ (shell), hive/ (hive-reader, hive-core, hive-host)
 fuzzing:       huesos-decoder-fuzz, huesos-scudo-fuzz
-userspace:     libcanvas, huesos-std, init, driver-manager,
+userspace:     libcanvas, huesos-std, init, driver-manager, hived,
                acpi-manager, uacpi-runtime, pci-manager, pci-hotplug-test,
                driver-host-input, driver-host-nvme, driver-host-xhci,
                driver-host-snd, driver-host-eth, driver-host-ec, ec-sim,

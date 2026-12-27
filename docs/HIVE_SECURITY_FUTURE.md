@@ -4,13 +4,15 @@
 
 - `Value::Encrypted` = AES-256-GCM (`nonce(12) || ciphertext || tag(16)`),
   AAD = `path || generation_le64`. Implemented with the audited `aes-gcm`
-  0.10.3 crate behind the `crypto` feature of `huesos-hive`
-  (default-features=false consumers get no crypto code).
-- Nonces are derived deterministically from `Blake2b(key || aad ||
-  len || plaintext)` (`docs` warning in `crypto.rs`): equal
-  (key, aad, plaintext) triples reproduce the same ciphertext. For
-  live daemons, use `encrypt_with_nonce` with a random or sequenced
-  nonce, or fold a per-write sequence number into the AAD.
+  0.10.3 crate behind the `crypto` feature of the `huesos-hive` workspace
+  facade (`crates/huesos-hive/src/crypto.rs`); the standalone `hive/` subtree
+  and `default-features = false` consumers ship zero crypto dependencies.
+- Nonces in `huesos_hive::crypto::encrypt` are derived deterministically from
+  `Blake2b(domain || key || aad || len || plaintext)` (see the security note in
+  `crates/huesos-hive/src/crypto.rs`): equal `(key, aad, plaintext)` triples
+  reproduce the same ciphertext and therefore leak equality across writes. For
+  live daemons, use `encrypt_with_nonce` with a fresh CSPRNG nonce, or include
+  a monotonic generation/sequence number in the AAD via `build_aad`.
 - Keys are 32 bytes. On HuesOS they should be minted by the key broker
   and never baked into images; `hived` derives its key from
   `gen_random` when used live.

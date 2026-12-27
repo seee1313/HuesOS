@@ -14,11 +14,12 @@ treating roadmaps as current feature claims.
 4. [SHELL_AND_STD.md](SHELL_AND_STD.md) — `hsh`, `@caps` attenuation, `huesos-std`, and the 54 `coreutils` binaries & TUIs.
 5. [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md) — static ELF64, `/lib/ld-huesos.so` dynamic linking, and native Win64 PE32+ (`/lib/ld-pe.so` + system DLLs).
 6. [TESTING.md](TESTING.md) — host, static-safety, sanitizer, QEMU, and hardware test gates.
-7. [HARDWARE.md](HARDWARE.md)
+7. [HARDWARE.md](HARDWARE.md) — reported bare-metal smoke results and coverage limits.
 8. [HIVE_FORMAT.md](HIVE_FORMAT.md), [HIVE_HRL.md](HIVE_HRL.md),
    [HIVE_TRANSPORT.md](HIVE_TRANSPORT.md),
    [HIVE_SECURITY_FUTURE.md](HIVE_SECURITY_FUTURE.md) — HIVE compiled
-   registry (`.hcr`/`.hrl`), `hived` daemon, `hivectl` CLI. — reported bare-metal smoke results and coverage limits.
+   registry (`.hcr`/`.hrl`), standalone `hive/` subtree, `hived` daemon, and
+   `hivectl` CLI.
 
 ## Kernel, SMP, and safety boundaries
 

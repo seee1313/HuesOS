@@ -27,9 +27,11 @@ markers. So the split is:
 
 Two sources, in increasing priority:
 
-1. `/etc/init.conf` in BOOTFS. Init already reads BOOTFS for driver
-   manifests, so this needs no new plumbing and is editable by
-   rebuilding the image.
+1. `/etc/init.hcr` in BOOTFS (compiled from `hives/init.hrl`, replacing the
+   legacy `/etc/init.conf` text file). Init reads it via the zero-alloc
+   `huesos-bootux::hive_config` walker over `hive-reader`; it is editable by
+   editing `hives/init.hrl`, regenerating with `python3 tools/hive/make_hives.py`,
+   and rebuilding the image.
 2. The HBI kernel command line, via `init.*` keys. The kernel now
    installs the cmdline bytes into the init process as a read-only
    VMO at `INIT_CMDLINE_HANDLE`, the same mechanism already used for

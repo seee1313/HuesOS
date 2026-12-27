@@ -63,12 +63,19 @@ machine.
   IOMMU isolation, PS/2 + USB keyboard/mouse multiplexing in `driver-manager`,
   zero-bus-traffic `HUSB` v1 inventory (`lsusb`), and `#![forbid(unsafe_code)]`
   `huesos-fat` (FAT16/FAT32 + VFAT LFN R/W) transparently mounted at `/mnt/usb0`.
+- ✅ **HIVE Compiled Registry (`.hcr` v1)**: standalone zero-dependency
+  `hive/` subtree (`hive-reader`, `hive-core`, `hive-host`) shared by
+  `huesos-bootux`, Win64 `advapi32.dll`, `huesos-hive` (optional AES-256-GCM
+  `crypto` feature), Ring-3 `hived`, and `hivectl`, with canonical
+  `hive-merkle-v1` roots, real DAG commits, `.hrl`/modified-JSON compilers,
+  and hardened line framing (`docs/HIVE_FORMAT.md`, `docs/HIVE_TRANSPORT.md`).
 - ✅ **Dynamic ELF64 & Native Win64 PE32+ loaders**: `/lib/ld-huesos.so`
   (`BIND_NOW`, full `RELRO`, TLS, `canvas_dlopen_*`, shared `/lib/libcanvas.so`)
   and `/lib/ld-pe.so` + native `x86_64-huesos-pe64` system DLLs (`ntdll.dll`,
   `kernel32.dll`, `ucrtbase.dll`, `msvcrt.dll`, `ws2_32.dll`, `bcrypt.dll`,
-  `advapi32.dll`) with Ring-3 `GS_BASE` (`TEB`/`PEB`) and `.pdata`/`.xdata` SEH
-  unwinding (`huesos-pe`).
+  `advapi32.dll`) with Ring-3 `GS_BASE` (`TEB`/`PEB`), `.pdata`/`.xdata` SEH
+  unwinding (`huesos-pe`), deadlock-free `huesos_pe::srwlock`, and read-only
+  `win64.hcr` registry redirection.
 - ✅ **Userspace Networking, Wi-Fi, TLS 1.3 & `surf` Web Browser**:
   `#![forbid(unsafe_code)]` `huesos-net` (`Ethernet`/`ARP`/`IPv4`/`ICMP`/`UDP`/
   `DHCP`/`DNS`/`TCP`) inside `net-service` (VirtIO 1.0 Modern PCIe NIC +
@@ -211,19 +218,22 @@ HuesOS/
 │   ├── huesos-ec-vm, huesos-ec-proto
 │   ├── huesos-net, huesos-tls, huesos-ieee80211, huesos-wpa, huesos-rtw88,
 │   │   huesos-bt, huesos-audio, huesos-eth, huesos-web
-│   ├── huesos-elf, huesos-pe, huesos-scudo, huesos-hsh
+│   ├── huesos-elf, huesos-pe, huesos-scudo, huesos-hsh, huesos-hive
 │   ├── huesos-decoder-fuzz, huesos-scudo-fuzz
 │   └── huesos-userspace/
 │       ├── libcanvas, huesos-std
-│       ├── init, driver-manager, acpi-manager, pci-manager, uacpi-runtime
+│       ├── init, driver-manager, hived, acpi-manager, pci-manager, uacpi-runtime
 │       ├── driver-host-input, driver-host-nvme, driver-host-xhci, driver-host-snd,
 │       │   driver-host-eth, driver-host-ec, ec-sim,
 │       │   hxfs-service, key-broker, shutdown-broker, pci-hotplug-test
 │       ├── net-service, wlan-service, btl-service, audio-service
 │       ├── ld-huesos, ld-pe, win64-runtime (ntdll, kernel32, ucrtbase, msvcrt, ws2_32, ...)
 │       └── terminal, hsh-bin, coreutils (54 binaries), fdisk, install, doom, fault-probe
+├── hive/                  # Standalone zero-dep HIVE subtree (hive-reader, hive-core, hive-host)
+├── hives/                 # Shipped .hrl sources & compiled .hcr registries (init, services, drivers, win64)
+├── hsh/                   # Standalone zero-dep hsh shell subtree
 ├── scripts/               # QEMU CI gates, ISO/HBI builders, dev-env bootstrap
-├── tools/                 # Safety/lock/policy gates, hbi-gen, hxfs-migrate, benchmarks
+├── tools/                 # Safety/lock/policy gates, hbi-gen, hivectl, hxfs-migrate, benchmarks
 ├── third_party/           # Vendored Limine, OVMF, uACPI, RTL8821C FW, DoomGeneric, Freedoom, CA bundle
 ├── docs/                  # Subsystem contracts, status map, and production gates
 └── Makefile
