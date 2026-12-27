@@ -179,7 +179,11 @@ pub const fn engine_available(algorithm: u32) -> bool {
 }
 
 #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[inline(never)]
 /// Feature-gated HxC v1 block compression adapter using `huesos-hxc` (zero-heap).
+///
+/// Kept `#[inline(never)]` so the 12 KiB scratch buffer never inflates the stack
+/// frame of callers that take the `LZ4` or `Plain` paths in debug builds.
 pub fn compress_hxc(input: &[u8], out: &mut [u8]) -> Result<usize, CompressionError> {
     if input.len() > COMPRESSED_BLOCK_LIMIT {
         return Err(CompressionError::BadExtent);
@@ -193,7 +197,11 @@ pub fn compress_hxc(input: &[u8], out: &mut [u8]) -> Result<usize, CompressionEr
 }
 
 #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[inline(never)]
 /// Feature-gated HxC v1 block decompression adapter using `huesos-hxc` (zero-heap).
+///
+/// Kept `#[inline(never)]` so the 8 KiB scratch buffer never inflates the stack
+/// frame of `decompress_block` callers on the `LZ4` path in debug builds.
 pub fn decompress_hxc(input: &[u8], out: &mut [u8]) -> Result<usize, CompressionError> {
     if out.len() > COMPRESSED_BLOCK_LIMIT {
         return Err(CompressionError::BadExtent);
