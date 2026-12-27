@@ -47,13 +47,21 @@ if [ -z "${BOOTFS_PATH}" ] || [ ! -f "${BOOTFS_PATH}" ]; then
 fi
 
 # 3. Create cmdline and platform dummy files if they don't exist.
-# STORAGE_OFF=1 overwrites the file so a leftover extable/panic token
-# cannot sneak into a hardware ISO, and so a leftover storage-off
-# token cannot poison the next ordinary `make iso`.
+# STORAGE_OFF=1 / HUESOS_EXTRA_CMDLINE overwrite the file so a leftover
+# token cannot sneak into a hardware ISO or poison the next ordinary
+# `make iso`.
 CMDLINE_TXT="${OUTPUT_DIR}/cmdline.txt"
+CMDLINE_PARTS=()
 if [ "${STORAGE_OFF:-}" = "1" ]; then
-    echo "init.storage=off" > "${CMDLINE_TXT}"
+    CMDLINE_PARTS+=("init.storage=off")
     echo "[HBI] command line: init.storage=off (STORAGE_OFF=1)"
+fi
+if [ -n "${HUESOS_EXTRA_CMDLINE:-}" ]; then
+    CMDLINE_PARTS+=("${HUESOS_EXTRA_CMDLINE}")
+    echo "[HBI] extra command line: ${HUESOS_EXTRA_CMDLINE}"
+fi
+if [ "${#CMDLINE_PARTS[@]}" -gt 0 ]; then
+    printf '%s\n' "${CMDLINE_PARTS[*]}" > "${CMDLINE_TXT}"
 elif [ ! -f "${CMDLINE_TXT}" ]; then
     echo "init_args=foo" > "${CMDLINE_TXT}"
 fi
