@@ -53,6 +53,7 @@ treating roadmaps as current feature claims.
 - [ROADMAP.md](ROADMAP.md), [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md), [ARCHITECTURE_ROADMAP.md](ARCHITECTURE_ROADMAP.md).
 - `design/` — [ADR_WRITABLE_MMAP.md](design/ADR_WRITABLE_MMAP.md),
   [ADR_ZSTD_BACKEND.md](design/ADR_ZSTD_BACKEND.md),
+  [HXFS_V8_HXC.md](design/HXFS_V8_HXC.md),
   [EXTENT_GENERATION_NONCE.md](design/EXTENT_GENERATION_NONCE.md),
   [HXFS_REPAIR_POLICY.md](design/HXFS_REPAIR_POLICY.md),
   [INIT_BOOT_UX.md](design/INIT_BOOT_UX.md),

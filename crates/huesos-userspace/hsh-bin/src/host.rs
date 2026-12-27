@@ -2059,6 +2059,7 @@ impl HshHost {
             }
         }
 
+        let mut newly_exited_after_drain = false;
         for index in 0..run.stages.len() {
             if let Some(reader) = run.stages[index].stderr_r.as_ref() {
                 let mut hit_drain_limit = false;
@@ -2097,19 +2098,29 @@ impl HshHost {
                 }
             }
             if run.stages[index].exit_code.is_none() {
-                run.stages[index].exit_code = match run.stages[index].process.poll_exit() {
+                let polled = match run.stages[index].process.poll_exit() {
                     Ok(Some(code)) => Some(code as i32),
                     Ok(None) => None,
                     Err(_) => Some(-1),
                 };
+                if polled.is_some() {
+                    // Stage may have written its final stdout/stderr bytes and exited
+                    // after we drained its channels above. Force one more drain pass
+                    // before declaring the pipeline finished.
+                    run.stages[index].exit_code = polled;
+                    run.stages[index].stdin_w.take();
+                    newly_exited_after_drain = true;
+                    progressed = true;
+                }
             }
         }
 
         let all_exited = run.stages.iter().all(|stage| stage.exit_code.is_some());
-        if all_exited && all_output_drained {
+        if all_exited && all_output_drained && !newly_exited_after_drain {
             // No child can consume any remaining queued input. Output channels
-            // were drained above; discard leftovers from stages whose consumer
-            // exited early, then release all endpoints with the run.
+            // were drained *after* every stage exit was observed, so no final
+            // stdout/stderr write (e.g. `wc -l` in an 8-stage pipeline) can be
+            // dropped before releasing the endpoints.
             for pipe in &mut run.pipes {
                 pipe.pending.clear();
                 pipe.pending_bytes = 0;

@@ -239,6 +239,17 @@ pub const BASE_INCOMPAT_FEATURES: u64 =
 /// Stage B.1 fixed writer when the volume's
 /// `encryption_policy_id != 0`.
 pub const FEATURE_INCOMPAT_V6_ENCRYPTED_METADATA: u64 = 1 << 7;
+/// Reserved incompatible feature bit for the staged HxFS v8 layout:
+/// multi-block HxC `SEK1` seek tables, prefix-compressed directory leaves,
+/// and per-volume/per-object compression dictionary descriptors.
+/// (`FORMAT_VERSION` remains `7` until the owner-approved v8 cutover; see
+/// `docs/design/HXFS_V8_HXC.md`.)
+pub const FEATURE_INCOMPAT_V8_HXC_SEEK_DIR: u64 = 1 << 9;
+/// Reserved read-only-compatible feature bit for the optional plaintext
+/// data-checksum side tree in HxFS v8 (`docs/design/HXFS_V8_HXC.md`).
+pub const FEATURE_RO_COMPAT_CHECKSUM_TREE: u64 = 1 << 0;
+/// Target linear format version for the staged HxFS v8 specification.
+pub const V8_TARGET_FORMAT_VERSION: u32 = 8;
 /// Incompatible features supported by this implementation.
 pub const SUPPORTED_INCOMPAT_FEATURES: u64 = BASE_INCOMPAT_FEATURES
     | FEATURE_INCOMPAT_QUOTA_ENFORCEMENT

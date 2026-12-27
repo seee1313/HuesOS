@@ -1,8 +1,9 @@
 # ADR: no Zstd backend in Hxfs; LZ4 is the only compression engine
 
-Status: **accepted** (owner-approved). Closes the production-gate item
-"no-heap Zstd backend audit or final rejection" by taking the
-rejection.
+Status: **accepted** (owner-approved). Rejection of `COMPRESSION_ZSTD`
+remains active; forward high-ratio compression roadmap is superseded by
+**`HxC` v1** (`crates/huesos-hxc`, `COMPRESSION_HXC = 3`; see
+[HXFS_V8_HXC.md](HXFS_V8_HXC.md)).
 
 ## Context
 
@@ -81,3 +82,13 @@ A "decode-only Zstd" variant is the most likely path back: it would
 let volumes written elsewhere be read, without putting a compressor in
 the no-heap write path. That is a different, smaller question than the
 one this ADR rejects.
+
+## 2026-12 update: superseded by `HxC` (`crates/huesos-hxc`)
+
+Rather than linking `zstd`, HuesOS answers those triggers with a
+first-party zero-dependency `#![no_std]` `#![forbid(unsafe_code)]`
+codec — **`HxC` v1** (`crates/huesos-hxc`, `COMPRESSION_HXC = 3`) —
+combining an OpenZL-inspired transform DAG, TCA-TBE triple-bitmap tiles,
+ZXC-style split sequences with `K = 64` O(1) `SEK1` seek tables, and
+PivCo canonical Huffman (≤ 11 bits). See [HXFS_V8_HXC.md](HXFS_V8_HXC.md).
+`COMPRESSION_ZSTD = 2` remains reserved and permanently disabled.

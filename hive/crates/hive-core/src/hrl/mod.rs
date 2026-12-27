@@ -10,7 +10,6 @@ pub mod ast;
 pub mod compile;
 pub mod lexer;
 pub mod parser;
-pub mod ssa;
 pub mod types;
 
 pub use ast::{Decl, Expr, Program, TypeExpr};

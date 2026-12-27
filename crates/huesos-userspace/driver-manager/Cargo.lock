@@ -3,6 +3,33 @@
 version = 4
 
 [[package]]
+name = "cc"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
+name = "find-msvc-tools"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "hive-core"
+version = "0.1.0"
+dependencies = [
+ "hive-reader",
+]
+
+[[package]]
+name = "hive-reader"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-abi"
 version = "0.1.0"
 
@@ -17,6 +44,7 @@ dependencies = [
  "huesos-abi",
  "huesos-blobfs",
  "huesos-fat",
+ "huesos-hive",
  "libcanvas",
 ]
 
@@ -32,22 +60,26 @@ name = "huesos-fat"
 version = "0.1.0"
 
 [[package]]
-name = "huesos-pe"
+name = "huesos-hive"
 version = "0.1.0"
+dependencies = [
+ "hive-core",
+ "hive-reader",
+]
 
 [[package]]
-name = "huesos-scudo"
+name = "huesos-pe"
 version = "0.1.0"
 
 [[package]]
 name = "libcanvas"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "huesos-abi",
  "huesos-blobfs",
  "huesos-elf",
  "huesos-pe",
- "huesos-scudo",
  "spin",
 ]
 
@@ -56,6 +88,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "spin"

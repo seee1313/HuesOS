@@ -1,0 +1,11 @@
+[package]
+name = "huesos-hxc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-allocation no_std Hues Compression (HxC) codec for HxFS: OpenZL-inspired transform DAG, TCA-TBE triple-bitmap tiles, ZXC-style sequences, PivCo canonical Huffman, and O(1) seek tables."
+
+[features]
+default = []
+
+[dependencies]
