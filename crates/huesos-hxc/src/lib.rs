@@ -770,4 +770,73 @@ mount_options=journal,noatime,scrub\nservice_name=huesos-hxfs-service\n";
             let _ = seek_block_range(&junk[..len], iter % 8);
         }
     }
+
+    #[test]
+    fn deterministic_zero_heap_fuzz_roundtrip_and_sek1_view() {
+        let mut rng: u64 = 0xCAFE_BABE_DEAD_BEEFu64;
+        let mut raw = [0u8; 2048];
+        let mut work_c = [0u8; 2048 * 3];
+        let mut work_d = [0u8; 2048 * 2];
+        let mut frame = [0u8; 2048];
+        let mut out = [0u8; 2048];
+        let mut sizes = [0u32; 70];
+        let mut tbl = [0u8; seek_table_bytes(70)];
+
+        for iter in 0..120usize {
+            let len = 64 + ((iter * 97) % (raw.len() - 64));
+            let mode = iter % 4;
+            for (i, b) in raw[..len].iter_mut().enumerate() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = match mode {
+                    0 => 0,
+                    1 => ((i / 8) as u8).wrapping_mul(3),
+                    2 => ((i % 7) as u8) * 16,
+                    _ => (rng & 0x0F) as u8,
+                };
+            }
+            if let Ok(n) =
+                compress_block(&raw[..len], CompressionDict::NONE, &mut work_c, &mut frame)
+            {
+                assert!(n < len);
+                let dec = decompress_block(
+                    &frame[..n],
+                    CompressionDict::NONE,
+                    &mut work_d,
+                    &mut out[..len],
+                );
+                assert_eq!(dec, Ok(len));
+                assert_eq!(&out[..len], &raw[..len]);
+                if n > 1 {
+                    assert!(decompress_block(
+                        &frame[..n - 1],
+                        CompressionDict::NONE,
+                        &mut work_d,
+                        &mut out[..len],
+                    )
+                    .is_err());
+                }
+                sizes[iter % sizes.len()] = n as u32;
+            } else {
+                sizes[iter % sizes.len()] = len as u32;
+            }
+        }
+
+        let written = encode_seek_table(&sizes, 2048, &mut tbl);
+        assert!(written.is_ok());
+        if let Ok(tlen) = written {
+            let view = SeekTableView::parse(&tbl[..tlen]);
+            assert!(view.is_ok());
+            if let Ok(v) = view {
+                assert_eq!(v.block_count(), sizes.len());
+                let mut expected_off = 0u64;
+                for (i, &sz) in sizes.iter().enumerate() {
+                    assert_eq!(v.block_range(i), Ok((expected_off, sz)));
+                    expected_off += u64::from(sz);
+                }
+                assert_eq!(v.block_range(sizes.len()), Err(HxcError::SeekOutOfRange));
+            }
+        }
+    }
 }

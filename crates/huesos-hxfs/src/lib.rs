@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 pub mod alloc_tree;
 pub mod allocator;
+pub mod btree;
 pub mod cache_policy;
 pub mod checksum_tree;
 pub mod compression;
