@@ -31,8 +31,8 @@ pub mod zxc;
 
 pub use dag::{Transform, TransformDag};
 pub use zxc::{
-    encode_seek_table, seek_block_range, seek_table_bytes, CompressionDict, SEEK_GROUP_SIZE,
-    SEEK_TABLE_MAGIC,
+    encode_seek_table, seek_block_range, seek_table_bytes, CompressionDict, SeekTableView,
+    SEEK_GROUP_SIZE, SEEK_TABLE_MAGIC,
 };
 
 /// Magic bytes for an HxC v1 frame (`"HXC1"` little-endian).

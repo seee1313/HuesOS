@@ -136,6 +136,17 @@ class HxcLib:
             u64p, u32p,
         ]
 
+        lib.hxc_seek_table_verify.restype = ctypes.c_int32
+        lib.hxc_seek_table_verify.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, szp,
+        ]
+
+        lib.hxc_seek_block_range_verified.restype = ctypes.c_int32
+        lib.hxc_seek_block_range_verified.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t,
+            u64p, u32p,
+        ]
+
     def version(self) -> int:
         return int(self._lib.hxc_version())
 
@@ -233,6 +244,29 @@ class HxcLib:
         size = ctypes.c_uint32(0)
         rc = int(
             self._lib.hxc_seek_block_range(
+                table,
+                len(table),
+                block_index,
+                ctypes.byref(off),
+                ctypes.byref(size),
+            )
+        )
+        if rc != HXC_OK:
+            raise HxcError(rc)
+        return (int(off.value), int(size.value))
+
+    def verify_seek_table(self, table: bytes) -> int:
+        count = ctypes.c_size_t(0)
+        rc = int(self._lib.hxc_seek_table_verify(table, len(table), ctypes.byref(count)))
+        if rc != HXC_OK:
+            raise HxcError(rc)
+        return int(count.value)
+
+    def seek_block_range_verified(self, table: bytes, block_index: int) -> Tuple[int, int]:
+        off = ctypes.c_uint64(0)
+        size = ctypes.c_uint32(0)
+        rc = int(
+            self._lib.hxc_seek_block_range_verified(
                 table,
                 len(table),
                 block_index,

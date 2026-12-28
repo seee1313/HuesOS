@@ -380,6 +380,100 @@ fn legacy_v6_is_read_only_until_explicit_migration() {
 }
 
 #[test]
+fn v7_mounts_legacy_read_only_and_migrates_journaled_to_v8() {
+    let Ok(seed) = HxfsWriter::new(INSTANCE, VOLUME) else {
+        assert!(false, "seed image must build");
+        return;
+    };
+    let mut image = seed.image().to_vec();
+    image[56..60].copy_from_slice(&V7_LEGACY_FORMAT_VERSION.to_le_bytes());
+    image[60..64].copy_from_slice(&V7_LEGACY_TYPE_SYSTEM_VERSION.to_le_bytes());
+    image[136..144].copy_from_slice(&0u64.to_le_bytes());
+    image[144..152].copy_from_slice(&BASE_INCOMPAT_FEATURES.to_le_bytes());
+    image[32..36].fill(0);
+    let crc = metadata_crc32c(&image[..BLOCK_SIZE]);
+    image[32..36].copy_from_slice(&crc.to_le_bytes());
+
+    let store = MemStore::from_image(&image);
+    let Ok(mut mounted) = FixedHxfsWriter::<MemStore, 16, 32, 64>::mount(store) else {
+        assert!(false, "v7 image must mount read-only");
+        return;
+    };
+    assert!(mounted.is_legacy_read_only());
+    assert_eq!(
+        mounted.create_file_path("/blocked"),
+        Err(HxfsError::LegacyReadOnly)
+    );
+    assert!(mounted.migrate_legacy_to_v8(&[], &[]).is_ok());
+    assert!(!mounted.is_legacy_read_only());
+    assert_eq!(mounted.superblock().format_version, FORMAT_VERSION);
+    assert_eq!(FORMAT_VERSION, 8);
+    assert_ne!(
+        mounted.superblock().incompatible_features & FEATURE_INCOMPAT_V8_HXC_SEEK_DIR,
+        0
+    );
+    assert_ne!(
+        mounted.superblock().ro_compatible_features & FEATURE_RO_COMPAT_CHECKSUM_TREE,
+        0
+    );
+
+    // Confirm HXPD + HXTL helpers on FixedHxfsWriter round-trip cleanly.
+    let mut dirent_block = [0u8; BLOCK_SIZE];
+    let entries = [
+        crate::prefix_dirent::PrefixDirentInput {
+            name: b"svc/hxfs.conf",
+            object_id: 11,
+            entry_type: 1,
+            flags: 0,
+        },
+        crate::prefix_dirent::PrefixDirentInput {
+            name: b"svc/hxfs.policy",
+            object_id: 12,
+            entry_type: 1,
+            flags: 0,
+        },
+    ];
+    assert!(
+        FixedHxfsWriter::<MemStore, 16, 32, 64>::encode_prefix_dirent_block(
+            &entries,
+            &mut dirent_block
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        FixedHxfsWriter::<MemStore, 16, 32, 64>::lookup_prefix_dirent_block(
+            &dirent_block,
+            b"svc/hxfs.policy"
+        )
+        .ok()
+        .flatten()
+        .map(|d| d.object_id),
+        Some(12)
+    );
+
+    let mut slab = [0u8; BLOCK_SIZE];
+    let tail = [0x42u8; 1025];
+    assert!(
+        FixedHxfsWriter::<MemStore, 16, 32, 64>::encode_tail_slab_block(
+            &[crate::tail_slab::TailItem {
+                object_id: 77,
+                bytes: &tail,
+            }],
+            &mut slab
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        FixedHxfsWriter::<MemStore, 16, 32, 64>::lookup_tail_slab_entry(&slab, 77).ok(),
+        Some(&tail[..])
+    );
+
+    let migrated = mounted.into_store();
+    let reader = SliceBlockReader::new(migrated.as_slice());
+    assert!(Hxfs::mount_from_disk(reader, None).is_ok());
+}
+
+#[test]
 fn every_migration_write_and_flush_recovers_complete_v6_or_v7() {
     fn legacy_image() -> Vec<u8> {
         let Ok(seed) = HxfsWriter::new(INSTANCE, VOLUME) else {

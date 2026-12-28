@@ -1116,7 +1116,10 @@ fn write_superblock_state(
     payload[56..64].copy_from_slice(&checkpoint_lba.to_le_bytes());
     payload[72..80].copy_from_slice(&journal_start_lba.to_le_bytes());
     payload[80..88].copy_from_slice(&journal_end_lba.to_le_bytes());
-    payload[104..112].copy_from_slice(&BASE_INCOMPAT_FEATURES.to_le_bytes());
+    payload[96..104].copy_from_slice(&FEATURE_RO_COMPAT_CHECKSUM_TREE.to_le_bytes());
+    payload[104..112].copy_from_slice(
+        &(BASE_INCOMPAT_FEATURES | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR).to_le_bytes(),
+    );
     payload[112..116].copy_from_slice(&root_state.to_le_bytes());
     let new_block = make_metadata_block(BLOCK_TYPE_SUPERBLOCK, 0, 0, &payload);
     block.copy_from_slice(&new_block);

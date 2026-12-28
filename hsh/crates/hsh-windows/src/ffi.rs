@@ -177,6 +177,14 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct SecurityAttributes {
+        n_length: Dword,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: Bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct ProcessInformation {
         h_process: Handle,
         h_thread: Handle,
@@ -191,6 +199,14 @@ mod imp {
         fn GetLastError() -> Dword;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+        fn CreatePipe(
+            h_read_pipe: *mut Handle,
+            h_write_pipe: *mut Handle,
+            lp_pipe_attributes: *mut SecurityAttributes,
+            n_size: Dword,
+        ) -> Bool;
+        fn SetHandleInformation(h_object: Handle, dw_mask: Dword, dw_flags: Dword) -> Bool;
+        fn ResumeThread(h_thread: Handle) -> Dword;
         fn GetStdHandle(n_std_handle: Dword) -> Handle;
         fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut Dword) -> Bool;
         fn SetConsoleMode(h_console_handle: Handle, dw_mode: Dword) -> Bool;
@@ -375,6 +391,152 @@ mod imp {
                 return Err(err);
             }
             Ok(Self { token: restricted })
+        }
+
+        /// Spawn `cmdline` under this restricted Low Integrity token with captured
+        /// stdout/stderr pipes and optional pre-resume `JobObject` attachment.
+        #[allow(dead_code)]
+        pub fn spawn_captured(
+            &self,
+            cmdline: &str,
+            cwd: Option<&str>,
+            job: Option<&NativeJob>,
+        ) -> Result<(u32, Vec<u8>, Vec<u8>), u32> {
+            const INFINITE: Dword = 0xFFFF_FFFF;
+            const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
+            const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+            const CREATE_SUSPENDED: Dword = 0x0000_0004;
+
+            fn read_pipe_all(handle_addr: usize) -> Vec<u8> {
+                let h = handle_addr as Handle;
+                let mut out = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let mut read: Dword = 0;
+                    let ok = unsafe {
+                        ReadFile(
+                            h,
+                            buf.as_mut_ptr().cast::<c_void>(),
+                            buf.len() as Dword,
+                            &mut read,
+                            ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 || read == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read as usize]);
+                }
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                out
+            }
+
+            let mut sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+                lp_security_descriptor: ptr::null_mut(),
+                b_inherit_handle: 1,
+            };
+            let mut out_r: Handle = ptr::null_mut();
+            let mut out_w: Handle = ptr::null_mut();
+            if unsafe { CreatePipe(&mut out_r, &mut out_w, &mut sa, 0) } == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            let _ = unsafe { SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0) };
+
+            let mut err_r: Handle = ptr::null_mut();
+            let mut err_w: Handle = ptr::null_mut();
+            if unsafe { CreatePipe(&mut err_r, &mut err_w, &mut sa, 0) } == 0 {
+                let e = unsafe { GetLastError() };
+                unsafe {
+                    let _ = CloseHandle(out_r);
+                    let _ = CloseHandle(out_w);
+                }
+                return Err(e);
+            }
+            let _ = unsafe { SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0) };
+
+            let mut cmd_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+            let cwd_w: Option<Vec<u16>> =
+                cwd.map(|s| s.encode_utf16().chain(std::iter::once(0)).collect());
+            let mut si = StartupInfoW {
+                cb: std::mem::size_of::<StartupInfoW>() as Dword,
+                lp_reserved: ptr::null_mut(),
+                lp_desktop: ptr::null_mut(),
+                lp_title: ptr::null_mut(),
+                dw_x: 0,
+                dw_y: 0,
+                dw_x_size: 0,
+                dw_y_size: 0,
+                dw_x_count_chars: 0,
+                dw_y_count_chars: 0,
+                dw_fill_attribute: 0,
+                dw_flags: STARTF_USESTDHANDLES,
+                w_show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: ptr::null_mut(),
+                h_std_input: unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+                h_std_output: out_w,
+                h_std_error: err_w,
+            };
+            let mut pi = ProcessInformation {
+                h_process: ptr::null_mut(),
+                h_thread: ptr::null_mut(),
+                dw_process_id: 0,
+                dw_thread_id: 0,
+            };
+            let ok = unsafe {
+                CreateProcessAsUserW(
+                    self.token,
+                    ptr::null(),
+                    cmd_w.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    1,
+                    CREATE_SUSPENDED,
+                    ptr::null_mut(),
+                    cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                    &mut si,
+                    &mut pi,
+                )
+            };
+            // Close parent's write ends immediately so reader threads observe EOF cleanly.
+            unsafe {
+                let _ = CloseHandle(out_w);
+                let _ = CloseHandle(err_w);
+            }
+            if ok == 0 {
+                let e = unsafe { GetLastError() };
+                unsafe {
+                    let _ = CloseHandle(out_r);
+                    let _ = CloseHandle(err_r);
+                }
+                return Err(e);
+            }
+            if let Some(j) = job {
+                let _ = j.assign_handle(pi.h_process);
+            }
+            unsafe {
+                let _ = ResumeThread(pi.h_thread);
+            }
+            let out_addr = out_r as usize;
+            let err_addr = err_r as usize;
+            let t_out = std::thread::spawn(move || read_pipe_all(out_addr));
+            let t_err = std::thread::spawn(move || read_pipe_all(err_addr));
+
+            unsafe {
+                let _ = WaitForSingleObject(pi.h_process, INFINITE);
+            }
+            let mut exit_code: Dword = 1;
+            unsafe {
+                let _ = GetExitCodeProcess(pi.h_process, &mut exit_code);
+                let _ = CloseHandle(pi.h_thread);
+                let _ = CloseHandle(pi.h_process);
+            }
+            let stdout = t_out.join().unwrap_or_default();
+            let stderr = t_err.join().unwrap_or_default();
+            Ok((exit_code, stdout, stderr))
         }
 
         /// Spawn `cmdline` under this restricted Low Integrity token and wait for exit.
@@ -607,14 +769,20 @@ mod imp {
             Some(Self { handle })
         }
 
-        pub fn assign_pid(&self, pid: u32) -> bool {
-            let proc_h = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        pub fn assign_handle(&self, proc_h: Handle) -> bool {
             if proc_h.is_null() || proc_h == INVALID_HANDLE_VALUE {
                 return false;
             }
-            let ok = unsafe { AssignProcessToJobObject(self.handle, proc_h) } != 0;
-            unsafe {
-                let _ = CloseHandle(proc_h);
+            unsafe { AssignProcessToJobObject(self.handle, proc_h) != 0 }
+        }
+
+        pub fn assign_pid(&self, pid: u32) -> bool {
+            let proc_h = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            let ok = self.assign_handle(proc_h);
+            if !proc_h.is_null() && proc_h != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(proc_h);
+                }
             }
             ok
         }
@@ -648,6 +816,16 @@ mod imp {
 
     impl RestrictedToken {
         pub fn create_low_integrity() -> Result<Self, u32> {
+            Err(1)
+        }
+
+        #[allow(dead_code)]
+        pub fn spawn_captured(
+            &self,
+            _cmdline: &str,
+            _cwd: Option<&str>,
+            _job: Option<&NativeJob>,
+        ) -> Result<(u32, Vec<u8>, Vec<u8>), u32> {
             Err(1)
         }
 

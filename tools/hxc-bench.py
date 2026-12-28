@@ -109,7 +109,7 @@ def main() -> int:
             }
         )
 
-    # Benchmark O(1) SEK1 seek across 64 blocks.
+    # Benchmark O(1) SEK1 seek across 64 blocks (verified once vs per-call CRC).
     seek_sizes = (block_sizes_for_seek * 13)[:64]
     seek_tbl = hxc.encode_seek_table(seek_sizes, 4096)
     seek_iters = 5000
@@ -119,12 +119,20 @@ def main() -> int:
         assert sz > 0 and off >= 0
     ts1 = time.perf_counter()
     seek_ns = round(((ts1 - ts0) / seek_iters) * 1e9, 1)
+    assert hxc.verify_seek_table(seek_tbl) == 64
+    tv0 = time.perf_counter()
+    for i in range(seek_iters):
+        off, sz = hxc.seek_block_range_verified(seek_tbl, (i * 17) & 63)
+        assert sz > 0 and off >= 0
+    tv1 = time.perf_counter()
+    seek_verified_ns = round(((tv1 - tv0) / seek_iters) * 1e9, 1)
 
     summary = {
         "hxc_version": hxc.version(),
         "patterns": results,
         "sek1_64_blocks_table_bytes": len(seek_tbl),
         "sek1_o1_lookup_ns": seek_ns,
+        "sek1_verified_lookup_ns": seek_verified_ns,
     }
     if as_json:
         print(json.dumps(summary, indent=2))
@@ -138,7 +146,10 @@ def main() -> int:
                 f"{r['pattern']:16s} {r['raw_bytes']:6d} {r['hxc_bytes']:6d} "
                 f"{r['ratio']:5.2f}x {d:>6s} {r['enc_mb_s']:9.2f} {dm:>9s}"
             )
-        print(f"SEK1 64-block table: {len(seek_tbl)} B | O(1) lookup: {seek_ns} ns/op")
+        print(
+            f"SEK1 64-block table: {len(seek_tbl)} B | "
+            f"checked lookup: {seek_ns} ns/op | verified lookup: {seek_verified_ns} ns/op"
+        )
     return 0
 
 

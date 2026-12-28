@@ -531,7 +531,7 @@ impl<
             snapshots: [None; MAX_NAMED_SNAPSHOTS],
             next_snapshot_id: 1,
             free_space: [None; MAX_EXTENTS],
-            legacy_read_only: superblock.format_version == LEGACY_FORMAT_VERSION,
+            legacy_read_only: superblock.format_version != FORMAT_VERSION,
             dirty: false,
         };
         mounted.load_object_tree()?;
@@ -545,19 +545,17 @@ impl<
         Ok(mounted)
     }
 
-    /// Whether this compatibility mount requires explicit v6 -> v7 migration.
+    /// Whether this compatibility mount requires explicit migration to v8.
     pub const fn is_legacy_read_only(&self) -> bool {
         self.legacy_read_only
     }
 
-    /// Explicitly migrate a compatibility-mounted v6 volume to v7.
+    /// Explicitly migrate a compatibility-mounted v6 or v7 volume to HxFS v8.
     ///
-    /// Callers must provide the policy descriptors used to mount the legacy
-    /// volume. The next journaled checkpoint rewrites the Hxblob index in
-    /// the v7 96-byte record layout (every legacy blob records the
-    /// conservative refcount of one) and stamps the v7 version pair;
-    /// ordinary mutation never performs this transition implicitly.
-    pub fn migrate_legacy_to_v7(
+    /// Activates the v8 version pair (`8`/`8`), `FEATURE_INCOMPAT_V8_HXC_SEEK_DIR`,
+    /// and `FEATURE_RO_COMPAT_CHECKSUM_TREE` inside a single journaled checkpoint.
+    /// Ordinary mutation never performs this transition implicitly.
+    pub fn migrate_legacy_to_v8(
         &mut self,
         encryption_policies: &[crate::crypto::EncryptionPolicy],
         compression_policies: &[crate::compression::CompressionPolicy],
@@ -583,9 +581,21 @@ impl<
         self.legacy_read_only = false;
         self.superblock.format_version = FORMAT_VERSION;
         self.superblock.type_system_version = TYPE_SYSTEM_VERSION;
-        self.superblock.incompatible_features |= FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION;
+        self.superblock.incompatible_features |=
+            FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR;
+        self.superblock.ro_compatible_features |= FEATURE_RO_COMPAT_CHECKSUM_TREE;
         self.dirty = true;
         self.publish_checkpoint()
+    }
+
+    /// Compatibility alias kept for callers migrating legacy images to the
+    /// active format version (now HxFS v8 via [`Self::migrate_legacy_to_v8`]).
+    pub fn migrate_legacy_to_v7(
+        &mut self,
+        encryption_policies: &[crate::crypto::EncryptionPolicy],
+        compression_policies: &[crate::compression::CompressionPolicy],
+    ) -> FixedResult<u64> {
+        self.migrate_legacy_to_v8(encryption_policies, compression_policies)
     }
 
     fn ensure_mutable_v6(&self) -> FixedResult<()> {
@@ -1091,6 +1101,58 @@ impl<
         out: &mut [u8; BLOCK_SIZE],
     ) -> Result<usize, crate::prefix_dirent::PrefixDirentError> {
         crate::prefix_dirent::encode_prefix_dirent_leaf(entries, out)
+    }
+
+    /// HxFS v8 helper: look up `name` in an encoded `HXPD` prefix-compressed
+    /// directory leaf using its restart-point binary search.
+    pub fn lookup_prefix_dirent_block(
+        block: &[u8; BLOCK_SIZE],
+        name: &[u8],
+    ) -> Result<Option<crate::prefix_dirent::PrefixDirent>, crate::prefix_dirent::PrefixDirentError>
+    {
+        crate::prefix_dirent::PrefixDirentLeaf::decode(block)?.lookup(name)
+    }
+
+    /// HxFS v8 helper: pack small trailing file bytes (`1..=2048 B`) into a
+    /// checksummed 4 KiB `HXTL` inline tail-merging slab.
+    pub fn encode_tail_slab_block(
+        items: &[crate::tail_slab::TailItem<'_>],
+        out: &mut [u8; BLOCK_SIZE],
+    ) -> Result<usize, crate::tail_slab::TailSlabError> {
+        crate::tail_slab::encode_tail_slab(items, out)
+    }
+
+    /// HxFS v8 helper: verify and retrieve `object_id`'s tail slice from an
+    /// `HXTL` inline tail-merging slab.
+    pub fn lookup_tail_slab_entry(
+        slab: &[u8; BLOCK_SIZE],
+        object_id: u64,
+    ) -> Result<&[u8], crate::tail_slab::TailSlabError> {
+        crate::tail_slab::lookup_tail(slab, object_id)
+    }
+
+    /// HxFS v8 helper: compress one 4 KiB block with an immutable `dict_id`
+    /// dictionary under `HxC` v1.
+    #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+    pub fn encode_hxc_dict_block(
+        input: &[u8],
+        dict_id: u16,
+        dict_bytes: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, crate::compression::CompressionError> {
+        crate::compression::compress_hxc_with_dict(input, dict_id, dict_bytes, out)
+    }
+
+    /// HxFS v8 helper: decompress and verify one `HxC` v1 block against an
+    /// immutable `dict_id` dictionary (fails closed on mismatch).
+    #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+    pub fn decode_hxc_dict_block(
+        frame: &[u8],
+        dict_id: u16,
+        dict_bytes: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, crate::compression::CompressionError> {
+        crate::compression::decompress_hxc_with_dict(frame, dict_id, dict_bytes, out)
     }
 
     /// Stage F: store `data` as an immutable Hxblob object.
@@ -3685,7 +3747,7 @@ impl<
         // (96 bytes); legacy v6 records do not (92 bytes) and load
         // with an implicit refcount of one so a GC pass can never
         // reclaim a blob that was never explicitly released.
-        let legacy = self.superblock.format_version != FORMAT_VERSION;
+        let legacy = self.superblock.format_version == LEGACY_FORMAT_VERSION;
         let record_bytes = if legacy {
             LEGACY_HXBLOB_RECORD_BYTES
         } else {
@@ -7006,8 +7068,12 @@ fn make_superblock_block(
     payload[56..64].copy_from_slice(&checkpoint_lba.to_le_bytes());
     payload[72..80].copy_from_slice(&journal_start_lba.to_le_bytes());
     payload[80..88].copy_from_slice(&journal_end_lba.to_le_bytes());
+    payload[96..104].copy_from_slice(&FEATURE_RO_COMPAT_CHECKSUM_TREE.to_le_bytes());
     payload[104..112].copy_from_slice(
-        &(BASE_INCOMPAT_FEATURES | FEATURE_INCOMPAT_QUOTA_ENFORCEMENT).to_le_bytes(),
+        &(BASE_INCOMPAT_FEATURES
+            | FEATURE_INCOMPAT_QUOTA_ENFORCEMENT
+            | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR)
+            .to_le_bytes(),
     );
     payload[112..116].copy_from_slice(&root_state.to_le_bytes());
     make_metadata_block(BLOCK_TYPE_SUPERBLOCK, 0, 0, &payload)

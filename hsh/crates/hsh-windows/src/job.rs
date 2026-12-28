@@ -147,6 +147,11 @@ impl JobObject {
         self.inner.is_some()
     }
 
+    #[allow(dead_code)]
+    pub fn as_native(&self) -> Option<&NativeJob> {
+        self.inner.as_ref()
+    }
+
     pub fn assign_pid(&self, pid: u32) -> bool {
         self.inner.as_ref().is_some_and(|j| j.assign_pid(pid))
     }
