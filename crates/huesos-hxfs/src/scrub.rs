@@ -3,8 +3,10 @@
 //! Stage I provides report structures and metadata validation helpers for online
 //! scrub. Repair is intentionally out of scope.
 
+use crate::checksum_tree::{ChecksumLeaf, ChecksumScrubReport, ChecksumTreeError};
 use crate::crc32c::metadata_crc32c;
 use crate::format::{BlockHeader, BLOCK_SIZE};
+use crate::reader::BlockReader;
 use crate::{validate_metadata_block, HxfsError};
 
 /// Scrub finding kind.
@@ -16,6 +18,8 @@ pub enum ScrubFindingKind {
     BadMetadata,
     /// Tree ordering or shape is invalid.
     BadTree,
+    /// Plaintext data extent failed its `FEATURE_RO_COMPAT_CHECKSUM_TREE` CRC32C check.
+    BadDataChecksum,
 }
 
 /// One scrub finding.
@@ -105,9 +109,52 @@ pub fn checksum_matches(block: &[u8; BLOCK_SIZE], stored_crc32c: u32) -> bool {
     metadata_crc32c(block) == stored_crc32c
 }
 
+/// Validate a `FEATURE_RO_COMPAT_CHECKSUM_TREE` leaf and record any findings in `report`.
+pub fn scrub_plaintext_checksum_leaf<R: BlockReader, const N: usize>(
+    leaf_block: &[u8; BLOCK_SIZE],
+    leaf_lba: u64,
+    reader: &mut R,
+    scratch: &mut [u8; BLOCK_SIZE],
+    report: &mut ScrubReport<N>,
+) -> Result<ChecksumScrubReport, ChecksumTreeError> {
+    let leaf = match ChecksumLeaf::decode(leaf_block) {
+        Ok(view) => view,
+        Err(err @ ChecksumTreeError::BadChecksum) => {
+            report.record(ScrubFinding {
+                lba: leaf_lba,
+                kind: ScrubFindingKind::BadChecksum,
+            });
+            return Err(err);
+        }
+        Err(err) => {
+            report.record(ScrubFinding {
+                lba: leaf_lba,
+                kind: ScrubFindingKind::BadMetadata,
+            });
+            return Err(err);
+        }
+    };
+    let summary = leaf.scrub(reader, scratch);
+    if summary.mismatched > 0 {
+        report.record(ScrubFinding {
+            lba: leaf_lba,
+            kind: ScrubFindingKind::BadDataChecksum,
+        });
+    }
+    if summary.io_errors > 0 {
+        report.record(ScrubFinding {
+            lba: leaf_lba,
+            kind: ScrubFindingKind::BadMetadata,
+        });
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checksum_tree::{encode_checksum_leaf, ExtentChecksumEntry};
+    use crate::reader::SliceBlockReader;
 
     #[test]
     fn report_tracks_overflow_count() {
@@ -122,5 +169,41 @@ mod tests {
         });
         assert_eq!(report.total_findings(), 2);
         assert!(report.findings()[0].is_some());
+    }
+
+    #[test]
+    fn scrub_records_plaintext_data_checksum_mismatch() -> Result<(), ChecksumTreeError> {
+        let mut disk = [0u8; BLOCK_SIZE * 4];
+        disk[BLOCK_SIZE * 2..BLOCK_SIZE * 3].fill(0x5A);
+        let entries = [ExtentChecksumEntry {
+            physical_lba: 2,
+            block_count: 1,
+            generation: 3,
+            data_crc32c: ExtentChecksumEntry::compute_crc32c(&disk[BLOCK_SIZE * 2..BLOCK_SIZE * 3]),
+        }];
+        let mut leaf_block = [0u8; BLOCK_SIZE];
+        encode_checksum_leaf(&entries, &mut leaf_block)?;
+        let mut scratch = [0u8; BLOCK_SIZE];
+        let mut report = ScrubReport::<4>::new();
+        let mut reader = SliceBlockReader::new(&disk);
+        let ok =
+            scrub_plaintext_checksum_leaf(&leaf_block, 1, &mut reader, &mut scratch, &mut report)?;
+        assert_eq!(ok.matched, 1);
+        assert_eq!(report.total_findings(), 0);
+
+        disk[BLOCK_SIZE * 2 + 17] ^= 0x80;
+        let mut reader2 = SliceBlockReader::new(&disk);
+        let bad =
+            scrub_plaintext_checksum_leaf(&leaf_block, 1, &mut reader2, &mut scratch, &mut report)?;
+        assert_eq!(bad.mismatched, 1);
+        assert_eq!(report.total_findings(), 1);
+        assert_eq!(
+            report.findings()[0],
+            Some(ScrubFinding {
+                lba: 1,
+                kind: ScrubFindingKind::BadDataChecksum,
+            })
+        );
+        Ok(())
     }
 }

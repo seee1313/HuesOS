@@ -244,6 +244,98 @@ pub fn decompress_hxc(input: &[u8], out: &mut [u8]) -> Result<usize, Compression
     )
 }
 
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[inline(never)]
+/// Encode up to 64 contiguous 4 KiB blocks into a multi-block `HxC` payload plus
+/// its checksummed O(1) `SEK1` seek table (`docs/design/HXFS_V8_HXC.md` §4.1).
+///
+/// Each block is compressed independently with fail-closed fallback: if `HxC`
+/// does not strictly shrink the 4 KiB block, the raw 4096-byte block is stored
+/// and its seek-table entry records `4096`.
+///
+/// Returns `(payload_bytes_written, seek_table_bytes_written)`.
+pub fn encode_hxc_seek_unit(
+    input: &[u8],
+    payload_out: &mut [u8],
+    seek_out: &mut [u8],
+) -> Result<(usize, usize), CompressionError> {
+    if input.is_empty() || !input.len().is_multiple_of(COMPRESSED_BLOCK_LIMIT) {
+        return Err(CompressionError::BadExtent);
+    }
+    let block_count = input.len() / COMPRESSED_BLOCK_LIMIT;
+    if block_count > huesos_hxc::SEEK_GROUP_SIZE {
+        return Err(CompressionError::BadExtent);
+    }
+    let mut block_sizes = [0u32; huesos_hxc::SEEK_GROUP_SIZE];
+    let mut work = [0u8; COMPRESSED_BLOCK_LIMIT * 3];
+    let mut frame = [0u8; COMPRESSED_BLOCK_LIMIT];
+    let mut cursor = 0usize;
+
+    for (i, chunk) in input.chunks_exact(COMPRESSED_BLOCK_LIMIT).enumerate() {
+        let written = match huesos_hxc::compress_block(
+            chunk,
+            huesos_hxc::CompressionDict::NONE,
+            &mut work,
+            &mut frame,
+        ) {
+            Ok(n) if n > 0 && n < chunk.len() => {
+                if cursor + n > payload_out.len() {
+                    return Err(CompressionError::BadExtent);
+                }
+                payload_out[cursor..cursor + n].copy_from_slice(&frame[..n]);
+                n
+            }
+            Ok(_) | Err(huesos_hxc::HxcError::Incompressible) => {
+                if cursor + chunk.len() > payload_out.len() {
+                    return Err(CompressionError::BadExtent);
+                }
+                payload_out[cursor..cursor + chunk.len()].copy_from_slice(chunk);
+                chunk.len()
+            }
+            Err(_) => return Err(CompressionError::BadExtent),
+        };
+        block_sizes[i] = written as u32;
+        cursor += written;
+    }
+
+    let seek_bytes = huesos_hxc::encode_seek_table(
+        &block_sizes[..block_count],
+        COMPRESSED_BLOCK_LIMIT as u32,
+        seek_out,
+    )
+    .map_err(|_| CompressionError::BadExtent)?;
+    Ok((cursor, seek_bytes))
+}
+
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[inline(never)]
+/// Random-read one logical 4 KiB block from a multi-block `HxC` + `SEK1` unit in O(1).
+pub fn decode_hxc_seek_unit_block(
+    unit_payload: &[u8],
+    seek_table: &[u8],
+    block_index: usize,
+    out: &mut [u8; COMPRESSED_BLOCK_LIMIT],
+) -> Result<usize, CompressionError> {
+    let (offset_u64, stored_len_u32) = huesos_hxc::seek_block_range(seek_table, block_index)
+        .map_err(|err| match err {
+            huesos_hxc::HxcError::BadChecksum => CompressionError::BadChecksum,
+            _ => CompressionError::BadExtent,
+        })?;
+    let start = usize::try_from(offset_u64).map_err(|_| CompressionError::BadExtent)?;
+    let stored_len = stored_len_u32 as usize;
+    let end = start
+        .checked_add(stored_len)
+        .ok_or(CompressionError::BadExtent)?;
+    let slice = unit_payload
+        .get(start..end)
+        .ok_or(CompressionError::BadExtent)?;
+    if stored_len == COMPRESSED_BLOCK_LIMIT {
+        out.copy_from_slice(slice);
+        return Ok(COMPRESSED_BLOCK_LIMIT);
+    }
+    decompress_hxc(slice, out)
+}
+
 #[cfg(feature = "compression-engines")]
 /// Feature-gated LZ4 block compression adapter using the selected audited crate.
 pub fn compress_lz4(input: &[u8], out: &mut [u8]) -> Result<usize, CompressionError> {
@@ -1058,5 +1150,43 @@ checkpoint_lba=0x1040 generation=42 mount=journal,scrub\n";
                 assert_eq!(hxc_len, input.len(), "random must fall back to Plain");
             }
         }
+    }
+
+    #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+    #[test]
+    fn hxc_seek_unit_round_trips_mixed_blocks_in_o1() -> Result<(), CompressionError> {
+        // 4 blocks: zeros, monotonic u64, random (raw fallback), monotonic u64.
+        let mut input = [0u8; COMPRESSED_BLOCK_LIMIT * 4];
+        for i in 0..(COMPRESSED_BLOCK_LIMIT / 8) {
+            let v = (10_000u64 + i as u64 * 16).to_le_bytes();
+            input[COMPRESSED_BLOCK_LIMIT + i * 8..COMPRESSED_BLOCK_LIMIT + i * 8 + 8]
+                .copy_from_slice(&v);
+            input[COMPRESSED_BLOCK_LIMIT * 3 + i * 8..COMPRESSED_BLOCK_LIMIT * 3 + i * 8 + 8]
+                .copy_from_slice(&v);
+        }
+        let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+        for b in &mut input[COMPRESSED_BLOCK_LIMIT * 2..COMPRESSED_BLOCK_LIMIT * 3] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = state as u8;
+        }
+        let mut payload = [0u8; COMPRESSED_BLOCK_LIMIT * 4];
+        let mut seek = [0u8; huesos_hxc::seek_table_bytes(4)];
+        let (pay_len, seek_len) = encode_hxc_seek_unit(&input, &mut payload, &mut seek)?;
+        assert!(pay_len < input.len() / 2);
+
+        // Random-read blocks out of order.
+        let mut out = [0u8; COMPRESSED_BLOCK_LIMIT];
+        for idx in [3usize, 2, 0, 1] {
+            let n =
+                decode_hxc_seek_unit_block(&payload[..pay_len], &seek[..seek_len], idx, &mut out)?;
+            assert_eq!(n, COMPRESSED_BLOCK_LIMIT);
+            assert_eq!(
+                &out[..],
+                &input[idx * COMPRESSED_BLOCK_LIMIT..(idx + 1) * COMPRESSED_BLOCK_LIMIT]
+            );
+        }
+        Ok(())
     }
 }

@@ -1063,6 +1063,36 @@ impl<
         Ok((blocks, errors))
     }
 
+    /// HxFS v8 RO-compat helper: read a plaintext checksum-tree leaf at
+    /// `leaf_lba`, verify every recorded extent against `self.store`, and
+    /// append any findings to `report`.
+    pub fn scrub_checksum_leaf<const N: usize>(
+        &mut self,
+        leaf_lba: u64,
+        report: &mut crate::scrub::ScrubReport<N>,
+    ) -> FixedResult<crate::checksum_tree::ChecksumScrubReport> {
+        let mut leaf_block = [0u8; BLOCK_SIZE];
+        self.store.read_blocks(leaf_lba, 1, &mut leaf_block)?;
+        let mut scratch = [0u8; BLOCK_SIZE];
+        crate::scrub::scrub_plaintext_checksum_leaf(
+            &leaf_block,
+            leaf_lba,
+            &mut self.store,
+            &mut scratch,
+            report,
+        )
+        .map_err(|_| HxfsError::BadChecksum)
+    }
+
+    /// HxFS v8 helper: encode sorted directory entries into a prefix-compressed
+    /// `HXPD` leaf block (front-coding with restart points every 8 entries).
+    pub fn encode_prefix_dirent_block(
+        entries: &[crate::prefix_dirent::PrefixDirentInput<'_>],
+        out: &mut [u8; BLOCK_SIZE],
+    ) -> Result<usize, crate::prefix_dirent::PrefixDirentError> {
+        crate::prefix_dirent::encode_prefix_dirent_leaf(entries, out)
+    }
+
     /// Stage F: store `data` as an immutable Hxblob object.
     ///
     /// The content hash (SHA-256) is the object's identity: a
