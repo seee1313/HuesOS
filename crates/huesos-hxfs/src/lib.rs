@@ -1146,15 +1146,17 @@ pub(crate) fn read_superblock<R: BlockReader>(
     let root_flags = read_u32(&block, base + 116)?;
     let version_pair_valid = (format_version == FORMAT_VERSION
         && type_system_version == TYPE_SYSTEM_VERSION)
+        || (format_version == V7_LEGACY_FORMAT_VERSION
+            && type_system_version == V7_LEGACY_TYPE_SYSTEM_VERSION)
         || (format_version == LEGACY_FORMAT_VERSION
             && type_system_version == LEGACY_TYPE_SYSTEM_VERSION);
     if !version_pair_valid || block_size as usize != BLOCK_SIZE {
         return Err(HxfsError::UnsupportedFormat);
     }
-    let required_incompat = if format_version == FORMAT_VERSION {
-        BASE_INCOMPAT_FEATURES
-    } else {
+    let required_incompat = if format_version == LEGACY_FORMAT_VERSION {
         LEGACY_BASE_INCOMPAT_FEATURES
+    } else {
+        BASE_INCOMPAT_FEATURES
     };
     if compatible_features & !SUPPORTED_COMPAT_FEATURES != 0
         || ro_compatible_features & !SUPPORTED_RO_COMPAT_FEATURES != 0

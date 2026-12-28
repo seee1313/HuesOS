@@ -5,7 +5,7 @@ use huesos_hxfs::crypto::{EncryptionPolicy, KeyProvider, ALGORITHM_AES_XTS, DATA
 use huesos_hxfs::fixed_writer::FixedHxfsWriter;
 use huesos_hxfs::format::{
     BLOCK_SIZE, FEATURE_INCOMPAT_V8_HXC_SEEK_DIR, FEATURE_RO_COMPAT_CHECKSUM_TREE, FORMAT_VERSION,
-    LEGACY_FORMAT_VERSION, V8_TARGET_FORMAT_VERSION,
+    LEGACY_FORMAT_VERSION, V7_LEGACY_FORMAT_VERSION, V8_TARGET_FORMAT_VERSION,
 };
 use huesos_hxfs::reader::BlockReader;
 use huesos_hxfs::recovery::BlockStore;
@@ -127,16 +127,14 @@ fn migrate(mut options: Options) -> Result<(), String> {
         clear_optional_key(&mut options.key);
         return Ok(());
     }
-    if version != LEGACY_FORMAT_VERSION {
+    if version != LEGACY_FORMAT_VERSION && version != V7_LEGACY_FORMAT_VERSION {
         clear_optional_key(&mut options.key);
         return Err(format!("unsupported source format v{version}"));
     }
     if !options.commit {
         println!(
-            "validated migration request for {}: v{} -> v{} (dry run; pass --commit)",
+            "validated migration request for {}: v{version} -> v{FORMAT_VERSION} (dry run; pass --commit)",
             options.image.display(),
-            LEGACY_FORMAT_VERSION,
-            FORMAT_VERSION
         );
         clear_optional_key(&mut options.key);
         return Ok(());
@@ -155,7 +153,7 @@ fn migrate(mut options: Options) -> Result<(), String> {
         return Err("source changed format during migration".to_string());
     }
     let sequence = mounted
-        .migrate_legacy_to_v7(&options.encryption, &options.compression)
+        .migrate_legacy_to_v8(&options.encryption, &options.compression)
         .map_err(|error| format!("journaled migration: {error:?}"))?;
     let mut store = mounted.into_store();
     store
@@ -285,10 +283,10 @@ fn v8_readiness_report(version: u32, policies: &[CompressionPolicy]) -> String {
     let has_hxc = policies.iter().any(|p| p.algorithm == COMPRESSION_HXC);
     let source_state = if version == V8_TARGET_FORMAT_VERSION {
         "already-v8"
-    } else if version == FORMAT_VERSION {
-        "v7-ready-for-future-cutover"
+    } else if version == V7_LEGACY_FORMAT_VERSION {
+        "v7-legacy-read-only-ready-for-v8"
     } else if version == LEGACY_FORMAT_VERSION {
-        "v6-upgrade-to-v7-first"
+        "v6-legacy-read-only-ready-for-v8"
     } else {
         "unsupported-version"
     };
@@ -317,8 +315,8 @@ mod tests {
             algorithm: COMPRESSION_HXC,
             min_size_bytes: 128,
         }];
-        let line = v8_readiness_report(FORMAT_VERSION, &p);
-        assert!(line.contains("status=v7-ready-for-future-cutover"));
+        let line = v8_readiness_report(V7_LEGACY_FORMAT_VERSION, &p);
+        assert!(line.contains("status=v7-legacy-read-only-ready-for-v8"));
         assert!(line.contains("hxc_policy=true"));
         assert!(line.contains("incompat_v8_bit=0x200"));
         assert!(line.contains("ro_compat_csum_bit=0x1"));

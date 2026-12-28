@@ -122,8 +122,7 @@ mod tests {
         let mut buf3 = [0u8; 512];
         let len3 = write_minimal_hcr(&mut buf3, 0, 1);
         let snap_off = HEADER_LEN + COMMIT_SIZE;
-        buf3[snap_off + 20..snap_off + 24]
-            .copy_from_slice(&u32::MAX.checked_sub(1).unwrap_or(0).to_le_bytes());
+        buf3[snap_off + 20..snap_off + 24].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
         buf3[snap_off + 24..snap_off + 28].copy_from_slice(&5u32.to_le_bytes());
         let img = HiveImage::new(&buf3[..len3]);
         assert!(img.is_ok());
@@ -136,23 +135,20 @@ mod tests {
     fn reads_valid_snapshot_and_case_insensitive() {
         let mut buf = [0u8; 512];
         let len = write_minimal_hcr(&mut buf, 0, 1);
-        let img = match HiveImage::new(&buf[..len]) {
-            Ok(i) => i,
-            Err(_) => {
-                assert!(false, "valid snapshot rejected");
-                return;
-            }
-        };
-        assert_eq!(img.get_str("/hello"), Ok("world"));
-        assert!(img.find_value_ignore_ascii_case(0, b"HELLO").is_ok());
-        let mut seen = false;
-        let res = img.for_each_value(|path, view| {
-            if path == b"/hello" && view.as_str() == Ok("world") {
-                seen = true;
-            }
-        });
-        assert_eq!(res, Ok(()));
-        assert!(seen);
+        let img = HiveImage::new(&buf[..len]);
+        assert!(img.is_ok(), "valid snapshot rejected");
+        if let Ok(img) = img {
+            assert_eq!(img.get_str("/hello"), Ok("world"));
+            assert!(img.find_value_ignore_ascii_case(0, b"HELLO").is_ok());
+            let mut seen = false;
+            let res = img.for_each_value(|path, view| {
+                if path == b"/hello" && view.as_str() == Ok("world") {
+                    seen = true;
+                }
+            });
+            assert_eq!(res, Ok(()));
+            assert!(seen);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! HxFS v6 on-disk constants and stable decoded records.
+//! HxFS v8 on-disk constants and stable decoded records.
 
 /// Hxfs format GUID. Not an ASCII magic string; this is the stable format type
 /// identity used by mount validation.
@@ -6,19 +6,23 @@ pub const FORMAT_GUID: [u8; 16] = [
     0x48, 0x78, 0x66, 0x73, 0x2d, 0x48, 0x75, 0x65, 0x73, 0x4f, 0x53, 0x2d, 0x76, 0x31, 0x00, 0x01,
 ];
 
-/// HxFS v7 linear format version. v7 widens the Hxblob index record with
-/// a persistent refcount (92 -> 96 bytes, 44 -> 42 records per leaf) so
-/// the Stage F.2/F.3 refcount + garbage-collection machinery can run.
-/// v6 volumes carry no refcount; they mount read-only and every Hxblob
-/// record loads with an implicit refcount of one, so a GC pass can
-/// never reclaim a blob that was never explicitly released.
-pub const FORMAT_VERSION: u32 = 7;
-/// HxFS v7 metadata type-system version.
-pub const TYPE_SYSTEM_VERSION: u32 = 7;
-/// Last read-compatible format. v6 volumes are accepted read-only and
-/// require an explicit host-tool migration (`hxfs-migrate`) before
-/// mutation. Their Hxblob index records are the 92-byte v6 layout
-/// without a refcount field.
+/// HxFS v8 linear format version. Activates the HxC `SEK1` multi-block seek
+/// tables, `HXPD` prefix-compressed directory leaves, `HXTL` inline tail-merging
+/// slabs, `dict_id` descriptors, and the optional `HXCS` plaintext data-checksum
+/// side tree (`docs/design/HXFS_V8_HXC.md`).
+///
+/// Prior v7 and v6 volumes mount read-only and require explicit host-tool
+/// migration (`tools/hxfs-migrate --commit`) before mutation.
+pub const FORMAT_VERSION: u32 = 8;
+/// HxFS v8 metadata type-system version.
+pub const TYPE_SYSTEM_VERSION: u32 = 8;
+/// Previous writable format version (accepted read-only; shares the 96-byte
+/// refcounted Hxblob index record layout with v8).
+pub const V7_LEGACY_FORMAT_VERSION: u32 = 7;
+/// Type-system version paired with [`V7_LEGACY_FORMAT_VERSION`].
+pub const V7_LEGACY_TYPE_SYSTEM_VERSION: u32 = 7;
+/// Earliest read-compatible legacy format. v6 volumes carry the 92-byte
+/// Hxblob index record layout without a refcount field and mount read-only.
 pub const LEGACY_FORMAT_VERSION: u32 = 6;
 /// Type-system version paired with [`LEGACY_FORMAT_VERSION`].
 pub const LEGACY_TYPE_SYSTEM_VERSION: u32 = 6;
@@ -255,11 +259,12 @@ pub const SUPPORTED_INCOMPAT_FEATURES: u64 = BASE_INCOMPAT_FEATURES
     | FEATURE_INCOMPAT_QUOTA_ENFORCEMENT
     | FEATURE_INCOMPAT_HXBLOB_INDEX
     | FEATURE_INCOMPAT_V6_ENCRYPTED_METADATA
-    | FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION;
+    | FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION
+    | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR;
 /// Compatible features supported by this implementation.
 pub const SUPPORTED_COMPAT_FEATURES: u64 = 0;
 /// Read-only-compatible features supported by this implementation.
-pub const SUPPORTED_RO_COMPAT_FEATURES: u64 = 0;
+pub const SUPPORTED_RO_COMPAT_FEATURES: u64 = FEATURE_RO_COMPAT_CHECKSUM_TREE;
 
 /// Root-store state: clean checkpoint, no journal replay required.
 pub const ROOT_STATE_CLEAN: u32 = 1;
