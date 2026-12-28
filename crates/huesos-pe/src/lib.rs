@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod native_abi;
 pub mod srwlock;
+pub mod sys_abi;
 pub mod unwind;
 pub mod win64_abi;
 
@@ -62,6 +63,9 @@ pub enum PeBackend {
     Win64,
     /// Backend 2: Native HuesOS PE32+ (`HuesosPeBootInfo`, HuesOS syscalls, `extern "sysv64"`).
     HuesosNative,
+    /// Backend 3: Windows x64 kernel driver (`.sys`, `IMAGE_SUBSYSTEM_NATIVE = 1`) —
+    /// must run inside an isolated `driver-host-win64` sandbox, never in usermode `ld-pe`.
+    WinKernelDriver,
 }
 
 /// Section characteristic: contains executable code.
@@ -506,9 +510,8 @@ impl<'a> PeImage<'a> {
     /// Select the execution backend from `OptionalHeader64::subsystem`.
     pub const fn backend(&self) -> Result<PeBackend, PeError> {
         match self.optional.subsystem {
-            IMAGE_SUBSYSTEM_NATIVE | IMAGE_SUBSYSTEM_WINDOWS_GUI | IMAGE_SUBSYSTEM_WINDOWS_CUI => {
-                Ok(PeBackend::Win64)
-            }
+            IMAGE_SUBSYSTEM_NATIVE => Ok(PeBackend::WinKernelDriver),
+            IMAGE_SUBSYSTEM_WINDOWS_GUI | IMAGE_SUBSYSTEM_WINDOWS_CUI => Ok(PeBackend::Win64),
             IMAGE_SUBSYSTEM_HUESOS => Ok(PeBackend::HuesosNative),
             other => Err(PeError::UnsupportedSubsystem(other)),
         }
@@ -1436,6 +1439,13 @@ mod tests {
                 Err(PeError::ForbiddenWin64Import)
             );
         }
+
+        // Switch Subsystem to IMAGE_SUBSYSTEM_NATIVE (1) -> Backend 3 (WinKernelDriver).
+        raw[opt + 68..opt + 70].copy_from_slice(&IMAGE_SUBSYSTEM_NATIVE.to_le_bytes());
+        assert_eq!(
+            PeImage::parse(&raw).and_then(|i| i.backend()),
+            Ok(PeBackend::WinKernelDriver)
+        );
 
         // Unknown subsystem fails closed.
         raw[opt + 68..opt + 70].copy_from_slice(&99u16.to_le_bytes());
