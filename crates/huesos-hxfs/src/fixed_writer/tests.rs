@@ -2427,3 +2427,81 @@ fn o_direct_bypasses_page_cache_and_rejects_unaligned_io() -> super::FixedResult
     assert_eq!(fs.direct_io_stats(), (1, 2));
     Ok(())
 }
+
+#[test]
+fn hxfs_v9_quota_tree_spills_to_btin_and_survives_remount() -> super::FixedResult<()> {
+    let seed = HxfsWriter::new(INSTANCE, VOLUME).map_err(|_| HxfsError::Io)?;
+    let store = MemStore::from_image_with_blocks(seed.image(), 512);
+    let mut fs = FixedHxfsWriter::<MemStore, 32, 64, 64>::mount(store)?;
+    // 80 job records + 1 volume record = 81 > QUOTA_LEAF_RECORDS (64).
+    for job_id in 1u64..=80 {
+        fs.set_job_quota(job_id, job_id * 4096, job_id + 1)?;
+    }
+    fs.dirty = true;
+    fs.publish_checkpoint()?;
+
+    // Verify root at checkpoint.quota_tree_lba is a real BTIN internal node.
+    let mut root_block = [0u8; BLOCK_SIZE];
+    fs.store
+        .read_blocks(fs.checkpoint.quota_tree_lba, 1, &mut root_block)?;
+    let header = parse_header(&root_block)?;
+    assert_eq!(header.block_type, BLOCK_TYPE_BTREE_INTERNAL);
+    let payload = &root_block[header.header_bytes as usize
+        ..header.header_bytes as usize + header.payload_bytes as usize];
+    let view =
+        crate::btree::BtreeInternalNodeView::parse(payload).map_err(|_| HxfsError::BadTree)?;
+    assert_eq!(view.tree_kind(), BTREE_TREE_KIND_QUOTA);
+    assert_eq!(view.level(), 1);
+    assert_eq!(view.key_count(), 1); // 2 leaves -> 1 separator key
+
+    assert!(fs.scrub()?.is_clean());
+
+    let store = fs.into_store();
+    let remounted = FixedHxfsWriter::<MemStore, 32, 64, 64>::mount(store)?;
+    for job_id in 1u64..=80 {
+        assert_eq!(
+            remounted.job_quota_limits(job_id),
+            Some((job_id * 4096, 0, job_id + 1, 0))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hxfs_v9_directory_overflow_spills_to_btin_and_survives_remount() -> super::FixedResult<()> {
+    let seed = HxfsWriter::new(INSTANCE, VOLUME).map_err(|_| HxfsError::Io)?;
+    let store = MemStore::from_image_with_blocks(seed.image(), 512);
+    let mut fs = FixedHxfsWriter::<MemStore, 64, 64, 64>::mount(store)?;
+    let dir = fs.mkdir_path("/many")?;
+    let target = super::DIR_LEAF_RECORDS + 5;
+    for i in 0..target {
+        let name = alloc::format!("f{i:02}");
+        let _ = fs.create_file_child(dir, &name)?;
+    }
+    fs.publish_checkpoint()?;
+
+    let dir_desc = fs.object(dir.object_id)?.descriptor;
+    let mut root_block = [0u8; BLOCK_SIZE];
+    fs.store
+        .read_blocks(dir_desc.tree_lba, 1, &mut root_block)?;
+    let header = parse_header(&root_block)?;
+    assert_eq!(header.block_type, BLOCK_TYPE_BTREE_INTERNAL);
+    let payload = &root_block[header.header_bytes as usize
+        ..header.header_bytes as usize + header.payload_bytes as usize];
+    let view =
+        crate::btree::BtreeInternalNodeView::parse(payload).map_err(|_| HxfsError::BadTree)?;
+    assert_eq!(view.tree_kind(), BTREE_TREE_KIND_OBJECT);
+    assert_eq!(view.level(), 1);
+    assert!(view.key_count() >= 1);
+
+    assert!(fs.scrub()?.is_clean());
+
+    let store = fs.into_store();
+    let mut remounted = FixedHxfsWriter::<MemStore, 64, 64, 64>::mount(store)?;
+    assert_eq!(remounted.directory_entry_count(dir.object_id) as usize, target);
+    for i in 0..target {
+        let path = alloc::format!("/many/f{i:02}");
+        assert!(remounted.open_path(&path).is_ok());
+    }
+    Ok(())
+}
