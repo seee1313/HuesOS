@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: huesos-hxc-ffi
+Description: Zero-heap cross-platform C99 ABI for Hues Compression (HxC) v1
+Version: 0.1.0
+Libs: -L${libdir} -lhuesos_hxc_ffi
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}
