@@ -543,3 +543,158 @@ pub fn volume_id_of(uuid: &crate::format::Uuid) -> u64 {
     high.copy_from_slice(&uuid[8..]);
     u64::from_le_bytes(low) ^ u64::from_le_bytes(high).rotate_left(32)
 }
+
+/// Telemetry returned by [`decode_hxc_seek_unit_into_cache`].
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FolioDecodeStats {
+    /// Blocks decompressed from `HxC` v1 frames.
+    pub decoded_blocks: usize,
+    /// Blocks stored verbatim as 4 KiB raw fallback payloads.
+    pub raw_fallback_blocks: usize,
+    /// Pages inserted into the target [`FixedPageCache`].
+    pub cache_inserted: usize,
+}
+
+/// Folio-aligned multi-block `SEK1` decompression straight into [`FixedPageCache`].
+///
+/// Authenticates the `SEK1` seek table once via [`huesos_hxc::SeekTableView::parse`],
+/// then decodes `block_count` contiguous 4 KiB blocks starting at `first_block`
+/// into cache slots keyed by `(volume_id, extent_physical_block, block_index)` in
+/// a single pass (`docs/design/HXFS_V8_HXC.md` §4.5).
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[inline(never)]
+pub fn decode_hxc_seek_unit_into_cache<const N: usize>(
+    cache: &mut FixedPageCache<N>,
+    volume_id: u64,
+    extent_physical_block: u64,
+    payload: &[u8],
+    seek_table: &[u8],
+    first_block: usize,
+    block_count: usize,
+) -> Result<FolioDecodeStats, crate::compression::CompressionError> {
+    use crate::compression::CompressionError;
+
+    let view =
+        huesos_hxc::SeekTableView::parse(seek_table).map_err(|_| CompressionError::BadChecksum)?;
+    if view.uncompressed_block_bytes() as usize != BLOCK_SIZE {
+        return Err(CompressionError::BadExtent);
+    }
+    let end_block = first_block
+        .checked_add(block_count)
+        .ok_or(CompressionError::BadExtent)?;
+    if end_block > view.block_count() {
+        return Err(CompressionError::BadExtent);
+    }
+
+    let mut work = [0u8; BLOCK_SIZE * 2];
+    let mut page = [0u8; BLOCK_SIZE];
+    let mut stats = FolioDecodeStats {
+        decoded_blocks: 0,
+        raw_fallback_blocks: 0,
+        cache_inserted: 0,
+    };
+
+    for idx in first_block..end_block {
+        let (off_u64, sz_u32) = view
+            .block_range(idx)
+            .map_err(|_| CompressionError::BadExtent)?;
+        let off = usize::try_from(off_u64).map_err(|_| CompressionError::BadExtent)?;
+        let sz = sz_u32 as usize;
+        let end = off.checked_add(sz).ok_or(CompressionError::BadExtent)?;
+        let chunk = payload.get(off..end).ok_or(CompressionError::BadExtent)?;
+        if sz == BLOCK_SIZE {
+            page.copy_from_slice(chunk);
+            stats.raw_fallback_blocks += 1;
+        } else {
+            let written = huesos_hxc::decompress_block(
+                chunk,
+                huesos_hxc::CompressionDict::NONE,
+                &mut work,
+                &mut page,
+            )
+            .map_err(|err| match err {
+                huesos_hxc::HxcError::BadChecksum => CompressionError::BadChecksum,
+                _ => CompressionError::BadExtent,
+            })?;
+            if written != BLOCK_SIZE {
+                return Err(CompressionError::BadExtent);
+            }
+            stats.decoded_blocks += 1;
+        }
+        cache.insert(volume_id, extent_physical_block, idx as u32, &page);
+        stats.cache_inserted += 1;
+    }
+
+    Ok(stats)
+}
+
+#[cfg(all(
+    test,
+    any(feature = "compression-hxc", feature = "compression-engines")
+))]
+mod folio_tests {
+    use super::*;
+    use crate::compression::encode_hxc_seek_unit;
+
+    #[test]
+    fn folio_decode_populates_page_cache_in_one_pass_and_rejects_bad_crc(
+    ) -> Result<(), crate::compression::CompressionError> {
+        let mut input = [0u8; BLOCK_SIZE * 4];
+        for i in 0..(BLOCK_SIZE / 8) {
+            let v = (50_000u64 + i as u64 * 8).to_le_bytes();
+            input[BLOCK_SIZE + i * 8..BLOCK_SIZE + i * 8 + 8].copy_from_slice(&v);
+            input[BLOCK_SIZE * 3 + i * 8..BLOCK_SIZE * 3 + i * 8 + 8].copy_from_slice(&v);
+        }
+        // High-entropy block 2 triggers raw 4096 B fallback.
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for b in &mut input[BLOCK_SIZE * 2..BLOCK_SIZE * 3] {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = rng as u8;
+        }
+        let mut payload = [0u8; BLOCK_SIZE * 4];
+        let mut seek = [0u8; huesos_hxc::seek_table_bytes(4)];
+        let (pay_len, seek_len) = encode_hxc_seek_unit(&input, &mut payload, &mut seek)?;
+
+        let mut cache = FixedPageCache::<8>::new();
+        let vol = 0x1234_5678u64;
+        let phys = 99u64;
+        let stats = decode_hxc_seek_unit_into_cache(
+            &mut cache,
+            vol,
+            phys,
+            &payload[..pay_len],
+            &seek[..seek_len],
+            1,
+            3,
+        )?;
+        assert_eq!(stats.cache_inserted, 3);
+        assert_eq!(stats.decoded_blocks, 2);
+        assert_eq!(stats.raw_fallback_blocks, 1);
+
+        let mut out = [0u8; BLOCK_SIZE];
+        for idx in 1..4usize {
+            assert!(cache.lookup(vol, phys, idx as u32, &mut out));
+            assert_eq!(&out[..], &input[idx * BLOCK_SIZE..(idx + 1) * BLOCK_SIZE]);
+        }
+        assert!(!cache.lookup(vol, phys, 0, &mut out));
+
+        // Corrupt seek table CRC must fail closed before inserting anything.
+        seek[seek_len - 1] ^= 0x01;
+        assert_eq!(
+            decode_hxc_seek_unit_into_cache(
+                &mut cache,
+                vol,
+                phys,
+                &payload[..pay_len],
+                &seek[..seek_len],
+                0,
+                1,
+            ),
+            Err(crate::compression::CompressionError::BadChecksum)
+        );
+        Ok(())
+    }
+}

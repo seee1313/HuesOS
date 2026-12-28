@@ -346,6 +346,32 @@ pub mod build {
         s
     }
 
+    /// NVM Write with NVMe 2.0 Directive / Flexible Data Placement (FDP) hint.
+    ///
+    /// - `dtype`: `0` = none, `1` = Streams, `2` = FDP Reclaim Unit Handle.
+    /// - `placement_id`: Directive Specific value (`DSPEC`, CDW13 bits 31:16).
+    /// - `fua`: Force Unit Access (`CDW12` bit 30).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_with_directive(
+        nsid: u32,
+        lba: u64,
+        nlb: u16,
+        prp1: u64,
+        prp2: u64,
+        fua: bool,
+        dtype: u8,
+        placement_id: u16,
+    ) -> Sqe {
+        let mut s = write(nsid, lba, nlb, prp1, prp2);
+        let mut cdw12 = (nlb as u32 - 1) | ((u32::from(dtype & 0x0F)) << 20);
+        if fua {
+            cdw12 |= 1 << 30;
+        }
+        s.set_cdw12(cdw12);
+        s.set_cdw13(u32::from(placement_id) << 16);
+        s
+    }
+
     /// Flush.
     pub fn flush(nsid: u32) -> Sqe {
         let mut s = Sqe::zeroed();
@@ -476,6 +502,13 @@ mod tests {
         let w = build::write(2, 0x2000, 1, 0xC000, 0);
         assert_eq!(w.opcode(), io::WRITE);
         assert_eq!(w.cdw12(), 0); // 1 block -> 0
+
+        let wf = build::write_with_directive(1, 0x3000, 4, 0xD000, 0, true, 2, 3);
+        assert_eq!(wf.opcode(), io::WRITE);
+        assert_eq!(wf.cdw12() & 0xFFFF, 3); // 4 blocks -> 3
+        assert_eq!((wf.cdw12() >> 20) & 0xF, 2); // DTYPE = FDP
+        assert_eq!((wf.cdw12() >> 30) & 0x1, 1); // FUA
+        assert_eq!(wf.cdw13() >> 16, 3); // DSPEC = PID 3 (Hxblob)
     }
 
     #[test]
