@@ -1,7 +1,9 @@
-//! Process-tree isolation policy backed by Win32 Job Objects.
+//! Process-tree isolation policy backed by Win32 Job Objects and `@caps(...)` planning.
 //!
-//! Policy parsing is pure standard Rust and unit-tested on both Linux and
-//! Windows; actual handle management lives in `crate::ffi::NativeJob`.
+//! Policy parsing and capability planning are pure standard Rust and unit-tested
+//! on both Linux and Windows; actual handle management lives in `crate::ffi::NativeJob`.
+
+use hsh_core::ast::{CapsSpec, HxfsAccess, NetAccess};
 
 use crate::ffi::NativeJob;
 
@@ -23,6 +25,70 @@ impl Default for JobPolicy {
             memory_bytes: None,
             max_processes: None,
         }
+    }
+}
+
+/// Actionable Windows enforcement plan derived from an `@caps(...)` clause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapsPlan {
+    pub job_policy: JobPolicy,
+    /// True when the caller restricted filesystem access (`fs=none` or `fs=ro`).
+    pub restricted_fs: bool,
+    /// True when the caller asked for no network access (`net=none`).
+    pub block_network: bool,
+    /// True when the caller specified a scoped `dir=...` grant.
+    pub scoped_dir: bool,
+}
+
+impl CapsPlan {
+    /// Return a refusal reason when `strict` mode is enabled and Windows cannot
+    /// yet enforce every requested restriction via AppContainer/Firewall.
+    pub fn strict_refusal_reason(&self, cmd_name: &str) -> Option<String> {
+        let mut missing: Vec<&str> = Vec::new();
+        if self.block_network {
+            missing.push("net=none (AppContainer/Firewall)");
+        }
+        if self.restricted_fs || self.scoped_dir {
+            missing.push("fs/dir isolation (AppContainer/RestrictedToken)");
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "hsh: @caps(...) strict mode refused '{cmd_name}' (unenforced on Windows: {})",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Build a [`CapsPlan`] from an optional `@caps(...)` spec and host env overrides.
+pub fn plan_for_caps(
+    caps: Option<&CapsSpec>,
+    mem_raw: Option<&str>,
+    procs_raw: Option<&str>,
+) -> CapsPlan {
+    let mut job_policy = policy_from_env(mem_raw, procs_raw);
+    let Some(spec) = caps else {
+        return CapsPlan {
+            job_policy,
+            restricted_fs: false,
+            block_network: false,
+            scoped_dir: false,
+        };
+    };
+    let restricted_fs = !matches!(spec.hxfs, HxfsAccess::ReadWrite);
+    let block_network = matches!(spec.net, NetAccess::None);
+    let scoped_dir = spec.dir.is_some();
+    // Apply a conservative active-process ceiling when capabilities are attenuated
+    // and the user did not supply an explicit override via HSH_WINDOWS_JOB_PROCS.
+    if job_policy.max_processes.is_none() && (restricted_fs || block_network) {
+        job_policy.max_processes = Some(16);
+    }
+    CapsPlan {
+        job_policy,
+        restricted_fs,
+        block_network,
+        scoped_dir,
     }
 }
 
@@ -110,5 +176,28 @@ mod tests {
         assert!(d.kill_on_close);
         assert_eq!(d.memory_bytes, None);
         assert_eq!(d.max_processes, None);
+    }
+
+    #[test]
+    fn maps_caps_spec_to_job_policy_and_strict_refusal() {
+        let mut spec = CapsSpec::default();
+        spec.net = NetAccess::None;
+        spec.hxfs = HxfsAccess::ReadOnly;
+        let plan = plan_for_caps(Some(&spec), Some("128M"), None);
+        assert!(plan.block_network);
+        assert!(plan.restricted_fs);
+        assert_eq!(plan.job_policy.memory_bytes, Some(128 * 1024 * 1024));
+        assert_eq!(plan.job_policy.max_processes, Some(16));
+        let reason = plan.strict_refusal_reason("curl").unwrap_or_default();
+        assert!(reason.contains("net=none"));
+        assert!(reason.contains("fs/dir"));
+
+        // Explicit HSH_WINDOWS_JOB_PROCS overrides the default cap of 16.
+        let plan2 = plan_for_caps(Some(&spec), None, Some("4"));
+        assert_eq!(plan2.job_policy.max_processes, Some(4));
+
+        // Unattenuated caps are allowed even in strict mode.
+        let default_plan = plan_for_caps(Some(&CapsSpec::default()), None, None);
+        assert_eq!(default_plan.strict_refusal_reason("echo"), None);
     }
 }

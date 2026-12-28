@@ -18,7 +18,7 @@ use crate::builtins::{
     builtin_caps_table, builtin_env_table, builtin_help, builtin_ls, builtin_ps,
     ls_args_are_structured, BUILTIN_NAMES,
 };
-use crate::job::{policy_from_env, JobObject};
+use crate::job::{plan_for_caps, CapsPlan, JobObject, JobPolicy};
 use crate::paths;
 
 const HISTORY_MAX_ENTRIES: usize = 1000;
@@ -116,11 +116,7 @@ impl WindowsHost {
         &self.history
     }
 
-    fn current_job_object(&self) -> JobObject {
-        let policy = policy_from_env(
-            self.exported_var("HSH_WINDOWS_JOB_MEM"),
-            self.exported_var("HSH_WINDOWS_JOB_PROCS"),
-        );
+    fn current_job_object_for(&self, policy: JobPolicy) -> JobObject {
         JobObject::create(policy)
     }
 
@@ -154,16 +150,18 @@ impl WindowsHost {
         )
     }
 
-    fn check_caps(&self, caps: Option<&CapsSpec>, name: &str) -> Result<(), String> {
-        let Some(_spec) = caps else {
-            return Ok(());
-        };
+    fn check_caps(&self, caps: Option<&CapsSpec>, name: &str) -> Result<CapsPlan, String> {
+        let plan = plan_for_caps(
+            caps,
+            self.exported_var("HSH_WINDOWS_JOB_MEM"),
+            self.exported_var("HSH_WINDOWS_JOB_PROCS"),
+        );
         if self.strict_caps_enabled() {
-            return Err(format!(
-                "hsh: @caps(...) strict mode refused '{name}' (AppContainer/RestrictedToken enforcement is not yet wired on Windows)"
-            ));
+            if let Some(reason) = plan.strict_refusal_reason(name) {
+                return Err(reason);
+            }
         }
-        Ok(())
+        Ok(plan)
     }
 
     fn build_command(&self, name: &str, args: &[String]) -> Result<Command, String> {
@@ -310,9 +308,10 @@ impl ShellHost for WindowsHost {
         stdin: Option<&Value>,
         capture_output: bool,
     ) -> ExecOutcome {
-        if let Err(msg) = self.check_caps(caps, name) {
-            return ExecOutcome::err(126, msg);
-        }
+        let caps_plan = match self.check_caps(caps, name) {
+            Ok(plan) => plan,
+            Err(msg) => return ExecOutcome::err(126, msg),
+        };
 
         match name {
             "cd" => return self.exec_cd(args),
@@ -359,7 +358,7 @@ impl ShellHost for WindowsHost {
             Err(e) => return ExecOutcome::err(126, format!("hsh: failed to spawn '{name}': {e}")),
         };
         let _job_guard = {
-            let j = self.current_job_object();
+            let j = self.current_job_object_for(caps_plan.job_policy);
             if j.is_active() {
                 let _ = j.assign_pid(child.id());
                 Some(j)
@@ -412,9 +411,24 @@ impl ShellHost for WindowsHost {
         }) {
             return None;
         }
+        let mut pipeline_policy = plan_for_caps(
+            None,
+            self.exported_var("HSH_WINDOWS_JOB_MEM"),
+            self.exported_var("HSH_WINDOWS_JOB_PROCS"),
+        )
+        .job_policy;
         for stage in stages {
-            if let Err(msg) = self.check_caps(stage.caps.as_ref(), &stage.name) {
-                return Some(ExecOutcome::err(126, msg));
+            match self.check_caps(stage.caps.as_ref(), &stage.name) {
+                Ok(plan) => {
+                    if let Some(cap) = plan.job_policy.max_processes {
+                        pipeline_policy.max_processes = Some(
+                            pipeline_policy
+                                .max_processes
+                                .map_or(cap, |cur| cur.min(cap)),
+                        );
+                    }
+                }
+                Err(msg) => return Some(ExecOutcome::err(126, msg)),
             }
         }
 
@@ -471,7 +485,7 @@ impl ShellHost for WindowsHost {
 
         if background {
             let win_job = {
-                let j = self.current_job_object();
+                let j = self.current_job_object_for(pipeline_policy);
                 if j.is_active() {
                     for child in &children {
                         let _ = j.assign_pid(child.id());

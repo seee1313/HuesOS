@@ -84,7 +84,9 @@ mod tests {
         assert_eq!(r_ps.render_text(), "1");
 
         let r_caps = env.eval_script("caps | count", &mut host)?;
-        assert_eq!(r_caps.render_text(), "4");
+        assert_eq!(r_caps.render_text(), "5");
+        let r_mil = env.eval_script("caps | where subsystem == integrity | count", &mut host)?;
+        assert_eq!(r_mil.render_text(), "1");
 
         let r_ls = env.eval_script("ls | count", &mut host)?;
         assert_eq!(r_ls.status, 0);
