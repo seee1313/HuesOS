@@ -69,3 +69,5 @@ jobs:
         run: |
           cargo test --manifest-path hsh/Cargo.toml -p hsh-windows --offline --target ${{ matrix.target }}
           cargo build --manifest-path hsh/Cargo.toml -p hsh-windows --release --offline --target ${{ matrix.target }}
+          .\hsh\target\${{ matrix.target }}\release\hsh.exe --caps-info
+          .\hsh\target\${{ matrix.target }}\release\hsh.exe -c "@caps(fs=ro) cmd /C echo low-il-ok"

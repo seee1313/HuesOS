@@ -1,8 +1,9 @@
 # HxFS v8 and Hues Compression (`HxC`) v1
 
-Status: **staged** (`crates/huesos-hxc` implemented and wired behind
-`COMPRESSION_HXC = 3`; on-disk `FORMAT_VERSION` remains `7` until the
-owner-approved v8 cutover).
+Status: **active** (`FORMAT_VERSION = 8`, `TYPE_SYSTEM_VERSION = 8`;
+`FEATURE_INCOMPAT_V8_HXC_SEEK_DIR` and `FEATURE_RO_COMPAT_CHECKSUM_TREE` enabled
+on new and migrated images. Prior `v7` and `v6` volumes mount read-only and
+migrate explicitly via `tools/hxfs-migrate --commit`).
 
 Supersedes the forward compression roadmap of
 [ADR_ZSTD_BACKEND.md](ADR_ZSTD_BACKEND.md). `COMPRESSION_ZSTD = 2` remains
@@ -153,19 +154,24 @@ Target v8 additions beyond `HxC` single-block extents:
 | `hxfs-service` BlobView native operations | **Closed** | `STORAGE_PRODUCTION_GATE.md` (`blob-view-native-ok`) |
 | DriverManager / Hxblob package resolver | **Closed** | `STORAGE_PRODUCTION_GATE.md` (`package-resolve-ok`) |
 | TPM/bootloader KeyProvider integration | **Closed (optional HW profile)** | `VERIFIED_BOOT_TPM.md` (Mode 6 TPM-less verified) |
-| Prefix compression for directory names | **Staged (v8 spec)** | Section 4.2 above |
-| Data-checksum side tree for plaintext volumes | **Staged (v8 spec)** | Section 4.3 above (`FEATURE_RO_COMPAT_CHECKSUM_TREE`) |
-| Multi-block compressed units + seek table | **Staged (`SEK1` ready)** | `crates/huesos-hxc/src/zxc.rs` + Section 4.1 |
+| Prefix compression for directory names | **Active (`HXPD` v1)** | `crates/huesos-hxfs/src/prefix_dirent.rs` + `FixedHxfsWriter` helpers |
+| Data-checksum side tree for plaintext volumes | **Active (`HXCS` v1)** | `crates/huesos-hxfs/src/checksum_tree.rs` + `scrub::scrub_plaintext_checksum_leaf` (`FEATURE_RO_COMPAT_CHECKSUM_TREE`) |
+| Multi-block compressed units + seek table | **Active (`SEK1` + `SeekTableView`)** | `crates/huesos-hxc/src/zxc.rs` + `compression::encode_hxc_seek_unit` |
+| Inline tail-merging slab (1..=2048 B) | **Active (`HXTL` v1)** | `crates/huesos-hxfs/src/tail_slab.rs` + `FixedHxfsWriter` helpers |
+| Cross-platform C99 ABI & bindings | **Active (`tools/hxc-ffi`)** | `hxc.h`, `.so/.a/.dll/.lib`, CMake, `pkg-config`, Python `ctypes`, SSE4.2 CRC32C |
 | Multi-level tree rebalancing beyond root-leaf | **Open** | Post-v8 scaling roadmap |
 | Cross-volume quota management ABI | **Open** | Post-v8 roadmap |
-| Multi-vendor real-hardware NVMe lab soak & v7/v8 freeze | **Open release gate** | `STORAGE_PRODUCTION_GATE.md` |
+| Multi-vendor real-hardware NVMe lab soak & v8 freeze | **Open release gate** | `STORAGE_PRODUCTION_GATE.md` |
 
 ## 6. Migration strategy (`v6 -> v7 -> v8`)
 
-- `v6` remains read-only legacy (explicit migration via `tools/hxfs-migrate`).
-- `v7` remains the active writable on-disk format until the v8 cutover PR.
-- `tools/hxfs-migrate` now accepts `--compression-policy <id>:hxc:<min_bytes>`
-  for policy encoding tests and preparation.
-- When `FORMAT_VERSION` flips to `8`, `v7` follows the exact same safe rule as
-  `v6`: read-only mount with `LegacyReadOnly` on mutation and explicit journaled
-  migration in `tools/hxfs-migrate` (never implicit write-time upgrades).
+- `v8` is the active writable on-disk format (`FORMAT_VERSION = 8`).
+- `v7` (`V7_LEGACY_FORMAT_VERSION = 7`, 96-byte Hxblob records) and `v6`
+  (`LEGACY_FORMAT_VERSION = 6`, 92-byte Hxblob records) mount read-only with
+  `LegacyReadOnly` on mutation and migrate explicitly via journaled
+  `tools/hxfs-migrate --commit` (`migrate_legacy_to_v8`; never implicit
+  write-time upgrades).
+- `tools/hxfs-migrate` supports `--check-v8-readiness` and
+  `--compression-policy <id>:hxc:<min_bytes>`.
+- CRC32C uses safe slicing-by-8 in `huesos-hxc` and `huesos-hxfs` (zero
+  `unsafe`), plus runtime-detected `x86_64` SSE4.2 in `tools/hxc-ffi`.
