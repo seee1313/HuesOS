@@ -6,7 +6,7 @@
 
 use crate::format::BLOCK_SIZE_U64;
 
-/// SSD/NVMe write stream hint.
+/// SSD/NVMe write stream and FDP placement hint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteHint {
     /// Checkpoint/root-store publication.
@@ -15,6 +15,8 @@ pub enum WriteHint {
     Metadata,
     /// Mutable user data blocks.
     UserData,
+    /// Cold compressed HxC multi-block extents.
+    ColdCompressed,
     /// Immutable Hxblob/package data.
     Hxblob,
     /// Discard/TRIM work.
@@ -22,7 +24,7 @@ pub enum WriteHint {
 }
 
 impl WriteHint {
-    /// Stable small stream id suitable for future NVMe write hints.
+    /// Stable small stream id suitable for NVMe Streams directive.
     pub const fn stream_id(self) -> u16 {
         match self {
             WriteHint::Checkpoint => 1,
@@ -30,6 +32,28 @@ impl WriteHint {
             WriteHint::UserData => 3,
             WriteHint::Hxblob => 4,
             WriteHint::Trim => 5,
+            WriteHint::ColdCompressed => 6,
+        }
+    }
+
+    /// NVMe 2.0 FDP Placement Identifier (Reclaim Unit Handle) separating hot
+    /// metadata, mutable user data, cold compressed extents, and write-once blobs.
+    pub const fn fdp_placement_id(self) -> u16 {
+        match self {
+            WriteHint::Checkpoint | WriteHint::Metadata => 0,
+            WriteHint::UserData => 1,
+            WriteHint::ColdCompressed => 2,
+            WriteHint::Hxblob => 3,
+            WriteHint::Trim => 0,
+        }
+    }
+
+    /// `(dtype, placement_id)` pair for `huesos_nvme::cmd::build::write_with_directive`
+    /// (`dtype = 2` is NVMe 2.0 FDP; `0` disables directives on TRIM).
+    pub const fn nvme_directive(self) -> (u8, u16) {
+        match self {
+            WriteHint::Trim => (0, 0),
+            other => (2, other.fdp_placement_id()),
         }
     }
 }
@@ -143,5 +167,11 @@ mod tests {
     fn write_hints_have_stable_stream_ids() {
         assert_eq!(WriteHint::Checkpoint.stream_id(), 1);
         assert_eq!(WriteHint::Hxblob.stream_id(), 4);
+        assert_eq!(WriteHint::ColdCompressed.stream_id(), 6);
+        assert_eq!(WriteHint::Checkpoint.nvme_directive(), (2, 0));
+        assert_eq!(WriteHint::UserData.nvme_directive(), (2, 1));
+        assert_eq!(WriteHint::ColdCompressed.nvme_directive(), (2, 2));
+        assert_eq!(WriteHint::Hxblob.nvme_directive(), (2, 3));
+        assert_eq!(WriteHint::Trim.nvme_directive(), (0, 0));
     }
 }

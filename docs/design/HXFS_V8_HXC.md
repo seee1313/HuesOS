@@ -158,6 +158,9 @@ Target v8 additions beyond `HxC` single-block extents:
 | Data-checksum side tree for plaintext volumes | **Active (`HXCS` v1)** | `crates/huesos-hxfs/src/checksum_tree.rs` + `scrub::scrub_plaintext_checksum_leaf` (`FEATURE_RO_COMPAT_CHECKSUM_TREE`) |
 | Multi-block compressed units + seek table | **Active (`SEK1` + `SeekTableView`)** | `crates/huesos-hxc/src/zxc.rs` + `compression::encode_hxc_seek_unit` |
 | Inline tail-merging slab (1..=2048 B) | **Active (`HXTL` v1)** | `crates/huesos-hxfs/src/tail_slab.rs` + `FixedHxfsWriter` helpers |
+| Folio-aligned `SEK1` decode into `FixedPageCache` | **Active (`v8.1` perf)** | `page_cache::decode_hxc_seek_unit_into_cache` |
+| Fast BLAKE3-256 content hash for Hxblob (alongside SHA-256) | **Active (`v8.1` perf)** | `crates/huesos-hxfs/src/hxblob_fast_hash.rs` (zero-dep `no_std`) |
+| NVMe 2.0 FDP / Write Streams placement hints | **Active (`v8.1` perf)** | `huesos_nvme::cmd::build::write_with_directive` + `io_policy::WriteHint::nvme_directive` |
 | Cross-platform C99 ABI & bindings | **Active (`tools/hxc-ffi`)** | `hxc.h`, `.so/.a/.dll/.lib`, CMake, `pkg-config`, Python `ctypes`, SSE4.2 CRC32C |
 | Multi-level tree rebalancing beyond root-leaf | **Open** | Post-v8 scaling roadmap |
 | Cross-volume quota management ABI | **Open** | Post-v8 roadmap |

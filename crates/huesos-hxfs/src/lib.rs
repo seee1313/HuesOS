@@ -33,6 +33,7 @@ pub mod gpt;
 #[cfg(feature = "crypto-aes-gcm")]
 pub mod hkdf;
 pub mod hxblob;
+pub mod hxblob_fast_hash;
 pub mod hxblob_tree;
 pub mod io_policy;
 pub mod o_direct;
