@@ -357,7 +357,7 @@ impl ShellHost for WindowsHost {
         stdin: Option<&Value>,
         capture_output: bool,
     ) -> ExecOutcome {
-        let appcontainer_path_available = cfg!(windows) && stdin.is_none() && capture_output;
+        let appcontainer_path_available = cfg!(windows) && stdin.is_none();
         let caps_plan = match self.check_caps(caps, name, appcontainer_path_available) {
             Ok(plan) => plan,
             Err(msg) => return ExecOutcome::err(126, msg),
@@ -384,7 +384,7 @@ impl ShellHost for WindowsHost {
             _ => {}
         }
 
-        if caps_plan.wants_low_integrity() && cfg!(windows) && stdin.is_none() && capture_output {
+        if caps_plan.wants_low_integrity() && cfg!(windows) && stdin.is_none() {
             let resolved = match paths::resolve_command(name, &self.cwd, &self.exported_vars) {
                 Some(r) => r,
                 None => return ExecOutcome::err(127, format!("hsh: '{name}': command not found")),
@@ -427,6 +427,15 @@ impl ShellHost for WindowsHost {
                     } else {
                         String::from(paths::strip_crlf(&String::from_utf8_lossy(&out_bytes)))
                     };
+                    if !capture_output {
+                        if !stdout.is_empty() {
+                            println!("{stdout}");
+                        }
+                        if !stderr.is_empty() && stderr != stdout {
+                            eprintln!("{stderr}");
+                        }
+                        return outcome_with_status(code as i32, String::new(), String::new());
+                    }
                     return outcome_with_status(code as i32, stdout, stderr);
                 }
                 Err(win_err) => {
