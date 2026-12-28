@@ -142,7 +142,7 @@ pub fn encode_tail_slab(items: &[TailItem<'_>], out: &mut [u8]) -> Result<usize,
 }
 
 /// Verify an `HXTL` slab header/CRC32C and look up `object_id`'s tail slice.
-pub fn lookup_tail<'a>(slab: &'a [u8], object_id: u64) -> Result<&'a [u8], TailSlabError> {
+pub fn lookup_tail(slab: &[u8], object_id: u64) -> Result<&[u8], TailSlabError> {
     if slab.len() < TAIL_SLAB_HEADER_BYTES {
         return Err(TailSlabError::Corrupt);
     }

@@ -1124,10 +1124,10 @@ impl<
 
     /// HxFS v8 helper: verify and retrieve `object_id`'s tail slice from an
     /// `HXTL` inline tail-merging slab.
-    pub fn lookup_tail_slab_entry<'a>(
-        slab: &'a [u8; BLOCK_SIZE],
+    pub fn lookup_tail_slab_entry(
+        slab: &[u8; BLOCK_SIZE],
         object_id: u64,
-    ) -> Result<&'a [u8], crate::tail_slab::TailSlabError> {
+    ) -> Result<&[u8], crate::tail_slab::TailSlabError> {
         crate::tail_slab::lookup_tail(slab, object_id)
     }
 
