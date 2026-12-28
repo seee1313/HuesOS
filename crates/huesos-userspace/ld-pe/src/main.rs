@@ -23,7 +23,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr;
 use core::slice;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use huesos_abi::{vmar_flags, vmo_create_flags, ProcessAbi};
 use huesos_pe::win64_abi::{
@@ -41,12 +41,14 @@ use huesos_pe::win64_abi::{
     WAIT_TIMEOUT,
 };
 use huesos_pe::{
-    apply_base_relocations, eq_dll_name_ignore_ascii_case, lookup_runtime_function,
-    parse_import_binding, parse_import_descriptor, parse_tls_directory, resolve_apiset_dll,
-    resolve_export_by_name, resolve_export_by_ordinal, virtual_unwind, write_iat_slot,
-    DataDirectory, ExportTarget, ImportSymbol, PeImage, RuntimeFunction, TlsDirectory64,
-    Win64UnwindRegs, IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION,
-    IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS,
+    apply_base_relocations, eq_dll_name_ignore_ascii_case, is_forbidden_win64_dll_in_native,
+    lookup_runtime_function, parse_import_binding, parse_import_descriptor, parse_tls_directory,
+    resolve_apiset_dll, resolve_export_by_name, resolve_export_by_ordinal, virtual_unwind,
+    write_iat_slot, DataDirectory, ExportTarget, HuesosNativePeEntryFn, HuesosPeArgSlice,
+    HuesosPeBootInfo, ImportSymbol, PeBackend, PeImage, RuntimeFunction, TlsDirectory64,
+    Win64UnwindRegs, HUESOS_PE_MAX_ARGV, IMAGE_DIRECTORY_ENTRY_BASERELOC,
+    IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_IMPORT,
+    IMAGE_DIRECTORY_ENTRY_TLS,
 };
 use huesos_std::bootfs::BootFs;
 use huesos_std::io::{Read, Seek, SeekFrom, Write};
@@ -170,6 +172,8 @@ struct RuntimeState {
     dyn_fn_tables: Mutex<Vec<DynFunctionTable>>,
     sockets: Mutex<Vec<WinSocketSlot>>,
     next_socket_id: AtomicU64,
+    /// True when executing a Backend 2 (`IMAGE_SUBSYSTEM_HUESOS`) native PE image.
+    native_mode: AtomicBool,
 }
 
 static STATE: RuntimeState = RuntimeState {
@@ -192,6 +196,7 @@ static STATE: RuntimeState = RuntimeState {
     dyn_fn_tables: Mutex::new(Vec::new()),
     sockets: Mutex::new(Vec::new()),
     next_socket_id: AtomicU64::new(0x1000),
+    native_mode: AtomicBool::new(false),
 };
 
 static PE_HOST_API: PeHostApi = PeHostApi {
@@ -497,6 +502,9 @@ fn ensure_dll_loaded(dll_name: &str, depth: usize) -> Result<u64, &'static str> 
     if depth > 16 {
         return Err("DLL import recursion depth exceeded");
     }
+    if STATE.native_mode.load(Ordering::Acquire) && is_forbidden_win64_dll_in_native(dll_name) {
+        return Err("Backend 2 native HuesOS PE cannot load Win32/NT system DLLs");
+    }
     let effective_name = resolve_apiset_dll(dll_name).unwrap_or(dll_name);
     {
         let mut modules = STATE.modules.lock();
@@ -599,6 +607,11 @@ fn load_pe_image(
     let reloc_dir = pe.data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC);
     apply_base_relocations(&mut staging, reloc_dir, preferred_base, actual_base)
         .map_err(|_| "failed applying PE32+ DIR64 base relocations")?;
+
+    if STATE.native_mode.load(Ordering::Acquire) {
+        pe.validate_native_imports(&staging)
+            .map_err(|_| "Backend 2 native HuesOS PE must not import Win32/NT DLLs")?;
+    }
 
     // Resolve transitive DLL imports and patch IAT slots in `staging` before mapping read-only.
     let import_dir = pe.data_directory(IMAGE_DIRECTORY_ENTRY_IMPORT);
@@ -857,47 +870,83 @@ fn pe_loader_main() -> i32 {
     }
     drop(pe_vmo);
 
-    // Ensure `ntdll.dll` and `kernel32.dll` are loaded first in canonical NT order.
-    if let Err(msg) = ensure_dll_loaded("ntdll.dll", 0) {
-        eprintln!("ld-pe: ntdll.dll load failed: {msg}");
-        return 127;
-    }
-    let _ = ensure_dll_loaded("kernel32.dll", 0);
-
     let exe_name = env::argv()
         .first()
         .map(|s| String::from(s.rsplit(['/', '\\']).next().unwrap_or(s.as_str())))
         .unwrap_or_else(|| String::from("main.exe"));
 
-    let exe_base = match load_pe_image(&exe_name, &exe_bytes, false, 0) {
-        Ok(base) => base,
-        Err(msg) => {
-            eprintln!("ld-pe: failed loading {exe_name}: {msg}");
-            return 127;
-        }
-    };
-    drop(exe_bytes);
-
-    // Populate PEB (`gs:[0x60]`) before allocating main thread's TEB.
-    // SAFETY: single-threaded startup before any Win64 code runs.
-    unsafe {
-        (*PEB_STORAGE.0.get()).image_base_address = exe_base;
-    }
-
-    let stack_anchor = 0u64;
-    let main_teb = match alloc_thread_teb(1000, &stack_anchor as *const u64 as usize) {
-        Ok(teb) => teb,
-        Err(()) => {
-            eprintln!("ld-pe: failed initializing Win64 TEB / GS_BASE");
+    let backend = match PeImage::parse(&exe_bytes).and_then(|img| img.backend()) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("ld-pe: unsupported PE32+ image or subsystem: {err:?}");
             return 127;
         }
     };
 
-    if let Err(msg) = run_pending_process_initializers() {
-        eprintln!("ld-pe: {msg}");
-        free_thread_teb(main_teb);
-        return 127;
-    }
+    // Backend 2 (`IMAGE_SUBSYSTEM_HUESOS = 17`): native HuesOS PE32+ executable.
+    // Skips `ntdll.dll`/`kernel32.dll` and Win64 `PEB`/`TEB`/`GS_BASE` completely
+    // and passes a stack-allocated `HuesosPeBootInfo` with `canvas_syscall` in
+    // `rdi` (`extern "sysv64"`).
+    let mut arg_slices = [HuesosPeArgSlice::EMPTY; HUESOS_PE_MAX_ARGV];
+    let (exe_base, main_teb, native_boot) = if backend == PeBackend::HuesosNative {
+        let Some((base, image_size, argc)) =
+            prepare_huesos_native_pe(&exe_name, exe_bytes, &mut arg_slices)
+        else {
+            return 127;
+        };
+        let info = HuesosPeBootInfo::new(
+            base,
+            image_size,
+            argc,
+            arg_slices.as_ptr(),
+            0,
+            Some(canvas_syscall),
+        );
+        if info.validate().is_err() {
+            eprintln!("ld-pe: failed validating HuesosPeBootInfo for {exe_name}");
+            return 127;
+        }
+        (base, 0usize, Some(info))
+    } else {
+        // Backend 1 (`IMAGE_SUBSYSTEM_WINDOWS_CUI` / `WINDOWS_GUI` / `NATIVE`):
+        // Ensure `ntdll.dll` and `kernel32.dll` are loaded first in canonical NT order.
+        if let Err(msg) = ensure_dll_loaded("ntdll.dll", 0) {
+            eprintln!("ld-pe: ntdll.dll load failed: {msg}");
+            return 127;
+        }
+        let _ = ensure_dll_loaded("kernel32.dll", 0);
+
+        let base = match load_pe_image(&exe_name, &exe_bytes, false, 0) {
+            Ok(base) => base,
+            Err(msg) => {
+                eprintln!("ld-pe: failed loading {exe_name}: {msg}");
+                return 127;
+            }
+        };
+        drop(exe_bytes);
+
+        // Populate PEB (`gs:[0x60]`) before allocating main thread's TEB.
+        // SAFETY: single-threaded startup before any Win64 code runs.
+        unsafe {
+            (*PEB_STORAGE.0.get()).image_base_address = base;
+        }
+
+        let stack_anchor = 0u64;
+        let teb = match alloc_thread_teb(1000, &stack_anchor as *const u64 as usize) {
+            Ok(teb) => teb,
+            Err(()) => {
+                eprintln!("ld-pe: failed initializing Win64 TEB / GS_BASE");
+                return 127;
+            }
+        };
+
+        if let Err(msg) = run_pending_process_initializers() {
+            eprintln!("ld-pe: {msg}");
+            free_thread_teb(teb);
+            return 127;
+        }
+        (base, teb, None)
+    };
 
     let exe_entry_rva = {
         let modules = STATE.modules.lock();
@@ -909,20 +958,71 @@ fn pe_loader_main() -> i32 {
     };
     if exe_entry_rva == 0 {
         eprintln!("ld-pe: executable has zero AddressOfEntryPoint");
-        free_thread_teb(main_teb);
+        if main_teb != 0 {
+            free_thread_teb(main_teb);
+        }
         return 127;
     }
 
     let entry_va = exe_base.wrapping_add(u64::from(exe_entry_rva)) as usize;
-    // SAFETY: `entry_va` is the mapped, relocated `extern "win64"` entry point of the `.exe`.
+    // SAFETY: `entry_va` is the mapped, relocated, W^X-enforced entry point of
+    // the verified `.exe` (either Backend 2 `extern "sysv64"` taking
+    // `&HuesosPeBootInfo` or Backend 1 `extern "win64"`).
     let code = unsafe {
-        let entry: ExeEntryFn = core::mem::transmute(entry_va);
-        entry()
+        if let Some(ref info) = native_boot {
+            let entry: HuesosNativePeEntryFn = core::mem::transmute(entry_va);
+            entry(info) as u32
+        } else {
+            let entry: ExeEntryFn = core::mem::transmute(entry_va);
+            entry()
+        }
     };
 
-    notify_thread_lifecycle(DLL_PROCESS_DETACH);
-    free_thread_teb(main_teb);
+    if native_boot.is_none() {
+        notify_thread_lifecycle(DLL_PROCESS_DETACH);
+        free_thread_teb(main_teb);
+    }
     code as i32
+}
+
+#[link(name = "canvas", kind = "dylib")]
+extern "C" {
+    fn canvas_syscall(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64;
+}
+
+/// Backend 2 preparation: map a native HuesOS PE32+ binary without Win64 DLLs
+/// or `PEB`/`TEB`/`GS_BASE` and populate fixed-capacity stack `argv` slices.
+fn prepare_huesos_native_pe(
+    exe_name: &str,
+    exe_bytes: Vec<u8>,
+    arg_slices: &mut [HuesosPeArgSlice; HUESOS_PE_MAX_ARGV],
+) -> Option<(u64, u64, usize)> {
+    STATE.native_mode.store(true, Ordering::Release);
+    let image_size = match PeImage::parse(&exe_bytes) {
+        Ok(pe) => u64::from(pe.optional().size_of_image),
+        Err(err) => {
+            eprintln!("ld-pe: invalid native PE32+ image {exe_name}: {err:?}");
+            return None;
+        }
+    };
+    let exe_base = match load_pe_image(exe_name, &exe_bytes, false, 0) {
+        Ok(base) => base,
+        Err(msg) => {
+            eprintln!("ld-pe: failed loading native PE {exe_name}: {msg}");
+            return None;
+        }
+    };
+    drop(exe_bytes);
+
+    let argv = env::argv();
+    let argc = argv.len().min(HUESOS_PE_MAX_ARGV);
+    for (slot, arg) in arg_slices.iter_mut().zip(argv.iter()).take(argc) {
+        *slot = HuesosPeArgSlice {
+            ptr: arg.as_ptr(),
+            len: arg.len(),
+        };
+    }
+    Some((exe_base, image_size, argc))
 }
 
 // ============================================================================
