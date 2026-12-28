@@ -29,8 +29,20 @@ name = "hive-reader"
 version = "0.1.0"
 
 [[package]]
+name = "huesos-abi"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-pe"
 version = "0.1.0"
+
+[[package]]
+name = "huesos-pe-rt"
+version = "0.1.0"
+dependencies = [
+ "huesos-abi",
+ "huesos-pe",
+]
 
 [[package]]
 name = "kernel32"
@@ -44,6 +56,13 @@ name = "msvcrt"
 version = "0.1.0"
 dependencies = [
  "huesos-pe",
+]
+
+[[package]]
+name = "native-pe-smoke"
+version = "0.1.0"
+dependencies = [
+ "huesos-pe-rt",
 ]
 
 [[package]]

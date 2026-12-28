@@ -9,6 +9,8 @@ members = [
     "bcrypt",
     "bcryptprimitives",
     "advapi32",
+    "huesos-pe-rt",
+    "native-pe-smoke",
     "win-apps",
 ]
 

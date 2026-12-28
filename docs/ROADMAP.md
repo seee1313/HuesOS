@@ -160,6 +160,32 @@ tables are active (`Stages A–M.1, N.1–N.2`).
   per-`CR3` `tlb_gen` lazy shootdown wired into `huesos-arch` context switches and
   verified on SMP QEMU (`scripts/ci-qemu-e1000e-pcid-smoke.sh`).
 
+### 7. Planned Next-Wave Tracks (Added post-HxFS v9)
+
+- **Hive Security v2 (`HIVE_SECURITY_FUTURE.md`, `huesos-hive` / `hived`):**
+  Ed25519-signed commit graph (`commit.hash` provenance verification without
+  shared secrets), per-directory DEK wrapping via `key-broker`, strict 96-bit
+  nonce + sequence-in-AAD discipline with per-generation HKDF, and asymmetric
+  sealed values (X25519/AEAD recipient sealing) with zero-heap fuzz coverage.
+- **`HxFS v9` Multi-Level Writer & Repair Closure (`PRODUCTION_ROADMAP.md`):**
+  switch `FixedHxfsWriter::build_object_tree_block` and
+  `build_quota_tree_block` to emit full on-disk `ROOT -> BTIN -> LEAF` trees on
+  leaf overflow, add `tools/hxfs-fsck.py` and `tools/hxfs-scrub.py --inject-bad-lba`,
+  complete full-tree scrub traversal beyond live objects, and implement
+  consent-gated `fsck --fix`.
+- **TPM-Backed Key Provider (`PRODUCTION_ROADMAP.md` Track D.2, `VERIFIED_BOOT_TPM.md`):**
+  wire `huesos-tpm` into `key-broker` alongside the bootloader key blob, with
+  PCR-bound seal/unseal policies and negative/tamper tests.
+- **Kernel-Side Per-Job Quotas & `O_DIRECT` VMO Bypass (`PRODUCTION_ROADMAP.md`):**
+  enforce per-`Job` resource quotas directly across `huesos-quota`,
+  `huesos-object`, and `huesos-syscalls`, and add an aligned `O_DIRECT` VMO
+  page-cache bypass path.
+- **Dual-Backend PE32+ Execution (`EXECUTABLE_LOADERS.md`, `huesos-pe` / `ld-pe`):**
+  alongside **Backend 1** (Win64 compatibility via `ntdll.dll`/`kernel32.dll`/
+  `PEB`/`TEB`), **Backend 2** (`IMAGE_SUBSYSTEM_HUESOS = 17`) runs native
+  HuesOS PE32+ executables directly against HuesOS syscalls via
+  `HuesosPeBootInfo` (`extern "sysv64"`, zero Win32 DLLs, zero `PEB`/`TEB`).
+
 ---
 
 ## Part II — Physical Hardware & Platform Profile

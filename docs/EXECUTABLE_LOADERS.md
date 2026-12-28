@@ -14,10 +14,19 @@ or PE32+ policy in the microkernel:
 2. **Dynamically linked PIE/ET_DYN ELF64** — programs carrying `PT_INTERP`
    resolved in Ring 3 by `/lib/ld-huesos.so` against `/lib/libcanvas.so` and
    optional runtime plugins.
-3. **Native Windows x64 (`PE32+`, `Machine = 0x8664`)** — `.exe` and `.dll`
-   binaries loaded in Ring 3 by `/lib/ld-pe.so` with native PE32+ system DLLs
-   (`ntdll.dll`, `kernel32.dll`, `ucrtbase.dll`, `msvcrt.dll`, `ws2_32.dll`,
-   `bcrypt.dll`, `bcryptprimitives.dll`, `advapi32.dll`).
+3. **Windows x64 (`PE32+`, `Machine = 0x8664`, Backend 1 — `Win64`)** — `.exe`
+   and `.dll` binaries (`Subsystem = 1 | 2 | 3`) loaded in Ring 3 by
+   `/lib/ld-pe.so` with native PE32+ system DLLs (`ntdll.dll`, `kernel32.dll`,
+   `ucrtbase.dll`, `msvcrt.dll`, `ws2_32.dll`, `bcrypt.dll`,
+   `bcryptprimitives.dll`, `advapi32.dll`).
+4. **Native HuesOS PE32+ (`Machine = 0x8664`, Backend 2 — `HuesosNative`)** —
+   `.exe` binaries stamped with `OptionalHeader64::subsystem =
+   IMAGE_SUBSYSTEM_HUESOS (17)` and loaded by `/lib/ld-pe.so` **without**
+   `ntdll.dll`, `kernel32.dll`, Win64 `PEB`/`TEB`, or `GS_BASE`. The loader
+   forbids Win32/NT/ApiSet imports (fail-closed) and calls
+   `extern "sysv64" fn(boot_info: *const HuesosPeBootInfo) -> i32`, passing a
+   validated stack-allocated `HuesosPeBootInfo` containing the audited
+   `canvas_syscall` HuesOS dispatcher (`huesos-pe-rt`, `/bin/native-pe-smoke.exe`).
 
 ---
 
