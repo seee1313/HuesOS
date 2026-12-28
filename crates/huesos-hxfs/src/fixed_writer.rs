@@ -1256,7 +1256,7 @@ impl<
     #[cfg(feature = "hxblob")]
     pub fn put_blob(&mut self, data: &[u8]) -> FixedResult<BlobHash> {
         self.ensure_mutable_v6()?;
-        let hash = sha256(data);
+        let hash = self.content_hash(data);
         if self.hxblob_index.lookup(&hash).is_ok() {
             return Err(HxfsError::AlreadyExists);
         }
@@ -1385,8 +1385,10 @@ impl<
     #[cfg(feature = "hxblob")]
     pub fn gc_blobs(&mut self) -> FixedResult<GcReport> {
         self.ensure_mutable_v6()?;
-        let mut report = GcReport::default();
-        report.considered = self.hxblob_index.record_count() as u64;
+        let mut report = GcReport {
+            considered: self.hxblob_index.record_count() as u64,
+            ..Default::default()
+        };
         let zero_refs: alloc::vec::Vec<BlobHash> = self
             .hxblob_index
             .records()
@@ -1536,9 +1538,8 @@ impl<
     /// scrub.
     #[cfg(feature = "hxblob")]
     pub fn verify_blob(&mut self, hash: &BlobHash) -> FixedResult<bool> {
-        use sha2::{Digest, Sha256};
         let (_, size) = self.blob_info(hash)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = crate::hxblob_fast_hash::Blake3Hasher::new();
         let mut buf = [0u8; BLOCK_SIZE];
         let mut offset = 0u64;
         while offset < size {
@@ -7265,18 +7266,6 @@ fn read_u64(bytes: &[u8], offset: usize) -> FixedResult<u64> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(feature = "hxblob")]
-/// Stage F: SHA-256 of `data` (content hash for Hxblob).
-fn sha256(data: &[u8]) -> BlobHash {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&digest);
-    hash
-}
 
 #[cfg(feature = "hxblob")]
 /// Stage F: lowercase hex encoding (used for blob file names).

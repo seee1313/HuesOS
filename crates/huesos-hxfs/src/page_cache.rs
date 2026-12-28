@@ -634,6 +634,7 @@ pub fn decode_hxc_seek_unit_into_cache<const N: usize>(
 /// window (`folio_blocks` wide) in one pass via [`decode_hxc_seek_unit_into_cache`]
 /// and copies the requested 4 KiB block into `out`.
 #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[allow(clippy::too_many_arguments)]
 pub fn read_or_decode_hxc_seek_block<const N: usize>(
     cache: &mut FixedPageCache<N>,
     volume_id: u64,
