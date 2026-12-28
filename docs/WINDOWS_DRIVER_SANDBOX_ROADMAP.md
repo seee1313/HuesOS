@@ -1,6 +1,6 @@
 # HuesOS Windows `.sys` Driver Sandbox & Driver Manager v2 Roadmap
 
-- **Status:** Design / Planned (documentation only — no runtime code implemented yet)
+- **Status:** Phase 1 core implemented (`arena/win-sys-sandbox-phase1`: `huesos-pe::sys_abi`, `PeBackend::WinKernelDriver`, `ld-pe` refusal guard, zero-unsafe `huesos-win-sys` core + clean-room tests); Ring-3 `driver-host-win64` execution, private HIVE jail (Phase 2), and `DeviceLease`/`IRTE`/hardware `WRPKRU` (Phase 3) remain open
 - **Scope:** Genode-style Ring-3 isolation for x86_64 Windows kernel drivers (`.sys`), per-driver private HIVE configuration, Driver Manager v2 redesign, and a phased path covering **Ethernet/Wi-Fi**, **Audio**, and **GPU** (via a thin `dxgkrnl.sys` shim)
 - **Related Docs:** [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md), [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [IOMMU_VTD.md](IOMMU_VTD.md), [HIVE_FORMAT.md](HIVE_FORMAT.md), [HIVE_SECURITY_FUTURE.md](HIVE_SECURITY_FUTURE.md), [QUOTAS.md](QUOTAS.md), [ROADMAP.md](ROADMAP.md)
 
@@ -255,13 +255,13 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 
 ---
 
-## 9. Open Decisions (Lock Before Phase 1 Code)
+## 9. Decisions Locked Before Phase 1 Code
 
-1. **`in`/`out` instruction policy:** strict HAL-only (`#GP` kills host) vs trap-and-emulate strictly for ports in the `DeviceLease` allowlist?
-2. **MPK / `PKRU` timing:** keep Phase 1 pure process-isolation and add `PKRU` shim-table protection in Phase 3b, or design the memory layout for `PKRU` from day one?
-3. **First `ndis.sys` validation target:** QEMU `e1000e` or `r8169` (with native driver temporarily disabled via test boot knob)?
-4. **`wdfldr.sys` scope:** defer minimal KMDF until Wi-Fi / Phase 5, or define the stub table boundary alongside Phase 1?
-5. **Driver signing policy:** require user-confirmed SHA-256 pinning from Phase 4 onward, and full Ed25519 signing once `Hive Security v2` + `TPM Track D.2` land?
+1. **`in`/`out` instruction policy:** **LOCKED — strictly `HAL-only`** (`IoPortPolicy::HalOnly`: direct `in`/`out` traps kill only the offending sandbox; ports go exclusively via `hal.sys` → `DeviceLease`).
+2. **MPK / `PKRU` timing:** **LOCKED — day-1 page-aligned layout** (`SandboxMemoryLayout` separates `driver = 0`, `shim = 1`, `kpcr = 2`, `private_hive = 3` from Phase 1; hardware `WRPKRU` activation lands in Phase 3b).
+3. **First `ndis.sys` validation target:** **LOCKED — QEMU `e1000e`** (with native driver disabled via explicit test boot knob in Phase 5).
+4. **`wdfldr.sys` scope:** **LOCKED — Phase 1 includes the `wdfldr.sys` stub table** (`WdfVersionBind`/`Unbind`/`BindClass`/`UnbindClass`/`WdfLdrQueryInterface` return `STATUS_NOT_SUPPORTED` until Phase 5).
+5. **Driver signing policy:** *(still open for Phase 4)* require user-confirmed SHA-256 pinning from Phase 4 onward, and full Ed25519 signing once `Hive Security v2` + `TPM Track D.2` land.
 
 ---
 
