@@ -28,7 +28,29 @@ pub enum Resource {
     Handles,
     /// CPU time in scheduler ticks.
     CpuTicks,
+    /// Live child processes owned by the Job subtree.
+    Processes,
+    /// Live threads owned by the Job subtree.
+    Threads,
+    /// Live channel endpoints owned by the Job subtree.
+    Channels,
+    /// HxFS storage bytes charged to the Job subtree.
+    StorageBytes,
+    /// HxFS storage object count charged to the Job subtree.
+    StorageObjects,
 }
+
+/// All trackable resources in canonical order.
+pub const ALL_RESOURCES: [Resource; 8] = [
+    Resource::Memory,
+    Resource::Handles,
+    Resource::CpuTicks,
+    Resource::Processes,
+    Resource::Threads,
+    Resource::Channels,
+    Resource::StorageBytes,
+    Resource::StorageObjects,
+];
 
 /// Resource limits. `UNLIMITED` disables a bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +61,16 @@ pub struct Limits {
     pub max_handles: u64,
     /// Maximum CPU time in ticks.
     pub max_cpu_ticks: u64,
+    /// Maximum number of live processes.
+    pub max_processes: u64,
+    /// Maximum number of live threads.
+    pub max_threads: u64,
+    /// Maximum number of live channel endpoints.
+    pub max_channels: u64,
+    /// Maximum HxFS storage bytes.
+    pub max_storage_bytes: u64,
+    /// Maximum HxFS storage objects.
+    pub max_storage_objects: u64,
 }
 
 impl Limits {
@@ -48,15 +80,55 @@ impl Limits {
             max_memory: UNLIMITED,
             max_handles: UNLIMITED,
             max_cpu_ticks: UNLIMITED,
+            max_processes: UNLIMITED,
+            max_threads: UNLIMITED,
+            max_channels: UNLIMITED,
+            max_storage_bytes: UNLIMITED,
+            max_storage_objects: UNLIMITED,
         }
     }
+
+    /// Construct limits for the core three resources while leaving the
+    /// extended process/thread/channel/storage bounds unlimited.
+    pub const fn basic(max_memory: u64, max_handles: u64, max_cpu_ticks: u64) -> Self {
+        Limits {
+            max_memory,
+            max_handles,
+            max_cpu_ticks,
+            max_processes: UNLIMITED,
+            max_threads: UNLIMITED,
+            max_channels: UNLIMITED,
+            max_storage_bytes: UNLIMITED,
+            max_storage_objects: UNLIMITED,
+        }
+    }
+
     /// The limit for a given resource.
     pub fn for_resource(&self, res: Resource) -> u64 {
         match res {
             Resource::Memory => self.max_memory,
             Resource::Handles => self.max_handles,
             Resource::CpuTicks => self.max_cpu_ticks,
+            Resource::Processes => self.max_processes,
+            Resource::Threads => self.max_threads,
+            Resource::Channels => self.max_channels,
+            Resource::StorageBytes => self.max_storage_bytes,
+            Resource::StorageObjects => self.max_storage_objects,
         }
+    }
+
+    /// True if every bounded resource in `usage` is `<=` its limit.
+    pub fn fits_usage(&self, usage: Usage) -> bool {
+        let mut i = 0;
+        while i < ALL_RESOURCES.len() {
+            let res = ALL_RESOURCES[i];
+            let limit = self.for_resource(res);
+            if limit != UNLIMITED && usage.for_resource(res) > limit {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 }
 
@@ -69,6 +141,16 @@ pub struct Usage {
     pub handles: u64,
     /// CPU time in ticks.
     pub cpu_ticks: u64,
+    /// Live process count.
+    pub processes: u64,
+    /// Live thread count.
+    pub threads: u64,
+    /// Live channel endpoint count.
+    pub channels: u64,
+    /// HxFS storage bytes.
+    pub storage_bytes: u64,
+    /// HxFS storage objects.
+    pub storage_objects: u64,
 }
 
 impl Usage {
@@ -78,6 +160,11 @@ impl Usage {
             Resource::Memory => self.memory,
             Resource::Handles => self.handles,
             Resource::CpuTicks => self.cpu_ticks,
+            Resource::Processes => self.processes,
+            Resource::Threads => self.threads,
+            Resource::Channels => self.channels,
+            Resource::StorageBytes => self.storage_bytes,
+            Resource::StorageObjects => self.storage_objects,
         }
     }
     /// Add `amount` to a resource (saturating).
@@ -95,13 +182,84 @@ impl Usage {
         self.memory = self.memory.saturating_add(other.memory);
         self.handles = self.handles.saturating_add(other.handles);
         self.cpu_ticks = self.cpu_ticks.saturating_add(other.cpu_ticks);
+        self.processes = self.processes.saturating_add(other.processes);
+        self.threads = self.threads.saturating_add(other.threads);
+        self.channels = self.channels.saturating_add(other.channels);
+        self.storage_bytes = self.storage_bytes.saturating_add(other.storage_bytes);
+        self.storage_objects = self.storage_objects.saturating_add(other.storage_objects);
     }
     fn slot_mut(&mut self, res: Resource) -> &mut u64 {
         match res {
             Resource::Memory => &mut self.memory,
             Resource::Handles => &mut self.handles,
             Resource::CpuTicks => &mut self.cpu_ticks,
+            Resource::Processes => &mut self.processes,
+            Resource::Threads => &mut self.threads,
+            Resource::Channels => &mut self.channels,
+            Resource::StorageBytes => &mut self.storage_bytes,
+            Resource::StorageObjects => &mut self.storage_objects,
         }
+    }
+}
+
+/// Zero-heap snapshot bridging a kernel Job quota node to `hxfs-service`
+/// per-Job quota limits and accounting.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobHxfsQuotaBridge {
+    /// Kernel Job identifier (KOID or stable namespace id).
+    pub job_id: u64,
+    /// Storage byte limit (`UNLIMITED` = unbounded).
+    pub max_storage_bytes: u64,
+    /// Storage bytes currently charged to the Job subtree.
+    pub used_storage_bytes: u64,
+    /// Storage object limit (`UNLIMITED` = unbounded).
+    pub max_storage_objects: u64,
+    /// Storage objects currently charged to the Job subtree.
+    pub used_storage_objects: u64,
+}
+
+impl JobHxfsQuotaBridge {
+    /// Build a snapshot from a [`QuotaTree`] node.
+    pub fn from_quota_tree(
+        job_id: u64,
+        tree: &QuotaTree,
+        node: NodeId,
+    ) -> Result<Self, QuotaTreeError> {
+        let limits = tree.limits(node)?;
+        let usage = tree.subtree_usage(node)?;
+        Ok(Self {
+            job_id,
+            max_storage_bytes: limits.max_storage_bytes,
+            used_storage_bytes: usage.storage_bytes,
+            max_storage_objects: limits.max_storage_objects,
+            used_storage_objects: usage.storage_objects,
+        })
+    }
+
+    /// Convert kernel limits into HxFS's `(physical_limit_bytes, object_limit)`
+    /// representation (`UNLIMITED` maps to `0`).
+    pub const fn to_hxfs_quota_limits(&self) -> (u64, u64) {
+        let bytes = if self.max_storage_bytes == UNLIMITED {
+            0
+        } else {
+            self.max_storage_bytes
+        };
+        let objects = if self.max_storage_objects == UNLIMITED {
+            0
+        } else {
+            self.max_storage_objects
+        };
+        (bytes, objects)
+    }
+
+    /// True if adding `(delta_bytes, delta_objects)` stays within both limits.
+    pub const fn check_storage_write(&self, delta_bytes: u64, delta_objects: u64) -> bool {
+        let bytes_ok = self.max_storage_bytes == UNLIMITED
+            || self.used_storage_bytes.saturating_add(delta_bytes) <= self.max_storage_bytes;
+        let objects_ok = self.max_storage_objects == UNLIMITED
+            || self.used_storage_objects.saturating_add(delta_objects) <= self.max_storage_objects;
+        bytes_ok && objects_ok
     }
 }
 
@@ -158,9 +316,7 @@ impl Quota {
     }
     /// True if usage is within all limits.
     pub fn within_limits(&self) -> bool {
-        self.fits(Resource::Memory, 0)
-            && self.fits(Resource::Handles, 0)
-            && self.fits(Resource::CpuTicks, 0)
+        self.limits.fits_usage(self.used)
     }
 }
 
@@ -372,11 +528,7 @@ mod tests {
     use super::*;
 
     fn mem_limits(max: u64) -> Limits {
-        Limits {
-            max_memory: max,
-            max_handles: UNLIMITED,
-            max_cpu_ticks: UNLIMITED,
-        }
+        Limits::basic(max, UNLIMITED, UNLIMITED)
     }
 
     fn child(t: &mut QuotaTree, parent: NodeId, limits: Limits) -> NodeId {
@@ -437,15 +589,51 @@ mod tests {
 
     #[test]
     fn quota_tracks_each_resource_independently() {
-        let mut q = Quota::new(Limits {
-            max_memory: 100,
-            max_handles: 2,
-            max_cpu_ticks: UNLIMITED,
-        });
+        let mut q = Quota::new(Limits::basic(100, 2, UNLIMITED));
         assert!(q.try_acquire(Resource::Handles, 2));
         assert!(!q.try_acquire(Resource::Handles, 1)); // handles exhausted
         assert!(q.try_acquire(Resource::Memory, 100)); // memory independent
         assert!(q.within_limits());
+    }
+
+    #[test]
+    fn extended_resources_and_hxfs_bridge_enforce_limits() {
+        let mut tree = QuotaTree::new();
+        let root = tree.add_root(Limits {
+            max_processes: 2,
+            max_threads: 4,
+            max_channels: 2,
+            max_storage_bytes: 8192,
+            max_storage_objects: 3,
+            ..Limits::unlimited()
+        });
+        let child = child(
+            &mut tree,
+            root,
+            Limits {
+                max_storage_bytes: 4096,
+                ..Limits::unlimited()
+            },
+        );
+        assert!(tree.try_acquire(child, Resource::Processes, 2));
+        assert!(!tree.try_acquire(child, Resource::Processes, 1));
+        assert!(tree.try_acquire(child, Resource::Threads, 4));
+        assert!(!tree.try_acquire(child, Resource::Threads, 1));
+        assert!(tree.try_acquire(child, Resource::Channels, 2));
+        assert!(!tree.try_acquire(child, Resource::Channels, 1));
+        assert!(tree.try_acquire(child, Resource::StorageBytes, 4096));
+        assert!(!tree.try_acquire(child, Resource::StorageBytes, 1));
+        assert!(tree.try_acquire(child, Resource::StorageObjects, 3));
+        assert!(!tree.try_acquire(child, Resource::StorageObjects, 1));
+
+        let bridge = JobHxfsQuotaBridge::from_quota_tree(42, &tree, child);
+        assert!(bridge.is_ok());
+        if let Ok(b) = bridge {
+            assert_eq!(b.job_id, 42);
+            assert_eq!(b.to_hxfs_quota_limits(), (4096, 0));
+            assert!(b.check_storage_write(0, 0));
+            assert!(!b.check_storage_write(1, 0));
+        }
     }
 
     // --- hierarchical QuotaTree ---
@@ -464,7 +652,7 @@ mod tests {
         let mut t = QuotaTree::new();
         let root = t.add_root(mem_limits(100)); // parent caps total at 100
         let child = child(&mut t, root, mem_limits(UNLIMITED)); // child itself unbounded
-                                                                // Child can use up to the parent's 100.
+        // Child can use up to the parent's 100.
         assert!(t.try_acquire(child, Resource::Memory, 60));
         assert!(t.try_acquire(child, Resource::Memory, 40));
         // Now the parent's subtree is at 100; further acquisition is denied by

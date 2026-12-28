@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use crate::{alloc_koid, KernelObject, KernelObjectExt, Koid, ObjectType, Port, PortPacket};
+use crate::{KernelObject, KernelObjectExt, Koid, ObjectType, Port, PortPacket, alloc_koid};
 use huesos_quota::{Limits, QuotaTree, QuotaTreeError, Resource, Usage};
 
 const PORT_PACKET_QUOTA_EXHAUSTED: u32 = 3;
@@ -192,14 +192,17 @@ impl Job {
         let Ok(usage) = tree.subtree_usage(self.quota_node) else {
             return false;
         };
-        if (limits.max_memory != huesos_quota::UNLIMITED && usage.memory > limits.max_memory)
-            || (limits.max_handles != huesos_quota::UNLIMITED && usage.handles > limits.max_handles)
-            || (limits.max_cpu_ticks != huesos_quota::UNLIMITED
-                && usage.cpu_ticks > limits.max_cpu_ticks)
-        {
+        if !limits.fits_usage(usage) {
             return false;
         }
         tree.set_limits(self.quota_node, limits)
+    }
+
+    /// Produce a zero-heap snapshot bridging this Job's storage limits and
+    /// subtree usage to `hxfs-service`.
+    pub fn hxfs_quota_bridge(&self) -> Result<huesos_quota::JobHxfsQuotaBridge, QuotaTreeError> {
+        let tree = self.quota_tree.lock();
+        huesos_quota::JobHxfsQuotaBridge::from_quota_tree(self.koid.0, &tree, self.quota_node)
     }
 
     /// Bind a Port to receive quota-exhaustion packets for this Job.
@@ -243,6 +246,11 @@ fn resource_id(resource: Resource) -> u64 {
         Resource::Memory => 0,
         Resource::Handles => 1,
         Resource::CpuTicks => 2,
+        Resource::Processes => 3,
+        Resource::Threads => 4,
+        Resource::Channels => 5,
+        Resource::StorageBytes => 6,
+        Resource::StorageObjects => 7,
     }
 }
 
@@ -300,11 +308,7 @@ mod tests {
     use super::*;
 
     fn memory_limits(bytes: u64) -> Limits {
-        Limits {
-            max_memory: bytes,
-            max_handles: huesos_quota::UNLIMITED,
-            max_cpu_ticks: huesos_quota::UNLIMITED,
-        }
+        Limits::basic(bytes, huesos_quota::UNLIMITED, huesos_quota::UNLIMITED)
     }
 
     #[test]
@@ -326,11 +330,11 @@ mod tests {
 
     #[test]
     fn cpu_tick_budget_is_accounted() {
-        let root = Job::root_with_limits(Limits {
-            max_memory: huesos_quota::UNLIMITED,
-            max_handles: huesos_quota::UNLIMITED,
-            max_cpu_ticks: 1,
-        });
+        let root = Job::root_with_limits(Limits::basic(
+            huesos_quota::UNLIMITED,
+            huesos_quota::UNLIMITED,
+            1,
+        ));
         assert!(root.charge(Resource::CpuTicks, 1));
         assert!(!root.charge(Resource::CpuTicks, 1));
         assert_eq!(root.usage().map(|usage| usage.cpu_ticks), Ok(1));
@@ -338,11 +342,11 @@ mod tests {
 
     #[test]
     fn quota_exhaustion_queues_bound_port_packet() {
-        let job = Job::root_with_limits(Limits {
-            max_memory: 1,
-            max_handles: huesos_quota::UNLIMITED,
-            max_cpu_ticks: huesos_quota::UNLIMITED,
-        });
+        let job = Job::root_with_limits(Limits::basic(
+            1,
+            huesos_quota::UNLIMITED,
+            huesos_quota::UNLIMITED,
+        ));
         let job_koid = job.koid();
         crate::register_object(job.clone());
         let port = match Port::new() {
@@ -402,5 +406,60 @@ mod tests {
         assert!(!child.charge(Resource::Memory, 1));
         assert!(child.release(Resource::Memory, 40));
         assert!(child.charge(Resource::Memory, 40));
+    }
+
+    #[test]
+    fn extended_resources_and_hxfs_bridge_enforce_hierarchy() {
+        let root = Job::root_with_limits(Limits {
+            max_handles: 3,
+            max_processes: 2,
+            max_threads: 4,
+            max_channels: 2,
+            max_storage_bytes: 8192,
+            max_storage_objects: 2,
+            ..Limits::unlimited()
+        });
+        let child = match Job::child(
+            &root,
+            "hxfs-worker",
+            Limits {
+                max_storage_bytes: 4096,
+                ..Limits::unlimited()
+            },
+        ) {
+            Ok(job) => job,
+            Err(_) => return,
+        };
+        assert!(child.charge(Resource::Handles, 3));
+        assert!(!child.charge(Resource::Handles, 1));
+        assert!(child.release(Resource::Handles, 1));
+        assert!(root.charge(Resource::Handles, 1));
+
+        assert!(child.charge(Resource::Processes, 2));
+        assert!(!child.charge(Resource::Processes, 1));
+        assert!(child.charge(Resource::Threads, 4));
+        assert!(!child.charge(Resource::Threads, 1));
+        assert!(child.charge(Resource::Channels, 2));
+        assert!(!child.charge(Resource::Channels, 1));
+
+        assert!(child.charge(Resource::StorageBytes, 4096));
+        assert!(!child.charge(Resource::StorageBytes, 1));
+        assert!(child.charge(Resource::StorageObjects, 2));
+        assert!(!child.charge(Resource::StorageObjects, 1));
+
+        let bridge = child.hxfs_quota_bridge();
+        assert!(bridge.is_ok());
+        if let Ok(b) = bridge {
+            assert_eq!(b.job_id, child.koid().0);
+            assert_eq!(b.to_hxfs_quota_limits(), (4096, 0));
+            assert!(!b.check_storage_write(1, 0));
+            assert!(b.check_storage_write(0, 0));
+        }
+
+        // Tightening limits below active extended usage must be rejected.
+        assert!(!root.set_limits(Limits {
+            max_processes: 1,
+            ..Limits::unlimited()
+        }));
     }
 }

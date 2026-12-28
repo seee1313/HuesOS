@@ -1,21 +1,22 @@
 //! Process/thread/VMAR launch syscalls plus yield/exit.
 
+use alloc::sync::Arc;
 use huesos_abi::{
-    CpuMask256, ErrorCode, HandleValue, ProcessBindExitPortArgs, ProcessCreateInJobArgs,
-    ProcessGetAffinityMask256Args, ProcessSetAffinityMask256Args, ThreadStartArgs,
-    VmarCreateChildArgs, VmarMapArgs, VmarOpArgs, BOOTSTRAP_HANDLE, MAX_LOGICAL_CPUS,
+    BOOTSTRAP_HANDLE, CpuMask256, ErrorCode, HandleValue, MAX_LOGICAL_CPUS,
+    ProcessBindExitPortArgs, ProcessCreateInJobArgs, ProcessGetAffinityMask256Args,
+    ProcessSetAffinityMask256Args, ThreadStartArgs, VmarCreateChildArgs, VmarMapArgs, VmarOpArgs,
 };
 use huesos_object::{Handle, KernelObject, KernelObjectExt, Rights};
 
 use crate::{
+    SyscallResult,
     callbacks::{
         CPU_ONLINE_FN, EXIT_FN, PROCESS_CREATE_FN, PROCESS_CREATE_IN_JOB_FN, PROCESS_TERMINATE_FN,
         THREAD_EXIT_FN, THREAD_GET_GS_BASE_FN, THREAD_SET_FS_BASE_FN, THREAD_SET_GS_BASE_FN,
         THREAD_START_EX_FN, THREAD_START_FN, VMAR_MAP_FN, VMAR_PROTECT_FN, VMAR_UNMAP_FN, YIELD_FN,
     },
     user_memory,
-    util::{current_proc, DeferGuard},
-    SyscallResult,
+    util::{DeferGuard, current_proc},
 };
 
 pub(crate) fn sys_yield() -> SyscallResult {
@@ -47,12 +48,34 @@ pub(crate) fn sys_process_create(
         core::str::from_utf8(&name_storage).map_err(|_| ErrorCode::InvalidArgs)?
     };
 
-    let create = (*PROCESS_CREATE_FN.lock()).ok_or(ErrorCode::NotSupported)?;
-    let (process, root_vmar) = create(name)?;
+    let caller = current_proc()?;
+    let job = caller.job();
+    if !job.charge(huesos_quota::Resource::Processes, 1) {
+        return Err(ErrorCode::NoMemory);
+    }
+    if !job.charge(huesos_quota::Resource::Handles, 2) {
+        let _ = job.release(huesos_quota::Resource::Processes, 1);
+        return Err(ErrorCode::NoMemory);
+    }
+    let create = match *PROCESS_CREATE_FN.lock() {
+        Some(f) => f,
+        None => {
+            let _ = job.release(huesos_quota::Resource::Handles, 2);
+            let _ = job.release(huesos_quota::Resource::Processes, 1);
+            return Err(ErrorCode::NotSupported);
+        }
+    };
+    let (process, root_vmar) = match create(name) {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = job.release(huesos_quota::Resource::Handles, 2);
+            let _ = job.release(huesos_quota::Resource::Processes, 1);
+            return Err(error);
+        }
+    };
     let process_koid = process.koid();
     let root_vmar_koid = root_vmar.koid();
 
-    let caller = current_proc()?;
     match caller.handles.add_pair_with_commit(
         Handle::new(process_koid, Rights::DEFAULT),
         Handle::new(root_vmar_koid, Rights::DEFAULT | Rights::SET_PROPERTY),
@@ -65,6 +88,8 @@ pub(crate) fn sys_process_create(
         Err(error) => {
             huesos_object::unregister_object(process_koid);
             huesos_object::unregister_object(root_vmar_koid);
+            let _ = job.release(huesos_quota::Resource::Handles, 2);
+            let _ = job.release(huesos_quota::Resource::Processes, 1);
             Err(error)
         }
     }
@@ -134,8 +159,30 @@ pub(crate) fn sys_process_create_in_job(args_ptr: *const ProcessCreateInJobArgs)
         name_storage = user_memory::copy_from_user(args.name, args.name_len as usize)?;
         core::str::from_utf8(&name_storage).map_err(|_| ErrorCode::InvalidArgs)?
     };
-    let create = (*PROCESS_CREATE_IN_JOB_FN.lock()).ok_or(ErrorCode::NotSupported)?;
-    let (process, root_vmar) = create(name, job)?;
+    if !job.charge(huesos_quota::Resource::Processes, 1) {
+        return Err(ErrorCode::NoMemory);
+    }
+    let caller_job = proc.job();
+    if !caller_job.charge(huesos_quota::Resource::Handles, 2) {
+        let _ = job.release(huesos_quota::Resource::Processes, 1);
+        return Err(ErrorCode::NoMemory);
+    }
+    let create = match *PROCESS_CREATE_IN_JOB_FN.lock() {
+        Some(f) => f,
+        None => {
+            let _ = caller_job.release(huesos_quota::Resource::Handles, 2);
+            let _ = job.release(huesos_quota::Resource::Processes, 1);
+            return Err(ErrorCode::NotSupported);
+        }
+    };
+    let (process, root_vmar) = match create(name, Arc::clone(&job)) {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = caller_job.release(huesos_quota::Resource::Handles, 2);
+            let _ = job.release(huesos_quota::Resource::Processes, 1);
+            return Err(error);
+        }
+    };
     let process_koid = process.koid();
     let root_vmar_koid = root_vmar.koid();
 
@@ -151,6 +198,8 @@ pub(crate) fn sys_process_create_in_job(args_ptr: *const ProcessCreateInJobArgs)
         Err(error) => {
             huesos_object::unregister_object(process_koid);
             huesos_object::unregister_object(root_vmar_koid);
+            let _ = caller_job.release(huesos_quota::Resource::Handles, 2);
+            let _ = job.release(huesos_quota::Resource::Processes, 1);
             Err(error)
         }
     }
@@ -301,15 +350,30 @@ pub(crate) fn sys_thread_create(
         .downcast_ref::<huesos_object::Process>()
         .ok_or(ErrorCode::WrongType)?;
 
+    let target_job = process.job();
+    if !target_job.charge(huesos_quota::Resource::Threads, 1) {
+        return Err(ErrorCode::NoMemory);
+    }
+    let caller_job = caller.job();
+    if !caller_job.charge(huesos_quota::Resource::Handles, 1) {
+        let _ = target_job.release(huesos_quota::Resource::Threads, 1);
+        return Err(ErrorCode::NoMemory);
+    }
     let thread = huesos_object::Thread::new_for_process(name, process.koid());
     let thread_koid = thread.koid();
     huesos_object::register_object(thread);
-    caller
+    let res = caller
         .handles
         .add_with_commit(Handle::new(thread_koid, Rights::DEFAULT), |thread_handle| {
             user_memory::write_value(out_thread, &thread_handle)
         })
-        .map(|_| 0)
+        .map(|_| 0);
+    if res.is_err() {
+        huesos_object::unregister_object(thread_koid);
+        let _ = caller_job.release(huesos_quota::Resource::Handles, 1);
+        let _ = target_job.release(huesos_quota::Resource::Threads, 1);
+    }
+    res
 }
 
 pub(crate) fn sys_thread_start(

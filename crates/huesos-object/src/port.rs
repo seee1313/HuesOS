@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::irq_guard::IrqSafeMutex;
 use crate::wait::{self, WaitQueue};
-use crate::{alloc_koid, KernelObject, Koid, ObjectType};
+use crate::{KernelObject, Koid, ObjectType, alloc_koid};
 use huesos_quota::{Limits, Quota, Resource, UNLIMITED};
 
 /// Maximum number of packets retained in one Port.
@@ -62,11 +62,11 @@ impl Port {
         Ok(Arc::new(Self {
             koid: alloc_koid(),
             packets: IrqSafeMutex::new(packets),
-            quota: IrqSafeMutex::new(Quota::new(Limits {
-                max_memory: packet_bytes.saturating_mul(MAX_PORT_PACKETS as u64),
-                max_handles: UNLIMITED,
-                max_cpu_ticks: UNLIMITED,
-            })),
+            quota: IrqSafeMutex::new(Quota::new(Limits::basic(
+                packet_bytes.saturating_mul(MAX_PORT_PACKETS as u64),
+                UNLIMITED,
+                UNLIMITED,
+            ))),
             dropped_packets: AtomicU64::new(0),
             waiters: WaitQueue::new(),
         }))

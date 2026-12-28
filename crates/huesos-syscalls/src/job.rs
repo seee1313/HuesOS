@@ -8,16 +8,12 @@ use huesos_abi::{
 use huesos_object::{Handle, KernelObjectExt, Rights};
 use huesos_quota::Limits;
 
-use crate::{user_memory, util::current_proc, SyscallResult};
+use crate::{SyscallResult, user_memory, util::current_proc};
 
 const MAX_JOB_NAME_LEN: usize = 64;
 
 fn limits_from_abi(limits: JobLimitsAbi) -> Limits {
-    Limits {
-        max_memory: limits.max_memory,
-        max_handles: limits.max_handles,
-        max_cpu_ticks: limits.max_cpu_ticks,
-    }
+    Limits::basic(limits.max_memory, limits.max_handles, limits.max_cpu_ticks)
 }
 
 /// Return a handle to the caller's current Job.

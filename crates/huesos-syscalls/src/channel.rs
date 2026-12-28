@@ -6,7 +6,7 @@ use huesos_object::{
     ChannelRecvError, ChannelSendFailure, Handle, KernelObject, KernelObjectExt, Rights,
 };
 
-use crate::{user_memory, util::current_proc, SyscallResult};
+use crate::{SyscallResult, user_memory, util::current_proc};
 
 fn map_recv_error(error: ChannelRecvError) -> huesos_abi::ErrorCode {
     match error {
@@ -102,13 +102,29 @@ pub(crate) fn sys_channel_create(out0: *mut HandleValue, out1: *mut HandleValue)
     user_memory::validate_write(out0)?;
     user_memory::validate_write(out1)?;
 
-    let (ch0, ch1) = huesos_object::Channel::pair().map_err(|_| ErrorCode::NoMemory)?;
+    let proc = current_proc()?;
+    let job = proc.job();
+    if !job.charge(huesos_quota::Resource::Channels, 2) {
+        return Err(ErrorCode::NoMemory);
+    }
+    if !job.charge(huesos_quota::Resource::Handles, 2) {
+        let _ = job.release(huesos_quota::Resource::Channels, 2);
+        return Err(ErrorCode::NoMemory);
+    }
+    let (ch0, ch1) = match huesos_object::Channel::pair() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = job.release(huesos_quota::Resource::Handles, 2);
+            let _ = job.release(huesos_quota::Resource::Channels, 2);
+            return Err(ErrorCode::NoMemory);
+        }
+    };
     let koid0 = ch0.koid();
     let koid1 = ch1.koid();
     huesos_object::register_object(ch0);
     huesos_object::register_object(ch1);
-    let proc = current_proc()?;
-    proc.handles
+    let res = proc
+        .handles
         .add_pair_with_commit(
             Handle::new(koid0, Rights::DEFAULT),
             Handle::new(koid1, Rights::DEFAULT),
@@ -117,7 +133,14 @@ pub(crate) fn sys_channel_create(out0: *mut HandleValue, out1: *mut HandleValue)
                 user_memory::write_value(out1, &hv1)
             },
         )
-        .map(|_| 0)
+        .map(|_| 0);
+    if res.is_err() {
+        huesos_object::unregister_object(koid0);
+        huesos_object::unregister_object(koid1);
+        let _ = job.release(huesos_quota::Resource::Handles, 2);
+        let _ = job.release(huesos_quota::Resource::Channels, 2);
+    }
+    res
 }
 
 pub(crate) fn sys_channel_write(
