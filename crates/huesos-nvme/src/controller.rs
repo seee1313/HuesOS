@@ -201,6 +201,8 @@ pub struct Controller<T: NvmeTransport> {
     mdts: u32,
     serial: [u8; IDENTIFY_SERIAL_BYTES],
     model: [u8; IDENTIFY_MODEL_BYTES],
+    supports_directives: bool,
+    supports_fdp: bool,
     max_queue_size: u16,
     /// Config of the last successful init, replayed by `reset()`.
     last_config: Option<ControllerConfig>,
@@ -252,6 +254,8 @@ impl<T: NvmeTransport> Controller<T> {
             mdts: 0,
             serial: [0; IDENTIFY_SERIAL_BYTES],
             model: [0; IDENTIFY_MODEL_BYTES],
+            supports_directives: false,
+            supports_fdp: false,
             max_queue_size: 0,
             last_config: None,
         }
@@ -286,6 +290,31 @@ impl<T: NvmeTransport> Controller<T> {
     /// Trimmed ASCII model number (`MN`) from Identify Controller.
     pub fn model(&self) -> [u8; IDENTIFY_MODEL_BYTES] {
         self.model
+    }
+
+    /// True when the controller advertises NVMe Directives (`OACS` bit 5).
+    pub fn supports_directives(&self) -> bool {
+        self.supports_directives
+    }
+
+    /// True when the controller advertises Flexible Data Placement (`CTRATT` bit 19).
+    pub fn supports_fdp(&self) -> bool {
+        self.supports_fdp
+    }
+
+    /// Gate a requested `(dtype, placement_id)` write hint against the
+    /// controller's probed Identify capabilities.
+    pub fn choose_write_directive(&self, requested: (u8, u16)) -> (u8, u16) {
+        let info = ControllerInfo {
+            mdts_raw: 0,
+            mdts_bytes: self.mdts,
+            max_request_bytes: self.mdts,
+            serial: self.serial,
+            model: self.model,
+            supports_directives: self.supports_directives,
+            supports_fdp: self.supports_fdp,
+        };
+        info.choose_write_directive(requested)
     }
 
     /// Maximum queue size (entries) supported by the controller.
@@ -625,6 +654,8 @@ impl<T: NvmeTransport> Controller<T> {
         self.mdts = controller_info.max_request_bytes;
         self.serial = controller_info.serial;
         self.model = controller_info.model;
+        self.supports_directives = controller_info.supports_directives;
+        self.supports_fdp = controller_info.supports_fdp;
         self.io_data_buf_size = self.mdts as u64;
         self.io_data_buf = self.dma_alloc_zeroed(self.io_data_buf_size, ps)?;
         self.io_prp_list = self.dma_alloc_zeroed(ps, ps)?;
@@ -1000,12 +1031,26 @@ impl<T: NvmeTransport> Controller<T> {
 
     /// Write `nlb` logical blocks starting at `lba` from `buf` (synchronous).
     pub fn write(&mut self, lba: u64, nlb: u16, buf: &[u8]) -> Result<(), NvmeError> {
+        self.write_with_directive(lba, nlb, buf, (0, 0))
+    }
+
+    /// Write `nlb` logical blocks with an optional NVMe 2.0 FDP/Streams
+    /// `(dtype, placement_id)` hint. The hint is automatically downgraded to
+    /// `(0, 0)` when the controller did not advertise the corresponding
+    /// Identify capability (`OACS` bit 5 / `CTRATT` bit 19).
+    pub fn write_with_directive(
+        &mut self,
+        lba: u64,
+        nlb: u16,
+        buf: &[u8],
+        requested_directive: (u8, u16),
+    ) -> Result<(), NvmeError> {
         let nbytes = self.checked_io_bytes(lba, nlb)?;
         if buf.len() < nbytes as usize {
             return Err(NvmeError::BufferTooSmall);
         }
         let timeout_ns = self.timeout_ns;
-        let (cid, _, _) = self.prepare_write(lba, nlb, buf)?;
+        let (cid, _, _) = self.prepare_write_with_directive(lba, nlb, buf, requested_directive)?;
         let cqe = self.poll_io(cid, timeout_ns)?;
         Self::check(&cqe)
     }
@@ -1048,6 +1093,16 @@ impl<T: NvmeTransport> Controller<T> {
         nlb: u16,
         buf: &[u8],
     ) -> Result<(u16, u64, u64), NvmeError> {
+        self.prepare_write_with_directive(lba, nlb, buf, (0, 0))
+    }
+
+    pub(crate) fn prepare_write_with_directive(
+        &mut self,
+        lba: u64,
+        nlb: u16,
+        buf: &[u8],
+        requested_directive: (u8, u16),
+    ) -> Result<(u16, u64, u64), NvmeError> {
         let nbytes = self.checked_io_bytes(lba, nlb)?;
         if buf.len() < nbytes as usize {
             return Err(NvmeError::BufferTooSmall);
@@ -1058,7 +1113,13 @@ impl<T: NvmeTransport> Controller<T> {
         let dma = self.io_data_buf;
         self.t.dma_write(dma, &buf[..nbytes as usize]);
         let (prp1, prp2) = self.setup_prp(dma, nbytes)?;
-        let cid = self.submit_io(build::write(self.nsid, lba, nlb, prp1, prp2));
+        let (dtype, placement_id) = self.choose_write_directive(requested_directive);
+        let sqe = if dtype != 0 {
+            build::write_with_directive(self.nsid, lba, nlb, prp1, prp2, false, dtype, placement_id)
+        } else {
+            build::write(self.nsid, lba, nlb, prp1, prp2)
+        };
+        let cid = self.submit_io(sqe);
         Ok((cid, dma, nbytes))
     }
 

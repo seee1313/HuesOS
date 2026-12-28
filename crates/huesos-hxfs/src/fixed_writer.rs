@@ -1433,7 +1433,7 @@ impl<
     /// the hash function and risk it drifting from this one.
     #[cfg(feature = "hxblob")]
     pub fn content_hash(&self, data: &[u8]) -> BlobHash {
-        sha256(data)
+        crate::hxblob_fast_hash::blake3_hash(data)
     }
 
     /// Metadata for a stored blob: its object id and byte length.
