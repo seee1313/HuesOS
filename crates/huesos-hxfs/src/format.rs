@@ -1,4 +1,4 @@
-//! HxFS v8 on-disk constants and stable decoded records.
+//! HxFS v9 on-disk constants and stable decoded records.
 
 /// Hxfs format GUID. Not an ASCII magic string; this is the stable format type
 /// identity used by mount validation.
@@ -6,18 +6,23 @@ pub const FORMAT_GUID: [u8; 16] = [
     0x48, 0x78, 0x66, 0x73, 0x2d, 0x48, 0x75, 0x65, 0x73, 0x4f, 0x53, 0x2d, 0x76, 0x31, 0x00, 0x01,
 ];
 
-/// HxFS v8 linear format version. Activates the HxC `SEK1` multi-block seek
-/// tables, `HXPD` prefix-compressed directory leaves, `HXTL` inline tail-merging
-/// slabs, `dict_id` descriptors, and the optional `HXCS` plaintext data-checksum
-/// side tree (`docs/design/HXFS_V8_HXC.md`).
+/// HxFS v9 linear format version. Builds on HxFS v8 (`SEK1`, `HXPD`, `HXTL`,
+/// `HXCS`) and adds universal multi-level B+-tree internal nodes (`BTIN`,
+/// height >= 3) for object/extent/quota/storage trees plus BLAKE3-256 default
+/// Hxblob content hashing.
 ///
-/// Prior v7 and v6 volumes mount read-only and require explicit host-tool
+/// Prior v8, v7, and v6 volumes mount read-only and require explicit host-tool
 /// migration (`tools/hxfs-migrate --commit`) before mutation.
-pub const FORMAT_VERSION: u32 = 8;
-/// HxFS v8 metadata type-system version.
-pub const TYPE_SYSTEM_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 9;
+/// HxFS v9 metadata type-system version.
+pub const TYPE_SYSTEM_VERSION: u32 = 9;
+/// Previous writable format version (accepted read-only; migrates journaled
+/// to v9 via `tools/hxfs-migrate --commit`).
+pub const V8_LEGACY_FORMAT_VERSION: u32 = 8;
+/// Type-system version paired with [`V8_LEGACY_FORMAT_VERSION`].
+pub const V8_LEGACY_TYPE_SYSTEM_VERSION: u32 = 8;
 /// Previous writable format version (accepted read-only; shares the 96-byte
-/// refcounted Hxblob index record layout with v8).
+/// refcounted Hxblob index record layout with v8/v9).
 pub const V7_LEGACY_FORMAT_VERSION: u32 = 7;
 /// Type-system version paired with [`V7_LEGACY_FORMAT_VERSION`].
 pub const V7_LEGACY_TYPE_SYSTEM_VERSION: u32 = 7;
@@ -190,6 +195,40 @@ pub const BLOCK_TYPE_HXBLOB_INDEX_TREE_ROOT: u32 = 28;
 /// single-block Hxblob index.
 pub const BLOCK_TYPE_HXBLOB_INDEX_TREE_LEAF: u32 = 29;
 
+/// Metadata block type (HxFS v9): universal multi-level B+-tree INTERNAL node.
+///
+/// Payload layout: `magic(4) = "BTIN" + version(4) = 1 + tree_kind(2) +
+/// level(2) + key_count(4) + keys[key_count](u64 LE) + child_lbas[key_count + 1](u64 LE)`.
+pub const BLOCK_TYPE_BTREE_INTERNAL: u32 = 34;
+/// Metadata block type (HxFS v9): multi-level object tree ROOT.
+pub const BLOCK_TYPE_OBJECT_TREE_ROOT: u32 = 35;
+/// Metadata block type (HxFS v9): multi-level object tree LEAF.
+pub const BLOCK_TYPE_OBJECT_TREE_LEAF: u32 = 36;
+/// Metadata block type (HxFS v9): multi-level quota tree ROOT.
+pub const BLOCK_TYPE_QUOTA_TREE_ROOT: u32 = 37;
+/// Metadata block type (HxFS v9): multi-level quota tree LEAF.
+pub const BLOCK_TYPE_QUOTA_TREE_LEAF: u32 = 38;
+
+/// Magic bytes for [`BLOCK_TYPE_BTREE_INTERNAL`] payloads (`"BTIN"` LE).
+pub const BTREE_INTERNAL_MAGIC: u32 = 0x4254_494E;
+/// Wire version for [`BLOCK_TYPE_BTREE_INTERNAL`] payloads.
+pub const BTREE_INTERNAL_VERSION: u32 = 1;
+/// Maximum separator keys carried in one 4056-byte `BTIN` internal payload
+/// (`16 + 250 * 8 + 251 * 8 = 4024` bytes).
+pub const BTREE_INTERNAL_MAX_KEYS: usize = 250;
+/// `BTIN` tree-kind identifier: object table.
+pub const BTREE_TREE_KIND_OBJECT: u16 = 1;
+/// `BTIN` tree-kind identifier: extent tree.
+pub const BTREE_TREE_KIND_EXTENT: u16 = 2;
+/// `BTIN` tree-kind identifier: quota tree.
+pub const BTREE_TREE_KIND_QUOTA: u16 = 3;
+/// `BTIN` tree-kind identifier: allocation tree.
+pub const BTREE_TREE_KIND_ALLOC: u16 = 4;
+/// `BTIN` tree-kind identifier: refcount tree.
+pub const BTREE_TREE_KIND_REFCOUNT: u16 = 5;
+/// `BTIN` tree-kind identifier: backref tree.
+pub const BTREE_TREE_KIND_BACKREF: u16 = 6;
+
 /// Magic of the Hxblob index tree root payload.
 pub const HXBLOB_TREE_ROOT_MAGIC: u32 = 0x4842_4c42; // "HBLB"
 /// Version of the Hxblob index tree root payload.
@@ -252,15 +291,21 @@ pub const FEATURE_INCOMPAT_V8_HXC_SEEK_DIR: u64 = 1 << 9;
 /// Reserved read-only-compatible feature bit for the optional plaintext
 /// data-checksum side tree in HxFS v8 (`docs/design/HXFS_V8_HXC.md`).
 pub const FEATURE_RO_COMPAT_CHECKSUM_TREE: u64 = 1 << 0;
+/// Incompatible feature bit for the HxFS v9 multi-level B+-tree (`BTIN`
+/// internal nodes for height >= 3 object/extent/quota/storage trees).
+pub const FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE: u64 = 1 << 10;
 /// Target linear format version for the staged HxFS v8 specification.
 pub const V8_TARGET_FORMAT_VERSION: u32 = 8;
+/// Target linear format version for HxFS v9.
+pub const V9_TARGET_FORMAT_VERSION: u32 = 9;
 /// Incompatible features supported by this implementation.
 pub const SUPPORTED_INCOMPAT_FEATURES: u64 = BASE_INCOMPAT_FEATURES
     | FEATURE_INCOMPAT_QUOTA_ENFORCEMENT
     | FEATURE_INCOMPAT_HXBLOB_INDEX
     | FEATURE_INCOMPAT_V6_ENCRYPTED_METADATA
     | FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION
-    | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR;
+    | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR
+    | FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE;
 /// Compatible features supported by this implementation.
 pub const SUPPORTED_COMPAT_FEATURES: u64 = 0;
 /// Read-only-compatible features supported by this implementation.

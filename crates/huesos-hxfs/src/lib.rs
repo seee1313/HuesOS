@@ -1148,6 +1148,8 @@ pub(crate) fn read_superblock<R: BlockReader>(
     let root_flags = read_u32(&block, base + 116)?;
     let version_pair_valid = (format_version == FORMAT_VERSION
         && type_system_version == TYPE_SYSTEM_VERSION)
+        || (format_version == V8_LEGACY_FORMAT_VERSION
+            && type_system_version == V8_LEGACY_TYPE_SYSTEM_VERSION)
         || (format_version == V7_LEGACY_FORMAT_VERSION
             && type_system_version == V7_LEGACY_TYPE_SYSTEM_VERSION)
         || (format_version == LEGACY_FORMAT_VERSION
@@ -2232,7 +2234,7 @@ mod tests {
         assert_eq!(volume.instance_uuid, INSTANCE);
         assert_eq!(volume.root_state, ROOT_STATE_CLEAN);
         assert_eq!(volume.layout_tag(), "raw-hxfs");
-        assert_eq!(volume.layout_label(), "HxFS v8 superfloppy");
+        assert_eq!(volume.layout_label(), "HxFS v9 superfloppy");
     }
 
     #[test]

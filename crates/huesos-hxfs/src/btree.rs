@@ -23,6 +23,10 @@ pub enum BTreeError {
     MaxHeightExceeded,
     /// Structural invariant violation detected by [`BPlusTree::verify_invariants`].
     Invariant(&'static str),
+    /// Invalid separator key order, level, tree kind, or child count.
+    InvalidKey,
+    /// Malformed or truncated on-disk `BTIN` internal node payload.
+    Corrupt,
 }
 
 /// Sentinel denoting an absent node slot.
@@ -760,5 +764,251 @@ mod tests {
             assert_eq!(tree.get(k), Some(k ^ 0xCAFE));
         }
         Ok(())
+    }
+
+    #[test]
+    fn btin_on_disk_internal_node_roundtrip_and_fuzz() -> Result<(), BTreeError> {
+        let mut buf = [0u8; crate::format::BLOCK_SIZE - 40];
+        let keys = [10u64, 42, 99, 250, 1024];
+        let children = [100u64, 101, 102, 103, 104, 105];
+        let used = encode_internal_block(
+            crate::format::BTREE_TREE_KIND_EXTENT,
+            2,
+            &keys,
+            &children,
+            &mut buf,
+        )?;
+        let view = BtreeInternalNodeView::parse(&buf[..used])?;
+        assert_eq!(view.tree_kind(), crate::format::BTREE_TREE_KIND_EXTENT);
+        assert_eq!(view.level(), 2);
+        assert_eq!(view.key_count(), keys.len());
+        assert_eq!(view.descend(0), 100);
+        assert_eq!(view.descend(10), 101);
+        assert_eq!(view.descend(98), 102);
+        assert_eq!(view.descend(99), 103);
+        assert_eq!(view.descend(9999), 105);
+
+        // Unsorted keys and mismatched child count must fail closed.
+        assert!(encode_internal_block(1, 1, &[10, 10], &[1, 2, 3], &mut buf).is_err());
+        assert!(encode_internal_block(1, 1, &[10, 20], &[1, 2], &mut buf).is_err());
+        // Level 0 is reserved for leaves.
+        assert!(encode_internal_block(1, 0, &[10], &[1, 2], &mut buf).is_err());
+
+        // Deterministic seeded mutation fuzz: must never panic.
+        let mut rng = 0x51A7_BEEF_1234_5678u64;
+        let mut junk = [0u8; 256];
+        for iter in 0..200usize {
+            let len = iter % junk.len();
+            for b in &mut junk[..len] {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            if iter % 3 == 0 && len >= 16 {
+                junk[0..4].copy_from_slice(&crate::format::BTREE_INTERNAL_MAGIC.to_le_bytes());
+                junk[4..8].copy_from_slice(&crate::format::BTREE_INTERNAL_VERSION.to_le_bytes());
+            }
+            let _ = BtreeInternalNodeView::parse(&junk[..len]);
+        }
+
+        // Seeded multi-level B+-tree property fuzz (insert/delete/invariants).
+        let mut tree = BPlusTree::<256, 4, 5>::new()?;
+        let mut model = [(0u64, 0u64, false); 96];
+        for i in 0..96usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let k = (i as u64) * 3 + (rng & 1);
+            let v = rng;
+            let _ = tree.insert(k, v)?;
+            model[i] = (k, v, true);
+        }
+        tree.verify_invariants()?;
+        assert!(tree.height() >= 2);
+        for step in 0..48usize {
+            let idx = (step * 7) % model.len();
+            let (k, _, alive) = model[idx];
+            if alive {
+                let _ = tree.delete(k)?;
+                model[idx].2 = false;
+                if step % 6 == 0 {
+                    tree.verify_invariants()?;
+                }
+            }
+        }
+        tree.verify_invariants()?;
+        for &(k, v, alive) in &model {
+            if alive {
+                assert_eq!(tree.get(k), Some(v));
+            } else {
+                assert_eq!(tree.get(k), None);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Zero-heap encoder for an HxFS v9 `BTIN` on-disk B+-tree internal node.
+pub fn encode_internal_block(
+    tree_kind: u16,
+    level: u16,
+    keys: &[u64],
+    child_lbas: &[u64],
+    out: &mut [u8],
+) -> Result<usize, BTreeError> {
+    if level == 0
+        || tree_kind == 0
+        || keys.is_empty()
+        || keys.len() > crate::format::BTREE_INTERNAL_MAX_KEYS
+        || child_lbas.len() != keys.len() + 1
+    {
+        return Err(BTreeError::InvalidKey);
+    }
+    for pair in keys.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(BTreeError::InvalidKey);
+        }
+    }
+    let total = 16usize + keys.len() * 8 + child_lbas.len() * 8;
+    if out.len() < total {
+        return Err(BTreeError::PoolFull);
+    }
+    out[0..4].copy_from_slice(&crate::format::BTREE_INTERNAL_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&crate::format::BTREE_INTERNAL_VERSION.to_le_bytes());
+    out[8..10].copy_from_slice(&tree_kind.to_le_bytes());
+    out[10..12].copy_from_slice(&level.to_le_bytes());
+    out[12..16].copy_from_slice(&(keys.len() as u32).to_le_bytes());
+    let mut off = 16usize;
+    for &k in keys {
+        out[off..off + 8].copy_from_slice(&k.to_le_bytes());
+        off += 8;
+    }
+    for &lba in child_lbas {
+        out[off..off + 8].copy_from_slice(&lba.to_le_bytes());
+        off += 8;
+    }
+    Ok(total)
+}
+
+/// Zero-copy, zero-heap view over a validated HxFS v9 `BTIN` internal node.
+#[derive(Clone, Copy, Debug)]
+pub struct BtreeInternalNodeView<'a> {
+    bytes: &'a [u8],
+    tree_kind: u16,
+    level: u16,
+    key_count: usize,
+}
+
+impl<'a> BtreeInternalNodeView<'a> {
+    /// Parse and validate a `BTIN` internal-node payload slice.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, BTreeError> {
+        if bytes.len() < 16 {
+            return Err(BTreeError::Corrupt);
+        }
+        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let tree_kind = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let level = u16::from_le_bytes([bytes[10], bytes[11]]);
+        let key_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        if magic != crate::format::BTREE_INTERNAL_MAGIC
+            || version != crate::format::BTREE_INTERNAL_VERSION
+            || tree_kind == 0
+            || level == 0
+            || key_count == 0
+            || key_count > crate::format::BTREE_INTERNAL_MAX_KEYS
+        {
+            return Err(BTreeError::Corrupt);
+        }
+        let expected = 16usize + key_count * 8 + (key_count + 1) * 8;
+        if bytes.len() < expected {
+            return Err(BTreeError::Corrupt);
+        }
+        let mut prev = None;
+        for i in 0..key_count {
+            let off = 16 + i * 8;
+            let k = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            if let Some(p) = prev {
+                if k <= p {
+                    return Err(BTreeError::Corrupt);
+                }
+            }
+            prev = Some(k);
+        }
+        Ok(Self {
+            bytes,
+            tree_kind,
+            level,
+            key_count,
+        })
+    }
+
+    /// Logical tree kind (`BTREE_TREE_KIND_*`).
+    pub const fn tree_kind(&self) -> u16 {
+        self.tree_kind
+    }
+
+    /// Tree level (`>= 1`; `0` is leaf).
+    pub const fn level(&self) -> u16 {
+        self.level
+    }
+
+    /// Number of separator keys in this internal node.
+    pub const fn key_count(&self) -> usize {
+        self.key_count
+    }
+
+    /// Read separator key `idx`.
+    pub fn key(&self, idx: usize) -> u64 {
+        let off = 16 + idx * 8;
+        u64::from_le_bytes([
+            self.bytes[off],
+            self.bytes[off + 1],
+            self.bytes[off + 2],
+            self.bytes[off + 3],
+            self.bytes[off + 4],
+            self.bytes[off + 5],
+            self.bytes[off + 6],
+            self.bytes[off + 7],
+        ])
+    }
+
+    /// Read child LBA `idx` (`0..=key_count`).
+    pub fn child_lba(&self, idx: usize) -> u64 {
+        let off = 16 + self.key_count * 8 + idx * 8;
+        u64::from_le_bytes([
+            self.bytes[off],
+            self.bytes[off + 1],
+            self.bytes[off + 2],
+            self.bytes[off + 3],
+            self.bytes[off + 4],
+            self.bytes[off + 5],
+            self.bytes[off + 6],
+            self.bytes[off + 7],
+        ])
+    }
+
+    /// Return the child LBA to descend into for `search_key` (binary search).
+    pub fn descend(&self, search_key: u64) -> u64 {
+        let mut lo = 0usize;
+        let mut hi = self.key_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if search_key >= self.key(mid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.child_lba(lo)
     }
 }

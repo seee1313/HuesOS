@@ -29,11 +29,11 @@ import sys
 report = json.loads(subprocess.check_output([
     sys.executable, "tools/hxfs-inspect.py", sys.argv[1]
 ]))
-assert report["superblock"]["format_version"] == 8
-assert report["superblock"]["type_system_version"] == 8
+assert report["superblock"]["format_version"] == 9
+assert report["superblock"]["type_system_version"] == 9
 assert report["checkpoint_roots"]["encryption_policy_tree_lba"] != 0
 assert report["checkpoint_roots"]["compression_policy_tree_lba"] != 0
-print("HxFS v6 -> v8 migration smoke OK")
+print("HxFS v6 -> v9 migration smoke OK")
 PY
 
 # The explicit upgrade must be writable through the production mount entry point.

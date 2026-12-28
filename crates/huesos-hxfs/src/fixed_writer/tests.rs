@@ -407,15 +407,55 @@ fn v7_mounts_legacy_read_only_and_migrates_journaled_to_v8() {
     assert!(mounted.migrate_legacy_to_v8(&[], &[]).is_ok());
     assert!(!mounted.is_legacy_read_only());
     assert_eq!(mounted.superblock().format_version, FORMAT_VERSION);
-    assert_eq!(FORMAT_VERSION, 8);
+    assert_eq!(FORMAT_VERSION, 9);
     assert_ne!(
         mounted.superblock().incompatible_features & FEATURE_INCOMPAT_V8_HXC_SEEK_DIR,
+        0
+    );
+    assert_ne!(
+        mounted.superblock().incompatible_features & FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE,
         0
     );
     assert_ne!(
         mounted.superblock().ro_compatible_features & FEATURE_RO_COMPAT_CHECKSUM_TREE,
         0
     );
+
+    // Explicitly mount an HxFS v8 volume read-only and migrate it journaled to v9.
+    let mut v8_img = seed.image().to_vec();
+    v8_img[56..60].copy_from_slice(&V8_LEGACY_FORMAT_VERSION.to_le_bytes());
+    v8_img[60..64].copy_from_slice(&V8_LEGACY_TYPE_SYSTEM_VERSION.to_le_bytes());
+    v8_img[136..144].copy_from_slice(&FEATURE_RO_COMPAT_CHECKSUM_TREE.to_le_bytes());
+    v8_img[144..152].copy_from_slice(
+        &(BASE_INCOMPAT_FEATURES | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR).to_le_bytes(),
+    );
+    v8_img[32..36].fill(0);
+    let crc_v8 = metadata_crc32c(&v8_img[..BLOCK_SIZE]);
+    v8_img[32..36].copy_from_slice(&crc_v8.to_le_bytes());
+    let Ok(mut m8) = FixedHxfsWriter::<MemStore, 16, 32, 64>::mount(MemStore::from_image(&v8_img))
+    else {
+        assert!(false, "v8 image must mount read-only");
+        return;
+    };
+    assert!(m8.is_legacy_read_only());
+    assert!(m8.migrate_legacy_to_v9(&[], &[]).is_ok());
+    assert!(!m8.is_legacy_read_only());
+    assert_eq!(m8.superblock().format_version, 9);
+    assert_ne!(
+        m8.superblock().incompatible_features & FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE,
+        0
+    );
+
+    // Confirm on-disk BTIN internal B+-tree node block builds cleanly for height >= 3.
+    let btin_blk = FixedHxfsWriter::<MemStore, 16, 32, 64>::build_btree_internal_block(
+        BTREE_TREE_KIND_QUOTA,
+        2,
+        &[100, 200, 300],
+        &[10, 11, 12, 13],
+        55,
+        1,
+    );
+    assert!(btin_blk.is_ok());
 
     // Confirm HXPD + HXTL helpers on FixedHxfsWriter round-trip cleanly.
     let mut dirent_block = [0u8; BLOCK_SIZE];

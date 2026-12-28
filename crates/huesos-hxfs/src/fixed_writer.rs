@@ -581,11 +581,43 @@ impl<
         self.legacy_read_only = false;
         self.superblock.format_version = FORMAT_VERSION;
         self.superblock.type_system_version = TYPE_SYSTEM_VERSION;
-        self.superblock.incompatible_features |=
-            FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR;
+        self.superblock.incompatible_features |= FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION
+            | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR
+            | FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE;
         self.superblock.ro_compatible_features |= FEATURE_RO_COMPAT_CHECKSUM_TREE;
         self.dirty = true;
         self.publish_checkpoint()
+    }
+
+    /// Explicitly migrate a compatibility-mounted v6, v7, or v8 volume to HxFS v9.
+    pub fn migrate_legacy_to_v9(
+        &mut self,
+        encryption_policies: &[crate::crypto::EncryptionPolicy],
+        compression_policies: &[crate::compression::CompressionPolicy],
+    ) -> FixedResult<u64> {
+        self.migrate_legacy_to_v8(encryption_policies, compression_policies)
+    }
+
+    /// HxFS v9 helper: encode an on-disk `BTIN` multi-level B+-tree internal
+    /// node block (for `height >= 3` object/extent/quota/storage trees).
+    pub fn build_btree_internal_block(
+        tree_kind: u16,
+        level: u16,
+        keys: &[u64],
+        child_lbas: &[u64],
+        lba: u64,
+        owner_volume_id: u64,
+    ) -> FixedResult<[u8; BLOCK_SIZE]> {
+        let mut payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
+        let used =
+            crate::btree::encode_internal_block(tree_kind, level, keys, child_lbas, &mut payload)
+                .map_err(|_| HxfsError::BadBlock)?;
+        Ok(make_metadata_block(
+            BLOCK_TYPE_BTREE_INTERNAL,
+            owner_volume_id,
+            lba,
+            &payload[..used],
+        ))
     }
 
     /// Compatibility alias kept for callers migrating legacy images to the
@@ -7090,7 +7122,8 @@ fn make_superblock_block(
     payload[104..112].copy_from_slice(
         &(BASE_INCOMPAT_FEATURES
             | FEATURE_INCOMPAT_QUOTA_ENFORCEMENT
-            | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR)
+            | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR
+            | FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE)
             .to_le_bytes(),
     );
     payload[112..116].copy_from_slice(&root_state.to_le_bytes());
