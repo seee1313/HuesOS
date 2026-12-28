@@ -1,0 +1,17 @@
+[package]
+name = "huesos-hxc-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-platform zero-heap C99 ABI wrapper around huesos-hxc (Linux .so/.a and Windows .dll/.lib)"
+
+[lib]
+name = "huesos_hxc_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+huesos-hxc = { path = "../../crates/huesos-hxc" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
