@@ -39,8 +39,19 @@ pub const MAX_HXBLOBS: usize = 128;
 // volume. Sized so the writer's fixed arrays stay small enough for
 // stack-resident writers in host tests (the service writer lives on
 // the heap).
-/// Maximum quota records (1 volume + per-job records).
-pub const MAX_QUOTA_RECORDS: usize = 16;
+/// Maximum quota records (1 volume + per-job records). Values above
+/// [`QUOTA_LEAF_RECORDS`] spill onto an on-disk HxFS v9 `BTIN -> LEAF` tree.
+pub const MAX_QUOTA_RECORDS: usize = 128;
+
+/// Maximum 56-byte quota records encoded in one `BLOCK_TYPE_QUOTA_TREE` or
+/// `BLOCK_TYPE_QUOTA_TREE_LEAF` payload (`16 + 64 * 56 = 3600 <= 4056`).
+pub const QUOTA_LEAF_RECORDS: usize = 64;
+
+/// Maximum depth allowed when traversing on-disk `BTIN` internal nodes.
+const MAX_BTIN_DEPTH: usize = 4;
+
+/// Maximum dirent records encoded in one 4 KiB `BLOCK_TYPE_DIRECTORY` payload.
+const DIR_LEAF_RECORDS: usize = (BLOCK_SIZE - HEADER_BYTES - 16) / DIR_RECORD_BYTES;
 
 /// Bounded per-mount registry of data extents whose read failed
 /// (decrypt/CRC/decompress error). Subsequent reads of a marked
@@ -357,6 +368,10 @@ pub struct FixedHxfsWriter<
     /// v5 compatibility mounts are read-only until an explicit migration.
     legacy_read_only: bool,
     dirty: bool,
+    /// Number of aligned `O_DIRECT` read operations that bypassed `page_cache`.
+    direct_io_reads: u64,
+    /// Number of aligned `O_DIRECT` write operations that bypassed `page_cache`.
+    direct_io_writes: u64,
 }
 
 impl<
@@ -533,6 +548,8 @@ impl<
             free_space: [None; MAX_EXTENTS],
             legacy_read_only: superblock.format_version != FORMAT_VERSION,
             dirty: false,
+            direct_io_reads: 0,
+            direct_io_writes: 0,
         };
         mounted.load_object_tree()?;
         #[cfg(feature = "hxblob")]
@@ -689,18 +706,13 @@ impl<
                     let mut block = [0u8; BLOCK_SIZE];
                     match descriptor.object_type {
                         OBJECT_TYPE_DIRECTORY => {
-                            if self
-                                .read_mounted_metadata_block(
-                                    descriptor.tree_lba,
-                                    BLOCK_TYPE_DIRECTORY,
-                                    descriptor.object_id,
-                                    &mut block,
-                                )
-                                .is_ok()
-                            {
-                                summary.metadata_blocks += 1;
-                            } else {
-                                summary.errors += 1;
+                            match self.scrub_directory_tree_recursive(
+                                descriptor.tree_lba,
+                                descriptor.object_id,
+                                0,
+                            ) {
+                                Ok(n) => summary.metadata_blocks += n,
+                                Err(_) => summary.errors += 1,
                             }
                         }
                         OBJECT_TYPE_FILE | OBJECT_TYPE_SYMLINK => {
@@ -1055,12 +1067,6 @@ impl<
                 Err(_) => errors += 1,
             }
         };
-        check_single(
-            self,
-            self.checkpoint.quota_tree_lba,
-            BLOCK_TYPE_QUOTA_TREE,
-            self.system_volume.root_object_id,
-        );
         // Policy trees decide how bytes are encrypted and compressed.
         // A volume whose policy tree is corrupt can still serve reads
         // from cache and looks healthy until the first cold read.
@@ -1102,6 +1108,12 @@ impl<
             BLOCK_TYPE_INSTALL_MANIFEST,
             self.system_volume.root_object_id,
         );
+        if self.checkpoint.quota_tree_lba != 0 {
+            match self.scrub_quota_tree_recursive(self.checkpoint.quota_tree_lba, 0) {
+                Ok(n) => blocks += n,
+                Err(_) => errors += 1,
+            }
+        }
         Ok((blocks, errors))
     }
 
@@ -1757,6 +1769,19 @@ impl<
             .unwrap_or((0, 0))
     }
 
+    /// Return `(max_bytes, used_bytes, max_objects, used_objects)` for `job_id`
+    /// if a quota record exists (zero-heap bridge helper for `hxfs-service`).
+    pub fn job_quota_limits(&self, job_id: u64) -> Option<(u64, u64, u64, u64)> {
+        self.quota_tree.get(job_uuid(job_id)).ok().map(|r| {
+            (
+                r.physical_limit_bytes,
+                r.physical_used_bytes,
+                r.object_limit,
+                r.object_count,
+            )
+        })
+    }
+
     /// Stage E (Phase-2): enforce the active job's quota for a write
     /// of `delta_bytes` / `delta_objects`.
     fn check_job_quota(&mut self, delta_bytes: u64, delta_objects: u64) -> FixedResult<()> {
@@ -2339,6 +2364,140 @@ impl<
             index += 1;
         }
         Ok(count)
+    }
+
+    /// Return `(direct_reads, direct_writes)` executed through the strict
+    /// `O_DIRECT` bypass path since mount.
+    pub fn direct_io_stats(&self) -> (u64, u64) {
+        (self.direct_io_reads, self.direct_io_writes)
+    }
+
+    /// Invalidate any cached physical blocks belonging to `object_id` that
+    /// overlap the logical byte range `[start, end)`.
+    fn invalidate_file_cache_range(&mut self, object_id: u64, start: u64, end: u64) {
+        for slot in self.extents.iter().flatten() {
+            if slot.object_id != object_id {
+                continue;
+            }
+            let logical = if slot.extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
+                1
+            } else {
+                u64::from(slot.extent.block_count)
+            };
+            let ext_start = slot.extent.logical_block.saturating_mul(BLOCK_SIZE_U64);
+            let ext_end = ext_start.saturating_add(logical.saturating_mul(BLOCK_SIZE_U64));
+            if ext_end <= start || ext_start >= end {
+                continue;
+            }
+            let phys_start = slot.extent.physical_block;
+            let phys_end = phys_start.saturating_add(logical);
+            self.page_cache.invalidate_range(phys_start, phys_end);
+        }
+    }
+
+    /// Strict `O_DIRECT` read: requires 4 KiB-aligned `offset` and `out.len()`,
+    /// rejects unaligned requests with [`HxfsError::InvalidArgs`], flushes/
+    /// invalidates any overlapping cached blocks when dirty, and reads
+    /// directly from the underlying block device without touching `page_cache`.
+    pub fn read_file_at_direct(
+        &mut self,
+        file: FileHandle,
+        offset: u64,
+        out: &mut [u8],
+    ) -> FixedResult<usize> {
+        let len = u64::try_from(out.len()).map_err(|_| HxfsError::OutOfRange)?;
+        let decision = crate::o_direct::validate_direct_io(offset, len, self.dirty)?;
+        if decision == crate::cache_policy::DirectIoDecision::FlushDirtyRange {
+            self.invalidate_file_cache_range(file.object_id, offset, offset.saturating_add(len));
+        }
+        let object = self.object(file.object_id)?.descriptor;
+        if object.object_type != OBJECT_TYPE_FILE {
+            return Err(HxfsError::WrongType);
+        }
+        if offset >= object.size {
+            self.direct_io_reads = self.direct_io_reads.saturating_add(1);
+            return Ok(0);
+        }
+        let remaining = object.size - offset;
+        let count = out
+            .len()
+            .min(usize::try_from(remaining).map_err(|_| HxfsError::OutOfRange)?);
+        out[..count].fill(0);
+        let start = offset;
+        let end = offset
+            .checked_add(count as u64)
+            .ok_or(HxfsError::OutOfRange)?;
+        let mut index = 0usize;
+        while index < self.extents.len() {
+            if let Some(extent) = self.extents[index] {
+                if extent.object_id != file.object_id {
+                    index += 1;
+                    continue;
+                }
+                let logical = if extent.extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
+                    1
+                } else {
+                    u64::from(extent.extent.block_count)
+                };
+                let extent_start = extent.extent.logical_block * BLOCK_SIZE_U64;
+                let extent_end = extent_start
+                    .checked_add(logical * BLOCK_SIZE_U64)
+                    .ok_or(HxfsError::OutOfRange)?;
+                if extent_end <= start || extent_start >= end {
+                    index += 1;
+                    continue;
+                }
+                let copy_from = start.max(extent_start);
+                let copy_to = end.min(extent_end);
+                let mut cursor = copy_from;
+                while cursor < copy_to {
+                    let block_offset = (cursor - extent_start) / BLOCK_SIZE_U64;
+                    let within = ((cursor - extent_start) % BLOCK_SIZE_U64) as usize;
+                    let chunk =
+                        core::cmp::min((BLOCK_SIZE - within) as u64, copy_to - cursor) as usize;
+                    let out_off = (cursor - start) as usize;
+                    if out_off
+                        .checked_add(chunk)
+                        .is_none_or(|end_index| end_index > out.len())
+                    {
+                        return Err(HxfsError::OutOfRange);
+                    }
+                    let mut block = [0u8; BLOCK_SIZE];
+                    self.read_extent_block_uncached(
+                        extent.extent,
+                        extent.compression,
+                        block_offset,
+                        &mut block,
+                    )?;
+                    out[out_off..out_off + chunk].copy_from_slice(&block[within..within + chunk]);
+                    cursor += chunk as u64;
+                }
+            }
+            index += 1;
+        }
+        self.direct_io_reads = self.direct_io_reads.saturating_add(1);
+        Ok(count)
+    }
+
+    /// Strict `O_DIRECT` write: requires 4 KiB-aligned `offset` and
+    /// `data.len()`, rejects unaligned requests with [`HxfsError::InvalidArgs`],
+    /// invalidates overlapping `page_cache` entries before and after committing
+    /// extents so cached readers never observe stale blocks, and tracks the
+    /// bypass in [`Self::direct_io_stats`].
+    pub fn write_file_at_direct(
+        &mut self,
+        file: FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> FixedResult<FileHandle> {
+        let len = u64::try_from(data.len()).map_err(|_| HxfsError::OutOfRange)?;
+        let _decision = crate::o_direct::validate_direct_io(offset, len, self.dirty)?;
+        let end = offset.checked_add(len).ok_or(HxfsError::OutOfRange)?;
+        self.invalidate_file_cache_range(file.object_id, offset, end);
+        let updated = self.write_file_at_preserve(file, offset, data)?;
+        self.invalidate_file_cache_range(file.object_id, offset, end);
+        self.direct_io_writes = self.direct_io_writes.saturating_add(1);
+        Ok(updated)
     }
 
     /// Create a directory at an absolute path.
@@ -3110,6 +3269,10 @@ impl<
                     object_leaf_blocks = object_leaf_blocks
                         .checked_add(self.extent_blocks_for_object(object.descriptor.object_id) - 1)
                         .ok_or(HxfsError::NoSpace)?;
+                } else if object.descriptor.object_type == OBJECT_TYPE_DIRECTORY {
+                    object_leaf_blocks = object_leaf_blocks
+                        .checked_add(self.dir_blocks_for_object(object.descriptor.object_id) - 1)
+                        .ok_or(HxfsError::NoSpace)?;
                 }
             }
             object_slot += 1;
@@ -3143,10 +3306,24 @@ impl<
         } else {
             0
         };
+        let quota_total_records = 1usize
+            + self
+                .quota_tree
+                .records()
+                .iter()
+                .flatten()
+                .filter(|r| r.volume_uuid != self.system_volume.uuid)
+                .count();
+        let quota_leaf_blocks = if quota_total_records > QUOTA_LEAF_RECORDS {
+            quota_total_records.div_ceil(QUOTA_LEAF_RECORDS)
+        } else {
+            0
+        };
         let extra_total = object_leaf_blocks
             .checked_add(alloc_leaf_blocks)
             .and_then(|value| value.checked_add(refcount_leaf_blocks))
             .and_then(|value| value.checked_add(backref_leaf_blocks))
+            .and_then(|value| value.checked_add(quota_leaf_blocks))
             .and_then(|value| u64::try_from(value).ok())
             .ok_or(HxfsError::NoSpace)?;
         let hxblob_count = {
@@ -3215,7 +3392,11 @@ impl<
             .and_then(|value| value.checked_add(backref_leaf_blocks as u64))
             .ok_or(HxfsError::NoSpace)?;
         let quota_tree_lba = backref_leaves_end;
-        let encryption_policy_tree_lba = quota_tree_lba.checked_add(1).ok_or(HxfsError::NoSpace)?;
+        let quota_leaves_end = quota_tree_lba
+            .checked_add(1)
+            .and_then(|value| value.checked_add(quota_leaf_blocks as u64))
+            .ok_or(HxfsError::NoSpace)?;
+        let encryption_policy_tree_lba = quota_leaves_end;
         let compression_policy_tree_lba = encryption_policy_tree_lba
             .checked_add(1)
             .ok_or(HxfsError::NoSpace)?;
@@ -3379,7 +3560,8 @@ impl<
             self.store.write_blocks(backref_leaf_lba, 1, leaf)?;
         }
 
-        let quota_block = self.build_quota_tree_block(quota_tree_lba, journal_end_lba)?;
+        let (quota_block, quota_leaves) =
+            self.build_quota_tree_block(quota_tree_lba, journal_end_lba)?;
         self.write_journaled_target(
             quota_tree_lba,
             &quota_block,
@@ -3390,6 +3572,9 @@ impl<
             checkpoint_lba,
             0,
         )?;
+        for (quota_leaf_lba, leaf) in (quota_tree_lba + 1..).zip(quota_leaves.iter()) {
+            self.store.write_blocks(quota_leaf_lba, 1, leaf)?;
+        }
 
         let encryption_policy_block =
             self.build_encryption_policy_tree_block(encryption_policy_tree_lba)?;
@@ -3597,28 +3782,97 @@ impl<
     }
 
     fn load_directory(&mut self, object: ObjectDescriptor) -> FixedResult<()> {
+        let loaded = self.load_directory_node(object.tree_lba, object.object_id, 0)?;
+        if loaded != object.record_count {
+            return Err(HxfsError::BadTree);
+        }
+        Ok(())
+    }
+
+    fn load_directory_node(&mut self, lba: u64, object_id: u64, depth: usize) -> FixedResult<u32> {
+        if depth > MAX_BTIN_DEPTH || lba == 0 {
+            return Err(HxfsError::BadTree);
+        }
         let mut block = [0u8; BLOCK_SIZE];
-        let header = self.read_mounted_metadata_block(
-            object.tree_lba,
+        let (header, block_type) = self.read_mounted_metadata_block_any_type(
+            lba,
             BLOCK_TYPE_DIRECTORY,
-            object.object_id,
+            BLOCK_TYPE_BTREE_INTERNAL,
+            object_id,
             &mut block,
         )?;
-        let owner = read_u64(&block, header.header_bytes as usize)?;
-        let count = read_u32(&block, header.header_bytes as usize + 8)?;
-        if owner != object.object_id || count != object.record_count {
+        let base = header.header_bytes as usize;
+        if block_type == BLOCK_TYPE_BTREE_INTERNAL {
+            let payload_len =
+                usize::try_from(header.payload_bytes).map_err(|_| HxfsError::BadTree)?;
+            let payload = block
+                .get(base..base.saturating_add(payload_len))
+                .ok_or(HxfsError::BadTree)?;
+            let view = crate::btree::BtreeInternalNodeView::parse(payload)
+                .map_err(|_| HxfsError::BadTree)?;
+            if view.tree_kind() != BTREE_TREE_KIND_OBJECT {
+                return Err(HxfsError::BadTree);
+            }
+            let mut total = 0u32;
+            for i in 0..=view.key_count() {
+                let child_lba = view.child_lba(i);
+                let sub = self.load_directory_node(child_lba, object_id, depth + 1)?;
+                total = total.checked_add(sub).ok_or(HxfsError::BadTree)?;
+            }
+            return Ok(total);
+        }
+        let owner = read_u64(&block, base)?;
+        let count = read_u32(&block, base + 8)?;
+        if owner != object_id {
             return Err(HxfsError::BadTree);
         }
         let mut index = 0u32;
         while index < count {
-            let offset = header.header_bytes as usize + 16 + index as usize * DIR_RECORD_BYTES;
+            let offset = base + 16 + index as usize * DIR_RECORD_BYTES;
             let mut scratch = [0u8; MAX_NAME_BYTES];
-            let entry =
-                self.parse_mounted_dirent(&block, offset, object.object_id, &mut scratch)?;
-            self.insert_dir_entry(object.object_id, entry.object_id, entry.name.as_bytes())?;
+            let entry = self.parse_mounted_dirent(&block, offset, object_id, &mut scratch)?;
+            self.insert_dir_entry(object_id, entry.object_id, entry.name.as_bytes())?;
             index += 1;
         }
-        Ok(())
+        Ok(count)
+    }
+
+    fn scrub_directory_tree_recursive(
+        &mut self,
+        lba: u64,
+        object_id: u64,
+        depth: usize,
+    ) -> FixedResult<u64> {
+        if depth > MAX_BTIN_DEPTH || lba == 0 {
+            return Err(HxfsError::BadTree);
+        }
+        let mut block = [0u8; BLOCK_SIZE];
+        let (header, block_type) = self.read_mounted_metadata_block_any_type(
+            lba,
+            BLOCK_TYPE_DIRECTORY,
+            BLOCK_TYPE_BTREE_INTERNAL,
+            object_id,
+            &mut block,
+        )?;
+        let mut count = 1u64;
+        if block_type == BLOCK_TYPE_BTREE_INTERNAL {
+            let base = header.header_bytes as usize;
+            let payload_len =
+                usize::try_from(header.payload_bytes).map_err(|_| HxfsError::BadTree)?;
+            let payload = block
+                .get(base..base.saturating_add(payload_len))
+                .ok_or(HxfsError::BadTree)?;
+            let view = crate::btree::BtreeInternalNodeView::parse(payload)
+                .map_err(|_| HxfsError::BadTree)?;
+            if view.tree_kind() != BTREE_TREE_KIND_OBJECT {
+                return Err(HxfsError::BadTree);
+            }
+            for i in 0..=view.key_count() {
+                let child_lba = view.child_lba(i);
+                count += self.scrub_directory_tree_recursive(child_lba, object_id, depth + 1)?;
+            }
+        }
+        Ok(count)
     }
 
     /// Parse one dirent record at mount time, decrypting the name
@@ -3925,15 +4179,67 @@ impl<
         if lba == 0 {
             return Ok(());
         }
+        self.load_quota_tree_node(lba, 0)
+    }
+
+    fn load_quota_tree_node(&mut self, lba: u64, depth: usize) -> FixedResult<()> {
+        if depth > MAX_BTIN_DEPTH {
+            return Err(HxfsError::BadTree);
+        }
         let mut block = [0u8; BLOCK_SIZE];
-        let header = self.read_mounted_metadata_block(
+        let (header, block_type) = self.read_mounted_metadata_block_any_type(
             lba,
             BLOCK_TYPE_QUOTA_TREE,
+            BLOCK_TYPE_BTREE_INTERNAL,
             self.system_volume.root_object_id,
             &mut block,
         )?;
         let base = header.header_bytes as usize;
-        let count = read_u32(&block, base)? as usize;
+        if block_type == BLOCK_TYPE_BTREE_INTERNAL {
+            let payload_len =
+                usize::try_from(header.payload_bytes).map_err(|_| HxfsError::BadTree)?;
+            let payload = block
+                .get(base..base.saturating_add(payload_len))
+                .ok_or(HxfsError::BadTree)?;
+            let view = crate::btree::BtreeInternalNodeView::parse(payload)
+                .map_err(|_| HxfsError::BadTree)?;
+            if view.tree_kind() != BTREE_TREE_KIND_QUOTA {
+                return Err(HxfsError::BadTree);
+            }
+            let child_count = view.key_count() + 1;
+            for i in 0..child_count {
+                let child_lba = view.child_lba(i);
+                if child_lba == 0 {
+                    return Err(HxfsError::BadTree);
+                }
+                if view.level() > 1 {
+                    self.load_quota_tree_node(child_lba, depth + 1)?;
+                } else {
+                    self.load_quota_leaf_block(child_lba)?;
+                }
+            }
+            return Ok(());
+        }
+        self.decode_quota_records_payload(&block, base)
+    }
+
+    fn load_quota_leaf_block(&mut self, lba: u64) -> FixedResult<()> {
+        let mut leaf = [0u8; BLOCK_SIZE];
+        let header = self.read_mounted_metadata_block(
+            lba,
+            BLOCK_TYPE_QUOTA_TREE_LEAF,
+            self.system_volume.root_object_id,
+            &mut leaf,
+        )?;
+        self.decode_quota_records_payload(&leaf, header.header_bytes as usize)
+    }
+
+    fn decode_quota_records_payload(
+        &mut self,
+        block: &[u8; BLOCK_SIZE],
+        base: usize,
+    ) -> FixedResult<()> {
+        let count = read_u32(block, base)? as usize;
         if count > MAX_QUOTA_RECORDS {
             return Err(HxfsError::BadTree);
         }
@@ -3944,10 +4250,10 @@ impl<
             uuid.copy_from_slice(block.get(offset..offset + 16).ok_or(HxfsError::BadTree)?);
             let record = QuotaRecord {
                 volume_uuid: uuid,
-                physical_limit_bytes: read_u64(&block, offset + 16)?,
-                physical_used_bytes: read_u64(&block, offset + 24)?,
-                object_limit: read_u64(&block, offset + 32)?,
-                object_count: read_u64(&block, offset + 40)?,
+                physical_limit_bytes: read_u64(block, offset + 16)?,
+                physical_used_bytes: read_u64(block, offset + 24)?,
+                object_limit: read_u64(block, offset + 32)?,
+                object_count: read_u64(block, offset + 40)?,
             };
             if uuid != self.system_volume.uuid {
                 self.quota_tree
@@ -3957,6 +4263,50 @@ impl<
             index += 1;
         }
         Ok(())
+    }
+
+    fn scrub_quota_tree_recursive(&mut self, lba: u64, depth: usize) -> FixedResult<u64> {
+        if depth > MAX_BTIN_DEPTH || lba == 0 {
+            return Err(HxfsError::BadTree);
+        }
+        let mut block = [0u8; BLOCK_SIZE];
+        let (header, block_type) = self.read_mounted_metadata_block_any_type(
+            lba,
+            BLOCK_TYPE_QUOTA_TREE,
+            BLOCK_TYPE_BTREE_INTERNAL,
+            self.system_volume.root_object_id,
+            &mut block,
+        )?;
+        let mut count = 1u64;
+        if block_type == BLOCK_TYPE_BTREE_INTERNAL {
+            let base = header.header_bytes as usize;
+            let payload_len =
+                usize::try_from(header.payload_bytes).map_err(|_| HxfsError::BadTree)?;
+            let payload = block
+                .get(base..base.saturating_add(payload_len))
+                .ok_or(HxfsError::BadTree)?;
+            let view = crate::btree::BtreeInternalNodeView::parse(payload)
+                .map_err(|_| HxfsError::BadTree)?;
+            if view.tree_kind() != BTREE_TREE_KIND_QUOTA {
+                return Err(HxfsError::BadTree);
+            }
+            for i in 0..=view.key_count() {
+                let child_lba = view.child_lba(i);
+                if view.level() > 1 {
+                    count += self.scrub_quota_tree_recursive(child_lba, depth + 1)?;
+                } else {
+                    let mut leaf = [0u8; BLOCK_SIZE];
+                    self.read_mounted_metadata_block(
+                        child_lba,
+                        BLOCK_TYPE_QUOTA_TREE_LEAF,
+                        self.system_volume.root_object_id,
+                        &mut leaf,
+                    )?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 
     /// Number of persisted named snapshots currently registered.
@@ -5773,11 +6123,6 @@ impl<
         block_offset: u64,
         out: &mut [u8; BLOCK_SIZE],
     ) -> FixedResult<()> {
-        // Cache lookup before any device access. The key is the
-        // physical block actually read, not the logical one, so a
-        // block that gets reallocated to another file cannot be
-        // served from a stale slot as long as invalidation runs on
-        // free (see `invalidate_cached_extent`).
         let cache_block = extent.physical_block + block_offset;
         if self
             .page_cache
@@ -5785,20 +6130,27 @@ impl<
         {
             return Ok(());
         }
-        // Two-slot extent: one logical block spans two encrypted
-        // envelopes (`EXTENT_FLAG_MULTI_SLOT`, `block_count = 2`).
-        // The single-slot path below would silently return only
-        // slot 0 - the tail of the logical block would read back as
-        // envelope padding instead of the second slot's plaintext.
-        // Concatenate both slots exactly like `copy_extent` does.
+        self.read_extent_block_uncached(extent, compression, block_offset, out)?;
+        self.page_cache
+            .insert(self.cache_volume_id, cache_block, 0, out);
+        Ok(())
+    }
+
+    /// Read and decrypt/decompress one logical block directly from `self.store`
+    /// without consulting or populating `self.page_cache` (used by `O_DIRECT`).
+    fn read_extent_block_uncached(
+        &mut self,
+        extent: ExtentRecord,
+        compression: Option<ExtentCompressionMeta>,
+        block_offset: u64,
+        out: &mut [u8; BLOCK_SIZE],
+    ) -> FixedResult<()> {
         #[cfg(feature = "crypto-aes-gcm")]
         if extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
             if block_offset != 0 {
                 return Err(HxfsError::OutOfRange);
             }
             if self.extent_key.is_none() {
-                // A two-slot record on a volume without a key is a
-                // corrupt volume, not raw split plaintext.
                 return Err(HxfsError::BadTree);
             }
             let mut slot0 = [0u8; BLOCK_SIZE];
@@ -5825,13 +6177,10 @@ impl<
             out[..crate::extent_crypto::EXTENT_PLAINTEXT_BYTES]
                 .copy_from_slice(&plain0[..crate::extent_crypto::EXTENT_PLAINTEXT_BYTES]);
             out[crate::extent_crypto::EXTENT_PLAINTEXT_BYTES..].copy_from_slice(&plain1[..tail]);
-            self.page_cache
-                .insert(self.cache_volume_id, cache_block, 0, out);
             return Ok(());
         }
         #[cfg(not(feature = "crypto-aes-gcm"))]
         if extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
-            // Two-slot extents are an encrypted-volume concept.
             return Err(HxfsError::BadTree);
         }
         let mut scratch = [0u8; BLOCK_SIZE];
@@ -5861,8 +6210,6 @@ impl<
         } else {
             out.copy_from_slice(plain);
         }
-        self.page_cache
-            .insert(self.cache_volume_id, cache_block, 0, out);
         Ok(())
     }
 
@@ -5905,15 +6252,137 @@ impl<
         // blocks the publisher writes plain after the root; empty
         // for directories and single-block layouts.
         match object.object_type {
-            OBJECT_TYPE_DIRECTORY => Ok((
-                self.build_directory_block(object.object_id, lba)?,
-                alloc::vec::Vec::new(),
-            )),
+            OBJECT_TYPE_DIRECTORY => self.build_directory_tree_block(object.object_id, lba),
             OBJECT_TYPE_FILE | OBJECT_TYPE_SYMLINK => {
                 self.build_extent_block(object.object_id, lba)
             }
             _ => Err(HxfsError::WrongType),
         }
+    }
+
+    fn dir_blocks_for_object(&self, object_id: u64) -> usize {
+        let count = self.directory_entry_count(object_id) as usize;
+        if count <= DIR_LEAF_RECORDS {
+            1
+        } else {
+            1 + count.div_ceil(DIR_LEAF_RECORDS)
+        }
+    }
+
+    fn build_directory_tree_block(
+        &self,
+        object_id: u64,
+        lba: u64,
+    ) -> FixedResult<([u8; BLOCK_SIZE], alloc::vec::Vec<[u8; BLOCK_SIZE]>)> {
+        let count = self.directory_entry_count(object_id) as usize;
+        if count <= DIR_LEAF_RECORDS {
+            return Ok((
+                self.build_directory_block(object_id, lba)?,
+                alloc::vec::Vec::new(),
+            ));
+        }
+        // HxFS v9 directory overflow: `ROOT (BTIN, level=1) -> BLOCK_TYPE_DIRECTORY leaves`.
+        let leaf_count = count.div_ceil(DIR_LEAF_RECORDS);
+        if leaf_count > BTREE_INTERNAL_MAX_KEYS + 1 {
+            return Err(HxfsError::NoSpace);
+        }
+        let mut keys = [0u64; BTREE_INTERNAL_MAX_KEYS];
+        let mut children = [0u64; BTREE_INTERNAL_MAX_KEYS + 1];
+        for i in 0..leaf_count {
+            children[i] = lba.checked_add(1 + i as u64).ok_or(HxfsError::NoSpace)?;
+            if i + 1 < leaf_count {
+                keys[i] = (i + 1) as u64;
+            }
+        }
+        let mut root_payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
+        let root_used = crate::btree::encode_internal_block(
+            BTREE_TREE_KIND_OBJECT,
+            1,
+            &keys[..leaf_count - 1],
+            &children[..leaf_count],
+            &mut root_payload,
+        )
+        .map_err(|_| HxfsError::BadTree)?;
+        let args = self.encryption_args();
+        let (args_enc, args_key, args_uuid) = (args.0, args.1.copied(), *args.2);
+        let root = make_metadata_block_for_volume(
+            BLOCK_TYPE_BTREE_INTERNAL,
+            object_id,
+            MetadataBlockSite {
+                lba,
+                generation: self.metadata_generation(),
+            },
+            &root_payload[..root_used],
+            args_enc,
+            args_key.as_ref(),
+            &args_uuid,
+        )?;
+        let parent_is_encrypted = self.is_volume_encrypted();
+        let mut leaves = alloc::vec::Vec::with_capacity(leaf_count);
+        let mut entries = self
+            .dir_entries
+            .iter()
+            .flatten()
+            .filter(|e| e.parent_object_id == object_id);
+        for &child_lba in children.iter().take(leaf_count) {
+            let mut payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
+            let mut written = 0usize;
+            while written < DIR_LEAF_RECORDS {
+                let Some(entry) = entries.next() else {
+                    break;
+                };
+                let offset = 16 + written * DIR_RECORD_BYTES;
+                payload[offset..offset + 8].copy_from_slice(&entry.object_id.to_le_bytes());
+                if parent_is_encrypted {
+                    #[cfg(feature = "crypto-aes-gcm")]
+                    {
+                        let key = self
+                            .metadata_key
+                            .as_ref()
+                            .ok_or(HxfsError::EncryptedPolicyInvalid)?;
+                        let name_str = core::str::from_utf8(entry.name_bytes())
+                            .map_err(|_| HxfsError::BadName)?;
+                        let enc = crate::encrypted_metadata::EncryptedDirentName::encrypt(
+                            name_str,
+                            object_id,
+                            entry.object_id,
+                            key,
+                        )
+                        .map_err(|_| HxfsError::NoSpace)?;
+                        let body_len = enc.body_len as usize;
+                        payload[offset + 8..offset + 10]
+                            .copy_from_slice(&enc.body_len.to_le_bytes());
+                        payload[offset + 10..offset + 10 + body_len]
+                            .copy_from_slice(&enc.body[..body_len]);
+                    }
+                    #[cfg(not(feature = "crypto-aes-gcm"))]
+                    {
+                        return Err(HxfsError::EncryptedPolicyInvalid);
+                    }
+                } else {
+                    let name = entry.name_bytes();
+                    payload[offset + 8..offset + 10].copy_from_slice(&entry.name_len.to_le_bytes());
+                    payload[offset + 10..offset + 10 + name.len()].copy_from_slice(name);
+                }
+                written += 1;
+            }
+            payload[0..8].copy_from_slice(&object_id.to_le_bytes());
+            payload[8..12].copy_from_slice(&(written as u32).to_le_bytes());
+            let leaf_block = make_metadata_block_for_volume(
+                BLOCK_TYPE_DIRECTORY,
+                object_id,
+                MetadataBlockSite {
+                    lba: child_lba,
+                    generation: self.metadata_generation(),
+                },
+                &payload[..16 + written * DIR_RECORD_BYTES],
+                args_enc,
+                args_key.as_ref(),
+                &args_uuid,
+            )?;
+            leaves.push(leaf_block);
+        }
+        Ok((root, leaves))
     }
 
     fn build_directory_block(&self, object_id: u64, lba: u64) -> FixedResult<[u8; BLOCK_SIZE]> {
@@ -6765,12 +7234,14 @@ impl<
         &self,
         lba: u64,
         future_next_lba: u64,
-    ) -> FixedResult<[u8; BLOCK_SIZE]> {
+    ) -> FixedResult<([u8; BLOCK_SIZE], alloc::vec::Vec<[u8; BLOCK_SIZE]>)> {
         let physical_used_bytes = future_next_lba
             .checked_mul(BLOCK_SIZE_U64)
             .ok_or(HxfsError::OutOfRange)?;
-        // Stage E (Phase-2): the quota tree block carries the volume
-        // record PLUS every per-job record.
+        // Stage E + HxFS v9: the quota tree carries the volume record plus
+        // every per-job record. Up to `QUOTA_LEAF_RECORDS` fit in one
+        // `BLOCK_TYPE_QUOTA_TREE`; larger sets emit a `BTIN` root pointing to
+        // `BLOCK_TYPE_QUOTA_TREE_LEAF` blocks immediately after `lba`.
         let mut tree = QuotaBtree::<MAX_QUOTA_RECORDS>::new();
         tree.upsert(QuotaRecord {
             volume_uuid: self.system_volume.uuid,
@@ -6786,13 +7257,14 @@ impl<
             }
         }
         tree.validate().map_err(|_| HxfsError::BadTree)?;
-        let mut payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
         let count = tree.record_count();
-        payload[0..4].copy_from_slice(&(count as u32).to_le_bytes());
-        let mut written = 0usize;
-        let mut index = 0usize;
-        while index < tree.records().len() {
-            if let Some(record) = tree.records()[index] {
+        let args = self.encryption_args();
+        let (args_enc, args_key, args_uuid) = (args.0, args.1.copied(), *args.2);
+        if count <= QUOTA_LEAF_RECORDS {
+            let mut payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
+            payload[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+            let mut written = 0usize;
+            for record in tree.records().iter().flatten() {
                 let offset = 16 + written * 56;
                 if offset + 56 > payload.len() {
                     return Err(HxfsError::NoSpace);
@@ -6808,21 +7280,94 @@ impl<
                     .copy_from_slice(&record.object_count.to_le_bytes());
                 written += 1;
             }
-            index += 1;
+            let block = make_metadata_block_for_volume(
+                BLOCK_TYPE_QUOTA_TREE,
+                self.system_volume.root_object_id,
+                MetadataBlockSite {
+                    lba,
+                    generation: self.metadata_generation(),
+                },
+                &payload[..16 + written * 56],
+                args_enc,
+                args_key.as_ref(),
+                &args_uuid,
+            )?;
+            return Ok((block, alloc::vec::Vec::new()));
         }
-        let args = self.encryption_args();
-        make_metadata_block_for_volume(
-            BLOCK_TYPE_QUOTA_TREE,
+
+        // HxFS v9 multi-level quota tree: `ROOT (BTIN, level=1) -> LEAF`.
+        let leaf_count = count.div_ceil(QUOTA_LEAF_RECORDS);
+        if leaf_count > BTREE_INTERNAL_MAX_KEYS + 1 {
+            return Err(HxfsError::NoSpace);
+        }
+        let mut keys = [0u64; BTREE_INTERNAL_MAX_KEYS];
+        let mut children = [0u64; BTREE_INTERNAL_MAX_KEYS + 1];
+        for i in 0..leaf_count {
+            children[i] = lba.checked_add(1 + i as u64).ok_or(HxfsError::NoSpace)?;
+            if i + 1 < leaf_count {
+                keys[i] = (i + 1) as u64;
+            }
+        }
+        let mut root_payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
+        let root_used = crate::btree::encode_internal_block(
+            BTREE_TREE_KIND_QUOTA,
+            1,
+            &keys[..leaf_count - 1],
+            &children[..leaf_count],
+            &mut root_payload,
+        )
+        .map_err(|_| HxfsError::BadTree)?;
+        let root = make_metadata_block_for_volume(
+            BLOCK_TYPE_BTREE_INTERNAL,
             self.system_volume.root_object_id,
             MetadataBlockSite {
                 lba,
                 generation: self.metadata_generation(),
             },
-            &payload[..16 + written * 56],
-            args.0,
-            args.1,
-            args.2,
-        )
+            &root_payload[..root_used],
+            args_enc,
+            args_key.as_ref(),
+            &args_uuid,
+        )?;
+        let mut leaves = alloc::vec::Vec::with_capacity(leaf_count);
+        let mut leaf_idx = 0usize;
+        let mut iter = tree.records().iter().flatten();
+        while leaf_idx < leaf_count {
+            let mut leaf_payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
+            let mut written = 0usize;
+            while written < QUOTA_LEAF_RECORDS {
+                let Some(record) = iter.next() else {
+                    break;
+                };
+                let offset = 16 + written * 56;
+                leaf_payload[offset..offset + 16].copy_from_slice(&record.volume_uuid);
+                leaf_payload[offset + 16..offset + 24]
+                    .copy_from_slice(&record.physical_limit_bytes.to_le_bytes());
+                leaf_payload[offset + 24..offset + 32]
+                    .copy_from_slice(&record.physical_used_bytes.to_le_bytes());
+                leaf_payload[offset + 32..offset + 40]
+                    .copy_from_slice(&record.object_limit.to_le_bytes());
+                leaf_payload[offset + 40..offset + 48]
+                    .copy_from_slice(&record.object_count.to_le_bytes());
+                written += 1;
+            }
+            leaf_payload[0..4].copy_from_slice(&(written as u32).to_le_bytes());
+            let leaf_block = make_metadata_block_for_volume(
+                BLOCK_TYPE_QUOTA_TREE_LEAF,
+                self.system_volume.root_object_id,
+                MetadataBlockSite {
+                    lba: children[leaf_idx],
+                    generation: self.metadata_generation(),
+                },
+                &leaf_payload[..16 + written * 56],
+                args_enc,
+                args_key.as_ref(),
+                &args_uuid,
+            )?;
+            leaves.push(leaf_block);
+            leaf_idx += 1;
+        }
+        Ok((root, leaves))
     }
 
     fn build_encryption_policy_tree_block(&self, lba: u64) -> FixedResult<[u8; BLOCK_SIZE]> {
@@ -7241,6 +7786,9 @@ fn is_encrypted_block_type(block_type: u32) -> bool {
             | BLOCK_TYPE_BACKREF_TREE_ROOT
             | BLOCK_TYPE_BACKREF_TREE_LEAF
             | BLOCK_TYPE_QUOTA_TREE
+            | BLOCK_TYPE_QUOTA_TREE_ROOT
+            | BLOCK_TYPE_QUOTA_TREE_LEAF
+            | BLOCK_TYPE_BTREE_INTERNAL
     )
 }
 

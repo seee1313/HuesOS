@@ -996,6 +996,26 @@ fn build_ld_huesos(userspace_root: &Path, profile: &str) -> PathBuf {
     bin_path
 }
 
+/// Stamp `OptionalHeader64.Subsystem = IMAGE_SUBSYSTEM_HUESOS (17)` on a
+/// Backend 2 native HuesOS PE32+ executable produced with `lld-link`'s
+/// shared `/SUBSYSTEM:CONSOLE` workspace flag, and clear its optional checksum.
+fn stamp_huesos_native_pe_subsystem(mut bytes: Vec<u8>) -> Vec<u8> {
+    const IMAGE_SUBSYSTEM_HUESOS: u16 = 17;
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        eprintln!("native-pe-smoke.exe is not a valid PE32+ image (missing MZ header)");
+        std::process::exit(1);
+    }
+    let lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let opt = lfanew.saturating_add(24);
+    if bytes.len() < opt.saturating_add(72) || &bytes[lfanew..lfanew + 4] != b"PE\0\0" {
+        eprintln!("native-pe-smoke.exe has truncated or invalid PE header");
+        std::process::exit(1);
+    }
+    bytes[opt + 64..opt + 68].fill(0);
+    bytes[opt + 68..opt + 70].copy_from_slice(&IMAGE_SUBSYSTEM_HUESOS.to_le_bytes());
+    bytes
+}
+
 fn build_win64_runtime(userspace_root: &Path, _profile: &str, boot_selftest: bool) -> PathBuf {
     let program_dir = userspace_root.join("win64-runtime");
     let target_dir = userspace_target_dir(&program_dir, &[]);
@@ -1784,6 +1804,13 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         files.push(BootFsFile {
             path: "/bin/win-hello.exe",
             data: read_build_input(&inputs.win64_dir.join("win-hello.exe"), "win-hello.exe"),
+        });
+        files.push(BootFsFile {
+            path: "/bin/native-pe-smoke.exe",
+            data: stamp_huesos_native_pe_subsystem(read_build_input(
+                &inputs.win64_dir.join("native-pe-smoke.exe"),
+                "native-pe-smoke.exe",
+            )),
         });
         files.push(BootFsFile {
             path: "/bin/win-threads.exe",

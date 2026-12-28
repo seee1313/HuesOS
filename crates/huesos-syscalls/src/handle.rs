@@ -10,7 +10,9 @@ pub(crate) fn sys_handle_close(handle: HandleValue) -> SyscallResult {
         return Err(ErrorCode::BadHandle);
     }
     let proc = current_proc()?;
-    proc.handles.remove(handle).ok_or(ErrorCode::BadHandle)?;
+    let removed = proc.handles.remove(handle).ok_or(ErrorCode::BadHandle)?;
+    let _ = removed;
+    let _ = proc.job().release(huesos_quota::Resource::Handles, 1);
     Ok(0)
 }
 
@@ -54,9 +56,18 @@ pub(crate) fn sys_handle_duplicate(
         }
         requested
     };
-    proc.handles
+    let job = proc.job();
+    if !job.charge(huesos_quota::Resource::Handles, 1) {
+        return Err(ErrorCode::NoMemory);
+    }
+    let res = proc
+        .handles
         .add_with_commit(Handle::new(h.koid, new_rights), |new_hv| {
             user_memory::write_value(out, &new_hv)
         })
-        .map(|_| 0)
+        .map(|_| 0);
+    if res.is_err() {
+        let _ = job.release(huesos_quota::Resource::Handles, 1);
+    }
+    res
 }

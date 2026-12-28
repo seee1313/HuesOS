@@ -1,0 +1,12 @@
+[package]
+name = "native-pe-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "native-pe-smoke"
+path = "src/main.rs"
+
+[dependencies]
+huesos-pe-rt = { path = "../huesos-pe-rt" }

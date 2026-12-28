@@ -1368,6 +1368,21 @@ impl InteractiveShell {
             ),
             Err(e) => println!("[hsh] PE64 win-crt-smoke.exe ERROR: {e}"),
         }
+        // Backend 2 (`IMAGE_SUBSYSTEM_HUESOS = 17`): runs via `/lib/ld-pe.so`
+        // without `ntdll.dll`, `kernel32.dll`, or Win64 `PEB`/`TEB`. Its
+        // confirmation line is emitted directly via `Syscall::DebugWrite` to
+        // the serial log and checked by `scripts/ci-qemu-smoke.sh`.
+        match smoke_env.eval_script("native-pe-smoke", &mut self.host) {
+            Ok(res) if res.status == 0 => {
+                println!("[hsh] PE64 native-pe-smoke.exe OK");
+            }
+            Ok(res) => println!(
+                "[hsh] PE64 native-pe-smoke.exe FAILED status={} out={}",
+                res.status,
+                res.render_text()
+            ),
+            Err(e) => println!("[hsh] PE64 native-pe-smoke.exe ERROR: {e}"),
+        }
 
         // 10c3. Networking (`net-service` + `virtio-net`/`driver-host-eth` + DHCP/ICMP/TcpListener)
         //       and IEEE 802.11 Wi-Fi (`wlan-service` + `rtw88` + WPA2-CCMP) + `@caps`.

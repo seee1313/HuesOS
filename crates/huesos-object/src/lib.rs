@@ -774,11 +774,11 @@ mod tests {
     #[test]
     fn vmo_memory_charge_is_released_on_drop() {
         with_fresh_env(huesos_pmm::FRAME_SIZE * 16, || {
-            let job = Job::root_with_limits(huesos_quota::Limits {
-                max_memory: huesos_pmm::FRAME_SIZE,
-                max_handles: huesos_quota::UNLIMITED,
-                max_cpu_ticks: huesos_quota::UNLIMITED,
-            });
+            let job = Job::root_with_limits(huesos_quota::Limits::basic(
+                huesos_pmm::FRAME_SIZE,
+                huesos_quota::UNLIMITED,
+                huesos_quota::UNLIMITED,
+            ));
             let vmo = match Vmo::new_in_job(4096, Some(job.clone())) {
                 Ok(vmo) => vmo,
                 Err(_) => return,

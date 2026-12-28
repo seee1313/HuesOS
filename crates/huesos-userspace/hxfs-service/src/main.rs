@@ -415,6 +415,9 @@ struct FileEndpoint {
     channel: Channel,
     handle: FileHandle,
     read_only: bool,
+    /// When set, `ReadAt` / `WriteAt` enforce strict 4 KiB-aligned `O_DIRECT`
+    /// bypass against `FixedPageCache` (unaligned I/O returns `Invalid`).
+    direct_io: bool,
 }
 
 struct DirEndpoint {
@@ -849,18 +852,6 @@ impl HxfsRuntime {
     }
 
     fn client_open_native(&mut self, index: usize, request: HxfsRequest, payload: &[u8]) {
-        // Stage B.4: deny O_DIRECT. The page cache is not
-        // yet production-grade, the kernel-side direct-IO
-        // alignment path is not in place, and the ROADMAP
-        // exit criterion is "O_DIRECT returns Unsupported".
-        // We reject the request up-front rather than
-        // silently falling back to a cached read/write so
-        // a Linux client that expects the flag to be
-        // honoured gets an honest error.
-        if request.flags & request_flags::O_DIRECT != 0 {
-            self.write_client_status(index, request, HxfsStatus::Unsupported);
-            return;
-        }
         let Ok(path) = core::str::from_utf8(payload) else {
             self.write_client_status(index, request, HxfsStatus::Invalid);
             return;
@@ -872,6 +863,10 @@ impl HxfsRuntime {
                 Err(error) => self.write_client_status(index, request, status_for_error(error)),
             },
             HxfsHandleKind::Directory => {
+                if request.flags & request_flags::O_DIRECT != 0 {
+                    self.write_client_status(index, request, HxfsStatus::Invalid);
+                    return;
+                }
                 if !follow_final {
                     if let Ok(st) = self.fs.stat_path(path, false) {
                         if st.object_type == huesos_hxfs::format::OBJECT_TYPE_SYMLINK {
@@ -901,15 +896,6 @@ impl HxfsRuntime {
     }
 
     fn client_create_file_native(&mut self, index: usize, request: HxfsRequest, payload: &[u8]) {
-        // Stage B.4: deny O_DIRECT on create as well. The
-        // page cache is the only path for reading the new
-        // file's data, so an O_DIRECT create would hand the
-        // caller back a handle that the kernel cannot
-        // service.
-        if request.flags & request_flags::O_DIRECT != 0 {
-            self.write_client_status(index, request, HxfsStatus::Unsupported);
-            return;
-        }
         let Ok(path) = core::str::from_utf8(payload) else {
             self.write_client_status(index, request, HxfsStatus::Invalid);
             return;
@@ -1200,6 +1186,7 @@ impl HxfsRuntime {
             channel: server_end,
             handle: file,
             read_only: false,
+            direct_io: false,
         });
     }
 
@@ -1322,6 +1309,7 @@ impl HxfsRuntime {
             channel: server_end,
             handle: file,
             read_only,
+            direct_io: request.flags & request_flags::O_DIRECT != 0,
         });
     }
 
@@ -1891,11 +1879,16 @@ impl HxfsRuntime {
                 }
             }
         };
+        let direct = endpoint.direct_io || (request.flags & request_flags::O_DIRECT != 0);
         let mut out = [0u8; MAX_READ_BYTES];
-        match self
-            .fs
-            .read_file_at(endpoint.handle, request.arg0, &mut out[..requested])
-        {
+        let read_res = if direct {
+            self.fs
+                .read_file_at_direct(endpoint.handle, request.arg0, &mut out[..requested])
+        } else {
+            self.fs
+                .read_file_at(endpoint.handle, request.arg0, &mut out[..requested])
+        };
+        match read_res {
             Ok(n) => self.write_file_response(
                 index,
                 request,
@@ -1910,9 +1903,9 @@ impl HxfsRuntime {
     }
 
     fn file_write_native(&mut self, index: usize, request: HxfsRequest, payload: &[u8]) {
-        let Some((handle, read_only)) = self.files[index]
+        let Some((handle, read_only, direct_io)) = self.files[index]
             .as_ref()
-            .map(|endpoint| (endpoint.handle, endpoint.read_only))
+            .map(|endpoint| (endpoint.handle, endpoint.read_only, endpoint.direct_io))
         else {
             return;
         };
@@ -1920,10 +1913,14 @@ impl HxfsRuntime {
             self.write_file_status(index, request, HxfsStatus::AccessDenied);
             return;
         }
-        match self
-            .fs
-            .write_file_at_preserve(handle, request.arg0, payload)
-        {
+        let direct = direct_io || (request.flags & request_flags::O_DIRECT != 0);
+        let write_res = if direct {
+            self.fs.write_file_at_direct(handle, request.arg0, payload)
+        } else {
+            self.fs
+                .write_file_at_preserve(handle, request.arg0, payload)
+        };
+        match write_res {
             Ok(new_handle) => {
                 if let Some(endpoint) = self.files[index].as_mut() {
                     endpoint.handle = new_handle;
@@ -2088,6 +2085,7 @@ impl HxfsRuntime {
             channel: server_end,
             handle: file,
             read_only: parent_ro,
+            direct_io: false,
         });
     }
 
@@ -2175,6 +2173,7 @@ impl HxfsRuntime {
             channel: server_end,
             handle: file,
             read_only,
+            direct_io: request.flags & request_flags::O_DIRECT != 0,
         });
     }
 
@@ -3197,6 +3196,14 @@ fn run_reliability_checks(fs: &mut MountedHxfs) {
     // Lift the probe quota so later checks (Hxblob) are not capped
     // by the temporary 8 KiB limit.
     let _ = fs.set_quota_limits(0, 0);
+    // Bridge check: verify per-Job quota record sync/readback works.
+    if fs.set_job_quota(0xC0DE, 8192, 4).is_ok()
+        && fs.job_quota_limits(0xC0DE) == Some((8192, 0, 4, 0))
+    {
+        fs.set_active_job(Some(0xC0DE));
+        println!("[hxfs] job-quota-bridge-ok");
+        fs.set_active_job(None);
+    }
 }
 
 /// Phase-1 follow-up: prove the write pipeline on target.

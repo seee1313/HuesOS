@@ -62,11 +62,11 @@ impl Port {
         Ok(Arc::new(Self {
             koid: alloc_koid(),
             packets: IrqSafeMutex::new(packets),
-            quota: IrqSafeMutex::new(Quota::new(Limits {
-                max_memory: packet_bytes.saturating_mul(MAX_PORT_PACKETS as u64),
-                max_handles: UNLIMITED,
-                max_cpu_ticks: UNLIMITED,
-            })),
+            quota: IrqSafeMutex::new(Quota::new(Limits::basic(
+                packet_bytes.saturating_mul(MAX_PORT_PACKETS as u64),
+                UNLIMITED,
+                UNLIMITED,
+            ))),
             dropped_packets: AtomicU64::new(0),
             waiters: WaitQueue::new(),
         }))

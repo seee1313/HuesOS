@@ -160,6 +160,40 @@ tables are active (`Stages A–M.1, N.1–N.2`).
   per-`CR3` `tlb_gen` lazy shootdown wired into `huesos-arch` context switches and
   verified on SMP QEMU (`scripts/ci-qemu-e1000e-pcid-smoke.sh`).
 
+### 7. Planned Next-Wave Tracks (Added post-HxFS v9)
+
+- **Hive Security v2 (`HIVE_SECURITY_FUTURE.md`, `huesos-hive` / `hived`):**
+  Ed25519-signed commit graph (`commit.hash` provenance verification without
+  shared secrets), per-directory DEK wrapping via `key-broker`, strict 96-bit
+  nonce + sequence-in-AAD discipline with per-generation HKDF, and asymmetric
+  sealed values (X25519/AEAD recipient sealing) with zero-heap fuzz coverage.
+- **`HxFS v9` Multi-Level Writer & Repair Closure (`PRODUCTION_ROADMAP.md`) — Implemented:**
+  `FixedHxfsWriter::build_quota_tree_block` and `build_directory_tree_block`
+  emit on-disk `ROOT (BTIN) -> LEAF` trees on overflow with recursive bounded
+  mount/scrub traversal (`MAX_BTIN_DEPTH = 4`, `MAX_QUOTA_RECORDS = 128`,
+  `QUOTA_LEAF_RECORDS = 64`), verified across remount; `tools/hxfs-scrub.py`
+  now walks full metadata/`BTIN` trees and supports `--inject-bad-lba`, and
+  `tools/hxfs-fsck.py` adds structured reports with consent-gated
+  `--fix --yes/--confirm` derivable CRC32C repair.
+- **TPM-Backed Key Provider (`PRODUCTION_ROADMAP.md` Track D.2, `VERIFIED_BOOT_TPM.md`):**
+  wire `huesos-tpm` into `key-broker` alongside the bootloader key blob, with
+  PCR-bound seal/unseal policies and negative/tamper tests.
+- **Kernel-Side Per-Job Quotas & `O_DIRECT` VMO Bypass (`PRODUCTION_ROADMAP.md`) — Implemented:**
+  `huesos-quota` tracks all 8 resources (`Memory`, `Handles`, `CpuTicks`,
+  `Processes`, `Threads`, `Channels`, `StorageBytes`, `StorageObjects`) plus
+  zero-heap `JobHxfsQuotaBridge`; `huesos-object` and `huesos-syscalls` enforce
+  and roll back `Handles`, `Processes`, `Threads`, and `Channels` alongside
+  `Memory`/`CpuTicks`; `huesos-hxfs` + `hxfs-service` replace the Stage B.4
+  `O_DIRECT` deny stub with strict 4 KiB-aligned page-cache bypass
+  (`validate_direct_io`, `read_file_at_direct`, `write_file_at_direct`,
+  `InvalidArgs` on unaligned transfers, pre/post invalidation).
+- **Dual-Backend PE32+ Execution (`EXECUTABLE_LOADERS.md`, `huesos-pe` / `ld-pe`) — Implemented:**
+  alongside **Backend 1** (Win64 compatibility via `ntdll.dll`/`kernel32.dll`/
+  `PEB`/`TEB`), **Backend 2** (`IMAGE_SUBSYSTEM_HUESOS = 17`) runs native
+  HuesOS PE32+ executables directly against HuesOS syscalls via
+  `HuesosPeBootInfo` (`extern "sysv64"`, zero Win32 DLLs, zero `PEB`/`TEB`),
+  wired into `hsh-bin` and `scripts/ci-qemu-smoke.sh` (`/bin/native-pe-smoke.exe`).
+
 ---
 
 ## Part II — Physical Hardware & Platform Profile

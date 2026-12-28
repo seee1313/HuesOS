@@ -59,11 +59,11 @@ impl MessageQueue {
             .map_err(|_| ChannelCreateError::OutOfMemory)?;
         Ok(Self {
             messages,
-            quota: Quota::new(Limits {
-                max_memory: MAX_CHANNEL_QUEUE_BYTES,
-                max_handles: MAX_CHANNEL_QUEUE_HANDLES,
-                max_cpu_ticks: UNLIMITED,
-            }),
+            quota: Quota::new(Limits::basic(
+                MAX_CHANNEL_QUEUE_BYTES,
+                MAX_CHANNEL_QUEUE_HANDLES,
+                UNLIMITED,
+            )),
             next_seq: 0,
             closed: false,
         })
@@ -694,11 +694,11 @@ impl Drop for Channel {
         let unread = {
             let mut q = self.inbox.lock();
             q.closed = true;
-            q.quota = Quota::new(Limits {
-                max_memory: MAX_CHANNEL_QUEUE_BYTES,
-                max_handles: MAX_CHANNEL_QUEUE_HANDLES,
-                max_cpu_ticks: UNLIMITED,
-            });
+            q.quota = Quota::new(Limits::basic(
+                MAX_CHANNEL_QUEUE_BYTES,
+                MAX_CHANNEL_QUEUE_HANDLES,
+                UNLIMITED,
+            ));
             core::mem::take(&mut q.messages)
         };
         drop(unread);
@@ -706,11 +706,11 @@ impl Drop for Channel {
             let unsent = {
                 let mut q = self.outbox.lock();
                 q.closed = true;
-                q.quota = Quota::new(Limits {
-                    max_memory: MAX_CHANNEL_QUEUE_BYTES,
-                    max_handles: MAX_CHANNEL_QUEUE_HANDLES,
-                    max_cpu_ticks: UNLIMITED,
-                });
+                q.quota = Quota::new(Limits::basic(
+                    MAX_CHANNEL_QUEUE_BYTES,
+                    MAX_CHANNEL_QUEUE_HANDLES,
+                    UNLIMITED,
+                ));
                 core::mem::take(&mut q.messages)
             };
             drop(unsent);

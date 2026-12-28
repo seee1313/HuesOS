@@ -139,6 +139,9 @@ pub enum HxfsError {
     /// close). The object is left untouched; the caller must fix
     /// its handle bookkeeping rather than force the count.
     RefcountZero,
+    /// Caller supplied invalid or misaligned arguments (for example
+    /// an unaligned `O_DIRECT` offset or transfer length).
+    InvalidArgs,
 }
 
 /// Mounted read-only Hxfs instance.

@@ -6,7 +6,7 @@
       "image_sha256": "e6184fc0cee20d46d885e9abfcff032ecb6fd7763bbeb89f19bbb912bdbb054b",
       "inspect_stdout_sha256": "f49f9ed97049f27dc060e8ad0979761e783986dc2fb14df22acb3b27fdf3d19f",
       "iterations": 3,
-      "scrub_stdout_sha256": "6870d255fba4b70089723b354a23d45f2df62ca234caf8fec2a3ad94ef3ac4aa"
+      "scrub_stdout_sha256": "e77e6d2ff595b23ed1505a11da9a9c7c8dd84e905d3a4fa9bd42ca93c68c0438"
     },
     "synthetic_nvme_queue": {
       "completed": 512,
@@ -18,10 +18,10 @@
   },
   "timings": {
     "hxfs_tools": {
-      "inspect_avg_ms": 49.424,
-      "mkhxfs_avg_ms": 94.752,
-      "scrub_avg_ms": 52.405,
-      "seed_image_avg_ms": 101.068
+      "inspect_avg_ms": 60.322,
+      "mkhxfs_avg_ms": 104.535,
+      "scrub_avg_ms": 89.548,
+      "seed_image_avg_ms": 107.527
     }
   }
 }

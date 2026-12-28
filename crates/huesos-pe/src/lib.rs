@@ -11,9 +11,16 @@
 #[cfg(test)]
 extern crate alloc;
 
+pub mod native_abi;
 pub mod srwlock;
 pub mod unwind;
 pub mod win64_abi;
+
+pub use native_abi::{
+    is_forbidden_win64_dll_in_native, HuesosNativePeEntryFn, HuesosPeArgSlice, HuesosPeBootInfo,
+    HuesosPeSyscallFn, HUESOS_PE_ABI_MAGIC, HUESOS_PE_ABI_VERSION, HUESOS_PE_FLAG_NO_WIN64_ENV,
+    HUESOS_PE_FLAG_SYSCALL_FN, HUESOS_PE_MAX_ARGV,
+};
 
 pub use unwind::{
     lookup_runtime_function, resolve_apiset_dll, virtual_unwind, RuntimeFunction,
@@ -43,6 +50,19 @@ pub const IMAGE_SUBSYSTEM_NATIVE: u16 = 1;
 pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
 /// Subsystem: Windows character-mode console (`CUI`).
 pub const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+/// Subsystem: native HuesOS PE32+ executable/DLL (Backend 2 — invokes HuesOS
+/// syscalls directly via [`native_abi::HuesosPeBootInfo`], without Win64
+/// `ntdll.dll`/`kernel32.dll`/`PEB`/`TEB`).
+pub const IMAGE_SUBSYSTEM_HUESOS: u16 = 17;
+
+/// Execution backend selected by `OptionalHeader64::subsystem`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeBackend {
+    /// Backend 1: Windows x64 compatibility (`ntdll.dll`/`kernel32.dll`, `PEB`/`TEB`, `extern "win64"`).
+    Win64,
+    /// Backend 2: Native HuesOS PE32+ (`HuesosPeBootInfo`, HuesOS syscalls, `extern "sysv64"`).
+    HuesosNative,
+}
 
 /// Section characteristic: contains executable code.
 pub const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
@@ -132,6 +152,12 @@ pub enum PeError {
     MalformedImportDirectory,
     /// A C string inside an import/export table has no NUL terminator or invalid ASCII.
     UnterminatedString,
+    /// `OptionalHeader64::subsystem` does not select a supported PE backend.
+    UnsupportedSubsystem(u16),
+    /// A `HuesosNative` (Backend 2) PE image attempted to import a Win32/NT DLL.
+    ForbiddenWin64Import,
+    /// A [`HuesosPeBootInfo`] descriptor failed ABI invariant validation.
+    InvalidNativeBootInfo,
 }
 
 /// Quick check whether `bytes` begins with `MZ` and a valid `PE\0\0` signature.
@@ -475,6 +501,37 @@ impl<'a> PeImage<'a> {
 
     pub const fn is_dll(&self) -> bool {
         self.coff.is_dll()
+    }
+
+    /// Select the execution backend from `OptionalHeader64::subsystem`.
+    pub const fn backend(&self) -> Result<PeBackend, PeError> {
+        match self.optional.subsystem {
+            IMAGE_SUBSYSTEM_NATIVE | IMAGE_SUBSYSTEM_WINDOWS_GUI | IMAGE_SUBSYSTEM_WINDOWS_CUI => {
+                Ok(PeBackend::Win64)
+            }
+            IMAGE_SUBSYSTEM_HUESOS => Ok(PeBackend::HuesosNative),
+            other => Err(PeError::UnsupportedSubsystem(other)),
+        }
+    }
+
+    /// Validate that a mapped `HuesosNative` (Backend 2) image does not import
+    /// any Windows/NT system DLL or ApiSet contract.
+    pub fn validate_native_imports(&self, mapped_image: &[u8]) -> Result<(), PeError> {
+        let dir = self.data_directory(IMAGE_DIRECTORY_ENTRY_IMPORT);
+        if !dir.is_present() {
+            return Ok(());
+        }
+        let mut idx = 0usize;
+        while let Some(desc) = parse_import_descriptor(mapped_image, dir, idx)? {
+            if is_forbidden_win64_dll_in_native(desc.dll_name) {
+                return Err(PeError::ForbiddenWin64Import);
+            }
+            idx += 1;
+            if idx > 256 {
+                return Err(PeError::MalformedImportDirectory);
+            }
+        }
+        Ok(())
     }
 
     pub const fn section_count(&self) -> usize {
@@ -1350,5 +1407,62 @@ mod tests {
         assert_eq!(regs.gpr[3], 0xCAFE_BABE_1122_3344);
         assert_eq!(regs.rsp(), 0x7030);
         assert_eq!(regs.rip, 0x0000_0001_4000_0999);
+    }
+
+    #[test]
+    fn selects_pe_backend_and_rejects_win64_imports_in_native_mode() {
+        let mut raw = build_synthetic_pe64(false, false);
+        // Default synthetic image uses WINDOWS_CUI (3) -> Backend 1 (Win64).
+        let win_img = PeImage::parse(&raw);
+        assert_eq!(
+            win_img.as_ref().map(|i| i.backend()),
+            Ok(Ok(PeBackend::Win64))
+        );
+
+        // Switch Subsystem to IMAGE_SUBSYSTEM_HUESOS (17) -> Backend 2 (HuesosNative).
+        let opt = 0x80 + 4 + 20;
+        raw[opt + 68..opt + 70].copy_from_slice(&IMAGE_SUBSYSTEM_HUESOS.to_le_bytes());
+        let native_img = PeImage::parse(&raw);
+        assert_eq!(
+            native_img.as_ref().map(|i| i.backend()),
+            Ok(Ok(PeBackend::HuesosNative))
+        );
+        if let Ok(img) = native_img {
+            let mut mapped = alloc::vec![0u8; img.optional().size_of_image as usize];
+            assert!(img.materialize_into(&mut mapped).is_ok());
+            // Synthetic import descriptor references `kernel32.dll` -> MUST be refused.
+            assert_eq!(
+                img.validate_native_imports(&mapped),
+                Err(PeError::ForbiddenWin64Import)
+            );
+        }
+
+        // Unknown subsystem fails closed.
+        raw[opt + 68..opt + 70].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(
+            PeImage::parse(&raw).and_then(|i| i.backend()),
+            Err(PeError::UnsupportedSubsystem(99))
+        );
+    }
+
+    #[test]
+    fn deterministic_zero_heap_fuzz_pe_parse_never_panics() {
+        let mut rng = 0x0E64_BEEF_CAFE_1234u64;
+        let mut buf = [0u8; 512];
+        for iter in 0..200usize {
+            let len = iter % buf.len();
+            for b in &mut buf[..len] {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            if iter % 3 == 0 && len >= 0x84 {
+                buf[0..2].copy_from_slice(&IMAGE_DOS_SIGNATURE.to_le_bytes());
+                buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+                buf[0x80..0x84].copy_from_slice(&IMAGE_NT_SIGNATURE.to_le_bytes());
+            }
+            let _ = PeImage::parse(&buf[..len]);
+        }
     }
 }
