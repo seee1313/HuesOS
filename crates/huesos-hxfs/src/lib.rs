@@ -2230,7 +2230,7 @@ mod tests {
         assert_eq!(volume.instance_uuid, INSTANCE);
         assert_eq!(volume.root_state, ROOT_STATE_CLEAN);
         assert_eq!(volume.layout_tag(), "raw-hxfs");
-        assert_eq!(volume.layout_label(), "HxFS v7 superfloppy");
+        assert_eq!(volume.layout_label(), "HxFS v8 superfloppy");
     }
 
     #[test]
