@@ -353,4 +353,23 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn deterministic_zero_heap_fuzz_hxcs_decode_never_panics() {
+        let mut rng = 0xC5E0_1337_ABCD_EF01u64;
+        let mut block = [0u8; BLOCK_SIZE];
+        for iter in 0..200usize {
+            for b in &mut block[..128] {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            if iter % 4 == 0 {
+                block[0..4].copy_from_slice(&CHECKSUM_TREE_MAGIC);
+                block[4..6].copy_from_slice(&CHECKSUM_TREE_VERSION.to_le_bytes());
+            }
+            let _ = ChecksumLeaf::decode(&block);
+        }
+    }
 }

@@ -470,4 +470,23 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn deterministic_zero_heap_fuzz_hxpd_decode_never_panics() {
+        let mut rng = 0xD1E0_0001_CAFE_BABEu64;
+        let mut block = [0u8; BLOCK_SIZE];
+        for iter in 0..200usize {
+            for b in &mut block[..128] {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            if iter % 4 == 0 {
+                block[0..4].copy_from_slice(&PREFIX_DIRENT_MAGIC);
+                block[4..6].copy_from_slice(&PREFIX_DIRENT_VERSION.to_le_bytes());
+            }
+            let _ = PrefixDirentLeaf::decode(&block);
+        }
+    }
 }

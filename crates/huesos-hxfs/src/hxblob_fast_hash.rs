@@ -313,4 +313,29 @@ mod tests {
         assert!(blake3_verify(&buf3, &d3));
         assert_ne!(d3, digest_4k);
     }
+
+    #[test]
+    fn deterministic_zero_heap_fuzz_blake3_avalanche_and_determinism() {
+        let mut rng = 0xB1A3_2560_9E37_79B9u64;
+        let mut buf = [0u8; 2049];
+        for iter in 0..64usize {
+            let len = (iter * 37) % buf.len();
+            for b in &mut buf[..len] {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            let d1 = blake3_hash(&buf[..len]);
+            let d2 = blake3_hash(&buf[..len]);
+            assert_eq!(d1, d2);
+            if len > 0 {
+                let idx = iter % len;
+                buf[idx] ^= 0x80;
+                let d_flip = blake3_hash(&buf[..len]);
+                assert_ne!(d1, d_flip);
+                assert!(!blake3_verify(&buf[..len], &d1));
+            }
+        }
+    }
 }

@@ -279,4 +279,23 @@ mod tests {
             Err(TailSlabError::SlabFull)
         );
     }
+
+    #[test]
+    fn deterministic_zero_heap_fuzz_hxtl_decode_never_panics() {
+        let mut rng = 0x7A11_51AB_DEAD_BEEFu64;
+        let mut slab = [0u8; BLOCK_SIZE];
+        for iter in 0..200usize {
+            for b in &mut slab[..128] {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            if iter % 4 == 0 {
+                slab[0..4].copy_from_slice(&TAIL_SLAB_MAGIC.to_le_bytes());
+                slab[4..6].copy_from_slice(&TAIL_SLAB_VERSION.to_le_bytes());
+            }
+            let _ = lookup_tail(&slab, iter as u64);
+        }
+    }
 }
