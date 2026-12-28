@@ -110,13 +110,87 @@ mod imp {
             token_information_length: Dword,
             return_length: *mut Dword,
         ) -> Bool;
+        fn SetTokenInformation(
+            token_handle: Handle,
+            token_information_class: Dword,
+            token_information: *const c_void,
+            token_information_length: Dword,
+        ) -> Bool;
+        fn CreateRestrictedToken(
+            existing_token_handle: Handle,
+            flags: Dword,
+            disable_sid_count: Dword,
+            sids_to_disable: *const c_void,
+            delete_privilege_count: Dword,
+            privileges_to_delete: *const c_void,
+            restricted_sid_count: Dword,
+            sids_to_restrict: *const c_void,
+            new_token_handle: *mut Handle,
+        ) -> Bool;
+        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> Bool;
+        fn GetLengthSid(p_sid: *mut c_void) -> Dword;
         fn GetSidSubAuthorityCount(p_sid: *mut c_void) -> *mut u8;
         fn GetSidSubAuthority(p_sid: *mut c_void, n_sub_authority: Dword) -> *mut Dword;
+        fn CreateProcessAsUserW(
+            h_token: Handle,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: Bool,
+            dw_creation_flags: Dword,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: Dword,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: Dword,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: Dword,
+        dw_y: Dword,
+        dw_x_size: Dword,
+        dw_y_size: Dword,
+        dw_x_count_chars: Dword,
+        dw_y_count_chars: Dword,
+        dw_fill_attribute: Dword,
+        dw_flags: Dword,
+        w_show_window: Word,
+        cb_reserved2: Word,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: Dword,
+        dw_thread_id: Dword,
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> Handle;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> Dword;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
         fn GetStdHandle(n_std_handle: Dword) -> Handle;
         fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut Dword) -> Bool;
         fn SetConsoleMode(h_console_handle: Handle, dw_mode: Dword) -> Bool;
@@ -157,12 +231,6 @@ mod imp {
     pub fn current_integrity_rid() -> Option<u32> {
         const TOKEN_QUERY: Dword = 0x0008;
         const TOKEN_INTEGRITY_LEVEL_CLASS: Dword = 25;
-
-        #[repr(C)]
-        struct SidAndAttributes {
-            sid: *mut c_void,
-            attributes: Dword,
-        }
 
         let mut token: Handle = ptr::null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -219,6 +287,173 @@ mod imp {
             let _ = CloseHandle(token);
         }
         rid
+    }
+
+    /// RAII handle to a restricted Low Integrity (`S-1-16-4096`) primary token.
+    #[allow(dead_code)]
+    pub struct RestrictedToken {
+        token: Handle,
+    }
+
+    impl RestrictedToken {
+        /// Create a Low Integrity restricted copy of the current process token
+        /// (`DISABLE_MAX_PRIVILEGE` + `S-1-16-4096`).
+        pub fn create_low_integrity() -> Result<Self, u32> {
+            const TOKEN_ASSIGN_PRIMARY: Dword = 0x0001;
+            const TOKEN_DUPLICATE: Dword = 0x0002;
+            const TOKEN_QUERY: Dword = 0x0008;
+            const TOKEN_ADJUST_DEFAULT: Dword = 0x0080;
+            const DISABLE_MAX_PRIVILEGE: Dword = 0x0001;
+            const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
+            const TOKEN_INTEGRITY_LEVEL_CLASS: Dword = 25;
+
+            let desired =
+                TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
+            let mut base_token: Handle = ptr::null_mut();
+            if unsafe { OpenProcessToken(GetCurrentProcess(), desired, &mut base_token) } == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            let mut restricted: Handle = ptr::null_mut();
+            let ok_restrict = unsafe {
+                CreateRestrictedToken(
+                    base_token,
+                    DISABLE_MAX_PRIVILEGE,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    &mut restricted,
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(base_token);
+            }
+            if ok_restrict == 0 || restricted.is_null() {
+                return Err(unsafe { GetLastError() });
+            }
+
+            // S-1-16-4096 = SECURITY_MANDATORY_LOW_RID
+            let low_sid_w: Vec<u16> = "S-1-16-4096\0".encode_utf16().collect();
+            let mut sid: *mut c_void = ptr::null_mut();
+            if unsafe { ConvertStringSidToSidW(low_sid_w.as_ptr(), &mut sid) } == 0 || sid.is_null()
+            {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    let _ = CloseHandle(restricted);
+                }
+                return Err(err);
+            }
+
+            let tml = SidAndAttributes {
+                sid,
+                attributes: SE_GROUP_INTEGRITY,
+            };
+            let tml_len =
+                std::mem::size_of::<SidAndAttributes>() as Dword + unsafe { GetLengthSid(sid) };
+            let ok_set = unsafe {
+                SetTokenInformation(
+                    restricted,
+                    TOKEN_INTEGRITY_LEVEL_CLASS,
+                    (&tml as *const SidAndAttributes).cast::<c_void>(),
+                    tml_len,
+                )
+            };
+            let err = if ok_set == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+            unsafe {
+                let _ = LocalFree(sid);
+            }
+            if ok_set == 0 {
+                unsafe {
+                    let _ = CloseHandle(restricted);
+                }
+                return Err(err);
+            }
+            Ok(Self { token: restricted })
+        }
+
+        /// Spawn `cmdline` under this restricted Low Integrity token and wait for exit.
+        #[allow(dead_code)]
+        pub fn run_command_line(&self, cmdline: &str, cwd: Option<&str>) -> Result<u32, u32> {
+            const INFINITE: Dword = 0xFFFF_FFFF;
+            let mut cmd_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+            let cwd_w: Option<Vec<u16>> =
+                cwd.map(|s| s.encode_utf16().chain(std::iter::once(0)).collect());
+            let mut si = StartupInfoW {
+                cb: std::mem::size_of::<StartupInfoW>() as Dword,
+                lp_reserved: ptr::null_mut(),
+                lp_desktop: ptr::null_mut(),
+                lp_title: ptr::null_mut(),
+                dw_x: 0,
+                dw_y: 0,
+                dw_x_size: 0,
+                dw_y_size: 0,
+                dw_x_count_chars: 0,
+                dw_y_count_chars: 0,
+                dw_fill_attribute: 0,
+                dw_flags: 0,
+                w_show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: ptr::null_mut(),
+                h_std_input: ptr::null_mut(),
+                h_std_output: ptr::null_mut(),
+                h_std_error: ptr::null_mut(),
+            };
+            let mut pi = ProcessInformation {
+                h_process: ptr::null_mut(),
+                h_thread: ptr::null_mut(),
+                dw_process_id: 0,
+                dw_thread_id: 0,
+            };
+            let ok = unsafe {
+                CreateProcessAsUserW(
+                    self.token,
+                    ptr::null(),
+                    cmd_w.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                    &mut si,
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            unsafe {
+                let _ = WaitForSingleObject(pi.h_process, INFINITE);
+            }
+            let mut exit_code: Dword = 1;
+            unsafe {
+                let _ = GetExitCodeProcess(pi.h_process, &mut exit_code);
+                let _ = CloseHandle(pi.h_thread);
+                let _ = CloseHandle(pi.h_process);
+            }
+            Ok(exit_code)
+        }
+    }
+
+    impl Drop for RestrictedToken {
+        fn drop(&mut self) {
+            if !self.token.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.token);
+                }
+            }
+        }
+    }
+
+    /// Return `true` when the current process can mint a Low Integrity restricted token.
+    pub fn low_integrity_token_available() -> bool {
+        RestrictedToken::create_low_integrity().is_ok()
     }
 
     pub fn stdin_is_tty() -> bool {
@@ -408,6 +643,24 @@ mod imp {
         None
     }
 
+    #[allow(dead_code)]
+    pub struct RestrictedToken;
+
+    impl RestrictedToken {
+        pub fn create_low_integrity() -> Result<Self, u32> {
+            Err(1)
+        }
+
+        #[allow(dead_code)]
+        pub fn run_command_line(&self, _cmdline: &str, _cwd: Option<&str>) -> Result<u32, u32> {
+            Err(1)
+        }
+    }
+
+    pub fn low_integrity_token_available() -> bool {
+        false
+    }
+
     pub fn stdin_is_tty() -> bool {
         false
     }
@@ -458,6 +711,6 @@ mod imp {
 }
 
 pub use imp::{
-    current_integrity_rid, current_pid, enable_virtual_terminal, stdin_is_tty, stdout_is_tty,
-    terminal_cols, NativeJob, RawConsoleGuard,
+    current_integrity_rid, current_pid, enable_virtual_terminal, low_integrity_token_available,
+    stdin_is_tty, stdout_is_tty, terminal_cols, NativeJob, RawConsoleGuard, RestrictedToken,
 };

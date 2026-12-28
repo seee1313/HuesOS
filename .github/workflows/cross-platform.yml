@@ -44,7 +44,7 @@ jobs:
         run: |
           cargo test --manifest-path tools/hxc-ffi/Cargo.toml --offline --target ${{ matrix.target }}
           cargo build --manifest-path tools/hxc-ffi/Cargo.toml --release --offline --target ${{ matrix.target }}
-      - name: Smoke test hxc-ffi C99 static library (Linux)
+      - name: Smoke test hxc-ffi C99 static library & Python binding (Linux)
         if: runner.os == 'Linux'
         run: |
           gcc -std=c99 -O2 -Wall -Wextra -Werror -DHXC_STATIC \
@@ -52,6 +52,11 @@ jobs:
             tools/hxc-ffi/target/${{ matrix.target }}/release/libhuesos_hxc_ffi.a \
             -lpthread -ldl -lm -o /tmp/hxc-c-smoke
           /tmp/hxc-c-smoke
+          python3 tools/hxc-ffi/python/hxc_ffi.py
+          python3 tools/hxc-bench.py
+      - name: Smoke test hxc-ffi Python binding (Windows)
+        if: runner.os == 'Windows'
+        run: python3 tools/hxc-ffi/python/hxc_ffi.py
       - name: Test hsh-core
         run: cargo test --manifest-path hsh/Cargo.toml -p hsh-core --offline --target ${{ matrix.target }}
       - name: Test & build hsh-linux (Linux)

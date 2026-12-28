@@ -227,6 +227,63 @@ pub fn compress_hxc(input: &[u8], out: &mut [u8]) -> Result<usize, CompressionEr
 
 #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
 #[inline(never)]
+/// Feature-gated HxC v1 block compression adapter using `huesos-hxc` with an
+/// immutable per-volume/per-object dictionary (`dict_id != 0`).
+pub fn compress_hxc_with_dict(
+    input: &[u8],
+    dict_id: u16,
+    dict_bytes: &[u8],
+    out: &mut [u8],
+) -> Result<usize, CompressionError> {
+    if input.len() > COMPRESSED_BLOCK_LIMIT {
+        return Err(CompressionError::BadExtent);
+    }
+    let dict = if dict_id == 0 {
+        huesos_hxc::CompressionDict::NONE
+    } else {
+        huesos_hxc::CompressionDict {
+            dict_id,
+            bytes: dict_bytes,
+        }
+    };
+    let mut work = [0u8; COMPRESSED_BLOCK_LIMIT * 3];
+    match huesos_hxc::compress_block(input, dict, &mut work, out) {
+        Ok(written) if written > 0 && written < input.len() => Ok(written),
+        Ok(_) | Err(huesos_hxc::HxcError::Incompressible) => Err(CompressionError::Incompressible),
+        Err(_) => Err(CompressionError::BadExtent),
+    }
+}
+
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[inline(never)]
+/// Feature-gated HxC v1 block decompression adapter verifying `dict_id`.
+/// Fails closed with `BadExtent` on `DictionaryMismatch`.
+pub fn decompress_hxc_with_dict(
+    input: &[u8],
+    dict_id: u16,
+    dict_bytes: &[u8],
+    out: &mut [u8],
+) -> Result<usize, CompressionError> {
+    if out.len() > COMPRESSED_BLOCK_LIMIT {
+        return Err(CompressionError::BadExtent);
+    }
+    let dict = if dict_id == 0 {
+        huesos_hxc::CompressionDict::NONE
+    } else {
+        huesos_hxc::CompressionDict {
+            dict_id,
+            bytes: dict_bytes,
+        }
+    };
+    let mut work = [0u8; COMPRESSED_BLOCK_LIMIT * 2];
+    huesos_hxc::decompress_block(input, dict, &mut work, out).map_err(|err| match err {
+        huesos_hxc::HxcError::BadChecksum => CompressionError::BadChecksum,
+        _ => CompressionError::BadExtent,
+    })
+}
+
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[inline(never)]
 /// Feature-gated HxC v1 block decompression adapter using `huesos-hxc` (zero-heap).
 ///
 /// Kept `#[inline(never)]` so the 8 KiB scratch buffer never inflates the stack
@@ -1187,6 +1244,35 @@ checkpoint_lba=0x1040 generation=42 mount=journal,scrub\n";
                 &input[idx * COMPRESSED_BLOCK_LIMIT..(idx + 1) * COMPRESSED_BLOCK_LIMIT]
             );
         }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+    #[test]
+    fn hxc_dict_roundtrips_and_rejects_mismatch() -> Result<(), CompressionError> {
+        let mut dict = [0u8; 2048];
+        let seed = b"huesos.service.storage.hxfs.policy=hxc;checksum=crc32c;seek=SEK1;\n";
+        for (i, b) in dict.iter_mut().enumerate() {
+            *b = seed[i % seed.len()];
+        }
+        let mut input = [0u8; COMPRESSED_BLOCK_LIMIT];
+        for (i, b) in input.iter_mut().enumerate() {
+            *b = seed[i % seed.len()];
+        }
+        let mut frame = [0u8; COMPRESSED_BLOCK_LIMIT];
+        let written = compress_hxc_with_dict(&input, 42, &dict, &mut frame)?;
+        assert!(written < input.len());
+
+        let mut decoded = [0u8; COMPRESSED_BLOCK_LIMIT];
+        let dec_len = decompress_hxc_with_dict(&frame[..written], 42, &dict, &mut decoded)?;
+        assert_eq!(dec_len, input.len());
+        assert_eq!(&decoded, &input);
+
+        // Wrong dict_id must fail closed.
+        assert_eq!(
+            decompress_hxc_with_dict(&frame[..written], 7, &dict, &mut decoded),
+            Err(CompressionError::BadExtent)
+        );
         Ok(())
     }
 }

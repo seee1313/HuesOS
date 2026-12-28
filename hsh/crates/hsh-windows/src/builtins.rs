@@ -84,11 +84,25 @@ pub fn builtin_env_table(env: &BTreeMap<String, String>) -> ExecOutcome {
 
 pub fn builtin_caps_table() -> ExecOutcome {
     let integrity_status = match ffi::current_integrity_rid() {
-        Some(rid) if rid >= 0x4000 => format!("System (0x{rid:04x})"),
-        Some(rid) if rid >= 0x3000 => format!("High (0x{rid:04x})"),
-        Some(rid) if rid >= 0x2000 => format!("Medium (0x{rid:04x})"),
-        Some(rid) if rid >= 0x1000 => format!("Low (0x{rid:04x})"),
-        Some(rid) => format!("Untrusted (0x{rid:04x})"),
+        Some(rid) => {
+            let level = if rid >= 0x4000 {
+                "System"
+            } else if rid >= 0x3000 {
+                "High"
+            } else if rid >= 0x2000 {
+                "Medium"
+            } else if rid >= 0x1000 {
+                "Low"
+            } else {
+                "Untrusted"
+            };
+            let low_il = if ffi::low_integrity_token_available() {
+                "low-IL token: ready"
+            } else {
+                "low-IL token: unavailable"
+            };
+            format!("{level} (0x{rid:04x}; {low_il})")
+        }
         None if cfg!(windows) => String::from("unavailable"),
         None => String::from("host-non-windows"),
     };

@@ -53,6 +53,7 @@ pub mod security_policy;
 pub mod synthetic_image;
 #[cfg(feature = "crypto-aes-gcm")]
 pub mod synthetic_key;
+pub mod tail_slab;
 pub mod volume_topology;
 #[cfg(any(test, feature = "writer"))]
 pub mod writer;

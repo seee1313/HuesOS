@@ -41,6 +41,11 @@ pub struct CapsPlan {
 }
 
 impl CapsPlan {
+    /// True when the plan asks for Low Integrity (`S-1-16-4096`) token isolation.
+    pub fn wants_low_integrity(&self) -> bool {
+        self.restricted_fs || self.block_network || self.scoped_dir
+    }
+
     /// Return a refusal reason when `strict` mode is enabled and Windows cannot
     /// yet enforce every requested restriction via AppContainer/Firewall.
     pub fn strict_refusal_reason(&self, cmd_name: &str) -> Option<String> {
@@ -186,6 +191,7 @@ mod tests {
         let plan = plan_for_caps(Some(&spec), Some("128M"), None);
         assert!(plan.block_network);
         assert!(plan.restricted_fs);
+        assert!(plan.wants_low_integrity());
         assert_eq!(plan.job_policy.memory_bytes, Some(128 * 1024 * 1024));
         assert_eq!(plan.job_policy.max_processes, Some(16));
         let reason = plan.strict_refusal_reason("curl").unwrap_or_default();

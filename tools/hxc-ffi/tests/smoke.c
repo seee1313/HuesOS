@@ -60,6 +60,39 @@ int main(void) {
     assert(hxc_seek_block_range(tbl, tbl_written, 2, &off, &len) == HXC_OK);
     assert(off == 106ull && len == 4096u);
 
-    printf("hxc-ffi C99 smoke OK (4096 -> %zu bytes)\n", written);
+    /* Corrupt SEK1 table must fail closed with HXC_ERR_BAD_CHECKSUM */
+    tbl[tbl_written - 1] ^= 0x40;
+    assert(hxc_seek_block_range(tbl, tbl_written, 0, &off, &len) == HXC_ERR_BAD_CHECKSUM);
+
+    /* Dictionary round-trip and DictionaryMismatch rejection */
+    static const uint8_t dseed[] = "huesos.hxfs.policy=hxc;checksum=crc32c;seek=SEK1;";
+    uint8_t dict[1024];
+    for (size_t i = 0; i < sizeof(dict); ++i) {
+        dict[i] = dseed[i % (sizeof(dseed) - 1)];
+    }
+    uint8_t cfg[4096];
+    for (size_t i = 0; i < sizeof(cfg); ++i) {
+        cfg[i] = dseed[i % (sizeof(dseed) - 1)];
+    }
+    size_t dwritten = 0;
+    rc = hxc_compress_block(
+        cfg, sizeof(cfg), 7, dict, sizeof(dict),
+        work, sizeof(work), frame, sizeof(frame), &dwritten
+    );
+    assert(rc == HXC_OK && dwritten < sizeof(cfg));
+    rc = hxc_decompress_block(
+        frame, dwritten, 7, dict, sizeof(dict),
+        work, hxc_required_work_decompress(sizeof(cfg)),
+        out, sizeof(out), &decoded
+    );
+    assert(rc == HXC_OK && decoded == sizeof(cfg) && memcmp(out, cfg, sizeof(cfg)) == 0);
+    rc = hxc_decompress_block(
+        frame, dwritten, 9, dict, sizeof(dict),
+        work, hxc_required_work_decompress(sizeof(cfg)),
+        out, sizeof(out), &decoded
+    );
+    assert(rc == HXC_ERR_DICT_MISMATCH);
+
+    printf("hxc-ffi C99 smoke OK (4096 -> %zu bytes, dict -> %zu bytes)\n", written, dwritten);
     return 0;
 }

@@ -3,7 +3,10 @@ use huesos_hxfs::compression::{
 };
 use huesos_hxfs::crypto::{EncryptionPolicy, KeyProvider, ALGORITHM_AES_XTS, DATA_UNIT_BYTES_4K};
 use huesos_hxfs::fixed_writer::FixedHxfsWriter;
-use huesos_hxfs::format::{BLOCK_SIZE, FORMAT_VERSION, LEGACY_FORMAT_VERSION};
+use huesos_hxfs::format::{
+    BLOCK_SIZE, FEATURE_INCOMPAT_V8_HXC_SEEK_DIR, FEATURE_RO_COMPAT_CHECKSUM_TREE, FORMAT_VERSION,
+    LEGACY_FORMAT_VERSION, V8_TARGET_FORMAT_VERSION,
+};
 use huesos_hxfs::reader::BlockReader;
 use huesos_hxfs::recovery::BlockStore;
 use huesos_hxfs::HxfsError;
@@ -22,6 +25,7 @@ type MigratingHxfs = FixedHxfsWriter<FileStore, MAX_OBJECTS, MAX_DIR_ENTRIES, MA
 struct Options {
     image: PathBuf,
     commit: bool,
+    check_v8_readiness: bool,
     key: Option<[u8; 32]>,
     encryption: Vec<EncryptionPolicy>,
     compression: Vec<CompressionPolicy>,
@@ -109,6 +113,12 @@ fn main() {
 
 fn migrate(mut options: Options) -> Result<(), String> {
     let version = read_format_version(&options.image)?;
+    if options.check_v8_readiness {
+        let report = v8_readiness_report(version, &options.compression);
+        println!("{}: {report}", options.image.display());
+        clear_optional_key(&mut options.key);
+        return Ok(());
+    }
     if version == FORMAT_VERSION {
         println!(
             "{} is already HxFS v{FORMAT_VERSION}",
@@ -182,6 +192,7 @@ fn parse_options() -> Result<Options, String> {
     let mut options = Options {
         image,
         commit: false,
+        check_v8_readiness: false,
         key: None,
         encryption: Vec::new(),
         compression: Vec::new(),
@@ -189,6 +200,7 @@ fn parse_options() -> Result<Options, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--commit" => options.commit = true,
+            "--check-v8-readiness" => options.check_v8_readiness = true,
             "--volume-key-hex" => {
                 let value = args.next().ok_or_else(|| "missing key hex".to_string())?;
                 options.key = Some(parse_key(&value)?);
@@ -269,8 +281,46 @@ fn clear_optional_key(key: &mut Option<[u8; 32]>) {
     *key = None;
 }
 
+fn v8_readiness_report(version: u32, policies: &[CompressionPolicy]) -> String {
+    let has_hxc = policies.iter().any(|p| p.algorithm == COMPRESSION_HXC);
+    let source_state = if version == V8_TARGET_FORMAT_VERSION {
+        "already-v8"
+    } else if version == FORMAT_VERSION {
+        "v7-ready-for-future-cutover"
+    } else if version == LEGACY_FORMAT_VERSION {
+        "v6-upgrade-to-v7-first"
+    } else {
+        "unsupported-version"
+    };
+    format!(
+        "format=v{version} target=v{V8_TARGET_FORMAT_VERSION} status={source_state} \
+         incompat_v8_bit=0x{FEATURE_INCOMPAT_V8_HXC_SEEK_DIR:x} \
+         ro_compat_csum_bit=0x{FEATURE_RO_COMPAT_CHECKSUM_TREE:x} \
+         hxc_policy={has_hxc} active_writer_stays_v{FORMAT_VERSION}"
+    )
+}
+
 fn usage() {
     eprintln!(
-        "usage: hxfs-migrate IMAGE [--commit] [--volume-key-hex HEX] \\\n         [--encryption-policy ID] [--compression-policy ID:lz4|zstd:MIN_BYTES]"
+        "usage: hxfs-migrate IMAGE [--commit] [--check-v8-readiness] [--volume-key-hex HEX] \\\n         [--encryption-policy ID] [--compression-policy ID:lz4|zstd|hxc:MIN_BYTES]"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v8_readiness_reports_v7_and_hxc_policy() {
+        let p = [CompressionPolicy {
+            policy_id: 1,
+            algorithm: COMPRESSION_HXC,
+            min_size_bytes: 128,
+        }];
+        let line = v8_readiness_report(FORMAT_VERSION, &p);
+        assert!(line.contains("status=v7-ready-for-future-cutover"));
+        assert!(line.contains("hxc_policy=true"));
+        assert!(line.contains("incompat_v8_bit=0x200"));
+        assert!(line.contains("ro_compat_csum_bit=0x1"));
+    }
 }
