@@ -357,6 +357,10 @@ pub struct FixedHxfsWriter<
     /// v5 compatibility mounts are read-only until an explicit migration.
     legacy_read_only: bool,
     dirty: bool,
+    /// Number of aligned `O_DIRECT` read operations that bypassed `page_cache`.
+    direct_io_reads: u64,
+    /// Number of aligned `O_DIRECT` write operations that bypassed `page_cache`.
+    direct_io_writes: u64,
 }
 
 impl<
@@ -533,6 +537,8 @@ impl<
             free_space: [None; MAX_EXTENTS],
             legacy_read_only: superblock.format_version != FORMAT_VERSION,
             dirty: false,
+            direct_io_reads: 0,
+            direct_io_writes: 0,
         };
         mounted.load_object_tree()?;
         #[cfg(feature = "hxblob")]
@@ -2339,6 +2345,140 @@ impl<
             index += 1;
         }
         Ok(count)
+    }
+
+    /// Return `(direct_reads, direct_writes)` executed through the strict
+    /// `O_DIRECT` bypass path since mount.
+    pub fn direct_io_stats(&self) -> (u64, u64) {
+        (self.direct_io_reads, self.direct_io_writes)
+    }
+
+    /// Invalidate any cached physical blocks belonging to `object_id` that
+    /// overlap the logical byte range `[start, end)`.
+    fn invalidate_file_cache_range(&mut self, object_id: u64, start: u64, end: u64) {
+        for slot in self.extents.iter().flatten() {
+            if slot.object_id != object_id {
+                continue;
+            }
+            let logical = if slot.extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
+                1
+            } else {
+                u64::from(slot.extent.block_count)
+            };
+            let ext_start = slot.extent.logical_block.saturating_mul(BLOCK_SIZE_U64);
+            let ext_end = ext_start.saturating_add(logical.saturating_mul(BLOCK_SIZE_U64));
+            if ext_end <= start || ext_start >= end {
+                continue;
+            }
+            let phys_start = slot.extent.physical_block;
+            let phys_end = phys_start.saturating_add(logical);
+            self.page_cache.invalidate_range(phys_start, phys_end);
+        }
+    }
+
+    /// Strict `O_DIRECT` read: requires 4 KiB-aligned `offset` and `out.len()`,
+    /// rejects unaligned requests with [`HxfsError::InvalidArgs`], flushes/
+    /// invalidates any overlapping cached blocks when dirty, and reads
+    /// directly from the underlying block device without touching `page_cache`.
+    pub fn read_file_at_direct(
+        &mut self,
+        file: FileHandle,
+        offset: u64,
+        out: &mut [u8],
+    ) -> FixedResult<usize> {
+        let len = u64::try_from(out.len()).map_err(|_| HxfsError::OutOfRange)?;
+        let decision = crate::o_direct::validate_direct_io(offset, len, self.dirty)?;
+        if decision == crate::cache_policy::DirectIoDecision::FlushDirtyRange {
+            self.invalidate_file_cache_range(file.object_id, offset, offset.saturating_add(len));
+        }
+        let object = self.object(file.object_id)?.descriptor;
+        if object.object_type != OBJECT_TYPE_FILE {
+            return Err(HxfsError::WrongType);
+        }
+        if offset >= object.size {
+            self.direct_io_reads = self.direct_io_reads.saturating_add(1);
+            return Ok(0);
+        }
+        let remaining = object.size - offset;
+        let count = out
+            .len()
+            .min(usize::try_from(remaining).map_err(|_| HxfsError::OutOfRange)?);
+        out[..count].fill(0);
+        let start = offset;
+        let end = offset
+            .checked_add(count as u64)
+            .ok_or(HxfsError::OutOfRange)?;
+        let mut index = 0usize;
+        while index < self.extents.len() {
+            if let Some(extent) = self.extents[index] {
+                if extent.object_id != file.object_id {
+                    index += 1;
+                    continue;
+                }
+                let logical = if extent.extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
+                    1
+                } else {
+                    u64::from(extent.extent.block_count)
+                };
+                let extent_start = extent.extent.logical_block * BLOCK_SIZE_U64;
+                let extent_end = extent_start
+                    .checked_add(logical * BLOCK_SIZE_U64)
+                    .ok_or(HxfsError::OutOfRange)?;
+                if extent_end <= start || extent_start >= end {
+                    index += 1;
+                    continue;
+                }
+                let copy_from = start.max(extent_start);
+                let copy_to = end.min(extent_end);
+                let mut cursor = copy_from;
+                while cursor < copy_to {
+                    let block_offset = (cursor - extent_start) / BLOCK_SIZE_U64;
+                    let within = ((cursor - extent_start) % BLOCK_SIZE_U64) as usize;
+                    let chunk =
+                        core::cmp::min((BLOCK_SIZE - within) as u64, copy_to - cursor) as usize;
+                    let out_off = (cursor - start) as usize;
+                    if out_off
+                        .checked_add(chunk)
+                        .is_none_or(|end_index| end_index > out.len())
+                    {
+                        return Err(HxfsError::OutOfRange);
+                    }
+                    let mut block = [0u8; BLOCK_SIZE];
+                    self.read_extent_block_uncached(
+                        extent.extent,
+                        extent.compression,
+                        block_offset,
+                        &mut block,
+                    )?;
+                    out[out_off..out_off + chunk].copy_from_slice(&block[within..within + chunk]);
+                    cursor += chunk as u64;
+                }
+            }
+            index += 1;
+        }
+        self.direct_io_reads = self.direct_io_reads.saturating_add(1);
+        Ok(count)
+    }
+
+    /// Strict `O_DIRECT` write: requires 4 KiB-aligned `offset` and
+    /// `data.len()`, rejects unaligned requests with [`HxfsError::InvalidArgs`],
+    /// invalidates overlapping `page_cache` entries before and after committing
+    /// extents so cached readers never observe stale blocks, and tracks the
+    /// bypass in [`Self::direct_io_stats`].
+    pub fn write_file_at_direct(
+        &mut self,
+        file: FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> FixedResult<FileHandle> {
+        let len = u64::try_from(data.len()).map_err(|_| HxfsError::OutOfRange)?;
+        let _decision = crate::o_direct::validate_direct_io(offset, len, self.dirty)?;
+        let end = offset.checked_add(len).ok_or(HxfsError::OutOfRange)?;
+        self.invalidate_file_cache_range(file.object_id, offset, end);
+        let updated = self.write_file_at_preserve(file, offset, data)?;
+        self.invalidate_file_cache_range(file.object_id, offset, end);
+        self.direct_io_writes = self.direct_io_writes.saturating_add(1);
+        Ok(updated)
     }
 
     /// Create a directory at an absolute path.
@@ -5773,11 +5913,6 @@ impl<
         block_offset: u64,
         out: &mut [u8; BLOCK_SIZE],
     ) -> FixedResult<()> {
-        // Cache lookup before any device access. The key is the
-        // physical block actually read, not the logical one, so a
-        // block that gets reallocated to another file cannot be
-        // served from a stale slot as long as invalidation runs on
-        // free (see `invalidate_cached_extent`).
         let cache_block = extent.physical_block + block_offset;
         if self
             .page_cache
@@ -5785,20 +5920,27 @@ impl<
         {
             return Ok(());
         }
-        // Two-slot extent: one logical block spans two encrypted
-        // envelopes (`EXTENT_FLAG_MULTI_SLOT`, `block_count = 2`).
-        // The single-slot path below would silently return only
-        // slot 0 - the tail of the logical block would read back as
-        // envelope padding instead of the second slot's plaintext.
-        // Concatenate both slots exactly like `copy_extent` does.
+        self.read_extent_block_uncached(extent, compression, block_offset, out)?;
+        self.page_cache
+            .insert(self.cache_volume_id, cache_block, 0, out);
+        Ok(())
+    }
+
+    /// Read and decrypt/decompress one logical block directly from `self.store`
+    /// without consulting or populating `self.page_cache` (used by `O_DIRECT`).
+    fn read_extent_block_uncached(
+        &mut self,
+        extent: ExtentRecord,
+        compression: Option<ExtentCompressionMeta>,
+        block_offset: u64,
+        out: &mut [u8; BLOCK_SIZE],
+    ) -> FixedResult<()> {
         #[cfg(feature = "crypto-aes-gcm")]
         if extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
             if block_offset != 0 {
                 return Err(HxfsError::OutOfRange);
             }
             if self.extent_key.is_none() {
-                // A two-slot record on a volume without a key is a
-                // corrupt volume, not raw split plaintext.
                 return Err(HxfsError::BadTree);
             }
             let mut slot0 = [0u8; BLOCK_SIZE];
@@ -5825,13 +5967,10 @@ impl<
             out[..crate::extent_crypto::EXTENT_PLAINTEXT_BYTES]
                 .copy_from_slice(&plain0[..crate::extent_crypto::EXTENT_PLAINTEXT_BYTES]);
             out[crate::extent_crypto::EXTENT_PLAINTEXT_BYTES..].copy_from_slice(&plain1[..tail]);
-            self.page_cache
-                .insert(self.cache_volume_id, cache_block, 0, out);
             return Ok(());
         }
         #[cfg(not(feature = "crypto-aes-gcm"))]
         if extent.flags & EXTENT_FLAG_MULTI_SLOT != 0 {
-            // Two-slot extents are an encrypted-volume concept.
             return Err(HxfsError::BadTree);
         }
         let mut scratch = [0u8; BLOCK_SIZE];
@@ -5861,8 +6000,6 @@ impl<
         } else {
             out.copy_from_slice(plain);
         }
-        self.page_cache
-            .insert(self.cache_volume_id, cache_block, 0, out);
         Ok(())
     }
 

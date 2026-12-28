@@ -159,7 +159,8 @@ pub fn status_for_error(error: HxfsError) -> HxfsStatus {
         | HxfsError::BadBlock
         | HxfsError::BadTree
         | HxfsError::BadName
-        | HxfsError::CompressionPolicyInvalid => HxfsStatus::Invalid,
+        | HxfsError::CompressionPolicyInvalid
+        | HxfsError::InvalidArgs => HxfsStatus::Invalid,
         HxfsError::RefcountZero => HxfsStatus::RefcountZero,
     }
 }

@@ -1,30 +1,46 @@
-//! Stage B.4 O_DIRECT deny policy.
+//! Strict `O_DIRECT` page-cache bypass policy.
 //!
-//! The MVP does not support the O_DIRECT bypass of the page
-//! cache: the kernel-side direct-IO alignment path is not
-//! in place and the production-readiness ROADMAP exit
-//! criterion for Stage B.4 is "O_DIRECT returns Unsupported".
-//! Rather than silently falling back to a cached read/write
-//! and risking a Linux client observing the flag and not
-//! getting the direct semantics it expected, the policy
-//! here returns `true` whenever the O_DIRECT bit is set, and
-//! callers are expected to map that to a precise
-//! `HxfsStatus::Unsupported` reply.
+//! Replaces the Stage B.4 deny-only stub with the aligned 4 KiB bypass
+//! contract:
 //!
-//! The bit value matches the Linux `O_DIRECT` constant
-//! (0x4000 = `040000` octal) so an unmodified Linux client
-//! can pass the flag through the `request_flags::O_DIRECT`
-//! constant in `huesos_abi::hxfs` without a translation
-//! layer.
+//! - `O_DIRECT_BIT` matches the Linux `O_DIRECT` constant (`0x4000`) so
+//!   unmodified clients pass [`huesos_abi::hxfs::request_flags::O_DIRECT`]
+//!   without translation.
+//! - Transfers whose `offset` and `bytes` are both multiples of
+//!   [`DIRECT_IO_ALIGN`] (`4096`) proceed directly against the block device,
+//!   flushing/invalidating any overlapping cached slots first when directed
+//!   by [`crate::cache_policy::decide_direct_io`].
+//! - Unaligned `O_DIRECT` transfers are strictly rejected with
+//!   [`crate::HxfsError::InvalidArgs`] — never silently downgraded to cached
+//!   I/O.
 
-/// Mask for the O_DIRECT bit on an Hxfs request.
+use crate::cache_policy::{decide_direct_io, DirectIoDecision};
+use crate::format::BLOCK_SIZE;
+use crate::HxfsError;
+
+/// Mask for the `O_DIRECT` bit on an Hxfs request.
 pub const O_DIRECT_BIT: u32 = 0x4000;
 
-/// True if `flags` has the O_DIRECT bit set. Callers should
-/// map this to `HxfsStatus::Unsupported` and stop the
-/// operation; the MVP has no path that services the flag.
+/// Mandatory alignment (in bytes) for `O_DIRECT` offsets and transfer lengths.
+pub const DIRECT_IO_ALIGN: u64 = BLOCK_SIZE as u64;
+
+/// True if `flags` has the `O_DIRECT` bit set.
 pub const fn has_o_direct(flags: u32) -> bool {
     flags & O_DIRECT_BIT != 0
+}
+
+/// Validate an `O_DIRECT` request against 4 KiB alignment and dirty-cache
+/// coherency rules. Returns `Err(HxfsError::InvalidArgs)` when either
+/// `offset` or `bytes` is unaligned (zero silent cached fallback).
+pub fn validate_direct_io(
+    offset: u64,
+    bytes: u64,
+    has_dirty_overlap: bool,
+) -> Result<DirectIoDecision, HxfsError> {
+    match decide_direct_io(offset, bytes, has_dirty_overlap) {
+        DirectIoDecision::RejectUnaligned => Err(HxfsError::InvalidArgs),
+        decision => Ok(decision),
+    }
 }
 
 #[cfg(test)]
@@ -33,13 +49,8 @@ mod tests {
 
     #[test]
     fn o_direct_bit_matches_linux_constant() {
-        // The Stage B.4 bit value MUST be the Linux O_DIRECT
-        // bit (0x4000) so a Linux client can pass the flag
-        // through `request_flags::O_DIRECT` unchanged. If a
-        // future refactor changes the bit value, the
-        // `request_flags::O_DIRECT` constant in
-        // `huesos_abi::hxfs` must change in lock-step.
         assert_eq!(O_DIRECT_BIT, 0x4000);
+        assert_eq!(DIRECT_IO_ALIGN, 4096);
     }
 
     #[test]
@@ -55,9 +66,30 @@ mod tests {
         assert!(!has_o_direct(1));
         assert!(!has_o_direct(0x2000));
         assert!(!has_o_direct(0x8000));
-        // All the other request_flags bits set, O_DIRECT
-        // clear: 0x01 (ABSOLUTE_PATH) | 0x02 (EXCLUSIVE_CREATE)
-        // | 0x04 (INLINE_PAYLOAD) | 0x08 (NOFOLLOW_FINAL_SYMLINK).
         assert!(!has_o_direct(0x0F));
+    }
+
+    #[test]
+    fn validate_direct_io_enforces_4k_alignment_and_flush_policy() {
+        assert_eq!(
+            validate_direct_io(0, 4096, false),
+            Ok(DirectIoDecision::Proceed)
+        );
+        assert_eq!(
+            validate_direct_io(8192, 4096 * 2, true),
+            Ok(DirectIoDecision::FlushDirtyRange)
+        );
+        assert_eq!(
+            validate_direct_io(1, 4096, false),
+            Err(HxfsError::InvalidArgs)
+        );
+        assert_eq!(
+            validate_direct_io(0, 512, false),
+            Err(HxfsError::InvalidArgs)
+        );
+        assert_eq!(
+            validate_direct_io(4096, 4097, true),
+            Err(HxfsError::InvalidArgs)
+        );
     }
 }
