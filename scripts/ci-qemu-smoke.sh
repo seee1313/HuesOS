@@ -252,6 +252,8 @@ required+=(
     '[hsh] PE64 win-hello.exe OK'
     '[hsh] PE64 win-threads.exe OK'
     '[hsh] PE64 win-crt-smoke.exe OK'
+    '[native-pe-smoke] ok backend=huesos-native abi=v1 syscalls=huesos'
+    '[hsh] PE64 native-pe-smoke.exe OK'
     '[hsh] wlanctl scan + WPA2 connect OK'
     '[hsh] @caps(net=ro,wlan=ro) enforcement OK'
     '[hsh] btctl SSP + SDP + btsnoop OK'
