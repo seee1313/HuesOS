@@ -83,20 +83,34 @@ pub fn builtin_env_table(env: &BTreeMap<String, String>) -> ExecOutcome {
 }
 
 pub fn builtin_caps_table() -> ExecOutcome {
+    let integrity_status = match ffi::current_integrity_rid() {
+        Some(rid) if rid >= 0x4000 => format!("System (0x{rid:04x})"),
+        Some(rid) if rid >= 0x3000 => format!("High (0x{rid:04x})"),
+        Some(rid) if rid >= 0x2000 => format!("Medium (0x{rid:04x})"),
+        Some(rid) if rid >= 0x1000 => format!("Low (0x{rid:04x})"),
+        Some(rid) => format!("Untrusted (0x{rid:04x})"),
+        None if cfg!(windows) => String::from("unavailable"),
+        None => String::from("host-non-windows"),
+    };
     let rows = vec![
         vec![
             String::from("fs"),
             String::from("Windows AppContainer / Restricted Token"),
-            String::from("planned"),
+            String::from("planned (strict-mode fail-closed)"),
         ],
         vec![
             String::from("net"),
             String::from("Windows Firewall / AppContainer Capability"),
-            String::from("planned"),
+            String::from("planned (strict-mode fail-closed)"),
+        ],
+        vec![
+            String::from("integrity"),
+            String::from("Mandatory Integrity Level (advapi32 OpenProcessToken probe)"),
+            integrity_status,
         ],
         vec![
             String::from("process"),
-            String::from("Windows Job Objects (kill-on-close, memory & proc caps)"),
+            String::from("Windows Job Objects (kill-on-close, memory & @caps proc caps)"),
             if cfg!(windows) {
                 String::from("active")
             } else {

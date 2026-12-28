@@ -96,8 +96,27 @@ mod imp {
         peak_job_memory_used: UlongPtr,
     }
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: Handle,
+            desired_access: Dword,
+            token_handle: *mut Handle,
+        ) -> Bool;
+        fn GetTokenInformation(
+            token_handle: Handle,
+            token_information_class: Dword,
+            token_information: *mut c_void,
+            token_information_length: Dword,
+            return_length: *mut Dword,
+        ) -> Bool;
+        fn GetSidSubAuthorityCount(p_sid: *mut c_void) -> *mut u8;
+        fn GetSidSubAuthority(p_sid: *mut c_void, n_sub_authority: Dword) -> *mut Dword;
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcess() -> Handle;
         fn GetStdHandle(n_std_handle: Dword) -> Handle;
         fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut Dword) -> Bool;
         fn SetConsoleMode(h_console_handle: Handle, dw_mode: Dword) -> Bool;
@@ -132,6 +151,74 @@ mod imp {
 
     pub fn current_pid() -> u32 {
         unsafe { GetCurrentProcessId() }
+    }
+
+    /// Query the current process Mandatory Integrity Level RID (e.g. `0x2000` Medium).
+    pub fn current_integrity_rid() -> Option<u32> {
+        const TOKEN_QUERY: Dword = 0x0008;
+        const TOKEN_INTEGRITY_LEVEL_CLASS: Dword = 25;
+
+        #[repr(C)]
+        struct SidAndAttributes {
+            sid: *mut c_void,
+            attributes: Dword,
+        }
+
+        let mut token: Handle = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let mut needed: Dword = 0;
+        let _ = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL_CLASS,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed == 0 || needed > 4096 {
+            unsafe {
+                let _ = CloseHandle(token);
+            }
+            return None;
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        };
+        let rid = if ok != 0 {
+            let tml = unsafe { &*(buf.as_ptr().cast::<SidAndAttributes>()) };
+            if tml.sid.is_null() {
+                None
+            } else {
+                let count_ptr = unsafe { GetSidSubAuthorityCount(tml.sid) };
+                if count_ptr.is_null() || unsafe { *count_ptr } == 0 {
+                    None
+                } else {
+                    let last = unsafe { *count_ptr } as Dword - 1;
+                    let rid_ptr = unsafe { GetSidSubAuthority(tml.sid, last) };
+                    if rid_ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { *rid_ptr })
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        rid
     }
 
     pub fn stdin_is_tty() -> bool {
@@ -317,6 +404,10 @@ mod imp {
         std::process::id()
     }
 
+    pub fn current_integrity_rid() -> Option<u32> {
+        None
+    }
+
     pub fn stdin_is_tty() -> bool {
         false
     }
@@ -367,6 +458,6 @@ mod imp {
 }
 
 pub use imp::{
-    current_pid, enable_virtual_terminal, stdin_is_tty, stdout_is_tty, terminal_cols, NativeJob,
-    RawConsoleGuard,
+    current_integrity_rid, current_pid, enable_virtual_terminal, stdin_is_tty, stdout_is_tty,
+    terminal_cols, NativeJob, RawConsoleGuard,
 };

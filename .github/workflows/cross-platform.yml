@@ -6,12 +6,14 @@ on:
     paths:
       - "crates/huesos-hxc/**"
       - "tools/hxc/**"
+      - "tools/hxc-ffi/**"
       - "hsh/**"
       - ".github/workflows/cross-platform.yml"
   pull_request:
     paths:
       - "crates/huesos-hxc/**"
       - "tools/hxc/**"
+      - "tools/hxc-ffi/**"
       - "hsh/**"
       - ".github/workflows/cross-platform.yml"
 
@@ -38,6 +40,18 @@ jobs:
         run: |
           cargo test --manifest-path tools/hxc/Cargo.toml --offline --target ${{ matrix.target }}
           cargo build --manifest-path tools/hxc/Cargo.toml --release --offline --target ${{ matrix.target }}
+      - name: Test & build hxc-ffi C99 library
+        run: |
+          cargo test --manifest-path tools/hxc-ffi/Cargo.toml --offline --target ${{ matrix.target }}
+          cargo build --manifest-path tools/hxc-ffi/Cargo.toml --release --offline --target ${{ matrix.target }}
+      - name: Smoke test hxc-ffi C99 static library (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -DHXC_STATIC \
+            -Itools/hxc-ffi/include tools/hxc-ffi/tests/smoke.c \
+            tools/hxc-ffi/target/${{ matrix.target }}/release/libhuesos_hxc_ffi.a \
+            -lpthread -ldl -lm -o /tmp/hxc-c-smoke
+          /tmp/hxc-c-smoke
       - name: Test hsh-core
         run: cargo test --manifest-path hsh/Cargo.toml -p hsh-core --offline --target ${{ matrix.target }}
       - name: Test & build hsh-linux (Linux)
