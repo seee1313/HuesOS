@@ -645,6 +645,13 @@ name = "huesos-web"
 version = "0.1.0"
 
 [[package]]
+name = "huesos-win-sys"
+version = "0.1.0"
+dependencies = [
+ "huesos-pe",
+]
+
+[[package]]
 name = "huesos-wpa"
 version = "0.1.0"
 dependencies = [
