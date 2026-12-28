@@ -6,7 +6,7 @@ use huesos_object::{
     ChannelRecvError, ChannelSendFailure, Handle, KernelObject, KernelObjectExt, Rights,
 };
 
-use crate::{SyscallResult, user_memory, util::current_proc};
+use crate::{user_memory, util::current_proc, SyscallResult};
 
 fn map_recv_error(error: ChannelRecvError) -> huesos_abi::ErrorCode {
     match error {

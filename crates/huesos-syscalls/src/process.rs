@@ -2,21 +2,21 @@
 
 use alloc::sync::Arc;
 use huesos_abi::{
-    BOOTSTRAP_HANDLE, CpuMask256, ErrorCode, HandleValue, MAX_LOGICAL_CPUS,
-    ProcessBindExitPortArgs, ProcessCreateInJobArgs, ProcessGetAffinityMask256Args,
-    ProcessSetAffinityMask256Args, ThreadStartArgs, VmarCreateChildArgs, VmarMapArgs, VmarOpArgs,
+    CpuMask256, ErrorCode, HandleValue, ProcessBindExitPortArgs, ProcessCreateInJobArgs,
+    ProcessGetAffinityMask256Args, ProcessSetAffinityMask256Args, ThreadStartArgs,
+    VmarCreateChildArgs, VmarMapArgs, VmarOpArgs, BOOTSTRAP_HANDLE, MAX_LOGICAL_CPUS,
 };
 use huesos_object::{Handle, KernelObject, KernelObjectExt, Rights};
 
 use crate::{
-    SyscallResult,
     callbacks::{
         CPU_ONLINE_FN, EXIT_FN, PROCESS_CREATE_FN, PROCESS_CREATE_IN_JOB_FN, PROCESS_TERMINATE_FN,
         THREAD_EXIT_FN, THREAD_GET_GS_BASE_FN, THREAD_SET_FS_BASE_FN, THREAD_SET_GS_BASE_FN,
         THREAD_START_EX_FN, THREAD_START_FN, VMAR_MAP_FN, VMAR_PROTECT_FN, VMAR_UNMAP_FN, YIELD_FN,
     },
     user_memory,
-    util::{DeferGuard, current_proc},
+    util::{current_proc, DeferGuard},
+    SyscallResult,
 };
 
 pub(crate) fn sys_yield() -> SyscallResult {

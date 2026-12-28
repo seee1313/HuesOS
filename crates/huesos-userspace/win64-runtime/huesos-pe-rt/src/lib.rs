@@ -10,8 +10,8 @@
 
 pub use huesos_abi::Syscall;
 pub use huesos_pe::{
-    HuesosNativePeEntryFn, HuesosPeArgSlice, HuesosPeBootInfo, HuesosPeSyscallFn, PeError,
-    HUESOS_PE_ABI_MAGIC, HUESOS_PE_ABI_VERSION, IMAGE_SUBSYSTEM_HUESOS,
+    HUESOS_PE_ABI_MAGIC, HUESOS_PE_ABI_VERSION, HuesosNativePeEntryFn, HuesosPeArgSlice,
+    HuesosPeBootInfo, HuesosPeSyscallFn, IMAGE_SUBSYSTEM_HUESOS, PeError,
 };
 
 /// Safe, zero-heap syscall facade over a validated [`HuesosPeBootInfo`].

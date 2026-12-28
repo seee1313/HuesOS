@@ -8,7 +8,7 @@ use huesos_abi::{
 use huesos_object::{Handle, KernelObjectExt, Rights};
 use huesos_quota::Limits;
 
-use crate::{SyscallResult, user_memory, util::current_proc};
+use crate::{user_memory, util::current_proc, SyscallResult};
 
 const MAX_JOB_NAME_LEN: usize = 64;
 

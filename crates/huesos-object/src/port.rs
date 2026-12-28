@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::irq_guard::IrqSafeMutex;
 use crate::wait::{self, WaitQueue};
-use crate::{KernelObject, Koid, ObjectType, alloc_koid};
+use crate::{alloc_koid, KernelObject, Koid, ObjectType};
 use huesos_quota::{Limits, Quota, Resource, UNLIMITED};
 
 /// Maximum number of packets retained in one Port.

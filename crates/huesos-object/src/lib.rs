@@ -44,29 +44,28 @@ pub mod observation;
 
 pub use acpi_broker::{AcpiBroker, MmioGrant, SystemIoGrant};
 pub use channel::{
-    CHANNEL_INLINE_BYTES, CHANNEL_INLINE_HANDLES, Channel, ChannelCreateError, ChannelMessage,
-    ChannelRecvError, ChannelSendError, ChannelSendFailure,
+    Channel, ChannelCreateError, ChannelMessage, ChannelRecvError, ChannelSendError,
+    ChannelSendFailure, CHANNEL_INLINE_BYTES, CHANNEL_INLINE_HANDLES,
 };
 pub use device_lease::{
-    DeviceLease, DeviceLeaseError, DeviceLeaseSnapshot, DeviceLeaseState, DeviceSource,
-    IommuBindDmaFn, IommuLeaseHooks, IommuTeardownFn, PORT_PACKET_DEVICE_GONE,
-    set_iommu_lease_hooks,
+    set_iommu_lease_hooks, DeviceLease, DeviceLeaseError, DeviceLeaseSnapshot, DeviceLeaseState,
+    DeviceSource, IommuBindDmaFn, IommuLeaseHooks, IommuTeardownFn, PORT_PACKET_DEVICE_GONE,
 };
 pub use dma_pool::{
     dma_pool_range_owned, dynamic_slot_range_owned, range_overlaps_dynamic_area, set_boot_dma_pool,
 };
 pub use futex::{FutexNode, FutexTable};
-pub use handle::{Handle, HandleTable, HandleTableError, HandleValue, INVALID_HANDLE, Rights};
+pub use handle::{Handle, HandleTable, HandleTableError, HandleValue, Rights, INVALID_HANDLE};
 pub use interrupt::{
-    Interrupt, InterruptBindError, InterruptBinding, InterruptRouteAcknowledgeFn,
-    InterruptRouteAcquireFn, InterruptRouteKind, InterruptRouteReleaseFn,
-    set_interrupt_route_hooks,
+    set_interrupt_route_hooks, Interrupt, InterruptBindError, InterruptBinding,
+    InterruptRouteAcknowledgeFn, InterruptRouteAcquireFn, InterruptRouteKind,
+    InterruptRouteReleaseFn,
 };
-pub use job::{Job, flush_pending_quota_notifications};
-pub use koid::{Koid, alloc_koid};
+pub use job::{flush_pending_quota_notifications, Job};
+pub use koid::{alloc_koid, Koid};
 pub use object::{KernelObject, KernelObjectExt, ObjectType};
 pub use port::{Port, PortCreateError, PortPacket, PortQueueError};
-pub use process::{Process, ProcessExitPortError, steal_opt_in_process_count};
+pub use process::{steal_opt_in_process_count, Process, ProcessExitPortError};
 pub(crate) use registry::phys_to_virt;
 pub use registry::{
     acquire_kernel_ref, clear_current_process, clear_process_from_all_cpus, collect_exited_process,
@@ -81,7 +80,7 @@ pub use supervision::{CrashThrottle, SupervisionAction, SupervisionDecision};
 pub use thread::Thread;
 pub use vmar::{Vmar, VmarChild, VmarError, VmarMapping};
 pub use vmo::{Vmo, VmoError};
-pub use wait::{TaskId, WaitQueue, set_scheduler_hooks};
+pub use wait::{set_scheduler_hooks, TaskId, WaitQueue};
 
 /// Initialize root job and kernel objects. Does not set up the
 /// phys-to-virt translator; call [`set_phys_to_virt`] separately once
@@ -275,17 +274,15 @@ mod tests {
             size: child.size(),
         };
         assert!(parent.record_child(reservation).is_ok());
-        assert!(
-            parent
-                .record_mapping(VmarMapping {
-                    base: 0x14000,
-                    size: 0x1000,
-                    vmo: Koid(2),
-                    vmo_offset: 0,
-                    flags: 0,
-                })
-                .is_err()
-        );
+        assert!(parent
+            .record_mapping(VmarMapping {
+                base: 0x14000,
+                size: 0x1000,
+                vmo: Koid(2),
+                vmo_offset: 0,
+                flags: 0,
+            })
+            .is_err());
 
         let mapping = VmarMapping {
             base: 0x11000,
@@ -371,15 +368,13 @@ mod tests {
         let parent = Vmar::new_root(Koid(100), 0x1000, 0x4000);
         let parent_koid = parent.koid();
         register_object(parent.clone());
-        assert!(
-            parent
-                .record_child(VmarChild {
-                    koid: Koid(200),
-                    base: 0x1000,
-                    size: 0x1000,
-                })
-                .is_ok()
-        );
+        assert!(parent
+            .record_child(VmarChild {
+                koid: Koid(200),
+                base: 0x1000,
+                size: 0x1000,
+            })
+            .is_ok());
 
         let Some(_parent_ref) = acquire_kernel_ref(parent_koid) else {
             assert!(false, "registered VMAR must acquire a kernel ref");
@@ -387,15 +382,13 @@ mod tests {
         };
         assert_eq!(object_ref_counts(parent_koid), (0, 1));
         let child = Vmar::new_child(&parent, 0x1000, 0x1000);
-        assert!(
-            parent
-                .record_child(VmarChild {
-                    koid: child.koid(),
-                    base: child.base(),
-                    size: child.size(),
-                })
-                .is_err()
-        );
+        assert!(parent
+            .record_child(VmarChild {
+                koid: child.koid(),
+                base: child.base(),
+                size: child.size(),
+            })
+            .is_err());
         drop(child);
         assert_eq!(object_ref_counts(parent_koid), (0, 0));
         unregister_object(parent_koid);

@@ -2498,7 +2498,10 @@ fn hxfs_v9_directory_overflow_spills_to_btin_and_survives_remount() -> super::Fi
 
     let store = fs.into_store();
     let mut remounted = FixedHxfsWriter::<MemStore, 64, 64, 64>::mount(store)?;
-    assert_eq!(remounted.directory_entry_count(dir.object_id) as usize, target);
+    assert_eq!(
+        remounted.directory_entry_count(dir.object_id) as usize,
+        target
+    );
     for i in 0..target {
         let path = alloc::format!("/many/f{i:02}");
         assert!(remounted.open_path(&path).is_ok());

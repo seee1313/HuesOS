@@ -8,7 +8,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::wait::{self, WaitQueue};
-use crate::{Handle, KernelObject, Koid, ObjectType, Rights, alloc_koid};
+use crate::{alloc_koid, Handle, KernelObject, Koid, ObjectType, Rights};
 use huesos_quota::{Limits, Quota, Resource, UNLIMITED};
 
 /// Maximum number of messages retained in one channel inbox.

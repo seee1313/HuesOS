@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use crate::{KernelObject, KernelObjectExt, Koid, ObjectType, Port, PortPacket, alloc_koid};
+use crate::{alloc_koid, KernelObject, KernelObjectExt, Koid, ObjectType, Port, PortPacket};
 use huesos_quota::{Limits, QuotaTree, QuotaTreeError, Resource, Usage};
 
 const PORT_PACKET_QUOTA_EXHAUSTED: u32 = 3;

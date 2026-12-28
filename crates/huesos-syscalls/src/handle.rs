@@ -3,7 +3,7 @@
 use huesos_abi::{ErrorCode, HandleValue, INVALID_HANDLE};
 use huesos_object::{Handle, Rights};
 
-use crate::{SyscallResult, user_memory, util::current_proc};
+use crate::{user_memory, util::current_proc, SyscallResult};
 
 pub(crate) fn sys_handle_close(handle: HandleValue) -> SyscallResult {
     if handle == INVALID_HANDLE {

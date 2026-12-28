@@ -652,7 +652,7 @@ mod tests {
         let mut t = QuotaTree::new();
         let root = t.add_root(mem_limits(100)); // parent caps total at 100
         let child = child(&mut t, root, mem_limits(UNLIMITED)); // child itself unbounded
-        // Child can use up to the parent's 100.
+                                                                // Child can use up to the parent's 100.
         assert!(t.try_acquire(child, Resource::Memory, 60));
         assert!(t.try_acquire(child, Resource::Memory, 40));
         // Now the parent's subtree is at 100; further acquisition is denied by
