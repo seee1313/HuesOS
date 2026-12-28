@@ -57,6 +57,10 @@ int main(void) {
 
     uint64_t off = 0;
     uint32_t len = 0;
+    size_t tbl_blocks = 0;
+    assert(hxc_seek_table_verify(tbl, tbl_written, &tbl_blocks) == HXC_OK && tbl_blocks == 3);
+    assert(hxc_seek_block_range_verified(tbl, tbl_written, 2, &off, &len) == HXC_OK);
+    assert(off == 106ull && len == 4096u);
     assert(hxc_seek_block_range(tbl, tbl_written, 2, &off, &len) == HXC_OK);
     assert(off == 106ull && len == 4096u);
 

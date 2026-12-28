@@ -111,6 +111,22 @@ HXC_API int32_t hxc_seek_block_range(
     uint32_t *out_stored_bytes
 );
 
+/* Verify a SEK1 seek table once (magic, bounds, CRC32C) and return its block count. */
+HXC_API int32_t hxc_seek_table_verify(
+    const uint8_t *table,
+    size_t table_len,
+    size_t *out_block_count
+);
+
+/* O(1) lookup on a table already verified by `hxc_seek_table_verify` (no re-hash). */
+HXC_API int32_t hxc_seek_block_range_verified(
+    const uint8_t *table,
+    size_t table_len,
+    size_t block_index,
+    uint64_t *out_offset,
+    uint32_t *out_stored_bytes
+);
+
 #ifdef __cplusplus
 }
 #endif

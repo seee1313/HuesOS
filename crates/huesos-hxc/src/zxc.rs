@@ -441,51 +441,92 @@ pub fn encode_seek_table(
     Ok(total_bytes)
 }
 
+/// Pre-validated zero-copy view over a checksummed `SEK1` seek table.
+///
+/// Validates magic, length, and CRC32C once on construction so subsequent
+/// [`Self::block_range`] lookups run in pure O(1) without re-hashing the table.
+#[derive(Clone, Copy, Debug)]
+pub struct SeekTableView<'a> {
+    table: &'a [u8],
+    block_count: usize,
+    uncompressed_block_bytes: u32,
+}
+
+impl<'a> SeekTableView<'a> {
+    /// Parse and authenticate a `SEK1` seek table once.
+    pub fn parse(table: &'a [u8]) -> Result<Self, HxcError> {
+        if table.len() < SEEK_HEADER_BYTES {
+            return Err(HxcError::CorruptStream);
+        }
+        if read_u32_le(table, 0) != SEEK_TABLE_MAGIC {
+            return Err(HxcError::BadMagic);
+        }
+        let block_count = read_u32_le(table, 4) as usize;
+        let uncompressed_block_bytes = read_u32_le(table, 8);
+        let stored_crc = read_u32_le(table, 12);
+        let expected_bytes = seek_table_bytes(block_count);
+        if table.len() < expected_bytes {
+            return Err(HxcError::CorruptStream);
+        }
+        if crc32c(&table[SEEK_HEADER_BYTES..expected_bytes]) != stored_crc {
+            return Err(HxcError::BadChecksum);
+        }
+        Ok(Self {
+            table: &table[..expected_bytes],
+            block_count,
+            uncompressed_block_bytes,
+        })
+    }
+
+    /// Number of blocks described by this table.
+    #[inline]
+    pub fn block_count(&self) -> usize {
+        self.block_count
+    }
+
+    /// Logical uncompressed block size recorded in the `SEK1` header.
+    #[inline]
+    pub fn uncompressed_block_bytes(&self) -> u32 {
+        self.uncompressed_block_bytes
+    }
+
+    /// Resolve `(offset_in_payload, block_bytes)` for `block_index` in O(1)
+    /// without re-checking the table CRC32C.
+    #[inline]
+    pub fn block_range(&self, block_index: usize) -> Result<(u64, u32), HxcError> {
+        if block_index >= self.block_count {
+            return Err(HxcError::SeekOutOfRange);
+        }
+        let g = block_index / SEEK_GROUP_SIZE;
+        let slot = block_index % SEEK_GROUP_SIZE;
+        let g_off = SEEK_HEADER_BYTES + g * SEEK_GROUP_BYTES;
+        let mut offset = u64::from_le_bytes([
+            self.table[g_off],
+            self.table[g_off + 1],
+            self.table[g_off + 2],
+            self.table[g_off + 3],
+            self.table[g_off + 4],
+            self.table[g_off + 5],
+            self.table[g_off + 6],
+            self.table[g_off + 7],
+        ]);
+        let mut i = 0usize;
+        while i < slot {
+            let s_off = g_off + 8 + i * 4;
+            offset = offset
+                .checked_add(u64::from(read_u32_le(self.table, s_off)))
+                .ok_or(HxcError::CorruptStream)?;
+            i += 1;
+        }
+        let target_size = read_u32_le(self.table, g_off + 8 + slot * 4);
+        Ok((offset, target_size))
+    }
+}
+
 /// Look up `(offset_in_payload, block_bytes)` for `block_index` in O(1) time.
 ///
 /// Validates magic, CRC32C over the group body, and `block_index < block_count`.
+/// For repeated lookups on the same table, prefer [`SeekTableView::parse`].
 pub fn seek_block_range(table: &[u8], block_index: usize) -> Result<(u64, u32), HxcError> {
-    if table.len() < SEEK_HEADER_BYTES {
-        return Err(HxcError::CorruptStream);
-    }
-    let magic = read_u32_le(table, 0);
-    if magic != SEEK_TABLE_MAGIC {
-        return Err(HxcError::BadMagic);
-    }
-    let block_count = read_u32_le(table, 4) as usize;
-    let stored_crc = read_u32_le(table, 12);
-    let expected_bytes = seek_table_bytes(block_count);
-    if table.len() < expected_bytes {
-        return Err(HxcError::CorruptStream);
-    }
-    if block_index >= block_count {
-        return Err(HxcError::SeekOutOfRange);
-    }
-    if crc32c(&table[SEEK_HEADER_BYTES..expected_bytes]) != stored_crc {
-        return Err(HxcError::BadChecksum);
-    }
-
-    let g = block_index / SEEK_GROUP_SIZE;
-    let slot = block_index % SEEK_GROUP_SIZE;
-    let g_off = SEEK_HEADER_BYTES + g * SEEK_GROUP_BYTES;
-    let mut offset = u64::from_le_bytes([
-        table[g_off],
-        table[g_off + 1],
-        table[g_off + 2],
-        table[g_off + 3],
-        table[g_off + 4],
-        table[g_off + 5],
-        table[g_off + 6],
-        table[g_off + 7],
-    ]);
-    let mut i = 0usize;
-    while i < slot {
-        let s_off = g_off + 8 + i * 4;
-        offset = offset
-            .checked_add(u64::from(read_u32_le(table, s_off)))
-            .ok_or(HxcError::CorruptStream)?;
-        i += 1;
-    }
-    let target_size = read_u32_le(table, g_off + 8 + slot * 4);
-    Ok((offset, target_size))
+    SeekTableView::parse(table)?.block_range(block_index)
 }
