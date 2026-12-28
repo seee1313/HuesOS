@@ -162,8 +162,8 @@ Target v8 additions beyond `HxC` single-block extents:
 | Fast BLAKE3-256 content hash for Hxblob (alongside SHA-256) | **Active (`v8.1` perf)** | `crates/huesos-hxfs/src/hxblob_fast_hash.rs` (zero-dep `no_std`) |
 | NVMe 2.0 FDP / Write Streams placement hints | **Active (`v8.1` perf)** | `huesos_nvme::cmd::build::write_with_directive` + `io_policy::WriteHint::nvme_directive` |
 | Cross-platform C99 ABI & bindings | **Active (`tools/hxc-ffi`)** | `hxc.h`, `.so/.a/.dll/.lib`, CMake, `pkg-config`, Python `ctypes`, SSE4.2 CRC32C |
-| Multi-level tree rebalancing beyond root-leaf | **Open** | Post-v8 scaling roadmap |
-| Cross-volume quota management ABI | **Open** | Post-v8 roadmap |
+| Multi-level tree rebalancing beyond root-leaf | **Active (`v8.1` no-heap)** | `crates/huesos-hxfs/src/btree.rs` (`BPlusTree`, iterative split/borrow/merge) |
+| Cross-volume quota management ABI | **Active (`v8.1` no-heap)** | `crates/huesos-hxfs/src/quota.rs` (`CrossVolumeQuotaPool`) + `huesos-hxfs-proto` |
 | Multi-vendor real-hardware NVMe lab soak & v8 freeze | **Open release gate** | `STORAGE_PRODUCTION_GATE.md` |
 
 ## 6. Migration strategy (`v6 -> v7 -> v8`)
