@@ -38,6 +38,10 @@ pub struct ControllerInfo {
     pub serial: [u8; IDENTIFY_SERIAL_BYTES],
     /// Sanitized ASCII Model Number (`MN`, bytes 24..64), NUL-padded after trim.
     pub model: [u8; IDENTIFY_MODEL_BYTES],
+    /// True when Identify Controller `OACS` bit 5 advertises Directive support.
+    pub supports_directives: bool,
+    /// True when Identify Controller `CTRATT` bit 19 advertises NVMe 2.0 FDP.
+    pub supports_fdp: bool,
 }
 
 impl ControllerInfo {
@@ -49,6 +53,19 @@ impl ControllerInfo {
     /// Trimmed ASCII Model Number reported by Identify Controller.
     pub fn model_str(&self) -> &str {
         ascii_field_str(&self.model)
+    }
+
+    /// Gate a requested `(dtype, placement_id)` write directive against actual
+    /// controller capabilities, falling back cleanly to `(0, 0)` when unsupported.
+    pub const fn choose_write_directive(&self, requested: (u8, u16)) -> (u8, u16) {
+        let (dtype, pid) = requested;
+        if dtype == 2 && self.supports_directives && self.supports_fdp {
+            (2, pid)
+        } else if dtype == 1 && self.supports_directives {
+            (1, pid)
+        } else {
+            (0, 0)
+        }
     }
 }
 
@@ -127,12 +144,18 @@ pub fn parse_controller(
     };
     let serial = sanitize_ascii_field::<IDENTIFY_SERIAL_BYTES>(&data[4..24]);
     let model = sanitize_ascii_field::<IDENTIFY_MODEL_BYTES>(&data[24..64]);
+    // CTRATT (bytes 96..100): bit 19 = Flexible Data Placement Support (NVMe 2.0 TP4146).
+    let ctratt = u32::from_le_bytes([data[96], data[97], data[98], data[99]]);
+    // OACS (bytes 256..258): bit 5 = Directives Support.
+    let oacs = u16::from_le_bytes([data[256], data[257]]);
     Ok(ControllerInfo {
         mdts_raw,
         mdts_bytes,
         max_request_bytes: mdts_bytes.min(HUESOS_MAX_IO_BYTES),
         serial,
         model,
+        supports_directives: (oacs & (1 << 5)) != 0,
+        supports_fdp: (ctratt & (1 << 19)) != 0,
     })
 }
 
@@ -219,6 +242,8 @@ mod tests {
                 max_request_bytes: HUESOS_MAX_IO_BYTES,
                 serial: [0u8; IDENTIFY_SERIAL_BYTES],
                 model: [0u8; IDENTIFY_MODEL_BYTES],
+                supports_directives: false,
+                supports_fdp: false,
             })
         );
     }
@@ -296,6 +321,34 @@ mod tests {
             parse_namespace(1, &data),
             Err(IdentifyError::UnsupportedLbaSize)
         );
+    }
+
+    #[test]
+    fn controller_fdp_and_directives_gate_write_hint() {
+        let mut data = [0u8; IDENTIFY_BYTES];
+        // CTRATT bit 19 = FDPS, OACS bit 5 = Directives.
+        let ctratt: u32 = 1 << 19;
+        data[96..100].copy_from_slice(&ctratt.to_le_bytes());
+        let oacs: u16 = 1 << 5;
+        data[256..258].copy_from_slice(&oacs.to_le_bytes());
+        let info = parse_controller(&data, 4096);
+        assert!(info.is_ok());
+        if let Ok(c) = info {
+            assert!(c.supports_directives);
+            assert!(c.supports_fdp);
+            assert_eq!(c.choose_write_directive((2, 3)), (2, 3));
+            assert_eq!(c.choose_write_directive((1, 1)), (1, 1));
+            assert_eq!(c.choose_write_directive((0, 0)), (0, 0));
+        }
+
+        let plain = parse_controller(&[0u8; IDENTIFY_BYTES], 4096);
+        assert!(plain.is_ok());
+        if let Ok(c) = plain {
+            assert!(!c.supports_directives);
+            assert!(!c.supports_fdp);
+            assert_eq!(c.choose_write_directive((2, 3)), (0, 0));
+            assert_eq!(c.choose_write_directive((1, 1)), (0, 0));
+        }
     }
 
     #[test]

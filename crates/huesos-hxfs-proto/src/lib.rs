@@ -447,4 +447,186 @@ mod tests {
         };
         assert_eq!(decoded.request_id, 0xDEAD_BEEF);
     }
+
+    #[test]
+    fn cross_volume_quota_wire_records_roundtrip_and_fail_closed() {
+        let rec = CrossVolumeQuotaRecord {
+            volume_id: 7,
+            max_bytes: 65536,
+            used_bytes: 4096,
+            max_objects: 64,
+            used_objects: 3,
+        };
+        let mut buf = [0u8; CROSS_VOLUME_QUOTA_RECORD_BYTES];
+        assert_eq!(rec.encode(&mut buf), Some(CROSS_VOLUME_QUOTA_RECORD_BYTES));
+        assert_eq!(CrossVolumeQuotaRecord::decode(&buf), Some(rec));
+        assert_eq!(CrossVolumeQuotaRecord::decode(&buf[..12]), None);
+
+        let req = CrossVolumeQuotaRequest {
+            op: CrossVolumeQuotaOp::Transfer,
+            src_volume_id: 1,
+            dst_volume_id: 2,
+            bytes: 8192,
+            objects: 4,
+        };
+        let mut rbuf = [0u8; CROSS_VOLUME_QUOTA_REQUEST_BYTES];
+        assert_eq!(
+            req.encode(&mut rbuf),
+            Some(CROSS_VOLUME_QUOTA_REQUEST_BYTES)
+        );
+        assert_eq!(CrossVolumeQuotaRequest::decode(&rbuf), Some(req));
+        rbuf[0] = 99; // unknown op
+        assert_eq!(CrossVolumeQuotaRequest::decode(&rbuf), None);
+        rbuf[0] = CrossVolumeQuotaOp::Transfer as u8;
+        rbuf[1] = 1; // non-zero reserved byte
+        assert_eq!(CrossVolumeQuotaRequest::decode(&rbuf), None);
+    }
+}
+
+/// Wire size of [`CrossVolumeQuotaRecord`].
+pub const CROSS_VOLUME_QUOTA_RECORD_BYTES: usize = 40;
+/// Wire size of [`CrossVolumeQuotaRequest`].
+pub const CROSS_VOLUME_QUOTA_REQUEST_BYTES: usize = 40;
+
+/// Zero-heap cross-volume quota management opcode.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CrossVolumeQuotaOp {
+    /// Query one volume's quota record.
+    Get = 1,
+    /// Set one volume's hard limits.
+    Set = 2,
+    /// Atomically transfer bytes/objects budget between two volumes.
+    Transfer = 3,
+}
+
+impl CrossVolumeQuotaOp {
+    /// Decode opcode from wire byte (fails closed on unknown values).
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Get),
+            2 => Some(Self::Set),
+            3 => Some(Self::Transfer),
+            _ => None,
+        }
+    }
+}
+
+/// Zero-heap fixed-size cross-volume quota wire record (`40` bytes LE).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrossVolumeQuotaRecord {
+    /// Target volume identifier.
+    pub volume_id: u64,
+    /// Physical-byte hard limit (`0` = unlimited).
+    pub max_bytes: u64,
+    /// Current physical-byte usage.
+    pub used_bytes: u64,
+    /// Object-count hard limit (`0` = unlimited).
+    pub max_objects: u64,
+    /// Current object count.
+    pub used_objects: u64,
+}
+
+impl CrossVolumeQuotaRecord {
+    /// Encode into `out` (`CROSS_VOLUME_QUOTA_RECORD_BYTES` bytes).
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < CROSS_VOLUME_QUOTA_RECORD_BYTES {
+            return None;
+        }
+        out[0..8].copy_from_slice(&self.volume_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.max_bytes.to_le_bytes());
+        out[16..24].copy_from_slice(&self.used_bytes.to_le_bytes());
+        out[24..32].copy_from_slice(&self.max_objects.to_le_bytes());
+        out[32..40].copy_from_slice(&self.used_objects.to_le_bytes());
+        Some(CROSS_VOLUME_QUOTA_RECORD_BYTES)
+    }
+
+    /// Decode an exact `40`-byte record.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != CROSS_VOLUME_QUOTA_RECORD_BYTES {
+            return None;
+        }
+        Some(Self {
+            volume_id: u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            max_bytes: u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            used_bytes: u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            max_objects: u64::from_le_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ]),
+            used_objects: u64::from_le_bytes([
+                bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38],
+                bytes[39],
+            ]),
+        })
+    }
+}
+
+/// Zero-heap fixed-size cross-volume quota management request (`40` bytes LE).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrossVolumeQuotaRequest {
+    /// Operation selector.
+    pub op: CrossVolumeQuotaOp,
+    /// Source (or target for `Get`/`Set`) volume identifier.
+    pub src_volume_id: u64,
+    /// Destination volume identifier (`0` for `Get`/`Set`).
+    pub dst_volume_id: u64,
+    /// Bytes limit (for `Set`) or delta (for `Transfer`).
+    pub bytes: u64,
+    /// Objects limit (for `Set`) or delta (for `Transfer`).
+    pub objects: u64,
+}
+
+impl CrossVolumeQuotaRequest {
+    /// Encode into `out` (`CROSS_VOLUME_QUOTA_REQUEST_BYTES` bytes).
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < CROSS_VOLUME_QUOTA_REQUEST_BYTES {
+            return None;
+        }
+        out[0] = self.op as u8;
+        out[1..8].fill(0);
+        out[8..16].copy_from_slice(&self.src_volume_id.to_le_bytes());
+        out[16..24].copy_from_slice(&self.dst_volume_id.to_le_bytes());
+        out[24..32].copy_from_slice(&self.bytes.to_le_bytes());
+        out[32..40].copy_from_slice(&self.objects.to_le_bytes());
+        Some(CROSS_VOLUME_QUOTA_REQUEST_BYTES)
+    }
+
+    /// Decode an exact `40`-byte request, rejecting unknown opcodes and non-zero reserved bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != CROSS_VOLUME_QUOTA_REQUEST_BYTES {
+            return None;
+        }
+        if bytes[1..8].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let op = CrossVolumeQuotaOp::from_u8(bytes[0])?;
+        Some(Self {
+            op,
+            src_volume_id: u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            dst_volume_id: u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            bytes: u64::from_le_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ]),
+            objects: u64::from_le_bytes([
+                bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38],
+                bytes[39],
+            ]),
+        })
+    }
 }

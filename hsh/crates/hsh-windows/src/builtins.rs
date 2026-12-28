@@ -109,17 +109,21 @@ pub fn builtin_caps_table() -> ExecOutcome {
     let rows = vec![
         vec![
             String::from("fs"),
-            String::from("Low-IL RestrictedToken + JobObject (AppContainer planned)"),
+            String::from("AppContainer -> Low-IL RestrictedToken + JobObject"),
             if cfg!(windows) {
-                String::from("low-IL active (strict AppContainer fail-closed)")
+                String::from("active (strict: AppContainer fail-closed)")
             } else {
                 String::from("host-non-windows")
             },
         ],
         vec![
             String::from("net"),
-            String::from("Windows Firewall / AppContainer Capability"),
-            String::from("planned (strict-mode fail-closed)"),
+            String::from("AppContainer zero-capability (no internetClient)"),
+            if cfg!(windows) {
+                String::from("active (fallback Low-IL in non-strict)")
+            } else {
+                String::from("host-non-windows")
+            },
         ],
         vec![
             String::from("integrity"),

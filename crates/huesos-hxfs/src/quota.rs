@@ -431,3 +431,257 @@ mod tests {
         assert_eq!(after, VolumeUsage::default());
     }
 }
+
+/// Entry tracked inside a zero-heap [`CrossVolumeQuotaPool`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolQuotaEntry {
+    /// Virtual volume identifier.
+    pub volume_id: u64,
+    /// Hard quota limits (`0` = unlimited).
+    pub quota: VolumeQuota,
+    /// Current usage snapshot.
+    pub usage: VolumeUsage,
+}
+
+/// Errors returned by [`CrossVolumeQuotaPool`] coordination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuotaPoolError {
+    /// Fixed pool capacity reached.
+    PoolFull,
+    /// Volume already registered.
+    AlreadyExists,
+    /// Referenced volume is not registered.
+    NotFound,
+    /// Transfer would push source limit below its current usage or underflow.
+    InsufficientLimit,
+    /// Arithmetic overflow.
+    Overflow,
+    /// Source and destination volume IDs match.
+    SameVolume,
+}
+
+/// Zero-heap coordinator for cross-volume quota limits and atomic pool transfers.
+pub struct CrossVolumeQuotaPool<const N: usize> {
+    entries: [Option<PoolQuotaEntry>; N],
+}
+
+impl<const N: usize> Default for CrossVolumeQuotaPool<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> CrossVolumeQuotaPool<N> {
+    /// Create an empty fixed-capacity quota pool.
+    pub const fn new() -> Self {
+        Self {
+            entries: [const { None }; N],
+        }
+    }
+
+    fn find_index(&self, volume_id: u64) -> Option<usize> {
+        let mut i = 0usize;
+        while i < N {
+            if let Some(entry) = self.entries[i] {
+                if entry.volume_id == volume_id {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Register a volume in the pool (fails closed on duplicate or full pool).
+    pub fn register(
+        &mut self,
+        volume_id: u64,
+        quota: VolumeQuota,
+        usage: VolumeUsage,
+    ) -> Result<(), QuotaPoolError> {
+        if self.find_index(volume_id).is_some() {
+            return Err(QuotaPoolError::AlreadyExists);
+        }
+        let mut i = 0usize;
+        while i < N {
+            if self.entries[i].is_none() {
+                self.entries[i] = Some(PoolQuotaEntry {
+                    volume_id,
+                    quota,
+                    usage,
+                });
+                return Ok(());
+            }
+            i += 1;
+        }
+        Err(QuotaPoolError::PoolFull)
+    }
+
+    /// Look up a volume's quota and usage entry.
+    pub fn get(&self, volume_id: u64) -> Option<PoolQuotaEntry> {
+        let idx = self.find_index(volume_id)?;
+        self.entries[idx]
+    }
+
+    /// Update limits for a registered volume (rejecting limits below current usage
+    /// when non-zero).
+    pub fn set_limits(&mut self, volume_id: u64, quota: VolumeQuota) -> Result<(), QuotaPoolError> {
+        let idx = self.find_index(volume_id).ok_or(QuotaPoolError::NotFound)?;
+        let Some(entry) = self.entries[idx].as_mut() else {
+            return Err(QuotaPoolError::NotFound);
+        };
+        if quota.max_physical_bytes != 0 && quota.max_physical_bytes < entry.usage.physical_bytes {
+            return Err(QuotaPoolError::InsufficientLimit);
+        }
+        if quota.max_objects != 0 && quota.max_objects < entry.usage.objects {
+            return Err(QuotaPoolError::InsufficientLimit);
+        }
+        entry.quota = quota;
+        Ok(())
+    }
+
+    /// Atomically move `bytes` and `objects` of quota budget from `src_volume_id`
+    /// to `dst_volume_id`, preserving the pool total with full rollback on error.
+    pub fn transfer_quota(
+        &mut self,
+        src_volume_id: u64,
+        dst_volume_id: u64,
+        bytes: u64,
+        objects: u64,
+    ) -> Result<(), QuotaPoolError> {
+        if src_volume_id == dst_volume_id {
+            return Err(QuotaPoolError::SameVolume);
+        }
+        let src_i = self
+            .find_index(src_volume_id)
+            .ok_or(QuotaPoolError::NotFound)?;
+        let dst_i = self
+            .find_index(dst_volume_id)
+            .ok_or(QuotaPoolError::NotFound)?;
+        let (Some(src), Some(dst)) = (self.entries[src_i], self.entries[dst_i]) else {
+            return Err(QuotaPoolError::NotFound);
+        };
+        let new_src_bytes = if bytes == 0 {
+            src.quota.max_physical_bytes
+        } else if src.quota.max_physical_bytes == 0 {
+            return Err(QuotaPoolError::InsufficientLimit);
+        } else {
+            let rem = src
+                .quota
+                .max_physical_bytes
+                .checked_sub(bytes)
+                .ok_or(QuotaPoolError::InsufficientLimit)?;
+            if rem < src.usage.physical_bytes {
+                return Err(QuotaPoolError::InsufficientLimit);
+            }
+            rem
+        };
+        let new_dst_bytes = if bytes == 0 {
+            dst.quota.max_physical_bytes
+        } else if dst.quota.max_physical_bytes == 0 {
+            return Err(QuotaPoolError::InsufficientLimit);
+        } else {
+            dst.quota
+                .max_physical_bytes
+                .checked_add(bytes)
+                .ok_or(QuotaPoolError::Overflow)?
+        };
+        let new_src_objs = if objects == 0 {
+            src.quota.max_objects
+        } else if src.quota.max_objects == 0 {
+            return Err(QuotaPoolError::InsufficientLimit);
+        } else {
+            let rem = src
+                .quota
+                .max_objects
+                .checked_sub(objects)
+                .ok_or(QuotaPoolError::InsufficientLimit)?;
+            if rem < src.usage.objects {
+                return Err(QuotaPoolError::InsufficientLimit);
+            }
+            rem
+        };
+        let new_dst_objs = if objects == 0 {
+            dst.quota.max_objects
+        } else if dst.quota.max_objects == 0 {
+            return Err(QuotaPoolError::InsufficientLimit);
+        } else {
+            dst.quota
+                .max_objects
+                .checked_add(objects)
+                .ok_or(QuotaPoolError::Overflow)?
+        };
+        // Commit both sides only after every invariant check has succeeded.
+        self.entries[src_i] = Some(PoolQuotaEntry {
+            quota: VolumeQuota {
+                max_physical_bytes: new_src_bytes,
+                max_objects: new_src_objs,
+            },
+            ..src
+        });
+        self.entries[dst_i] = Some(PoolQuotaEntry {
+            quota: VolumeQuota {
+                max_physical_bytes: new_dst_bytes,
+                max_objects: new_dst_objs,
+            },
+            ..dst
+        });
+        Ok(())
+    }
+
+    /// Sum of finite physical-byte limits across all registered volumes.
+    pub fn total_bytes_limit(&self) -> u64 {
+        let mut total = 0u64;
+        for entry in self.entries.iter().flatten() {
+            total = total.saturating_add(entry.quota.max_physical_bytes);
+        }
+        total
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn cross_volume_quota_transfer_is_atomic_and_preserves_total() -> Result<(), QuotaPoolError> {
+        let mut pool = CrossVolumeQuotaPool::<4>::new();
+        pool.register(
+            1,
+            VolumeQuota {
+                max_physical_bytes: 8192,
+                max_objects: 10,
+            },
+            VolumeUsage {
+                physical_bytes: 4096,
+                objects: 2,
+            },
+        )?;
+        pool.register(
+            2,
+            VolumeQuota {
+                max_physical_bytes: 4096,
+                max_objects: 5,
+            },
+            VolumeUsage {
+                physical_bytes: 1024,
+                objects: 1,
+            },
+        )?;
+        let before = pool.total_bytes_limit();
+        // Trying to drain below src usage must fail with zero mutation.
+        assert_eq!(
+            pool.transfer_quota(1, 2, 5000, 0),
+            Err(QuotaPoolError::InsufficientLimit)
+        );
+        assert_eq!(pool.get(1).map(|e| e.quota.max_physical_bytes), Some(8192));
+        // Valid atomic transfer preserves the pool total.
+        pool.transfer_quota(1, 2, 2048, 3)?;
+        assert_eq!(pool.total_bytes_limit(), before);
+        assert_eq!(pool.get(1).map(|e| e.quota.max_physical_bytes), Some(6144));
+        assert_eq!(pool.get(2).map(|e| e.quota.max_physical_bytes), Some(6144));
+        assert_eq!(pool.get(1).map(|e| e.quota.max_objects), Some(7));
+        assert_eq!(pool.get(2).map(|e| e.quota.max_objects), Some(8));
+        Ok(())
+    }
+}

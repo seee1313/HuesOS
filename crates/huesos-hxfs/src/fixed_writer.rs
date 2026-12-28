@@ -1155,6 +1155,24 @@ impl<
         crate::compression::decompress_hxc_with_dict(frame, dict_id, dict_bytes, out)
     }
 
+    /// HxFS v8.1 helper: rebuild and verify a zero-heap multi-level B+-tree
+    /// over caller-supplied `(key, val)` pairs (handles splits, borrows, merges,
+    /// and invariant checks without touching the heap).
+    pub fn rebalance_btree_index(
+        entries: &[(u64, u64)],
+        delete_keys: &[u64],
+    ) -> Result<(usize, usize), crate::btree::BTreeError> {
+        let mut tree = crate::btree::BPlusTree::<256, 4, 5>::new()?;
+        for &(k, v) in entries {
+            let _ = tree.insert(k, v)?;
+        }
+        for &dk in delete_keys {
+            let _ = tree.delete(dk)?;
+        }
+        tree.verify_invariants()?;
+        Ok((tree.len(), tree.height()))
+    }
+
     /// Stage F: store `data` as an immutable Hxblob object.
     ///
     /// The content hash (SHA-256) is the object's identity: a

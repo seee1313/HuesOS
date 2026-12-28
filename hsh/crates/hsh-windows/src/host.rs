@@ -18,7 +18,7 @@ use crate::builtins::{
     builtin_caps_table, builtin_env_table, builtin_help, builtin_ls, builtin_ps,
     ls_args_are_structured, BUILTIN_NAMES,
 };
-use crate::ffi::RestrictedToken;
+use crate::ffi::{AppContainerProfile, RestrictedToken};
 use crate::job::{plan_for_caps, CapsPlan, JobObject, JobPolicy};
 use crate::paths;
 
@@ -394,9 +394,23 @@ impl ShellHost for WindowsHost {
             };
             let cwd_str = self.cwd.to_string_lossy().into_owned();
             let job = self.current_job_object_for(caps_plan.job_policy);
-            match RestrictedToken::create_low_integrity()
-                .and_then(|tok| tok.spawn_captured(&cmdline, Some(&cwd_str), job.as_native()))
-            {
+            let strict = self.strict_caps_enabled();
+            let ac_res = AppContainerProfile::create_or_derive("HuesOS.Hsh.Sandbox")
+                .and_then(|ac| ac.spawn_captured(&cmdline, Some(&cwd_str), job.as_native()));
+            let result = match ac_res {
+                Ok(ok) => Ok(ok),
+                Err(ac_err) if strict => {
+                    return ExecOutcome::err(
+                        126,
+                        format!(
+                            "hsh: AppContainer spawn failed in strict mode for '{name}' (Win32/HRESULT 0x{ac_err:08x})"
+                        ),
+                    );
+                }
+                Err(_) => RestrictedToken::create_low_integrity()
+                    .and_then(|tok| tok.spawn_captured(&cmdline, Some(&cwd_str), job.as_native())),
+            };
+            match result {
                 Ok((code, out_bytes, err_bytes)) => {
                     let stderr =
                         String::from(paths::strip_crlf(&String::from_utf8_lossy(&err_bytes)));
@@ -411,7 +425,7 @@ impl ShellHost for WindowsHost {
                     return ExecOutcome::err(
                         126,
                         format!(
-                            "hsh: Low-IL RestrictedToken spawn failed for '{name}' (Win32 error {win_err})"
+                            "hsh: AppContainer/Low-IL spawn failed for '{name}' (Win32 error {win_err})"
                         ),
                     );
                 }

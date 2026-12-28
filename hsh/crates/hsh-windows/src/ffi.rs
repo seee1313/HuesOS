@@ -96,8 +96,25 @@ mod imp {
         peak_job_memory_used: UlongPtr,
     }
 
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateAppContainerProfile(
+            psz_app_container_name: *const u16,
+            psz_display_name: *const u16,
+            psz_description: *const u16,
+            p_capabilities: *const c_void,
+            dw_capability_count: Dword,
+            pp_sid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
+        fn DeriveAppContainerSidFromAppContainerName(
+            psz_app_container_name: *const u16,
+            ppsid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
+    }
+
     #[link(name = "advapi32")]
     extern "system" {
+        fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
         fn OpenProcessToken(
             process_handle: Handle,
             desired_access: Dword,
@@ -184,6 +201,20 @@ mod imp {
     }
 
     #[repr(C)]
+    struct SecurityCapabilities {
+        app_container_sid: *mut c_void,
+        capabilities: *mut c_void,
+        capability_count: Dword,
+        reserved: Dword,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy)]
     struct ProcessInformation {
         h_process: Handle,
@@ -207,6 +238,34 @@ mod imp {
         ) -> Bool;
         fn SetHandleInformation(h_object: Handle, dw_mask: Dword, dw_flags: Dword) -> Bool;
         fn ResumeThread(h_thread: Handle) -> Dword;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: Dword,
+            dw_flags: Dword,
+            lp_size: *mut usize,
+        ) -> Bool;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: Dword,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> Bool;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: Bool,
+            dw_creation_flags: Dword,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoExW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
         fn GetStdHandle(n_std_handle: Dword) -> Handle;
         fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut Dword) -> Bool;
         fn SetConsoleMode(h_console_handle: Handle, dw_mode: Dword) -> Bool;
@@ -618,6 +677,243 @@ mod imp {
         RestrictedToken::create_low_integrity().is_ok()
     }
 
+    /// RAII handle to a Windows AppContainer SID (`userenv.dll`).
+    #[allow(dead_code)]
+    pub struct AppContainerProfile {
+        sid: *mut c_void,
+    }
+
+    impl AppContainerProfile {
+        /// Create or derive a persistent AppContainer profile by name.
+        #[allow(dead_code)]
+        pub fn create_or_derive(name: &str) -> Result<Self, u32> {
+            const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+            let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let desc_w: Vec<u16> = "HuesOS hsh sandbox\0".encode_utf16().collect();
+            let mut sid: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                CreateAppContainerProfile(
+                    name_w.as_ptr(),
+                    name_w.as_ptr(),
+                    desc_w.as_ptr(),
+                    ptr::null(),
+                    0,
+                    &mut sid,
+                )
+            };
+            if hr == 0 && !sid.is_null() {
+                return Ok(Self { sid });
+            }
+            if hr == HRESULT_ALREADY_EXISTS {
+                let hr2 =
+                    unsafe { DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut sid) };
+                if hr2 == 0 && !sid.is_null() {
+                    return Ok(Self { sid });
+                }
+                return Err(hr2 as u32);
+            }
+            Err(hr as u32)
+        }
+
+        /// Spawn `cmdline` inside this AppContainer with captured stdout/stderr
+        /// pipes and optional pre-resume `JobObject` attachment.
+        ///
+        /// Zero capabilities are attached, denying outbound networking
+        /// (`internetClient`) and unrestricted host filesystem writes.
+        #[allow(dead_code)]
+        pub fn spawn_captured(
+            &self,
+            cmdline: &str,
+            cwd: Option<&str>,
+            job: Option<&NativeJob>,
+        ) -> Result<(u32, Vec<u8>, Vec<u8>), u32> {
+            const INFINITE: Dword = 0xFFFF_FFFF;
+            const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
+            const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+            const CREATE_SUSPENDED: Dword = 0x0000_0004;
+            const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
+            const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+
+            fn read_pipe_all(handle_addr: usize) -> Vec<u8> {
+                let h = handle_addr as Handle;
+                let mut out = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let mut read: Dword = 0;
+                    let ok = unsafe {
+                        ReadFile(
+                            h,
+                            buf.as_mut_ptr().cast::<c_void>(),
+                            buf.len() as Dword,
+                            &mut read,
+                            ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 || read == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read as usize]);
+                }
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                out
+            }
+
+            let mut attr_size: usize = 0;
+            let _ =
+                unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size) };
+            if attr_size == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            let mut attr_buf = vec![0u64; attr_size.div_ceil(8)];
+            let attr_list = attr_buf.as_mut_ptr().cast::<c_void>();
+            if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            let caps = SecurityCapabilities {
+                app_container_sid: self.sid,
+                capabilities: ptr::null_mut(),
+                capability_count: 0,
+                reserved: 0,
+            };
+            let ok_upd = unsafe {
+                UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&caps as *const SecurityCapabilities).cast::<c_void>(),
+                    std::mem::size_of::<SecurityCapabilities>(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if ok_upd == 0 {
+                let e = unsafe { GetLastError() };
+                unsafe { DeleteProcThreadAttributeList(attr_list) };
+                return Err(e);
+            }
+
+            let mut sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+                lp_security_descriptor: ptr::null_mut(),
+                b_inherit_handle: 1,
+            };
+            let mut out_r: Handle = ptr::null_mut();
+            let mut out_w: Handle = ptr::null_mut();
+            if unsafe { CreatePipe(&mut out_r, &mut out_w, &mut sa, 0) } == 0 {
+                let e = unsafe { GetLastError() };
+                unsafe { DeleteProcThreadAttributeList(attr_list) };
+                return Err(e);
+            }
+            let _ = unsafe { SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0) };
+            let mut err_r: Handle = ptr::null_mut();
+            let mut err_w: Handle = ptr::null_mut();
+            if unsafe { CreatePipe(&mut err_r, &mut err_w, &mut sa, 0) } == 0 {
+                let e = unsafe { GetLastError() };
+                unsafe {
+                    let _ = CloseHandle(out_r);
+                    let _ = CloseHandle(out_w);
+                    DeleteProcThreadAttributeList(attr_list);
+                }
+                return Err(e);
+            }
+            let _ = unsafe { SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0) };
+
+            let mut cmd_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+            let cwd_w: Option<Vec<u16>> =
+                cwd.map(|s| s.encode_utf16().chain(std::iter::once(0)).collect());
+            let mut si_ex = StartupInfoExW {
+                startup_info: StartupInfoW {
+                    cb: std::mem::size_of::<StartupInfoExW>() as Dword,
+                    lp_reserved: ptr::null_mut(),
+                    lp_desktop: ptr::null_mut(),
+                    lp_title: ptr::null_mut(),
+                    dw_x: 0,
+                    dw_y: 0,
+                    dw_x_size: 0,
+                    dw_y_size: 0,
+                    dw_x_count_chars: 0,
+                    dw_y_count_chars: 0,
+                    dw_fill_attribute: 0,
+                    dw_flags: STARTF_USESTDHANDLES,
+                    w_show_window: 0,
+                    cb_reserved2: 0,
+                    lp_reserved2: ptr::null_mut(),
+                    h_std_input: unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+                    h_std_output: out_w,
+                    h_std_error: err_w,
+                },
+                lp_attribute_list: attr_list,
+            };
+            let mut pi = ProcessInformation {
+                h_process: ptr::null_mut(),
+                h_thread: ptr::null_mut(),
+                dw_process_id: 0,
+                dw_thread_id: 0,
+            };
+            let ok = unsafe {
+                CreateProcessW(
+                    ptr::null(),
+                    cmd_w.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    1,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                    ptr::null_mut(),
+                    cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                    &mut si_ex,
+                    &mut pi,
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(out_w);
+                let _ = CloseHandle(err_w);
+                DeleteProcThreadAttributeList(attr_list);
+            }
+            if ok == 0 {
+                let e = unsafe { GetLastError() };
+                unsafe {
+                    let _ = CloseHandle(out_r);
+                    let _ = CloseHandle(err_r);
+                }
+                return Err(e);
+            }
+            if let Some(j) = job {
+                let _ = j.assign_handle(pi.h_process);
+            }
+            unsafe {
+                let _ = ResumeThread(pi.h_thread);
+            }
+            let out_addr = out_r as usize;
+            let err_addr = err_r as usize;
+            let t_out = std::thread::spawn(move || read_pipe_all(out_addr));
+            let t_err = std::thread::spawn(move || read_pipe_all(err_addr));
+            unsafe {
+                let _ = WaitForSingleObject(pi.h_process, INFINITE);
+            }
+            let mut exit_code: Dword = 1;
+            unsafe {
+                let _ = GetExitCodeProcess(pi.h_process, &mut exit_code);
+                let _ = CloseHandle(pi.h_thread);
+                let _ = CloseHandle(pi.h_process);
+            }
+            let stdout = t_out.join().unwrap_or_default();
+            let stderr = t_err.join().unwrap_or_default();
+            Ok((exit_code, stdout, stderr))
+        }
+    }
+
+    impl Drop for AppContainerProfile {
+        fn drop(&mut self) {
+            if !self.sid.is_null() {
+                unsafe {
+                    let _ = FreeSid(self.sid);
+                }
+            }
+        }
+    }
+
     pub fn stdin_is_tty() -> bool {
         let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if h.is_null() || h == INVALID_HANDLE_VALUE {
@@ -839,6 +1135,26 @@ mod imp {
         false
     }
 
+    #[allow(dead_code)]
+    pub struct AppContainerProfile;
+
+    impl AppContainerProfile {
+        #[allow(dead_code)]
+        pub fn create_or_derive(_name: &str) -> Result<Self, u32> {
+            Err(1)
+        }
+
+        #[allow(dead_code)]
+        pub fn spawn_captured(
+            &self,
+            _cmdline: &str,
+            _cwd: Option<&str>,
+            _job: Option<&NativeJob>,
+        ) -> Result<(u32, Vec<u8>, Vec<u8>), u32> {
+            Err(1)
+        }
+    }
+
     pub fn stdin_is_tty() -> bool {
         false
     }
@@ -890,5 +1206,6 @@ mod imp {
 
 pub use imp::{
     current_integrity_rid, current_pid, enable_virtual_terminal, low_integrity_token_available,
-    stdin_is_tty, stdout_is_tty, terminal_cols, NativeJob, RawConsoleGuard, RestrictedToken,
+    stdin_is_tty, stdout_is_tty, terminal_cols, AppContainerProfile, NativeJob, RawConsoleGuard,
+    RestrictedToken,
 };
