@@ -18,8 +18,50 @@ use crate::builtins::{
     builtin_caps_table, builtin_env_table, builtin_help, builtin_ls, builtin_ps,
     ls_args_are_structured, BUILTIN_NAMES,
 };
+use crate::ffi::RestrictedToken;
 use crate::job::{plan_for_caps, CapsPlan, JobObject, JobPolicy};
 use crate::paths;
+
+/// Format a program path and arguments into a Win32 `CreateProcessW` command line.
+pub fn quote_windows_cmdline(program: &str, args: &[String]) -> String {
+    fn push_quoted(out: &mut String, part: &str) {
+        if !part.is_empty() && !part.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+            out.push_str(part);
+            return;
+        }
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in part.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+
+    let mut out = String::new();
+    push_quoted(&mut out, program);
+    for arg in args {
+        out.push(' ');
+        push_quoted(&mut out, arg);
+    }
+    out
+}
 
 const HISTORY_MAX_ENTRIES: usize = 1000;
 
@@ -332,6 +374,48 @@ impl ShellHost for WindowsHost {
             "true" => return ExecOutcome::ok_text(""),
             "false" => return outcome_with_status(1, String::new(), String::new()),
             _ => {}
+        }
+
+        if caps_plan.wants_low_integrity() && cfg!(windows) && stdin.is_none() && capture_output {
+            let resolved = match paths::resolve_command(name, &self.cwd, &self.exported_vars) {
+                Some(r) => r,
+                None => return ExecOutcome::err(127, format!("hsh: '{name}': command not found")),
+            };
+            let cmdline = if resolved.via_cmd_exe {
+                let comspec = self.exported_var("COMSPEC").unwrap_or("cmd.exe");
+                let mut cmd_args = vec![
+                    String::from("/C"),
+                    resolved.path.to_string_lossy().into_owned(),
+                ];
+                cmd_args.extend(args.iter().cloned());
+                quote_windows_cmdline(comspec, &cmd_args)
+            } else {
+                quote_windows_cmdline(&resolved.path.to_string_lossy(), args)
+            };
+            let cwd_str = self.cwd.to_string_lossy().into_owned();
+            let job = self.current_job_object_for(caps_plan.job_policy);
+            match RestrictedToken::create_low_integrity()
+                .and_then(|tok| tok.spawn_captured(&cmdline, Some(&cwd_str), job.as_native()))
+            {
+                Ok((code, out_bytes, err_bytes)) => {
+                    let stderr =
+                        String::from(paths::strip_crlf(&String::from_utf8_lossy(&err_bytes)));
+                    let stdout = if out_bytes.is_empty() && !stderr.is_empty() {
+                        stderr.clone()
+                    } else {
+                        String::from(paths::strip_crlf(&String::from_utf8_lossy(&out_bytes)))
+                    };
+                    return outcome_with_status(code as i32, stdout, stderr);
+                }
+                Err(win_err) => {
+                    return ExecOutcome::err(
+                        126,
+                        format!(
+                            "hsh: Low-IL RestrictedToken spawn failed for '{name}' (Win32 error {win_err})"
+                        ),
+                    );
+                }
+            }
         }
 
         let mut cmd = match self.build_command(name, args) {
@@ -657,5 +741,22 @@ impl ShellHost for WindowsHost {
     fn is_structured_command(&self, name: &str, args: &[String]) -> bool {
         matches!(name, "ps" | "env" | "caps")
             || ((name == "ls" || name == "dir") && ls_args_are_structured(args))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_windows_cmdline_with_spaces_and_quotes() {
+        let cmd = quote_windows_cmdline(
+            r"C:\Program Files\App\tool.exe",
+            &[String::from("plain"), String::from(r#"a "b" c\"#)],
+        );
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\App\tool.exe" plain "a \"b\" c\\""#
+        );
     }
 }
