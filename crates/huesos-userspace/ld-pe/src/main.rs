@@ -40,6 +40,7 @@ use huesos_pe::win64_abi::{
     TLS_MINIMUM_AVAILABLE, TLS_OUT_OF_INDEXES, TRUE, TRUNCATE_EXISTING, WAIT_FAILED, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
+use huesos_pe::HuesosPeSyscallFn;
 use huesos_pe::{
     apply_base_relocations, eq_dll_name_ignore_ascii_case, is_forbidden_win64_dll_in_native,
     lookup_runtime_function, parse_import_binding, parse_import_descriptor, parse_tls_directory,
@@ -888,25 +889,13 @@ fn pe_loader_main() -> i32 {
     // and passes a stack-allocated `HuesosPeBootInfo` with `canvas_syscall` in
     // `rdi` (`extern "sysv64"`).
     let mut arg_slices = [HuesosPeArgSlice::EMPTY; HUESOS_PE_MAX_ARGV];
-    let (exe_base, main_teb, native_boot) = if backend == PeBackend::HuesosNative {
+    let (exe_base, main_teb, native_meta) = if backend == PeBackend::HuesosNative {
         let Some((base, image_size, argc)) =
             prepare_huesos_native_pe(&exe_name, exe_bytes, &mut arg_slices)
         else {
             return 127;
         };
-        let info = HuesosPeBootInfo::new(
-            base,
-            image_size,
-            argc,
-            arg_slices.as_ptr(),
-            0,
-            Some(canvas_syscall),
-        );
-        if info.validate().is_err() {
-            eprintln!("ld-pe: failed validating HuesosPeBootInfo for {exe_name}");
-            return 127;
-        }
-        (base, 0usize, Some(info))
+        (base, None, Some((image_size, argc)))
     } else {
         // Backend 1 (`IMAGE_SUBSYSTEM_WINDOWS_CUI` / `WINDOWS_GUI` / `NATIVE`):
         // Ensure `ntdll.dll` and `kernel32.dll` are loaded first in canonical NT order.
@@ -945,7 +934,7 @@ fn pe_loader_main() -> i32 {
             free_thread_teb(teb);
             return 127;
         }
-        (base, teb, None)
+        (base, Some(teb), None)
     };
 
     let exe_entry_rva = {
@@ -958,8 +947,8 @@ fn pe_loader_main() -> i32 {
     };
     if exe_entry_rva == 0 {
         eprintln!("ld-pe: executable has zero AddressOfEntryPoint");
-        if main_teb != 0 {
-            free_thread_teb(main_teb);
+        if let Some(teb) = main_teb {
+            free_thread_teb(teb);
         }
         return 127;
     }
@@ -967,20 +956,37 @@ fn pe_loader_main() -> i32 {
     let entry_va = exe_base.wrapping_add(u64::from(exe_entry_rva)) as usize;
     // SAFETY: `entry_va` is the mapped, relocated, W^X-enforced entry point of
     // the verified `.exe` (either Backend 2 `extern "sysv64"` taking
-    // `&HuesosPeBootInfo` or Backend 1 `extern "win64"`).
+    // `&HuesosPeBootInfo` with `canvas_syscall` or Backend 1 `extern "win64"`).
+    // `canvas_syscall` uses the SysV AMD64 C ABI with 6 integer args and returns `i64`.
     let code = unsafe {
-        if let Some(ref info) = native_boot {
+        if let Some((image_size, argc)) = native_meta {
+            let syscall_fn: HuesosPeSyscallFn = core::mem::transmute::<
+                unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> i64,
+                HuesosPeSyscallFn,
+            >(canvas_syscall);
+            let info = HuesosPeBootInfo::new(
+                exe_base,
+                image_size,
+                argc,
+                arg_slices.as_ptr(),
+                0,
+                Some(syscall_fn),
+            );
+            if info.validate().is_err() {
+                eprintln!("ld-pe: failed validating HuesosPeBootInfo for {exe_name}");
+                return 127;
+            }
             let entry: HuesosNativePeEntryFn = core::mem::transmute(entry_va);
-            entry(info) as u32
+            entry(&info) as u32
         } else {
             let entry: ExeEntryFn = core::mem::transmute(entry_va);
             entry()
         }
     };
 
-    if native_boot.is_none() {
+    if let Some(teb) = main_teb {
         notify_thread_lifecycle(DLL_PROCESS_DETACH);
-        free_thread_teb(main_teb);
+        free_thread_teb(teb);
     }
     code as i32
 }
