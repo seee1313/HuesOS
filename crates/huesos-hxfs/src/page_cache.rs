@@ -629,6 +629,47 @@ pub fn decode_hxc_seek_unit_into_cache<const N: usize>(
     Ok(stats)
 }
 
+/// Read-path entrypoint for `SEK1` compressed extents: returns `block_index`
+/// directly from `cache` on a hit, otherwise decodes the containing folio
+/// window (`folio_blocks` wide) in one pass via [`decode_hxc_seek_unit_into_cache`]
+/// and copies the requested 4 KiB block into `out`.
+#[cfg(any(feature = "compression-hxc", feature = "compression-engines"))]
+#[allow(clippy::too_many_arguments)]
+pub fn read_or_decode_hxc_seek_block<const N: usize>(
+    cache: &mut FixedPageCache<N>,
+    volume_id: u64,
+    extent_physical_block: u64,
+    payload: &[u8],
+    seek_table: &[u8],
+    block_index: usize,
+    folio_blocks: usize,
+    out: &mut [u8; BLOCK_SIZE],
+) -> Result<bool, crate::compression::CompressionError> {
+    if cache.lookup(volume_id, extent_physical_block, block_index as u32, out) {
+        return Ok(true);
+    }
+    let view = huesos_hxc::SeekTableView::parse(seek_table)
+        .map_err(|_| crate::compression::CompressionError::BadChecksum)?;
+    if block_index >= view.block_count() || folio_blocks == 0 {
+        return Err(crate::compression::CompressionError::BadExtent);
+    }
+    let start = (block_index / folio_blocks) * folio_blocks;
+    let count = (view.block_count() - start).min(folio_blocks);
+    let _ = decode_hxc_seek_unit_into_cache(
+        cache,
+        volume_id,
+        extent_physical_block,
+        payload,
+        seek_table,
+        start,
+        count,
+    )?;
+    if !cache.lookup(volume_id, extent_physical_block, block_index as u32, out) {
+        return Err(crate::compression::CompressionError::BadExtent);
+    }
+    Ok(false)
+}
+
 #[cfg(all(
     test,
     any(feature = "compression-hxc", feature = "compression-engines")
@@ -680,6 +721,34 @@ mod folio_tests {
             assert_eq!(&out[..], &input[idx * BLOCK_SIZE..(idx + 1) * BLOCK_SIZE]);
         }
         assert!(!cache.lookup(vol, phys, 0, &mut out));
+
+        // Read-path entrypoint: cache hit on decoded folio, miss->decode on fresh cache.
+        let hit = read_or_decode_hxc_seek_block(
+            &mut cache,
+            vol,
+            phys,
+            &payload[..pay_len],
+            &seek[..seek_len],
+            2,
+            2,
+            &mut out,
+        )?;
+        assert!(hit);
+        assert_eq!(&out[..], &input[BLOCK_SIZE * 2..BLOCK_SIZE * 3]);
+
+        let mut cold_cache = FixedPageCache::<8>::new();
+        let hit_cold = read_or_decode_hxc_seek_block(
+            &mut cold_cache,
+            vol,
+            phys,
+            &payload[..pay_len],
+            &seek[..seek_len],
+            0,
+            2,
+            &mut out,
+        )?;
+        assert!(!hit_cold);
+        assert_eq!(&out[..], &input[..BLOCK_SIZE]);
 
         // Corrupt seek table CRC must fail closed before inserting anything.
         seek[seek_len - 1] ^= 0x01;

@@ -1,6 +1,6 @@
 # HxFS v6: policy roots and 64-bit generations
 
-Status: **implemented; host migration and QEMU encrypted-volume gates active**.
+Status: **superseded by HxFS v9 (`FORMAT_VERSION = 9`); v6/v7/v8 mount read-only and migrate journaled to v9**.
 
 ## Why v6 exists
 

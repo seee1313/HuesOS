@@ -5,7 +5,8 @@ use huesos_hxfs::crypto::{EncryptionPolicy, KeyProvider, ALGORITHM_AES_XTS, DATA
 use huesos_hxfs::fixed_writer::FixedHxfsWriter;
 use huesos_hxfs::format::{
     BLOCK_SIZE, FEATURE_INCOMPAT_V8_HXC_SEEK_DIR, FEATURE_RO_COMPAT_CHECKSUM_TREE, FORMAT_VERSION,
-    LEGACY_FORMAT_VERSION, V7_LEGACY_FORMAT_VERSION, V8_TARGET_FORMAT_VERSION,
+    LEGACY_FORMAT_VERSION, V7_LEGACY_FORMAT_VERSION, V8_LEGACY_FORMAT_VERSION,
+    V8_TARGET_FORMAT_VERSION,
 };
 use huesos_hxfs::reader::BlockReader;
 use huesos_hxfs::recovery::BlockStore;
@@ -127,7 +128,10 @@ fn migrate(mut options: Options) -> Result<(), String> {
         clear_optional_key(&mut options.key);
         return Ok(());
     }
-    if version != LEGACY_FORMAT_VERSION && version != V7_LEGACY_FORMAT_VERSION {
+    if version != LEGACY_FORMAT_VERSION
+        && version != V7_LEGACY_FORMAT_VERSION
+        && version != V8_LEGACY_FORMAT_VERSION
+    {
         clear_optional_key(&mut options.key);
         return Err(format!("unsupported source format v{version}"));
     }

@@ -581,11 +581,43 @@ impl<
         self.legacy_read_only = false;
         self.superblock.format_version = FORMAT_VERSION;
         self.superblock.type_system_version = TYPE_SYSTEM_VERSION;
-        self.superblock.incompatible_features |=
-            FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR;
+        self.superblock.incompatible_features |= FEATURE_INCOMPAT_V6_POLICY_TABLES_AND_GENERATION
+            | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR
+            | FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE;
         self.superblock.ro_compatible_features |= FEATURE_RO_COMPAT_CHECKSUM_TREE;
         self.dirty = true;
         self.publish_checkpoint()
+    }
+
+    /// Explicitly migrate a compatibility-mounted v6, v7, or v8 volume to HxFS v9.
+    pub fn migrate_legacy_to_v9(
+        &mut self,
+        encryption_policies: &[crate::crypto::EncryptionPolicy],
+        compression_policies: &[crate::compression::CompressionPolicy],
+    ) -> FixedResult<u64> {
+        self.migrate_legacy_to_v8(encryption_policies, compression_policies)
+    }
+
+    /// HxFS v9 helper: encode an on-disk `BTIN` multi-level B+-tree internal
+    /// node block (for `height >= 3` object/extent/quota/storage trees).
+    pub fn build_btree_internal_block(
+        tree_kind: u16,
+        level: u16,
+        keys: &[u64],
+        child_lbas: &[u64],
+        lba: u64,
+        owner_volume_id: u64,
+    ) -> FixedResult<[u8; BLOCK_SIZE]> {
+        let mut payload = [0u8; BLOCK_SIZE - HEADER_BYTES];
+        let used =
+            crate::btree::encode_internal_block(tree_kind, level, keys, child_lbas, &mut payload)
+                .map_err(|_| HxfsError::BadBlock)?;
+        Ok(make_metadata_block(
+            BLOCK_TYPE_BTREE_INTERNAL,
+            owner_volume_id,
+            lba,
+            &payload[..used],
+        ))
     }
 
     /// Compatibility alias kept for callers migrating legacy images to the
@@ -1224,7 +1256,7 @@ impl<
     #[cfg(feature = "hxblob")]
     pub fn put_blob(&mut self, data: &[u8]) -> FixedResult<BlobHash> {
         self.ensure_mutable_v6()?;
-        let hash = sha256(data);
+        let hash = self.content_hash(data);
         if self.hxblob_index.lookup(&hash).is_ok() {
             return Err(HxfsError::AlreadyExists);
         }
@@ -1353,8 +1385,10 @@ impl<
     #[cfg(feature = "hxblob")]
     pub fn gc_blobs(&mut self) -> FixedResult<GcReport> {
         self.ensure_mutable_v6()?;
-        let mut report = GcReport::default();
-        report.considered = self.hxblob_index.record_count() as u64;
+        let mut report = GcReport {
+            considered: self.hxblob_index.record_count() as u64,
+            ..Default::default()
+        };
         let zero_refs: alloc::vec::Vec<BlobHash> = self
             .hxblob_index
             .records()
@@ -1433,7 +1467,7 @@ impl<
     /// the hash function and risk it drifting from this one.
     #[cfg(feature = "hxblob")]
     pub fn content_hash(&self, data: &[u8]) -> BlobHash {
-        sha256(data)
+        crate::hxblob_fast_hash::blake3_hash(data)
     }
 
     /// Metadata for a stored blob: its object id and byte length.
@@ -1504,9 +1538,8 @@ impl<
     /// scrub.
     #[cfg(feature = "hxblob")]
     pub fn verify_blob(&mut self, hash: &BlobHash) -> FixedResult<bool> {
-        use sha2::{Digest, Sha256};
         let (_, size) = self.blob_info(hash)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = crate::hxblob_fast_hash::Blake3Hasher::new();
         let mut buf = [0u8; BLOCK_SIZE];
         let mut offset = 0u64;
         while offset < size {
@@ -7090,7 +7123,8 @@ fn make_superblock_block(
     payload[104..112].copy_from_slice(
         &(BASE_INCOMPAT_FEATURES
             | FEATURE_INCOMPAT_QUOTA_ENFORCEMENT
-            | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR)
+            | FEATURE_INCOMPAT_V8_HXC_SEEK_DIR
+            | FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE)
             .to_le_bytes(),
     );
     payload[112..116].copy_from_slice(&root_state.to_le_bytes());
@@ -7232,18 +7266,6 @@ fn read_u64(bytes: &[u8], offset: usize) -> FixedResult<u64> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(feature = "hxblob")]
-/// Stage F: SHA-256 of `data` (content hash for Hxblob).
-fn sha256(data: &[u8]) -> BlobHash {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&digest);
-    hash
-}
 
 #[cfg(feature = "hxblob")]
 /// Stage F: lowercase hex encoding (used for blob file names).

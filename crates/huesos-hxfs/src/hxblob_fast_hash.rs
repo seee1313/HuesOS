@@ -257,6 +257,87 @@ pub fn blake3_verify(input: &[u8], expected: &[u8; BLAKE3_OUT_LEN]) -> bool {
     diff == 0
 }
 
+/// Zero-heap streaming BLAKE3-256 hasher (max `2^54` chunks, fixed stack buffer).
+pub struct Blake3Hasher {
+    cv_stack: [[u32; 8]; 54],
+    stack_len: usize,
+    chunk_buf: [u8; BLAKE3_CHUNK_LEN],
+    chunk_len: usize,
+    chunks_compressed: u64,
+}
+
+impl Default for Blake3Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Blake3Hasher {
+    /// Construct a fresh streaming BLAKE3-256 hasher.
+    pub const fn new() -> Self {
+        Self {
+            cv_stack: [[0u32; 8]; 54],
+            stack_len: 0,
+            chunk_buf: [0u8; BLAKE3_CHUNK_LEN],
+            chunk_len: 0,
+            chunks_compressed: 0,
+        }
+    }
+
+    fn push_cv(&mut self, mut new_cv: [u32; 8]) {
+        self.chunks_compressed += 1;
+        let mut total = self.chunks_compressed;
+        while (total & 1) == 0 && self.stack_len > 0 {
+            self.stack_len -= 1;
+            new_cv = parent_cv(self.cv_stack[self.stack_len], new_cv, false);
+            total >>= 1;
+        }
+        if self.stack_len < self.cv_stack.len() {
+            self.cv_stack[self.stack_len] = new_cv;
+            self.stack_len += 1;
+        }
+    }
+
+    /// Feed an arbitrary slice into the streaming Merkle hash.
+    pub fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            // Only flush a full buffered chunk once more bytes arrive, so
+            // `finalize` can mark the final single chunk with `FLAG_ROOT`.
+            if self.chunk_len == BLAKE3_CHUNK_LEN {
+                let cv = chunk_cv(self.chunks_compressed, &self.chunk_buf, false);
+                self.push_cv(cv);
+                self.chunk_len = 0;
+            }
+            let take = (BLAKE3_CHUNK_LEN - self.chunk_len).min(input.len());
+            self.chunk_buf[self.chunk_len..self.chunk_len + take].copy_from_slice(&input[..take]);
+            self.chunk_len += take;
+            input = &input[take..];
+        }
+    }
+
+    /// Finalize and return the 32-byte BLAKE3-256 digest without allocation.
+    pub fn finalize(&self) -> [u8; BLAKE3_OUT_LEN] {
+        let is_single_chunk = self.chunks_compressed == 0;
+        let mut new_cv = chunk_cv(
+            self.chunks_compressed,
+            &self.chunk_buf[..self.chunk_len],
+            is_single_chunk,
+        );
+        if is_single_chunk {
+            return digest_bytes(new_cv);
+        }
+        let mut sp = self.stack_len;
+        while sp > 1 {
+            sp -= 1;
+            new_cv = parent_cv(self.cv_stack[sp], new_cv, false);
+        }
+        if sp == 1 {
+            new_cv = parent_cv(self.cv_stack[0], new_cv, true);
+        }
+        digest_bytes(new_cv)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +393,53 @@ mod tests {
         let d3 = blake3_hash(&buf3);
         assert!(blake3_verify(&buf3, &d3));
         assert_ne!(d3, digest_4k);
+    }
+
+    #[test]
+    fn deterministic_zero_heap_fuzz_blake3_avalanche_and_determinism() {
+        let mut rng = 0xB1A3_2560_9E37_79B9u64;
+        let mut buf = [0u8; 2049];
+        for iter in 0..64usize {
+            let len = (iter * 37) % buf.len();
+            for b in &mut buf[..len] {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            let d1 = blake3_hash(&buf[..len]);
+            let d2 = blake3_hash(&buf[..len]);
+            assert_eq!(d1, d2);
+            if len > 0 {
+                let idx = iter % len;
+                buf[idx] ^= 0x80;
+                let d_flip = blake3_hash(&buf[..len]);
+                assert_ne!(d1, d_flip);
+                assert!(!blake3_verify(&buf[..len], &d1));
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_blake3_hasher_matches_oneshot_across_chunk_boundaries() {
+        let mut buf = [0u8; 5000];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i * 37) % 251) as u8;
+        }
+        for &len in &[
+            0usize, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 3072, 4096, 5000,
+        ] {
+            let expected = blake3_hash(&buf[..len]);
+            for &step in &[1usize, 7, 64, 513, 1024, 4096] {
+                let mut h = Blake3Hasher::new();
+                let mut off = 0usize;
+                while off < len {
+                    let end = (off + step).min(len);
+                    h.update(&buf[off..end]);
+                    off = end;
+                }
+                assert_eq!(h.finalize(), expected, "mismatch len={len} step={step}");
+            }
+        }
     }
 }

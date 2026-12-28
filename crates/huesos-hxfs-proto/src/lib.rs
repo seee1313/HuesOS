@@ -481,6 +481,95 @@ mod tests {
         rbuf[1] = 1; // non-zero reserved byte
         assert_eq!(CrossVolumeQuotaRequest::decode(&rbuf), None);
     }
+
+    #[test]
+    fn dispatch_cross_volume_quota_frame_handles_get_set_transfer() {
+        use huesos_hxfs::quota::{CrossVolumeQuotaPool, VolumeQuota, VolumeUsage};
+
+        let mut pool = CrossVolumeQuotaPool::<4>::new();
+        assert!(pool
+            .register(
+                10,
+                VolumeQuota {
+                    max_physical_bytes: 16_384,
+                    max_objects: 8,
+                },
+                VolumeUsage {
+                    physical_bytes: 4_096,
+                    objects: 2,
+                },
+            )
+            .is_ok());
+        assert!(pool
+            .register(
+                20,
+                VolumeQuota {
+                    max_physical_bytes: 4_096,
+                    max_objects: 4,
+                },
+                VolumeUsage {
+                    physical_bytes: 0,
+                    objects: 0,
+                },
+            )
+            .is_ok());
+
+        let mut req_buf = [0u8; CROSS_VOLUME_QUOTA_REQUEST_BYTES];
+        let mut resp_buf = [0u8; CROSS_VOLUME_QUOTA_RECORD_BYTES];
+        let xfer = CrossVolumeQuotaRequest {
+            op: CrossVolumeQuotaOp::Transfer,
+            src_volume_id: 10,
+            dst_volume_id: 20,
+            bytes: 4_096,
+            objects: 2,
+        };
+        assert_eq!(xfer.encode(&mut req_buf), Some(40));
+        assert_eq!(
+            dispatch_cross_volume_quota_frame(&mut pool, &req_buf, &mut resp_buf),
+            Ok(40)
+        );
+        let rec = CrossVolumeQuotaRecord::decode(&resp_buf);
+        assert_eq!(rec.map(|r| r.max_bytes), Some(12_288));
+        assert_eq!(rec.map(|r| r.max_objects), Some(6));
+        assert_eq!(
+            pool.get(20).map(|e| e.quota.max_physical_bytes),
+            Some(8_192)
+        );
+
+        let set = CrossVolumeQuotaRequest {
+            op: CrossVolumeQuotaOp::Set,
+            src_volume_id: 20,
+            dst_volume_id: 0,
+            bytes: 10_240,
+            objects: 10,
+        };
+        assert_eq!(set.encode(&mut req_buf), Some(40));
+        assert_eq!(
+            dispatch_cross_volume_quota_frame(&mut pool, &req_buf, &mut resp_buf),
+            Ok(40)
+        );
+        assert_eq!(
+            CrossVolumeQuotaRecord::decode(&resp_buf).map(|r| r.max_bytes),
+            Some(10_240)
+        );
+
+        let get = CrossVolumeQuotaRequest {
+            op: CrossVolumeQuotaOp::Get,
+            src_volume_id: 20,
+            dst_volume_id: 0,
+            bytes: 0,
+            objects: 0,
+        };
+        assert_eq!(get.encode(&mut req_buf), Some(40));
+        assert_eq!(
+            dispatch_cross_volume_quota_frame(&mut pool, &req_buf, &mut resp_buf),
+            Ok(40)
+        );
+        assert_eq!(
+            CrossVolumeQuotaRecord::decode(&resp_buf).map(|r| r.max_objects),
+            Some(10)
+        );
+    }
 }
 
 /// Wire size of [`CrossVolumeQuotaRecord`].
@@ -629,4 +718,75 @@ impl CrossVolumeQuotaRequest {
             ]),
         })
     }
+}
+
+/// Dispatch a decoded [`CrossVolumeQuotaRequest`] against a zero-heap
+/// [`huesos_hxfs::quota::CrossVolumeQuotaPool`], returning the updated source
+/// volume snapshot on success.
+pub fn dispatch_cross_volume_quota<const N: usize>(
+    pool: &mut huesos_hxfs::quota::CrossVolumeQuotaPool<N>,
+    req: CrossVolumeQuotaRequest,
+) -> Result<CrossVolumeQuotaRecord, huesos_hxfs::quota::QuotaPoolError> {
+    use huesos_hxfs::quota::{QuotaPoolError, VolumeQuota};
+
+    match req.op {
+        CrossVolumeQuotaOp::Get => {
+            let entry = pool
+                .get(req.src_volume_id)
+                .ok_or(QuotaPoolError::NotFound)?;
+            Ok(CrossVolumeQuotaRecord {
+                volume_id: entry.volume_id,
+                max_bytes: entry.quota.max_physical_bytes,
+                max_objects: entry.quota.max_objects,
+                used_bytes: entry.usage.physical_bytes,
+                used_objects: entry.usage.objects,
+            })
+        }
+        CrossVolumeQuotaOp::Set => {
+            pool.set_limits(
+                req.src_volume_id,
+                VolumeQuota {
+                    max_physical_bytes: req.bytes,
+                    max_objects: req.objects,
+                },
+            )?;
+            let entry = pool
+                .get(req.src_volume_id)
+                .ok_or(QuotaPoolError::NotFound)?;
+            Ok(CrossVolumeQuotaRecord {
+                volume_id: entry.volume_id,
+                max_bytes: entry.quota.max_physical_bytes,
+                max_objects: entry.quota.max_objects,
+                used_bytes: entry.usage.physical_bytes,
+                used_objects: entry.usage.objects,
+            })
+        }
+        CrossVolumeQuotaOp::Transfer => {
+            pool.transfer_quota(req.src_volume_id, req.dst_volume_id, req.bytes, req.objects)?;
+            let entry = pool
+                .get(req.src_volume_id)
+                .ok_or(QuotaPoolError::NotFound)?;
+            Ok(CrossVolumeQuotaRecord {
+                volume_id: entry.volume_id,
+                max_bytes: entry.quota.max_physical_bytes,
+                max_objects: entry.quota.max_objects,
+                used_bytes: entry.usage.physical_bytes,
+                used_objects: entry.usage.objects,
+            })
+        }
+    }
+}
+
+/// Zero-heap wire entrypoint: decode a 40-byte request frame, apply it
+/// atomically to `pool`, and encode the 40-byte response record into `out`.
+pub fn dispatch_cross_volume_quota_frame<const N: usize>(
+    pool: &mut huesos_hxfs::quota::CrossVolumeQuotaPool<N>,
+    req_bytes: &[u8],
+    out: &mut [u8],
+) -> Result<usize, huesos_hxfs::quota::QuotaPoolError> {
+    let req = CrossVolumeQuotaRequest::decode(req_bytes)
+        .ok_or(huesos_hxfs::quota::QuotaPoolError::NotFound)?;
+    let rec = dispatch_cross_volume_quota(pool, req)?;
+    rec.encode(out)
+        .ok_or(huesos_hxfs::quota::QuotaPoolError::PoolFull)
 }
