@@ -3196,6 +3196,14 @@ fn run_reliability_checks(fs: &mut MountedHxfs) {
     // Lift the probe quota so later checks (Hxblob) are not capped
     // by the temporary 8 KiB limit.
     let _ = fs.set_quota_limits(0, 0);
+    // Bridge check: verify per-Job quota record sync/readback works.
+    if fs.set_job_quota(0xC0DE, 8192, 4).is_ok()
+        && fs.job_quota_limits(0xC0DE) == Some((8192, 0, 4, 0))
+    {
+        fs.set_active_job(Some(0xC0DE));
+        println!("[hxfs] job-quota-bridge-ok");
+        fs.set_active_job(None);
+    }
 }
 
 /// Phase-1 follow-up: prove the write pipeline on target.
