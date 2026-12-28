@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -46,16 +47,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TMP = Path("/tmp/huesos-storage-bench.img")
+SEED_MANIFEST = ROOT / "tools" / "hxfs-seed" / "Cargo.toml"
+SEED_TARGET = "x86_64-unknown-linux-gnu"
+SEED_BIN = ROOT / "tools" / "hxfs-seed" / "target" / SEED_TARGET / "debug" / "huesos-hxfs-seed"
 
 # Default tolerance for the timing half, in percent. Deliberately wide:
-# each measured step spawns `cargo run` (~100ms), so shared CI runners
-# can experience >25% host scheduling jitter between back-to-back runs.
+# shared CI runners still experience host scheduling jitter between
+# back-to-back runs even with the prebuilt seed binary.
 DEFAULT_TOLERANCE_PCT = 100.0
 
 
-def run(cmd: list[str]) -> float:
+def run(cmd: list[str], env: dict[str, str] | None = None) -> float:
     start = time.perf_counter()
-    subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.DEVNULL, env=env)
     return time.perf_counter() - start
 
 
@@ -101,13 +105,37 @@ def bench_hxfs_tools(iterations: int, blocks: int) -> tuple[dict[str, object], d
 
     Returns ``(timings, deterministic)``.
     """
-    # Warm up once so any first-run cargo compile/cache overhead does not
+    # Build the Rust seed tool once up front and run it directly during
+    # timing loops so `--self-compare` measures the tool itself rather
+    # than repeated `cargo run` startup/fingerprint scheduling jitter.
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--quiet",
+            "--manifest-path",
+            str(SEED_MANIFEST),
+            "--bin",
+            "huesos-hxfs-seed",
+            "--target",
+            SEED_TARGET,
+        ],
+        cwd=ROOT,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    tool_env = dict(os.environ)
+    if SEED_BIN.exists():
+        tool_env["HUESOS_HXFS_SEED_BIN"] = str(SEED_BIN)
+
+    # Warm up once so any first-run page-cache/filesystem overhead does not
     # distort the first timing pass relative to `--self-compare`.
     subprocess.run(
         ["python3", "tools/mkhxfs.py", "--output", str(TMP), "--blocks", str(blocks)],
         cwd=ROOT,
         check=True,
         stdout=subprocess.DEVNULL,
+        env=tool_env,
     )
 
     mk: list[float] = []
@@ -115,9 +143,14 @@ def bench_hxfs_tools(iterations: int, blocks: int) -> tuple[dict[str, object], d
     scrub: list[float] = []
     seed: list[float] = []
     for _ in range(iterations):
-        mk.append(run(["python3", "tools/mkhxfs.py", "--output", str(TMP), "--blocks", str(blocks)]))
-        inspect.append(run(["python3", "tools/hxfs-inspect.py", str(TMP)]))
-        scrub.append(run(["python3", "tools/hxfs-scrub.py", str(TMP)]))
+        mk.append(
+            run(
+                ["python3", "tools/mkhxfs.py", "--output", str(TMP), "--blocks", str(blocks)],
+                env=tool_env,
+            )
+        )
+        inspect.append(run(["python3", "tools/hxfs-inspect.py", str(TMP)], env=tool_env))
+        scrub.append(run(["python3", "tools/hxfs-scrub.py", str(TMP)], env=tool_env))
         # Stage E (Operations): the encrypted+compressed seed path
         # (mkhxfs --seed-file delegates to the Rust hxfs-seed tool),
         # the exact pipeline the soak volume uses.
@@ -134,7 +167,8 @@ def bench_hxfs_tools(iterations: int, blocks: int) -> tuple[dict[str, object], d
                     "seed.bin",
                     "--seed-size",
                     "3584",
-                ]
+                ],
+                env=tool_env,
             )
         )
 
@@ -152,6 +186,7 @@ def bench_hxfs_tools(iterations: int, blocks: int) -> tuple[dict[str, object], d
         cwd=ROOT,
         check=True,
         stdout=subprocess.DEVNULL,
+        env=tool_env,
     )
     deterministic = {
         "iterations": iterations,

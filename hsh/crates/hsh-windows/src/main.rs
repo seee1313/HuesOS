@@ -105,6 +105,9 @@ fn main() -> ExitCode {
                     break;
                 }
             }
+            Ok(ReadLineResult::Interrupted) => {
+                last_status = 130;
+            }
             Ok(ReadLineResult::Eof) => break,
             Err(e) => {
                 eprintln!("hsh: console error: {e}");

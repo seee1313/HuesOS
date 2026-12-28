@@ -8,9 +8,11 @@
 #![deny(unsafe_code)]
 
 pub mod builtins;
+pub mod editor;
 #[allow(unsafe_code)]
 pub mod ffi;
 pub mod host;
+pub mod job;
 pub mod paths;
 pub mod tty;
 

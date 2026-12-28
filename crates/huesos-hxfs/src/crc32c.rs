@@ -1,8 +1,8 @@
 //! Safe CRC32C implementation for Hxfs metadata blocks.
 
-/// Compute CRC32C (Castagnoli) over bytes.
-pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
+/// Compute CRC32C (Castagnoli) over bytes, chaining from a previous CRC32C value.
+pub fn crc32c_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    let mut crc = !seed;
     for &byte in bytes {
         crc ^= u32::from(byte);
         let mut bit = 0;
@@ -13,6 +13,11 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Compute CRC32C (Castagnoli) over bytes.
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_with_seed(0, bytes)
 }
 
 /// Compute a Hxfs metadata-block checksum. Bytes 32..36, where the stored CRC
