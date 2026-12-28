@@ -46,14 +46,28 @@ impl CapsPlan {
         self.restricted_fs || self.block_network || self.scoped_dir
     }
 
-    /// Return a refusal reason when `strict` mode is enabled and Windows cannot
-    /// yet enforce every requested restriction via AppContainer/Firewall.
+    /// Return a refusal reason when `strict` mode is enabled and the host
+    /// cannot enforce every requested restriction via AppContainer.
     pub fn strict_refusal_reason(&self, cmd_name: &str) -> Option<String> {
+        self.strict_refusal_reason_with_appcontainer(cmd_name, false)
+    }
+
+    /// Variant of [`Self::strict_refusal_reason`] used by the Windows host
+    /// when a zero-capability `AppContainerProfile` launch path is available
+    /// for `fs=none`/`fs=ro` and `net=none` (still refusing `dir=...` until
+    /// per-directory AppContainer ACL grants are wired).
+    pub fn strict_refusal_reason_with_appcontainer(
+        &self,
+        cmd_name: &str,
+        appcontainer_path_available: bool,
+    ) -> Option<String> {
         let mut missing: Vec<&str> = Vec::new();
-        if self.block_network {
+        if self.block_network && !appcontainer_path_available {
             missing.push("net=none (AppContainer/Firewall)");
         }
-        if self.restricted_fs || self.scoped_dir {
+        if self.scoped_dir {
+            missing.push("dir=<path> (per-directory AppContainer ACL)");
+        } else if self.restricted_fs && !appcontainer_path_available {
             missing.push("fs/dir isolation (AppContainer/RestrictedToken)");
         }
         if missing.is_empty() {
@@ -202,6 +216,20 @@ mod tests {
         let reason = plan.strict_refusal_reason("curl").unwrap_or_default();
         assert!(reason.contains("net=none"));
         assert!(reason.contains("fs/dir"));
+
+        // When Windows AppContainer launch is available, net=none and fs=ro proceed
+        // into the real AppContainer spawn (which still fails closed with 126 on
+        // Win32 error), while dir=... remains explicitly refused until ACLs land.
+        assert_eq!(
+            plan.strict_refusal_reason_with_appcontainer("curl", true),
+            None
+        );
+        let mut dir_plan = plan;
+        dir_plan.scoped_dir = true;
+        assert!(dir_plan
+            .strict_refusal_reason_with_appcontainer("curl", true)
+            .unwrap_or_default()
+            .contains("dir=<path>"));
 
         // Explicit HSH_WINDOWS_JOB_PROCS overrides the default cap of 16.
         let plan2 = plan_for_caps(Some(&spec), None, Some("4"));

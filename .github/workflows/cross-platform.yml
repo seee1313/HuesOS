@@ -72,7 +72,14 @@ jobs:
           .\hsh\target\${{ matrix.target }}\release\hsh.exe --caps-info
           .\hsh\target\${{ matrix.target }}\release\hsh.exe -c "@caps(fs=ro) cmd /C echo low-il-ok"
           $env:HSH_WINDOWS_STRICT_CAPS = "1"
-          .\hsh\target\${{ matrix.target }}\release\hsh.exe -c "@caps(fs=ro,net=none) cmd /C echo strict-appcontainer-ok"
-          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 126) { throw "Unexpected strict caps exit code: $LASTEXITCODE" }
-          Write-Host "Strict caps gate passed with exit code $LASTEXITCODE"
+          $strictOut = .\hsh\target\${{ matrix.target }}\release\hsh.exe -c "@caps(fs=ro,net=none) cmd /C echo strict-appcontainer-ok" 2>&1 | Out-String
+          $strictRc = $LASTEXITCODE
+          Write-Host $strictOut.TrimEnd()
+          if ($strictOut -match "unenforced on Windows") {
+            throw "Strict mode refused before attempting AppContainer spawn!"
+          }
+          if ($strictRc -ne 0 -and $strictRc -ne 126) {
+            throw "Unexpected strict caps exit code: $strictRc"
+          }
+          Write-Host "Strict AppContainer gate passed with exit code $strictRc"
           Remove-Item Env:HSH_WINDOWS_STRICT_CAPS -ErrorAction SilentlyContinue
