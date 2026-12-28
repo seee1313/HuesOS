@@ -50,7 +50,8 @@ treating roadmaps as current feature claims.
 
 ## Roadmaps and Architecture Decision Records
 
-- [ROADMAP.md](ROADMAP.md), [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md), [ARCHITECTURE_ROADMAP.md](ARCHITECTURE_ROADMAP.md).
+- [ROADMAP.md](ROADMAP.md), [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md), [ARCHITECTURE_ROADMAP.md](ARCHITECTURE_ROADMAP.md),
+  [WINDOWS_DRIVER_SANDBOX_ROADMAP.md](WINDOWS_DRIVER_SANDBOX_ROADMAP.md) — Genode-style Ring-3 Windows `.sys` sandbox, Driver Manager v2 (`driver-index`, Node DAG, `ShadowProxy`), private per-driver HIVE, and NIC/Wi-Fi/Audio/GPU (`KMDOD` → thin `dxgkrnl.sys`) roadmap.
 - `design/` — [ADR_WRITABLE_MMAP.md](design/ADR_WRITABLE_MMAP.md),
   [ADR_ZSTD_BACKEND.md](design/ADR_ZSTD_BACKEND.md),
   [HXFS_V8_HXC.md](design/HXFS_V8_HXC.md),

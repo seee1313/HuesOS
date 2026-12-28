@@ -193,6 +193,13 @@ tables are active (`Stages A–M.1, N.1–N.2`).
   HuesOS PE32+ executables directly against HuesOS syscalls via
   `HuesosPeBootInfo` (`extern "sysv64"`, zero Win32 DLLs, zero `PEB`/`TEB`),
   wired into `hsh-bin` and `scripts/ci-qemu-smoke.sh` (`/bin/native-pe-smoke.exe`).
+- **Windows `.sys` Driver Sandbox & Driver Manager v2 ([WINDOWS_DRIVER_SANDBOX_ROADMAP.md](WINDOWS_DRIVER_SANDBOX_ROADMAP.md)) — Planned / Design:**
+  Genode-style Ring-3 `driver-host-win64` isolation (private per-driver HIVE
+  control plane + `sDDF`-style SPSC VMO data plane + strict IOMMU
+  `DeviceLease`/IRTE + `ShadowProxy` recovery), dynamic Fuchsia DFv2-style
+  `driver-index` & Node DAG with `native > win-sys` precedence, and phased
+  bring-up for Ethernet/Wi-Fi (`ndis.sys`), Audio (`portcls.sys`), and GPU
+  (`KMDOD` → thin `dxgkrnl.sys` shim).
 
 ---
 
