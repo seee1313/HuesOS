@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # QEMU boot smoke for the minimal real `driver-host-win64` (Ring-3 .sys host).
 #
-# The standard boot-selftest build (`HUESOS_BOOT_SELFTEST=1`, set inside
-# ci-qemu-smoke.sh) makes init spawn the embedded driver-host-win64 parent,
+# `HUESOS_WIN64_SMOKE=1` (exported below) gates the host ELF into BOOTFS
+# and init's `win64-smoke` feature; generic boot smokes skip all of it
+# (the debug job is within a few MiB of OOM). Init spawns the parent
+# from its BOOTFS entry,
 # which spawns a guest copy of itself from BOOTFS, maps the synthetic PE32+
 # kernel driver into the guest VMAR, patches its IAT to the guest shim
 # thunks (pool + HAL loopback BAR + NDIS loopback echo), and finishes with
@@ -25,6 +27,8 @@ timeout_seconds="${3:-120}"
 artifact_dir="${ARTIFACT_DIR:-ci-artifacts/win64-host}"
 mkdir -p "$artifact_dir"
 export ARTIFACT_DIR="$artifact_dir"
+
+export HUESOS_WIN64_SMOKE=1
 
 set +e
 bash "$(dirname "$0")/ci-qemu-smoke.sh" \

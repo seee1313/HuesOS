@@ -108,7 +108,6 @@ run_clippy_suite() {
         HUESOS_DRIVER_MANAGER_PATH="$TMP/driver-manager" \
         HUESOS_TERMINAL_PATH="$TMP/terminal" \
         HUESOS_FAULT_PROBE_PATH="$TMP/fault-probe" \
-        HUESOS_DRIVER_HOST_WIN64_PATH="$TMP/driver-host-win64" \
         HUESOS_DYN_C_SMOKE_PATH="$TMP/dyn-c-smoke" \
         HUESOS_DYN_RUST_SMOKE_PATH="$TMP/dyn-rust-smoke" \
         HUESOS_ACPI_MANAGER_PATH="$TMP/acpi-manager" \
@@ -117,6 +116,17 @@ run_clippy_suite() {
         HUESOS_DRIVER_HOST_EC_PATH="$TMP/driver-host-ec" \
         HUESOS_HIVED_PATH="$TMP/hived" \
             cargo clippy --release --features boot-selftest -- -D warnings
+        HUESOS_DRIVER_MANAGER_PATH="$TMP/driver-manager" \
+        HUESOS_TERMINAL_PATH="$TMP/terminal" \
+        HUESOS_FAULT_PROBE_PATH="$TMP/fault-probe" \
+        HUESOS_DYN_C_SMOKE_PATH="$TMP/dyn-c-smoke" \
+        HUESOS_DYN_RUST_SMOKE_PATH="$TMP/dyn-rust-smoke" \
+        HUESOS_ACPI_MANAGER_PATH="$TMP/acpi-manager" \
+        HUESOS_SHUTDOWN_BROKER_PATH="$TMP/shutdown-broker" \
+        HUESOS_KEY_BROKER_PATH="$TMP/key-broker" \
+        HUESOS_DRIVER_HOST_EC_PATH="$TMP/driver-host-ec" \
+        HUESOS_HIVED_PATH="$TMP/hived" \
+            cargo clippy --release --features boot-selftest,win64-smoke -- -D warnings
     ) || suite_rc=1
 
     (

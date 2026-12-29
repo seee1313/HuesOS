@@ -826,7 +826,7 @@ fn run_scenario(
             bootfs,
             elf_offset,
             elf_len,
-            huesos_abi::USER_STACK_MAX_SIZE,
+            1024 * 1024, // 1 MiB: guest SandboxRuntime frame is ~0.9 MiB; default 512 KiB overflows
         )
         .map_err(|_| "spawn guest")?;
     let fail = |stage: &'static str, process: &libcanvas::process::Process| -> ParentResult<()> {

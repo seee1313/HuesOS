@@ -21,6 +21,7 @@ fn main() {
     track_userspace_inputs(&userspace_root);
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
     println!("cargo:rerun-if-env-changed=HUESOS_BOOT_SELFTEST");
+    println!("cargo:rerun-if-env-changed=HUESOS_WIN64_SMOKE");
     println!("cargo:rerun-if-env-changed=HUESOS_LIFECYCLE_WAIT_STRESS");
 
     // Stage D bootloader key blob: the soak harness (and a real
@@ -47,6 +48,11 @@ fn main() {
 
     let boot_selftest = env::var_os("CARGO_FEATURE_BOOT_SELFTEST").is_some()
         || matches!(env::var("HUESOS_BOOT_SELFTEST").as_deref(), Ok("1"));
+    // The win64 host smoke is heavy (parent + 2 guest processes, ~1 MiB
+    // SandboxRuntime each) and the debug generic boot job runs within a
+    // few MiB of OOM; gate it behind its dedicated CI job instead of
+    // every boot-selftest image (no host ELF in BOOTFS, no init feature).
+    let win64_smoke = boot_selftest && matches!(env::var("HUESOS_WIN64_SMOKE").as_deref(), Ok("1"));
     let lifecycle_wait_stress = env::var("HUESOS_LIFECYCLE_WAIT_STRESS")
         .ok()
         .filter(|value| matches!(value.as_str(), "32" | "256"))
@@ -110,14 +116,18 @@ fn main() {
         &[],
         &[],
     );
-    let driver_host_win64 = build_userspace_program(
-        &userspace_root,
-        "driver-host-win64",
-        "huesos-driver-host-win64",
-        profile,
-        &[],
-        &[],
-    );
+    let driver_host_win64 = if win64_smoke {
+        Some(build_userspace_program(
+            &userspace_root,
+            "driver-host-win64",
+            "huesos-driver-host-win64",
+            profile,
+            &[],
+            &[],
+        ))
+    } else {
+        None
+    };
     let pci_hotplug_test = if boot_selftest {
         Some(build_userspace_program(
             &userspace_root,
@@ -400,7 +410,7 @@ fn main() {
             xhci_driver_host: &xhci_driver_host,
             snd_driver_host: &snd_driver_host,
             eth_driver_host: &eth_driver_host,
-            driver_host_win64: &driver_host_win64,
+            driver_host_win64: driver_host_win64.as_deref(),
             hxfs_service: &hxfs_service,
             net_service: &net_service,
             wlan_service: &wlan_service,
@@ -484,12 +494,6 @@ fn main() {
     if let Some(ref fp) = fault_probe {
         init_env.push(("HUESOS_FAULT_PROBE_PATH", fp.as_os_str()));
     }
-    if boot_selftest {
-        init_env.push((
-            "HUESOS_DRIVER_HOST_WIN64_PATH",
-            driver_host_win64.as_os_str(),
-        ));
-    }
     if let Some(ref dc) = dyn_c_smoke {
         init_env.push(("HUESOS_DYN_C_SMOKE_PATH", dc.as_os_str()));
     }
@@ -499,6 +503,9 @@ fn main() {
     let mut init_features: Vec<String> = Vec::new();
     if boot_selftest {
         init_features.push("boot-selftest".to_string());
+    }
+    if win64_smoke {
+        init_features.push("win64-smoke".to_string());
     }
     if ec_smoke {
         init_features.push("ec-sim".to_string());
@@ -1367,7 +1374,7 @@ struct BootfsInputs<'a> {
     xhci_driver_host: &'a Path,
     snd_driver_host: &'a Path,
     eth_driver_host: &'a Path,
-    driver_host_win64: &'a Path,
+    driver_host_win64: Option<&'a Path>,
     hxfs_service: &'a Path,
     net_service: &'a Path,
     wlan_service: &'a Path,
@@ -1457,10 +1464,6 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         BootFsFile {
             path: "/drivers/driver-host-eth.elf",
             data: read_build_input(inputs.eth_driver_host, "PCIe GbE DriverHost ELF"),
-        },
-        BootFsFile {
-            path: "/drivers/driver-host-win64.elf",
-            data: read_build_input(inputs.driver_host_win64, "Win64 DriverHost ELF"),
         },
         BootFsFile {
             path: "/services/hxfs.elf",
@@ -1847,6 +1850,12 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
                 &inputs.win64_dir.join("win-crt-smoke.exe"),
                 "win-crt-smoke.exe",
             ),
+        });
+    }
+    if let Some(driver_host_win64) = inputs.driver_host_win64 {
+        files.push(BootFsFile {
+            path: "/drivers/driver-host-win64.elf",
+            data: read_build_input(driver_host_win64, "Win64 DriverHost ELF"),
         });
     }
     if let Some(smoke_plugin_so) = inputs.smoke_plugin_so {

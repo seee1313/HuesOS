@@ -207,8 +207,6 @@ static TERMINAL_ELF: &[u8] = include_bytes!(env!("HUESOS_TERMINAL_PATH"));
 #[cfg(feature = "boot-selftest")]
 static FAULT_PROBE_ELF: &[u8] = include_bytes!(env!("HUESOS_FAULT_PROBE_PATH"));
 #[cfg(feature = "boot-selftest")]
-static DRIVER_HOST_WIN64_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_WIN64_PATH"));
-#[cfg(feature = "boot-selftest")]
 static DYN_C_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_C_SMOKE_PATH"));
 #[cfg(feature = "boot-selftest")]
 static DYN_RUST_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_RUST_SMOKE_PATH"));
@@ -2953,6 +2951,7 @@ mod selftests {
         ui.step(b"selftest", 75);
         run_fault_isolation_check(logger, bootfs);
         ui.step(b"selftest", 80);
+        #[cfg(feature = "win64-smoke")]
         run_win64_host_smoke(logger, bootfs);
         run_dynamic_linking_smoke(logger, bootfs);
         ui.step(b"selftest", 90);
@@ -3185,10 +3184,19 @@ mod selftests {
     /// maps the synthetic PE32+ driver into the guest VMAR, patches its IAT
     /// to the guest shim thunks, and must extract the ShadowProxy journal
     /// on the graceful bugcheck plus contain a hard #PF in the guest.
+    #[cfg(feature = "win64-smoke")]
     fn run_win64_host_smoke(logger: &mut InitLogger, bootfs: &Vmo) {
         let result = (|| -> libcanvas::Result<i64> {
-            let (process, bootstrap) =
-                libcanvas::process::spawn_elf("driver-host-win64", DRIVER_HOST_WIN64_ELF)?;
+            // Spawn the parent from its BOOTFS entry (no embedded copy in
+            // init: the generic debug boot job is within a few MiB of OOM
+            // and every embedded KiB counts against it).
+            let entry = find_bootfs_entry(bootfs, b"/drivers/driver-host-win64.elf")?;
+            let (process, bootstrap) = libcanvas::process::spawn_elf_from_vmo(
+                "driver-host-win64",
+                bootfs,
+                entry.offset,
+                entry.len,
+            )?;
             bootstrap.write(b"win64-parent")?;
             // Same rights as send_bootfs_vmo: DUPLICATE is required on the
             // source or the kernel denies duplicating further (the earlier
