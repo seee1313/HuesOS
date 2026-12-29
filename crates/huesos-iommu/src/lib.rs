@@ -26,6 +26,10 @@
 pub mod amd_vi;
 /// Intel VT-d Interrupt Remapping codecs (`IRTA`, `IRTE`, per-lease `IrTable`).
 pub mod ir;
+/// Phase 3 IOVA magazine allocator (`Strict` / `LazyFq` TLB invalidation modes).
+pub mod magazine;
+/// Phase 3 SWIOTLB bounce-buffer pool (generation-checked DMA staging slots).
+pub mod swiotlb;
 
 /// Standard 4 KiB IOMMU page size.
 pub const PAGE_SIZE_4K: u64 = 4096;

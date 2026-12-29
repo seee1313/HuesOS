@@ -376,6 +376,7 @@ impl IrTable {
     /// Allocate `count` contiguous IR handles (power-of-two, `1..=32`) for
     /// multi-vector MSI. Base handle is aligned to `count`. Returns
     /// `(slot_index, base_handle, count)`.
+    #[allow(clippy::too_many_arguments)] // mirrors VT-d IRTE field set
     pub fn allocate_n(
         &mut self,
         lease_koid: u64,
