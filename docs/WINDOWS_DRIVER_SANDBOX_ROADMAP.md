@@ -1,6 +1,6 @@
 # HuesOS Windows `.sys` Driver Sandbox & Driver Manager v2 Roadmap
 
-- **Status:** Phase 1 core implemented (`arena/win-sys-sandbox-phase1`); Phase 2 core implemented (`arena/win-sys-sandbox-phase2`: private HIVE generator + `Zw*Key` jail); **Phase 3 core implemented** (`arena/win-sys-sandbox-phase3`: `hal.sys` shim on `DeviceLease` grants + transport trait, IOVA magazine `Strict`/`LazyFq` + SWIOTLB pool, dynamic driver-index/registry replacing `MAX_SERVICES=16`, Stage N.3 IRTE rebased from `arena/n3-irte`); Ring-3 `driver-host-win64` execution, `hived` persistence, supervisor body extraction, and hardware `WRPKRU` (Phase 3b) remain open
+- **Status:** Phase 1 core implemented (`arena/win-sys-sandbox-phase1`); Phase 2 core implemented (`arena/win-sys-sandbox-phase2`: private HIVE generator + `Zw*Key` jail); **Phase 3 core implemented** (`arena/win-sys-sandbox-phase3`: `hal.sys` shim on `DeviceLease` grants + transport trait, IOVA magazine `Strict`/`LazyFq` + SWIOTLB pool, dynamic driver-index/registry replacing `MAX_SERVICES=16`, Stage N.3 IRTE rebased from `arena/n3-irte`); **Phase 4 core implemented** (`arena/win-sys-sandbox-phase4`: `tools/win-drv-import.py` importer + DriverStore scan, `ShadowProxy` journal in the hal shim, quarantine/backoff policy core); Ring-3 `driver-host-win64` execution, live supervisor wiring of importer/ShadowProxy/quarantine, `hived` persistence, supervisor body extraction, and hardware `WRPKRU` (Phase 3b) remain open
 - **Scope:** Genode-style Ring-3 isolation for x86_64 Windows kernel drivers (`.sys`), per-driver private HIVE configuration, Driver Manager v2 redesign, and a phased path covering **Ethernet/Wi-Fi**, **Audio**, and **GPU** (via a thin `dxgkrnl.sys` shim)
 - **Related Docs:** [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md), [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [IOMMU_VTD.md](IOMMU_VTD.md), [HIVE_FORMAT.md](HIVE_FORMAT.md), [HIVE_SECURITY_FUTURE.md](HIVE_SECURITY_FUTURE.md), [QUOTAS.md](QUOTAS.md), [ROADMAP.md](ROADMAP.md)
 
@@ -224,10 +224,10 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 - Close **`Stage N.3` Interrupt Remapping (IRTE)** and add negative tamper tests (unowned BAR denied, out-of-range DMA caught by VT-d/AMD-Vi, forged MSI blocked, crash clears Bus Master). **Done:** the four `arena/n3-irte` commits rebased onto current main (adapted for the `UserRecord` syscall boundary + safety budget); QEMU smoke `scripts/ci-qemu-iommu-vtd-ir-smoke.sh` rides along. Hal-shim tamper tests cover unowned port/BAR, forged MSI address/vector, and Bus Master clearing on revoke/bugcheck.
 - Optional Phase 3b: Intel MPK (`PKRU`) separation between shim metadata and `.sys` code/data inside `driver-host-win64`. **Deferred:** day-1 layout exists (Phase 1); hardware `WRPKRU` lands with the `driver-host-win64` process wiring.
 
-### Phase 4 — Import Tooling ("The Dirt": Options 1 + Optional 2)
-- `tools/win-drv-import.py`: parses PE32+ imports (reports missing APIs & required class stacks like `wdfldr.sys`/`ndis.sys`/`portcls.sys`/`dxgkrnl.sys`), converts `.inf` → private driver `.hrl`/`.hcr`, copies declared firmware blobs into the driver's sandboxed asset dir, records SHA-256.
-- Optional `--scan-win-store <path>` read-only scanner with mandatory `native > win-sys` check and explicit consent prompt.
-- Integrate `ShadowProxy` v1 + exponential backoff / quarantine supervisor.
+### Phase 4 — Import Tooling ("The Dirt": Options 1 + Optional 2) ✅ core implemented
+- `tools/win-drv-import.py`: parses PE32+ imports (reports missing APIs & required class stacks like `wdfldr.sys`/`ndis.sys`/`portcls.sys`/`dxgkrnl.sys`), converts `.inf` → private driver bundle (`driver.hrl` + authoritative `manifest.json` with SHA-256 pins, PCI binds, PE report and jail-relative `seed_values` for `PrivateHive::generate`), copies declared firmware blobs into the driver's sandboxed asset dir. ✅
+- Optional `--scan-win-store <path>` read-only scanner with mandatory `native > win-sys` check and explicit consent prompt. ✅
+- Integrate `ShadowProxy` v1 + exponential backoff / quarantine supervisor. ✅ core (hal-shim config-op journal with replay; `RestartPolicy`/`CrashTracker` circuit breaker next to driver-index; live supervisor/host wiring is a follow-up, same pattern as Phase 3).
 
 ### Phase 5 — Class Stack #1: Ethernet/Wi-Fi (`ndis.sys` + minimal `wdfldr.sys`)
 - Thin `ndis.sys` miniport shim mapping `NET_BUFFER_LIST` + `OID_*` onto `sDDF`-style SPSC VMO rings feeding native `huesos-net` / `huesos-ieee80211` / `huesos-wpa`.
@@ -261,7 +261,7 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 2. **MPK / `PKRU` timing:** **LOCKED — day-1 page-aligned layout** (`SandboxMemoryLayout` separates `driver = 0`, `shim = 1`, `kpcr = 2`, `private_hive = 3` from Phase 1; hardware `WRPKRU` activation lands in Phase 3b).
 3. **First `ndis.sys` validation target:** **LOCKED — QEMU `e1000e`** (with native driver disabled via explicit test boot knob in Phase 5).
 4. **`wdfldr.sys` scope:** **LOCKED — Phase 1 includes the `wdfldr.sys` stub table** (`WdfVersionBind`/`Unbind`/`BindClass`/`UnbindClass`/`WdfLdrQueryInterface` return `STATUS_NOT_SUPPORTED` until Phase 5).
-5. **Driver signing policy:** *(still open for Phase 4)* require user-confirmed SHA-256 pinning from Phase 4 onward, and full Ed25519 signing once `Hive Security v2` + `TPM Track D.2` land.
+5. **Driver signing policy:** user-confirmed SHA-256 pinning **landed in Phase 4** (every bundle file pinned in `manifest.json`); full Ed25519 signing remains open until `Hive Security v2` + `TPM Track D.2` land.
 
 ### 9.1 Phase 2 Decisions (Locked)
 
@@ -276,6 +276,13 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 11. **hal ↔ DeviceLease binding:** **grant snapshot + `HalTransport` trait** — `HalState` owns policy (ports/BAR/config/MSI/generation/revoke); the host (`driver-host-win64` → `pci-manager` RPC in a later step) performs actual accesses through the trait. No direct dependency on kernel `huesos-object` from the Ring-3 shim.
 12. **Stage N.3 (IRTE):** **rebased into the Phase 3 branch** from `arena/n3-irte` (4 commits, adapted to current main's `UserRecord` boundary and safety budget) instead of merging the stale branch separately.
 13. **Magazine/SWIOTLB mode:** **`Strict` by default** (synchronous TLB invalidation, no stale window for untrusted `.sys` DMA); `LazyFq` only as an explicit opt-in flag with an observable pending-invalidation queue.
+
+### 9.3 Phase 4 Decisions (Locked)
+
+14. **Phase 4 scope:** **importer + ShadowProxy v1 core + quarantine policy in one PR** — `tools/win-drv-import.py`, the hal-shim config-op journal/replay, and the `RestartPolicy`/`CrashTracker` core next to driver-index. Live wiring (supervisor consuming quarantine decisions, host replaying journals, importer bundles feeding `register_win_sys_driver`) lands as follow-ups, mirroring the Phase 3 pattern.
+15. **Bundle format:** `driver.hrl` (make_hives-supported subset: string/int/bool only, binary seeds rendered as hex for audit) **+ `manifest.json` as the authoritative record** (schema v1: SHA-256 per file, PCI binds, service definition, PE import/missing-API report, `seed_values` as `{subkey, name, reg_type, data_hex}` ready for `DriverHiveSpec`); `binaries/*.sys` + `assets/*` firmware copies; deterministic output (no timestamps unless explicitly requested).
+16. **INF grammar:** **full generic grammar + semantic core** — sections/entries/quoted fields/comments, UTF-16LE or UTF-8, recursive `%Strings%` substitution (numeric `%NN%` dir macros preserved), arch-variant sections; semantic extraction covers `[Version]`, Manufacturer models/PCI IDs, `CopyFiles` (+`DestinationDirs`, firmware classification), `AddReg`/`DelReg` (flags/type-code decoding, DELVAL/KEYONLY), `AddService`, `[SourceDisksFiles]`. Registry writes outside the driver jail subtree are *recorded, not seeded*; `REG_MULTI_SZ`/`REG_EXPAND_SZ` seeds carry `unsupported_in_jail` per the Phase 2 mapping.
+17. **ShadowProxy + quarantine semantics:** the journal is **shim-owned, bounded FIFO** (default 1024 ops) of *grant-checked writes only* — denied accesses never enter it; it survives `terminate()` (`CrashReport.shadow_journal_ops`); replay re-applies port/BAR/config writes onto the fresh transport and **skips MSI programming** (vectors must be re-allocated under the new lease generation). Circuit breaker defaults: backoff 200 ms doubling to a 30 s cap, **3 crashes within 60 s → 10 min quarantine**; crashes during quarantine are counted but never extend it; a healthy run forgives the window without lifting an active quarantine.
 
 ---
 

@@ -106,6 +106,7 @@ audit-check:
 	python3 tools/check-huesos-object-lock-policy.py
 	python3 tools/check-kernel-no-pci.py
 	python3 tools/check-doc-links.py
+	python3 -m unittest discover -s tools/tests
 	python3 tools/fmt-all.py --check
 
 # Stage E.4: the deterministic half of the storage benchmark is
