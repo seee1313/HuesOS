@@ -56,6 +56,16 @@ pub const STATUS_TIMEOUT: i32 = 0x0000_0102;
 pub const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
 pub const STATUS_KEY_DELETED: i32 = 0xC000_0039u32 as i32;
 
+/// PCI configuration-space constants used by the Phase 3 `hal.sys` shim
+/// (`BUS_INTERFACE_STANDARD` config access, Bus Master lifecycle).
+pub const PCI_CONFIGURATION_SPACE_SIZE: u16 = 256;
+pub const PCI_COMMAND_REGISTER_OFFSET: u16 = 0x04;
+pub const PCI_COMMAND_BUS_MASTER: u16 = 0x0004;
+pub const PCI_COMMAND_MEMORY_SPACE: u16 = 0x0002;
+
+/// HuesOS `BUS_INTERFACE_STANDARD` model version returned by the hal shim.
+pub const BUS_INTERFACE_VERSION: u16 = 1;
+
 /// Registry value types (`REG_*`, Microsoft `winnt.h`) used by the Phase 2
 /// private-HIVE `Zw*Key` / `Rtl*Registry*` jail in `huesos-win-sys`.
 pub const REG_NONE: u32 = 0;
