@@ -16,7 +16,7 @@ use huesos_pe::sys_abi::{
     REG_BINARY, REG_CREATED_NEW_KEY, REG_DWORD, REG_MULTI_SZ, REG_OPENED_EXISTING_KEY, REG_QWORD,
     REG_SZ, STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_KEY_DELETED, STATUS_NOT_SUPPORTED, STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_SUCCESS, STATUS_TIMEOUT, SYS_PAGE_SIZE,
+    STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL, SYS_PAGE_SIZE,
 };
 use huesos_pe::{
     PeBackend, IMAGE_DOS_SIGNATURE, IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE,
@@ -25,6 +25,7 @@ use huesos_pe::{
     IMAGE_SUBSYSTEM_WINDOWS_CUI,
 };
 
+use crate::hal::{BarGrant, HalGrant, HalState, HalTransport};
 use crate::pool::PoolError;
 use crate::registry::{DriverHiveSpec, PrivateHive, SeedValue};
 use crate::rtl::{
@@ -947,4 +948,218 @@ fn phase2_bugcheck_closes_registry_handles() {
         return;
     };
     assert_eq!(hive.open_handle_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: hal.sys shim on DeviceLease grants
+// ---------------------------------------------------------------------------
+
+struct FakeHalTransport {
+    ports: [u8; 0x400],
+    config: [u8; 256],
+    bars: [[u8; 64]; 6],
+    msi_log: Vec<(u64, u32)>,
+}
+
+impl FakeHalTransport {
+    fn new() -> Self {
+        Self {
+            ports: [0u8; 0x400],
+            config: [0u8; 256],
+            bars: [[0u8; 64]; 6],
+            msi_log: Vec::new(),
+        }
+    }
+    fn get_le(bytes: &[u8], off: usize, size: u8) -> u32 {
+        let mut v: u32 = 0;
+        for i in 0..size as usize {
+            if let Some(b) = bytes.get(off + i) {
+                v |= u32::from(*b) << (8 * i);
+            }
+        }
+        v
+    }
+    fn put_le(bytes: &mut [u8], off: usize, size: u8, value: u32) {
+        for i in 0..size as usize {
+            if let Some(slot) = bytes.get_mut(off + i) {
+                *slot = (value >> (8 * i)) as u8;
+            }
+        }
+    }
+}
+
+impl HalTransport for FakeHalTransport {
+    fn port_read(&mut self, size: u8, port: u16) -> u32 {
+        Self::get_le(&self.ports, port as usize, size)
+    }
+    fn port_write(&mut self, size: u8, port: u16, value: u32) {
+        Self::put_le(&mut self.ports, port as usize, size, value);
+    }
+    fn config_read(&mut self, offset: u16, size: u8) -> u32 {
+        Self::get_le(&self.config, offset as usize, size)
+    }
+    fn config_write(&mut self, offset: u16, size: u8, value: u32) {
+        Self::put_le(&mut self.config, offset as usize, size, value);
+    }
+    fn bar_read(&mut self, bar_index: u8, offset: u64, size: u8) -> u32 {
+        match self.bars.get(bar_index as usize) {
+            Some(bar) => Self::get_le(bar, offset as usize, size),
+            None => 0,
+        }
+    }
+    fn bar_write(&mut self, bar_index: u8, offset: u64, size: u8, value: u32) {
+        if let Some(bar) = self.bars.get_mut(bar_index as usize) {
+            Self::put_le(bar, offset as usize, size, value);
+        }
+    }
+    fn msi_write(&mut self, address: u64, data: u32) {
+        self.msi_log.push((address, data));
+    }
+}
+
+fn hal_grant() -> HalGrant {
+    let mut g = HalGrant::new(7);
+    assert!(g.add_port(0x300, 8));
+    assert!(g.add_bar(BarGrant {
+        bar_index: 0,
+        phys_base: 0xF800_0000,
+        len: 64,
+        io_space: false,
+    }));
+    g.msi_vector_total = 4;
+    g.msi_address_base = 0xFEE0_0000;
+    g
+}
+
+#[test]
+fn phase3_hal_grant_enforcement_ports_bars_config() {
+    let mut hal = HalState::new();
+    let mut t = FakeHalTransport::new();
+    // No grant: everything denied (the Phase 1 gate, now counted in HalState).
+    assert_eq!(hal.read_port_u8(0x300, &mut t), Err(STATUS_ACCESS_DENIED));
+    assert!(hal.query_bus_interface().is_none());
+
+    assert_eq!(hal.attach_grant(hal_grant()), Ok(()));
+    assert_eq!(hal.attach_grant(hal_grant()), Err(STATUS_ACCESS_DENIED));
+
+    // Ports: in-grant roundtrips; boundary-straddling and unowned are denied.
+    assert_eq!(hal.write_port_u8(0x300, 0xAB, &mut t), Ok(()));
+    assert_eq!(t.ports[0x300], 0xAB);
+    assert_eq!(hal.read_port_u8(0x300, &mut t), Ok(0xAB));
+    assert_eq!(
+        hal.write_port_u16(0x307, 1, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    assert_eq!(
+        hal.write_port_u8(0x2FF, 1, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    assert_eq!(
+        hal.write_port_u8(0x308, 1, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    assert!(hal.denied_ops() >= 4);
+
+    // BARs: last in-bounds dword ok; straddle and unowned BAR denied.
+    assert_eq!(hal.write_bar(0, 60, 4, 0xDEAD_BEEF, &mut t), Ok(()));
+    assert_eq!(hal.read_bar(0, 60, 4, &mut t), Ok(0xDEAD_BEEF));
+    assert_eq!(
+        hal.write_bar(0, 62, 4, 0, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    assert_eq!(hal.write_bar(1, 0, 4, 0, &mut t), Err(STATUS_ACCESS_DENIED));
+    assert_eq!(
+        hal.write_bar(0, 0, 3, 0, &mut t),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+
+    // Config: vendor dword readable; past-256 and bad sizes rejected.
+    t.config[0] = 0x86;
+    t.config[1] = 0x80;
+    assert_eq!(hal.config_read(0, 2, &mut t), Ok(0x8086));
+    assert_eq!(
+        hal.config_write(0x100, 1, 0, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    assert_eq!(hal.config_read(0, 3, &mut t), Err(STATUS_INVALID_PARAMETER));
+
+    let info = hal.query_bus_interface();
+    assert!(info.is_some());
+    if let Some(info) = info {
+        assert_eq!(info.context_generation, 7);
+        assert_eq!(info.port_grant_count, 1);
+        assert_eq!(info.bar_grant_count, 1);
+        assert_eq!(info.msi_vector_total, 4);
+    }
+}
+
+#[test]
+fn phase3_hal_msi_and_bus_master_tamper_suite() {
+    let mut hal = HalState::new();
+    let mut t = FakeHalTransport::new();
+    assert_eq!(hal.attach_grant(hal_grant()), Ok(()));
+
+    // MSI pool: aligned power-of-two allocations, exhaustion is clean.
+    assert_eq!(hal.alloc_msi(3), Err(STATUS_INVALID_PARAMETER));
+    assert_eq!(hal.alloc_msi(2), Ok(0));
+    assert_eq!(hal.alloc_msi(2), Ok(2));
+    assert_eq!(hal.alloc_msi(1), Err(STATUS_UNSUCCESSFUL));
+    assert_eq!(hal.allocated_vector_count(), 4);
+
+    // Legit programming lands on the transport; forged address / vector denied.
+    assert_eq!(hal.program_msi(0, 0xFEE0_0000, 0x4020, &mut t), Ok(()));
+    assert_eq!(t.msi_log, alloc::vec![(0xFEE0_0000, 0x4020)]);
+    assert_eq!(
+        hal.program_msi(1, 0xFEE0_1000, 0x4020, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    assert_eq!(
+        hal.program_msi(9, 0xFEE0_0000, 0x4020, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    assert_eq!(t.msi_log.len(), 1);
+
+    // Bus Master lifecycle: enable sets Command bits, revoke clears them all.
+    assert_eq!(hal.set_bus_master(true, &mut t), Ok(()));
+    assert!(hal.bus_master_enabled());
+    let cmd = u16::from_le_bytes([t.config[4], t.config[5]]);
+    assert_ne!(cmd & 0x0006, 0);
+    assert_eq!(hal.revoke(&mut t), STATUS_SUCCESS);
+    let cmd = u16::from_le_bytes([t.config[4], t.config[5]]);
+    assert_eq!(cmd & 0x0006, 0);
+    assert!(!hal.bus_master_enabled());
+    assert_eq!(hal.allocated_vector_count(), 0);
+    assert_eq!(hal.read_port_u8(0x300, &mut t), Err(STATUS_ACCESS_DENIED));
+    assert_eq!(hal.alloc_msi(1), Err(STATUS_ACCESS_DENIED));
+    assert_eq!(hal.revoke(&mut t), STATUS_NOT_SUPPORTED);
+}
+
+#[test]
+fn phase3_sandbox_hal_integration_and_bugcheck_revokes_msi() {
+    let Ok(mut sb) = SandboxRuntime::new(test_layout(), 4096) else {
+        return;
+    };
+    let mut t = FakeHalTransport::new();
+    // Phase 1 probe unchanged without a grant.
+    assert_eq!(sb.hal_read_port_denied(), STATUS_ACCESS_DENIED);
+    assert_eq!(sb.denied_port_ops, 1);
+
+    assert_eq!(sb.attach_hal_grant(hal_grant()), Ok(()));
+    assert!(sb.has_device_lease);
+    assert_eq!(sb.hal_read_port_denied(), STATUS_SUCCESS);
+    assert_eq!(sb.hal_write_port_u8(0x300, 0x5A, &mut t), Ok(()));
+    assert_eq!(t.ports[0x300], 0x5A);
+    assert_eq!(sb.hal_alloc_msi(2), Ok(0));
+    assert_eq!(
+        sb.hal_program_msi(0, 0xFEE1_0000, 0x4020, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+
+    // KeBugCheck teardown force-revokes MSI state and reports the leak count.
+    let crash = sb.ke_bug_check_ex(0xDEAD_0003, 0, 0, 0, 0);
+    assert_eq!(crash.reason, SandboxTermination::BugCheck);
+    assert_eq!(crash.open_msi_vectors, 2);
+    assert!(!sb.hal.has_active_grant());
+    assert!(!sb.has_device_lease);
+    assert_eq!(sb.hal_read_port_denied(), STATUS_ACCESS_DENIED);
 }
