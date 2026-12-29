@@ -149,7 +149,7 @@ FIRMWARE_SUFFIXES = {
     ".fw3", ".sb", ".mbn", ".mdt", ".mcs", ".hexbin",
 }
 
-# Snapshot of huesos-win-sys PHASE1_KERNEL_EXPORTS (100 names) used when the
+# Snapshot of huesos-win-sys PHASE1_KERNEL_EXPORTS (106 names) used when the
 # tool runs outside a HuesOS checkout. Inside a checkout the live catalog
 # is parsed from crates/huesos-win-sys/src/lib.rs (see load_supported_exports).
 SUPPORTED_EXPORTS_SNAPSHOT = frozenset(
@@ -183,6 +183,9 @@ SUPPORTED_EXPORTS_SNAPSHOT = frozenset(
     READ_PORT_ULONG WRITE_PORT_ULONG HalGetBusDataByOffset
     HalSetBusDataByOffset WdfVersionBind WdfVersionUnbind
     WdfVersionBindClass WdfVersionUnbindClass WdfLdrQueryInterface
+    NdisRegisterMiniportDriver NdisMSetMiniportAttributes
+    NdisMIndicateReceiveNetBufferLists NdisMSendNetBufferListsComplete
+    NdisAllocateNetBufferListPool NdisFreeNetBufferListPool
     """.split()
 )
 

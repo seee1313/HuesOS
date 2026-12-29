@@ -5,6 +5,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -14,9 +15,10 @@ use huesos_pe::sys_abi::{
     HUESOS_SYS_ABI_VERSION, HUESOS_SYS_MAGIC, KEY_ALL_ACCESS, KEY_QUERY_VALUE, PASSIVE_LEVEL,
     PKRU_KEY_DRIVER, PKRU_KEY_KPCR, PKRU_KEY_PRIVATE_HIVE, PKRU_KEY_SHIM, POOL_FLAG_NON_PAGED,
     REG_BINARY, REG_CREATED_NEW_KEY, REG_DWORD, REG_MULTI_SZ, REG_OPENED_EXISTING_KEY, REG_QWORD,
-    REG_SZ, STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
-    STATUS_KEY_DELETED, STATUS_NOT_SUPPORTED, STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL, SYS_PAGE_SIZE,
+    REG_SZ, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_KEY_DELETED, STATUS_NOT_SUPPORTED,
+    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, STATUS_TIMEOUT,
+    STATUS_UNSUCCESSFUL, SYS_PAGE_SIZE,
 };
 use huesos_pe::{
     PeBackend, IMAGE_DOS_SIGNATURE, IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE,
@@ -26,6 +28,12 @@ use huesos_pe::{
 };
 
 use crate::hal::{BarGrant, HalGrant, HalState, HalTransport, ShadowOp};
+use crate::ndis::{
+    NdisState, NetStackBridge, OID_802_3_CURRENT_ADDRESS, OID_802_3_MULTICAST_LIST,
+    OID_802_3_PERMANENT_ADDRESS, OID_GEN_CURRENT_LOOKAHEAD, OID_GEN_CURRENT_PACKET_FILTER,
+    OID_GEN_LINK_SPEED, OID_GEN_MAXIMUM_FRAME_SIZE, OID_GEN_SUPPORTED_LIST, OID_GEN_XMIT_OK,
+    PACKET_FILTER_PROMISCUOUS, SUPPORTED_OIDS,
+};
 use crate::pool::PoolError;
 use crate::registry::{DriverHiveSpec, PrivateHive, SeedValue};
 use crate::rtl::{
@@ -1311,4 +1319,282 @@ fn phase4_shadow_journal_survives_sandbox_terminate() {
         assert_eq!(report.applied, 1);
         assert_eq!(t2.ports[0x300], 0x77);
     }
+}
+
+struct FakeNetBridge {
+    sent: Vec<Vec<u8>>,
+    inbound: VecDeque<Vec<u8>>,
+}
+
+impl FakeNetBridge {
+    fn new() -> Self {
+        Self {
+            sent: Vec::new(),
+            inbound: VecDeque::new(),
+        }
+    }
+}
+
+impl NetStackBridge for FakeNetBridge {
+    fn drain_tx(&mut self, frame: &[u8]) {
+        self.sent.push(frame.to_vec());
+    }
+    fn next_rx(&mut self, out: &mut Vec<u8>) -> bool {
+        match self.inbound.pop_front() {
+            Some(frame) => {
+                *out = frame;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn eth_frame(dst: [u8; 6], payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&dst);
+    frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame.extend_from_slice(&[0x08, 0x00]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn le_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+#[test]
+fn phase5_ndis_oid_query_broad_surface() {
+    let mut ndis = NdisState::default();
+    let mut buf = [0u8; 256];
+
+    // Supported-list self-describes the whole surface.
+    let needed = SUPPORTED_OIDS.len() * 4;
+    assert_eq!(ndis.oid_query(OID_GEN_SUPPORTED_LIST, &mut buf), Ok(needed));
+    assert_eq!(le_u32(&buf[0..4]), OID_GEN_SUPPORTED_LIST);
+    let mut found_link_speed = false;
+    let mut found_multicast = false;
+    for i in 0..SUPPORTED_OIDS.len() {
+        let oid = le_u32(&buf[i * 4..i * 4 + 4]);
+        found_link_speed |= oid == OID_GEN_LINK_SPEED;
+        found_multicast |= oid == OID_802_3_MULTICAST_LIST;
+    }
+    assert!(found_link_speed && found_multicast);
+
+    // Identity + link queries.
+    assert_eq!(
+        ndis.oid_query(OID_802_3_PERMANENT_ADDRESS, &mut buf[..6]),
+        Ok(6)
+    );
+    assert_eq!(&buf[..6], &[0x02, 0x00, 0x00, 0x00, 0x00, 0x01][..]);
+    assert_eq!(ndis.oid_query(OID_GEN_LINK_SPEED, &mut buf[..4]), Ok(4));
+    assert_eq!(le_u32(&buf[0..4]), 10_000_000); // 1 Gbps in 100bps units
+    assert_eq!(
+        ndis.oid_query(OID_GEN_MAXIMUM_FRAME_SIZE, &mut buf[..4]),
+        Ok(4)
+    );
+    assert_eq!(le_u32(&buf[0..4]), 1518);
+    assert_eq!(ndis.oid_query(OID_GEN_XMIT_OK, &mut buf[..4]), Ok(4));
+    assert_eq!(le_u32(&buf[0..4]), 0);
+    assert_eq!(ndis.oid_query(OID_802_3_MULTICAST_LIST, &mut buf), Ok(0));
+
+    // Short buffer: retryable flow error, not a counted denial.
+    assert_eq!(
+        ndis.oid_query(OID_GEN_LINK_SPEED, &mut buf[..2]),
+        Err(STATUS_BUFFER_TOO_SMALL)
+    );
+    assert_eq!(ndis.denied_ops(), 0);
+
+    // Unknown OID: counted denial.
+    assert_eq!(
+        ndis.oid_query(0xDEAD_BEEF, &mut buf),
+        Err(STATUS_NOT_SUPPORTED)
+    );
+    assert_eq!(ndis.denied_ops(), 1);
+}
+
+#[test]
+fn phase5_ndis_oid_set_semantics() {
+    let mut ndis = NdisState::default();
+    let mut buf = [0u8; 64];
+
+    assert_eq!(
+        ndis.oid_set(
+            OID_802_3_CURRENT_ADDRESS,
+            &[0x02, 0x00, 0x00, 0x00, 0x00, 0x09]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ndis.oid_query(OID_802_3_CURRENT_ADDRESS, &mut buf[..6]),
+        Ok(6)
+    );
+    assert_eq!(&buf[..6], &[0x02, 0x00, 0x00, 0x00, 0x00, 0x09][..]);
+
+    let mc: [u8; 12] = [0x01, 0x00, 0x5E, 0, 0, 1, 0x01, 0x00, 0x5E, 0, 0, 2];
+    assert_eq!(ndis.oid_set(OID_802_3_MULTICAST_LIST, &mc), Ok(()));
+    assert_eq!(ndis.multicast_list().len(), 2);
+    assert_eq!(ndis.oid_query(OID_802_3_MULTICAST_LIST, &mut buf), Ok(12));
+    assert_eq!(&buf[..12], &mc[..]);
+
+    // 33 entries exceed the 32-entry maximum.
+    let too_many = Vec::from([0u8; 198]);
+    assert_eq!(
+        ndis.oid_set(OID_802_3_MULTICAST_LIST, &too_many),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+    // Wrong-sized filter buffer.
+    assert_eq!(
+        ndis.oid_set(OID_GEN_CURRENT_PACKET_FILTER, &[1, 2]),
+        Err(STATUS_BUFFER_TOO_SMALL)
+    );
+    assert_eq!(
+        ndis.oid_set(
+            OID_GEN_CURRENT_PACKET_FILTER,
+            &PACKET_FILTER_PROMISCUOUS.to_le_bytes()
+        ),
+        Ok(())
+    );
+    assert_eq!(ndis.packet_filter(), PACKET_FILTER_PROMISCUOUS);
+    // Lookahead above the configured maximum.
+    assert_eq!(
+        ndis.oid_set(OID_GEN_CURRENT_LOOKAHEAD, &99_999u32.to_le_bytes()),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+    // Frame-size set (MTU path).
+    assert_eq!(
+        ndis.oid_set(OID_GEN_MAXIMUM_FRAME_SIZE, &9000u32.to_le_bytes()),
+        Ok(())
+    );
+    assert_eq!(ndis.config().max_frame_size, 9000);
+    // Query-only OID rejects sets.
+    assert_eq!(
+        ndis.oid_set(OID_GEN_LINK_SPEED, &0u32.to_le_bytes()),
+        Err(STATUS_NOT_SUPPORTED)
+    );
+
+    // Halt freezes the adapter.
+    ndis.halt();
+    assert_eq!(
+        ndis.oid_query(OID_GEN_LINK_SPEED, &mut buf),
+        Err(STATUS_NOT_SUPPORTED)
+    );
+    assert_eq!(
+        ndis.send_frame(&eth_frame([0xFF; 6], &[0xAA])),
+        Err(STATUS_NOT_SUPPORTED)
+    );
+}
+
+#[test]
+fn phase5_ndis_ring_datapath_and_packet_filter() {
+    let mut ndis = NdisState::default();
+    let mut bridge = FakeNetBridge::new();
+
+    let f1 = eth_frame([0xFF; 6], &[1, 2, 3]);
+    let f2 = eth_frame(ndis.current_mac(), &[4, 5]);
+    assert_eq!(ndis.send_frame(&f1), Ok(()));
+    assert_eq!(ndis.send_frame(&f2), Ok(()));
+    assert_eq!(ndis.tx_len(), 2);
+    ndis.pump(&mut bridge);
+    assert_eq!(bridge.sent.len(), 2);
+    assert_eq!(bridge.sent[0], f1);
+    assert_eq!(bridge.sent[1], f2);
+    assert_eq!(ndis.tx_len(), 0);
+    assert_eq!(ndis.stats().xmit_ok, 2);
+
+    // Inbound broadcast passes the default filter.
+    bridge.inbound.push_back(eth_frame([0xFF; 6], &[9, 9]));
+    ndis.pump(&mut bridge);
+    let mut out = Vec::new();
+    assert_eq!(ndis.poll_rx(&mut out), Some(16));
+    assert_eq!(out[14], 9);
+    assert_eq!(ndis.stats().rcv_ok, 1);
+
+    // Directed frame to a foreign MAC is filtered out.
+    bridge
+        .inbound
+        .push_back(eth_frame([0x02, 0x00, 0x00, 0x00, 0x00, 0x77], &[7]));
+    ndis.pump(&mut bridge);
+    assert_eq!(ndis.poll_rx(&mut out), None);
+    assert_eq!(ndis.stats().rcv_ok, 1);
+
+    // Multicast: dropped until listed, accepted once listed.
+    let mc_frame = eth_frame([0x01, 0x00, 0x5E, 0, 0, 0x33], &[3]);
+    assert_eq!(ndis.receive_frame(&mc_frame), Ok(false));
+    assert_eq!(
+        ndis.oid_set(OID_802_3_MULTICAST_LIST, &[0x01, 0x00, 0x5E, 0, 0, 0x33]),
+        Ok(())
+    );
+    assert_eq!(ndis.receive_frame(&mc_frame), Ok(true));
+
+    // TX ring capacity: 64 queued, the 65th is a counted resource error.
+    for _ in 0..64 {
+        assert_eq!(ndis.send_frame(&f1), Ok(()));
+    }
+    assert_eq!(ndis.send_frame(&f1), Err(STATUS_INSUFFICIENT_RESOURCES));
+    assert_eq!(ndis.stats().xmit_error, 1);
+}
+
+#[test]
+fn phase5_ndis_shadow_replay_across_crash() {
+    let Ok(mut sb) = SandboxRuntime::new(test_layout(), 4096) else {
+        return;
+    };
+    let mut t = FakeHalTransport::new();
+    sb.hal_enable_shadow(64);
+    assert_eq!(sb.attach_hal_grant(hal_grant()), Ok(()));
+
+    assert_eq!(
+        sb.ndis_oid_set(OID_GEN_CURRENT_PACKET_FILTER, &0x0E0Eu32.to_le_bytes()),
+        Ok(())
+    );
+    assert_eq!(
+        sb.ndis_oid_set(OID_802_3_MULTICAST_LIST, &[0x01, 0x00, 0x5E, 0, 0, 1]),
+        Ok(())
+    );
+    assert_eq!(
+        sb.ndis_oid_set(
+            OID_802_3_CURRENT_ADDRESS,
+            &[0x02, 0x00, 0x00, 0x00, 0x00, 0x42]
+        ),
+        Ok(())
+    );
+    sb.ndis_set_link(true);
+    // Rejected set must not enter the journal.
+    assert_eq!(
+        sb.ndis_oid_set(OID_802_3_MULTICAST_LIST, &[1, 2, 3]),
+        Err(STATUS_BUFFER_TOO_SMALL)
+    );
+    assert_eq!(sb.hal_write_bar(0, 8, 4, 0xFEED_FACE, &mut t), Ok(()));
+    assert_eq!(sb.hal_shadow_len(), 5);
+
+    assert_eq!(sb.ndis_send_frame(&eth_frame([0xFF; 6], &[1])), Ok(()));
+    let crash = sb.ke_bug_check_ex(0xDEAD_0005, 0, 0, 0, 0);
+    assert_eq!(crash.reason, SandboxTermination::BugCheck);
+    assert_eq!(crash.pending_tx_frames, 1);
+    assert_eq!(crash.shadow_journal_ops, 5);
+
+    // Fresh runtime: replay hal writes through the fake transport and net
+    // config ops into the fresh adapter (Nooks recovery path).
+    let Ok(mut sb2) = SandboxRuntime::new(test_layout(), 4096) else {
+        return;
+    };
+    assert_eq!(sb2.attach_hal_grant(hal_grant()), Ok(()));
+    let journal_opt = sb.hal_take_shadow_journal();
+    assert!(journal_opt.is_some());
+    let mut t2 = FakeHalTransport::new();
+    if let Some(journal) = journal_opt {
+        let report = journal.replay_full(&mut t2, &mut |op| sb2.ndis.apply_config_op(op));
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.applied_net, 4);
+        assert_eq!(report.skipped_net, 0);
+        assert_eq!(report.skipped_msi, 0);
+    }
+    assert_eq!(FakeHalTransport::get_le(&t2.bars[0], 8, 4), 0xFEED_FACE);
+    assert_eq!(sb2.ndis.current_mac(), [0x02, 0x00, 0x00, 0x00, 0x00, 0x42]);
+    assert_eq!(
+        sb2.ndis.multicast_list(),
+        &[[0x01, 0x00, 0x5E, 0, 0, 1]][..]
+    );
+    assert!(sb2.ndis.link_up());
 }
