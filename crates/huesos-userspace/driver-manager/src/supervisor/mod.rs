@@ -7,9 +7,11 @@ use crate::fs_service::FileSystemService;
 use crate::manifest::INPUT_HOST;
 use crate::protocol;
 use crate::protocol::MANIFEST_GRANTS_COMPLETE_PREFIX;
+use crate::quarantine::{CrashTracker, RestartDecision, RestartPolicy};
 use crate::registry::{ServiceRegistry, ServiceState};
 use crate::volume_service::VolumeManagerService;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 use huesos_abi::{
     acpi_archive, acpi_manager, hmcf, key_broker, pci as abi_pci, pci_config, pci_hotplug,
@@ -449,6 +451,10 @@ pub struct DriverManager {
     devfs: DevFsService,
     blobfs: BlobFsService,
     heartbeat_count: u64,
+    /// Per-driver-host crash trackers (Phase 4 quarantine wiring), keyed
+    /// by host name and created lazily on first recorded crash. Driver
+    /// hosts only — acpi/pci managers keep their bespoke RestartBackoff.
+    crash_trackers: Vec<(String, CrashTracker)>,
     acpi_heartbeat_count: u64,
     nvme_heartbeat_count: u64,
     bootfs_loaded: bool,
@@ -847,6 +853,7 @@ impl DriverManager {
             devfs: DevFsService::new(),
             blobfs: BlobFsService::new(),
             heartbeat_count: 0,
+            crash_trackers: Vec::new(),
             acpi_heartbeat_count: 0,
             nvme_heartbeat_count: 0,
             bootfs_loaded: false,
@@ -1127,6 +1134,7 @@ impl DriverManager {
                     e.as_str()
                 );
                 self.registry.mark_failed("keyboard");
+                self.on_driver_host_crash(manifest.name_as_str());
             }
         }
     }
@@ -1249,6 +1257,7 @@ impl DriverManager {
                     error.as_str()
                 );
                 self.registry.mark_failed("block:nvme");
+                self.on_driver_host_crash(manifest.name_as_str());
             }
         }
     }
@@ -2832,6 +2841,76 @@ impl DriverManager {
         // readiness), mint and hand off right away; otherwise the
         // handoff is attempted when the retained HMCF appears.
         self.handoff_config_authority();
+    }
+
+    /// Monotonic clock in milliseconds for quarantine decisions.
+    fn quarantine_now_ms(&self) -> u64 {
+        match libcanvas::system::monotonic_ns() {
+            Ok(ns) => ns / 1_000_000,
+            Err(_) => 0,
+        }
+    }
+
+    fn crash_tracker_mut(&mut self, host: &str) -> &mut CrashTracker {
+        if let Some(pos) = self
+            .crash_trackers
+            .iter()
+            .position(|(name, _)| name == host)
+        {
+            return &mut self.crash_trackers[pos].1;
+        }
+        self.crash_trackers.push((
+            String::from(host),
+            CrashTracker::new(RestartPolicy::default()),
+        ));
+        let last = self.crash_trackers.len() - 1;
+        &mut self.crash_trackers[last].1
+    }
+
+    /// Phase 4 wiring: record a driver-host crash (launch failure or
+    /// service failure) and act on the quarantine circuit breaker — log
+    /// the restart backoff, or the quarantine park (driver-index
+    /// selection then falls back via `driver_host_available`). Driver
+    /// hosts only; acpi/pci managers keep their bespoke RestartBackoff.
+    pub fn on_driver_host_crash(&mut self, host: &str) -> RestartDecision {
+        let now_ms = self.quarantine_now_ms();
+        let decision = self.crash_tracker_mut(host).record_crash(now_ms);
+        match decision {
+            RestartDecision::Restart { delay_ms } => {
+                println!("[driver-manager] {host} crashed; restart backoff {delay_ms}ms");
+            }
+            RestartDecision::Quarantine { until_ms } => {
+                println!(
+                    "[driver-manager] {host} quarantined until {until_ms}ms (crash circuit breaker open)"
+                );
+            }
+        }
+        decision
+    }
+
+    /// A driver host proved healthy (heartbeats flowing): forgive its
+    /// in-window crash history so the backoff ladder restarts at base.
+    pub fn on_driver_host_healthy(&mut self, host: &str) {
+        if let Some((_name, tracker)) = self
+            .crash_trackers
+            .iter_mut()
+            .find(|(name, _)| name == host)
+        {
+            tracker.record_success();
+        }
+    }
+
+    /// Quarantine-aware availability for driver-index selection: a
+    /// quarantined host is skipped so the next ladder entry (native or
+    /// win-sys fallback) can take the device. Consumed via
+    /// `ServiceRegistry::select_host_when` once device→host selection
+    /// queries the registry (index seam landed in Phase 3).
+    #[allow(dead_code)] // selection wiring follow-up (panic-abort boot path)
+    pub fn driver_host_available(&self, host: &str, now_ms: u64) -> bool {
+        match self.crash_trackers.iter().find(|(name, _)| name == host) {
+            Some((_name, tracker)) => tracker.is_available(now_ms),
+            None => true,
+        }
     }
 
     fn schedule_pci_manager_restart(&mut self) {
@@ -8302,10 +8381,16 @@ impl DriverManager {
         } else if msg == protocol::KEYBOARD_SERVICE_FAILED.as_bytes() {
             println!("[driver-manager] keyboard service failed");
             self.registry.mark_failed("keyboard");
+            self.on_driver_host_crash("input-host");
         } else if msg == protocol::INPUT_HOST_ERROR.as_bytes() {
             println!("[driver-manager] input DriverHost reported error");
         } else if msg == protocol::INPUT_HEARTBEAT.as_bytes() {
             self.heartbeat_count += 1;
+            if self.heartbeat_count == 3 {
+                // Three heartbeats prove the host is stably up: forgive
+                // its in-window crash history (quarantine wiring).
+                self.on_driver_host_healthy("input-host");
+            }
             if self.heartbeat_count <= 3 || self.heartbeat_count.is_multiple_of(64) {
                 println!("[driver-manager] input heartbeat #{}", self.heartbeat_count);
             }

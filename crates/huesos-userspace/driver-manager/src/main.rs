@@ -19,6 +19,7 @@ static HEAP: libcanvas::heap::ScudoHeap = libcanvas::heap::ScudoHeap::new();
 
 mod blobfs_service;
 mod bootfs;
+mod bundle_loader;
 mod devfs_service;
 mod driver_index;
 mod esp_state;
