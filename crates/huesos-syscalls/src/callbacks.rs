@@ -78,7 +78,8 @@ pub(crate) static SCHED_SET_POLICY_FN: Mutex<Option<SchedSetPolicyFn>> = Mutex::
 pub type IommuStatusFn = fn() -> huesos_abi::pci_iommu::KernelIommuStatus;
 pub(crate) static IOMMU_STATUS_FN: Mutex<Option<IommuStatusFn>> = Mutex::new(None);
 /// N.3 allocate contiguous IR handle for a DeviceLease (power-of-two 1..32).
-pub type IommuAllocIrFn = fn(huesos_abi::pci_iommu::SystemIommuAllocIrArgs) -> Result<u16, ErrorCode>;
+pub type IommuAllocIrFn =
+    fn(huesos_abi::pci_iommu::SystemIommuAllocIrArgs) -> Result<u16, ErrorCode>;
 pub(crate) static IOMMU_ALLOC_IR_FN: Mutex<Option<IommuAllocIrFn>> = Mutex::new(None);
 /// Live bare-metal CPU Digital Thermal Sensor callback.
 pub type CpuThermalFn = fn() -> huesos_abi::power::CpuThermalInfo;

@@ -56,7 +56,7 @@ from pathlib import Path
 
 # Files whose functions drive a shared cooperative loop.
 WATCHED = [
-    "crates/huesos-userspace/driver-manager/src/supervisor.rs",
+    "crates/huesos-userspace/driver-manager/src/supervisor/mod.rs",
     "crates/huesos-userspace/hxfs-service/src/main.rs",
 ]
 

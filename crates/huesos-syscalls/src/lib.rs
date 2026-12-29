@@ -67,11 +67,9 @@ pub use callbacks::{
     set_task_count_fn, set_task_record_fn, set_thread_exit_fn, set_thread_get_gs_base_fn,
     set_thread_set_fs_base_fn, set_thread_set_gs_base_fn, set_thread_start_ex_fn,
     set_thread_start_fn, set_vmar_map_fn, set_vmar_protect_fn, set_vmar_unmap_fn, set_yield_fn,
-    CpuThermalFn, HeapExtendFn,
-    IommuAllocIrFn, IommuStatusFn, KernelLogReadFn, ProcessCreateFn, ProcessCreateInJobFn,
-    ProcessTerminateFn,
-    ResourceMapFn, ResourceUnmapFn, SchedSetPolicyFn, ThreadGetGsBaseFn, ThreadSetGsBaseFn,
-    ThreadStartExFn, ThreadStartFn, VmarMapFn, VmarOpFn,
+    CpuThermalFn, HeapExtendFn, IommuAllocIrFn, IommuStatusFn, KernelLogReadFn, ProcessCreateFn,
+    ProcessCreateInJobFn, ProcessTerminateFn, ResourceMapFn, ResourceUnmapFn, SchedSetPolicyFn,
+    ThreadGetGsBaseFn, ThreadSetGsBaseFn, ThreadStartExFn, ThreadStartFn, VmarMapFn, VmarOpFn,
 };
 
 /// Result type for syscalls: `Ok(value)` or a negative error code.
@@ -285,12 +283,10 @@ pub fn dispatch(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Syscal
         S::SystemIommuStatus => {
             system::sys_system_iommu_status(a1 as *mut huesos_abi::pci_iommu::KernelIommuStatus)
         }
-        S::SystemIommuAllocIr => {
-            system::sys_system_iommu_alloc_ir(
-                a1 as *const huesos_abi::pci_iommu::SystemIommuAllocIrArgs,
-                a2 as *mut u16,
-            )
-        }
+        S::SystemIommuAllocIr => system::sys_system_iommu_alloc_ir(
+            a1 as *const huesos_abi::pci_iommu::SystemIommuAllocIrArgs,
+            a2 as *mut u16,
+        ),
         S::PciHotplugTrigger => pci_hotplug::sys_pci_hotplug_trigger(
             a1 as *const huesos_abi::pci_hotplug::PciHotplugTriggerArgs,
         ),
