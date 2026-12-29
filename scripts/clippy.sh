@@ -78,7 +78,7 @@ run_clippy_suite() {
     # supplied by huesos-kernel/build.rs. Clippy only type-checks these
     # binaries, so empty, short-lived placeholders are sufficient and avoid
     # rebuilding all dependency ELFs merely to lint source.
-    for name in driver-manager terminal doom fault-probe dyn-c-smoke dyn-rust-smoke bootfs input-host nvme-host hxfs-service acpi-manager shutdown-broker key-broker driver-host-ec hived; do
+    for name in driver-manager terminal doom fault-probe dyn-c-smoke dyn-rust-smoke bootfs input-host nvme-host hxfs-service acpi-manager shutdown-broker key-broker driver-host-ec hived driver-host-win64; do
         : > "$TMP/$name"
     done
 
@@ -108,6 +108,7 @@ run_clippy_suite() {
         HUESOS_DRIVER_MANAGER_PATH="$TMP/driver-manager" \
         HUESOS_TERMINAL_PATH="$TMP/terminal" \
         HUESOS_FAULT_PROBE_PATH="$TMP/fault-probe" \
+        HUESOS_DRIVER_HOST_WIN64_PATH="$TMP/driver-host-win64" \
         HUESOS_DYN_C_SMOKE_PATH="$TMP/dyn-c-smoke" \
         HUESOS_DYN_RUST_SMOKE_PATH="$TMP/dyn-rust-smoke" \
         HUESOS_ACPI_MANAGER_PATH="$TMP/acpi-manager" \
@@ -130,7 +131,7 @@ run_clippy_suite() {
             cargo clippy --release --features pci-force-legacy -- -D warnings
     ) || suite_rc=1
 
-    for program in driver-host-input driver-host-nvme driver-host-xhci driver-host-snd driver-host-eth driver-host-ec ec-sim hxfs-service net-service wlan-service btl-service audio-service terminal doom fdisk install hsh-bin huesos-std coreutils fault-probe dyn-rust-smoke acpi-manager uacpi-runtime pci-manager pci-hotplug-test shutdown-broker key-broker ld-huesos ld-pe; do
+    for program in driver-host-input driver-host-nvme driver-host-xhci driver-host-snd driver-host-eth driver-host-win64 driver-host-ec ec-sim hxfs-service net-service wlan-service btl-service audio-service terminal doom fdisk install hsh-bin huesos-std coreutils fault-probe dyn-rust-smoke acpi-manager uacpi-runtime pci-manager pci-hotplug-test shutdown-broker key-broker ld-huesos ld-pe; do
         (
             cd "crates/huesos-userspace/$program"
             cargo clippy --release -- -D warnings

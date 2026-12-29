@@ -207,6 +207,8 @@ static TERMINAL_ELF: &[u8] = include_bytes!(env!("HUESOS_TERMINAL_PATH"));
 #[cfg(feature = "boot-selftest")]
 static FAULT_PROBE_ELF: &[u8] = include_bytes!(env!("HUESOS_FAULT_PROBE_PATH"));
 #[cfg(feature = "boot-selftest")]
+static DRIVER_HOST_WIN64_ELF: &[u8] = include_bytes!(env!("HUESOS_DRIVER_HOST_WIN64_PATH"));
+#[cfg(feature = "boot-selftest")]
 static DYN_C_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_C_SMOKE_PATH"));
 #[cfg(feature = "boot-selftest")]
 static DYN_RUST_SMOKE_ELF: &[u8] = include_bytes!(env!("HUESOS_DYN_RUST_SMOKE_PATH"));
@@ -2951,6 +2953,7 @@ mod selftests {
         ui.step(b"selftest", 75);
         run_fault_isolation_check(logger, bootfs);
         ui.step(b"selftest", 80);
+        run_win64_host_smoke(logger, bootfs);
         run_dynamic_linking_smoke(logger, bootfs);
         ui.step(b"selftest", 90);
         run_shutdown_authorization_check(logger, bootfs);
@@ -3174,6 +3177,43 @@ mod selftests {
                 "[init] shutdown authorization FAILED ({})",
                 error.as_str()
             ),
+        }
+    }
+
+    /// Boot smoke for the minimal real `driver-host-win64`: the host spawns
+    /// a guest copy of itself from BOOTFS (receiving this VMO by handle),
+    /// maps the synthetic PE32+ driver into the guest VMAR, patches its IAT
+    /// to the guest shim thunks, and must extract the ShadowProxy journal
+    /// on the graceful bugcheck plus contain a hard #PF in the guest.
+    fn run_win64_host_smoke(logger: &mut InitLogger, bootfs: &Vmo) {
+        let result = (|| -> libcanvas::Result<i64> {
+            let (process, bootstrap) =
+                libcanvas::process::spawn_elf("driver-host-win64", DRIVER_HOST_WIN64_ELF)?;
+            bootstrap.write(b"win64-parent")?;
+            let dup = bootfs.duplicate(
+                huesos_abi::rights::READ | huesos_abi::rights::MAP | huesos_abi::rights::TRANSFER,
+            )?;
+            bootstrap
+                .write_handle(b"bootfs", dup.into_handle())
+                .map_err(|(error, _handle)| error)?;
+            drop(bootstrap);
+            wait_process_exit(&process)
+        })();
+        match result {
+            Ok(0) => init_logln!(logger, "[init] win64 driver-host smoke OK"),
+            Ok(code) => {
+                init_logln!(
+                    logger,
+                    "[init] win64 driver-host smoke FAILED (exit {code})"
+                )
+            }
+            Err(error) => {
+                init_logln!(
+                    logger,
+                    "[init] win64 driver-host smoke FAILED ({})",
+                    error.as_str()
+                )
+            }
         }
     }
 

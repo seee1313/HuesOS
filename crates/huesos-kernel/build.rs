@@ -110,6 +110,14 @@ fn main() {
         &[],
         &[],
     );
+    let driver_host_win64 = build_userspace_program(
+        &userspace_root,
+        "driver-host-win64",
+        "huesos-driver-host-win64",
+        profile,
+        &[],
+        &[],
+    );
     let pci_hotplug_test = if boot_selftest {
         Some(build_userspace_program(
             &userspace_root,
@@ -392,6 +400,7 @@ fn main() {
             xhci_driver_host: &xhci_driver_host,
             snd_driver_host: &snd_driver_host,
             eth_driver_host: &eth_driver_host,
+            driver_host_win64: &driver_host_win64,
             hxfs_service: &hxfs_service,
             net_service: &net_service,
             wlan_service: &wlan_service,
@@ -474,6 +483,12 @@ fn main() {
     ));
     if let Some(ref fp) = fault_probe {
         init_env.push(("HUESOS_FAULT_PROBE_PATH", fp.as_os_str()));
+    }
+    if boot_selftest {
+        init_env.push((
+            "HUESOS_DRIVER_HOST_WIN64_PATH",
+            driver_host_win64.as_os_str(),
+        ));
     }
     if let Some(ref dc) = dyn_c_smoke {
         init_env.push(("HUESOS_DYN_C_SMOKE_PATH", dc.as_os_str()));
@@ -610,6 +625,7 @@ fn track_userspace_inputs(userspace_root: &Path) {
         "driver-host-xhci",
         "driver-host-snd",
         "driver-host-eth",
+        "driver-host-win64",
         "hxfs-service",
         "net-service",
         "wlan-service",
@@ -1351,6 +1367,7 @@ struct BootfsInputs<'a> {
     xhci_driver_host: &'a Path,
     snd_driver_host: &'a Path,
     eth_driver_host: &'a Path,
+    driver_host_win64: &'a Path,
     hxfs_service: &'a Path,
     net_service: &'a Path,
     wlan_service: &'a Path,
@@ -1440,6 +1457,10 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         BootFsFile {
             path: "/drivers/driver-host-eth.elf",
             data: read_build_input(inputs.eth_driver_host, "PCIe GbE DriverHost ELF"),
+        },
+        BootFsFile {
+            path: "/drivers/driver-host-win64.elf",
+            data: read_build_input(inputs.driver_host_win64, "Win64 DriverHost ELF"),
         },
         BootFsFile {
             path: "/services/hxfs.elf",
