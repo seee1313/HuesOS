@@ -1,6 +1,6 @@
 # HuesOS Windows `.sys` Driver Sandbox & Driver Manager v2 Roadmap
 
-- **Status:** Phase 1 core implemented (`arena/win-sys-sandbox-phase1`: `huesos-pe::sys_abi`, `PeBackend::WinKernelDriver`, `ld-pe` refusal guard, zero-unsafe `huesos-win-sys` core + clean-room tests); **Phase 2 core implemented** (`arena/win-sys-sandbox-phase2`: per-driver private HIVE generator over `hive-core` + jailed `Zw*Key`/`Rtl*Registry*`/`IoOpenDeviceRegistryKey`/`ZwLoadKey` with negative cross-hive tests); Ring-3 `driver-host-win64` execution, HIVE persistence via `hived`, `DeviceLease`/`IRTE`/hardware `WRPKRU` (Phase 3) remain open
+- **Status:** Phase 1 core implemented (`arena/win-sys-sandbox-phase1`); Phase 2 core implemented (`arena/win-sys-sandbox-phase2`: private HIVE generator + `Zw*Key` jail); **Phase 3 core implemented** (`arena/win-sys-sandbox-phase3`: `hal.sys` shim on `DeviceLease` grants + transport trait, IOVA magazine `Strict`/`LazyFq` + SWIOTLB pool, dynamic driver-index/registry replacing `MAX_SERVICES=16`, Stage N.3 IRTE rebased from `arena/n3-irte`); Ring-3 `driver-host-win64` execution, `hived` persistence, supervisor body extraction, and hardware `WRPKRU` (Phase 3b) remain open
 - **Scope:** Genode-style Ring-3 isolation for x86_64 Windows kernel drivers (`.sys`), per-driver private HIVE configuration, Driver Manager v2 redesign, and a phased path covering **Ethernet/Wi-Fi**, **Audio**, and **GPU** (via a thin `dxgkrnl.sys` shim)
 - **Related Docs:** [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md), [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [IOMMU_VTD.md](IOMMU_VTD.md), [HIVE_FORMAT.md](HIVE_FORMAT.md), [HIVE_SECURITY_FUTURE.md](HIVE_SECURITY_FUTURE.md), [QUOTAS.md](QUOTAS.md), [ROADMAP.md](ROADMAP.md)
 
@@ -217,12 +217,12 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 - Wire `Zw*Key`, `Rtl*Registry*`, and `IoOpenDeviceRegistryKey` strictly to the driver's private HIVE overlay (no cross-hive escape). **Done:** virtual `\Registry\Machine\...` paths rebase into the jail (`Services/<drv>` RW; own Enum instance read-only except `Device Parameters` RW; `/meta` system-only), case-insensitive keys/values, handle access masks, stale-handle detection. `ZwLoadKey`/`ZwUnloadKey` are implemented as a *jailed mount* (validated `HiveFile`, no `Encrypted` values or traversal segments, merged only below the driver's own writable subtree) — never as a system-hive mount. `REG_MULTI_SZ`/`REG_EXPAND_SZ` writes return `STATUS_NOT_SUPPORTED`.
 - Add negative tests proving a driver cannot open `/hives/init.hcr`, `key-broker` keys, or another driver's HIVE. **Done:** `phase2_jail_negative_suite` + `phase2_load_unload_key_is_jailed` (other service/instance, absolute internal paths, `..` traversal, Enum identity writes, protected-root deletes, encrypted/traversal load payloads).
 
-### Phase 3 — Driver Manager v2 + `hal.sys` + Hardened `DeviceLease`
-- Split `supervisor.rs` and replace static `MAX_SERVICES = 16` with dynamic `driver-index` + Node DAG + `native > win-sys` precedence.
-- Implement `hal.sys` shim backed strictly by `DeviceLease` (BAR/Port allowlist, MSI/MSI-X allocation, `BUS_INTERFACE_STANDARD`).
-- Add `huesos-iommu` IOVA magazine cache, `Strict` vs `LazyFq` mode flag, and `SwiotlbPool` bounce buffers.
-- Close **`Stage N.3` Interrupt Remapping (IRTE)** and add negative tamper tests (unowned BAR denied, out-of-range DMA caught by VT-d/AMD-Vi, forged MSI blocked, crash clears Bus Master).
-- Optional Phase 3b: Intel MPK (`PKRU`) separation between shim metadata and `.sys` code/data inside `driver-host-win64`.
+### Phase 3 — Driver Manager v2 + `hal.sys` + Hardened `DeviceLease` ✅ core implemented
+- Split `supervisor.rs` and replace static `MAX_SERVICES = 16` with dynamic `driver-index` + Node DAG + `native > win-sys` precedence. **Done (increment):** `supervisor.rs` moved to `supervisor/mod.rs` (further logical extraction is follow-up work); `ServiceRegistry` is now a dynamic `Vec` (no 16-cap, API-compatible with the live supervisor); new `driver_index.rs` engine (`native > win-sys` → priority → registration order, `fallback` demotion within kind, composite `NodeGraph` with cycle-checked parents) wired into `populate_from_manifests` with a `register_win_sys_driver` hook for the Phase 4 importer.
+- Implement `hal.sys` shim backed strictly by `DeviceLease` (BAR/Port allowlist, MSI/MSI-X allocation, `BUS_INTERFACE_STANDARD`). **Done:** `crates/huesos-win-sys/src/hal.rs` — grant tables (ports/BARs/config/MSI pool) + `HalTransport` trait for host-side access; `revoke()` clears Bus Master/Memory Space through the transport, sandbox `terminate()` force-revokes local MSI state and reports leaked vectors.
+- Add `huesos-iommu` IOVA magazine cache, `Strict` vs `LazyFq` mode flag, and `SwiotlbPool` bounce buffers. **Done:** `crates/huesos-iommu/src/magazine.rs` (6 size classes, LIFO magazines, retire-on-overflow, immediate vs queued invalidations with forced flush) and `swiotlb.rs` (8×4 KiB generation-checked bounce slots).
+- Close **`Stage N.3` Interrupt Remapping (IRTE)** and add negative tamper tests (unowned BAR denied, out-of-range DMA caught by VT-d/AMD-Vi, forged MSI blocked, crash clears Bus Master). **Done:** the four `arena/n3-irte` commits rebased onto current main (adapted for the `UserRecord` syscall boundary + safety budget); QEMU smoke `scripts/ci-qemu-iommu-vtd-ir-smoke.sh` rides along. Hal-shim tamper tests cover unowned port/BAR, forged MSI address/vector, and Bus Master clearing on revoke/bugcheck.
+- Optional Phase 3b: Intel MPK (`PKRU`) separation between shim metadata and `.sys` code/data inside `driver-host-win64`. **Deferred:** day-1 layout exists (Phase 1); hardware `WRPKRU` lands with the `driver-host-win64` process wiring.
 
 ### Phase 4 — Import Tooling ("The Dirt": Options 1 + Optional 2)
 - `tools/win-drv-import.py`: parses PE32+ imports (reports missing APIs & required class stacks like `wdfldr.sys`/`ndis.sys`/`portcls.sys`/`dxgkrnl.sys`), converts `.inf` → private driver `.hrl`/`.hcr`, copies declared firmware blobs into the driver's sandboxed asset dir, records SHA-256.
@@ -269,6 +269,13 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 7. **Windows path mapping:** **virtual `\Registry\Machine` overlay over the jail** (`Services/<drv>` RW, own-Enum read-only except `Device Parameters` RW, `/meta` + bind system-only; everything else `STATUS_ACCESS_DENIED`).
 8. **`Zw*Key` surface:** **full core CRUD** including **jailed `ZwLoadKey`/`ZwUnloadKey`** (validated payload merged only below the driver's own writable subtree; mounting over protected roots or carrying `Encrypted` values is denied) — deliberately *not* a Windows-style system hive mount.
 9. **`REG_*` mapping:** **advapi32-compatible** (`REG_SZ↔Str`, `REG_DWORD↔Int(u32)`, `REG_QWORD↔Int(i64)`, `REG_BINARY↔Bytes`; `REG_MULTI_SZ`/`REG_EXPAND_SZ` writes → `STATUS_NOT_SUPPORTED`; `Encrypted` values never leave the jail).
+
+### 9.2 Phase 3 Decisions (Locked)
+
+10. **Phase 3 scope:** **everything in one PR** — hal shim, IOVA magazine/SWIOTLB, driver-index + dynamic registry (supervisor split started mechanically; full body extraction remains follow-up), and IRTE.
+11. **hal ↔ DeviceLease binding:** **grant snapshot + `HalTransport` trait** — `HalState` owns policy (ports/BAR/config/MSI/generation/revoke); the host (`driver-host-win64` → `pci-manager` RPC in a later step) performs actual accesses through the trait. No direct dependency on kernel `huesos-object` from the Ring-3 shim.
+12. **Stage N.3 (IRTE):** **rebased into the Phase 3 branch** from `arena/n3-irte` (4 commits, adapted to current main's `UserRecord` boundary and safety budget) instead of merging the stale branch separately.
+13. **Magazine/SWIOTLB mode:** **`Strict` by default** (synchronous TLB invalidation, no stale window for untrusted `.sys` DMA); `LazyFq` only as an explicit opt-in flag with an observable pending-invalidation queue.
 
 ---
 
