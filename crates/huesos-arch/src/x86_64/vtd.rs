@@ -18,7 +18,9 @@ use huesos_abi::pci_iommu::{
     RUNTIME_FLAG_INTR_REMAP_HW,
 };
 use huesos_abi::pci_lease::unpack_pci_address;
-use huesos_iommu::ir::{encode_irta, IrTable, Irte, SourceValidation, GCMD_IRE, GCMD_SIRTP, REG_IRTA, IRTA_S_256};
+use huesos_iommu::ir::{
+    encode_irta, IrTable, Irte, SourceValidation, GCMD_IRE, GCMD_SIRTP, IRTA_S_256, REG_IRTA,
+};
 use huesos_iommu::{
     build_gcmd, ccmd_device_invalidate, ccmd_global_invalidate, derive_isolation_group,
     iova_level_index, AddressWidth, ContextEntry, DomainTable, FaultRecord, MappedDmaRange,
@@ -688,7 +690,14 @@ pub fn bind_lease_interrupt(
     let max_handles = 1usize << (guard.ir_table_s + 1);
     let (slot_idx, handle) = guard
         .ir_table
-        .allocate(lease_koid, lease_generation, bdf, vector, dest_apic_id, max_handles)
+        .allocate(
+            lease_koid,
+            lease_generation,
+            bdf,
+            vector,
+            dest_apic_id,
+            max_handles,
+        )
         .map_err(VtdHwError::Policy)?;
     let irte = Irte::remapped(vector, dest_apic_id, bdf, SourceValidation::VerifySid)
         .map_err(VtdHwError::Policy)?;
@@ -696,7 +705,12 @@ pub fn bind_lease_interrupt(
     // Write 128-bit IRTE at handle*16.
     let off = (handle as u64) * 16;
     phys_write64(guard.ir_table_phys, (off / 8) as usize, irte.lo, coherent);
-    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, irte.hi, coherent);
+    phys_write64(
+        guard.ir_table_phys,
+        (off / 8) as usize + 1,
+        irte.hi,
+        coherent,
+    );
     // Lazily enable IRE after first IRTE is programmed (keeps IOAPIC alive at boot).
     if !guard.ir_enabled {
         let mut uidx = 0usize;
@@ -736,7 +750,13 @@ pub fn bind_lease_interrupt_n(
         return Err(VtdHwError::Policy(VtdError::InvalidRange));
     }
     if vector_count == 1 {
-        return bind_lease_interrupt(pci_address_packed, lease_koid, lease_generation, base_vector, dest_apic_id);
+        return bind_lease_interrupt(
+            pci_address_packed,
+            lease_koid,
+            lease_generation,
+            base_vector,
+            dest_apic_id,
+        );
     }
     if !is_active() {
         return Ok(0);
@@ -759,7 +779,15 @@ pub fn bind_lease_interrupt_n(
     let max_handles = 1usize << (guard.ir_table_s + 1);
     let (slot_idx, base_handle, _) = guard
         .ir_table
-        .allocate_n(lease_koid, lease_generation, bdf, base_vector, dest_apic_id, vector_count, max_handles)
+        .allocate_n(
+            lease_koid,
+            lease_generation,
+            bdf,
+            base_vector,
+            dest_apic_id,
+            vector_count,
+            max_handles,
+        )
         .map_err(VtdHwError::Policy)?;
     let coherent = guard.units[unit_idx].caps.page_walk_coherent;
     let mut off_idx = 0usize;
@@ -770,7 +798,12 @@ pub fn bind_lease_interrupt_n(
             .map_err(VtdHwError::Policy)?;
         let off = (h as u64) * 16;
         phys_write64(guard.ir_table_phys, (off / 8) as usize, irte.lo, coherent);
-        phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, irte.hi, coherent);
+        phys_write64(
+            guard.ir_table_phys,
+            (off / 8) as usize + 1,
+            irte.hi,
+            coherent,
+        );
         off_idx += 1;
     }
     if !guard.ir_enabled {
@@ -837,7 +870,12 @@ pub fn bind_gsi_interrupt(gsi: u32, vector: u8, dest_apic_id: u32) -> Result<u16
         .map_err(VtdHwError::Policy)?;
     let off = (handle as u64) * 16;
     phys_write64(guard.ir_table_phys, (off / 8) as usize, irte.lo, coherent);
-    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, irte.hi, coherent);
+    phys_write64(
+        guard.ir_table_phys,
+        (off / 8) as usize + 1,
+        irte.hi,
+        coherent,
+    );
     if !guard.ir_enabled {
         let mut uidx = 0usize;
         while uidx < guard.unit_count {
@@ -864,6 +902,7 @@ pub fn bind_gsi_interrupt(gsi: u32, vector: u8, dest_apic_id: u32) -> Result<u16
     Ok(handle)
 }
 
+/// Tear down the interrupt-remapping entry for `gsi` (no-op when VT-d IR is inactive).
 pub fn teardown_gsi(gsi: u32) {
     if !is_active() {
         return;
@@ -886,8 +925,18 @@ pub fn teardown_gsi(gsi: u32) {
         u += 1;
     }
     let off = (rec.handle as u64) * 16;
-    phys_write64(guard.ir_table_phys, (off / 8) as usize, Irte::EMPTY.lo, coherent);
-    phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, Irte::EMPTY.hi, coherent);
+    phys_write64(
+        guard.ir_table_phys,
+        (off / 8) as usize,
+        Irte::EMPTY.lo,
+        coherent,
+    );
+    phys_write64(
+        guard.ir_table_phys,
+        (off / 8) as usize + 1,
+        Irte::EMPTY.hi,
+        coherent,
+    );
     if guard.unit_count > 0 {
         let engine = &guard.units[0];
         let _ = flush_write_buffer_if_needed(engine);
@@ -925,8 +974,18 @@ pub fn teardown_ir(pci_address_packed: u64, lease_koid: u64, lease_generation: u
     while off_i < rec.handle_count as usize {
         let h = rec.handle.wrapping_add(off_i as u16);
         let off = (h as u64) * 16;
-        phys_write64(guard.ir_table_phys, (off / 8) as usize, Irte::EMPTY.lo, coherent);
-        phys_write64(guard.ir_table_phys, (off / 8) as usize + 1, Irte::EMPTY.hi, coherent);
+        phys_write64(
+            guard.ir_table_phys,
+            (off / 8) as usize,
+            Irte::EMPTY.lo,
+            coherent,
+        );
+        phys_write64(
+            guard.ir_table_phys,
+            (off / 8) as usize + 1,
+            Irte::EMPTY.hi,
+            coherent,
+        );
         off_i += 1;
     }
     let Some((segment, bus, device, function)) = unpack_pci_address(pci_address_packed) else {

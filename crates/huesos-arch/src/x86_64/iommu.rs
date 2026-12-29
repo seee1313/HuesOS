@@ -87,6 +87,7 @@ pub fn alloc_ir(
     }
 }
 
+/// Bind a GSI to a vector via VT-d interrupt remapping when active.
 pub fn alloc_gsi(gsi: u32, vector: u8, dest_apic_id: u32) -> Result<u16, VtdHwError> {
     if vtd::is_active() {
         vtd::bind_gsi_interrupt(gsi, vector, dest_apic_id)
@@ -95,6 +96,7 @@ pub fn alloc_gsi(gsi: u32, vector: u8, dest_apic_id: u32) -> Result<u16, VtdHwEr
     }
 }
 
+/// Tear down a previously bound GSI interrupt-remapping entry.
 pub fn teardown_gsi(gsi: u32) {
     if vtd::is_active() {
         vtd::teardown_gsi(gsi);

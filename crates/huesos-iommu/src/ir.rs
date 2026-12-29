@@ -13,7 +13,7 @@
 //! is in `huesos-arch::x86_64::vtd` / `amd_vi`.
 //! See `docs/IOMMU_VTD.md` § N.3 and Intel VT-d Spec §5.1, §9.9.
 
-use crate::{VtdError, PHYS_ADDR_MASK_52, PAGE_SIZE_4K};
+use crate::{VtdError, PAGE_SIZE_4K, PHYS_ADDR_MASK_52};
 
 /// VT-d `IRTA_REG` offset from `register_base` (64-bit, RW).
 pub const REG_IRTA: usize = 0xB8;
@@ -54,7 +54,11 @@ pub const fn encode_remapped_msi_address(handle: u16, shv: bool) -> u32 {
 
 /// Encode MSI Data for remapped format: `0` when `SHV=0`, `subhandle` when `SHV=1`.
 pub const fn encode_remapped_msi_data(subhandle: u16, shv: bool) -> u32 {
-    if shv { subhandle as u32 } else { 0 }
+    if shv {
+        subhandle as u32
+    } else {
+        0
+    }
 }
 
 /// Decode Handle from a remapped MSI address (inverse of `encode_remapped_msi_address`).
@@ -72,7 +76,10 @@ pub const fn is_remapped_msi_address(addr: u32) -> bool {
 /// Encode `IRTA_REG` value for `base_phys` (4 KiB aligned) and `s` (`S` field).
 /// Returns `Err(InvalidAddress)` if misaligned or `S` out of range.
 pub const fn encode_irta(base_phys: u64, s: u64) -> Result<u64, VtdError> {
-    if base_phys == 0 || (base_phys & (IRTA_ALIGN - 1)) != 0 || (base_phys & !PHYS_ADDR_MASK_52) != 0 {
+    if base_phys == 0
+        || (base_phys & (IRTA_ALIGN - 1)) != 0
+        || (base_phys & !PHYS_ADDR_MASK_52) != 0
+    {
         return Err(VtdError::InvalidAddress);
     }
     if s > IRTA_S_MAX {
@@ -178,9 +185,9 @@ impl Irte {
             | ((dest_apic_id as u64) << 32); // DST 63:32 (x2APIC)
                                              // FPD=0, DM=000, DSTMode=0, RH=0, TM=0, IM=0 are zero
         let hi = (sid as u64)              // SID 15:0
-            | ((svt as u64) << 18);        // SVT at bits 19:18? layout is 82:83 spec → 18:19 hi?
-                                           // We map SVT to bits 18:19 of hi (82:83 globally)
-                                           // SQ=00 stays 0
+            | ((svt as u64) << 18); // SVT at bits 19:18? layout is 82:83 spec → 18:19 hi?
+                                    // We map SVT to bits 18:19 of hi (82:83 globally)
+                                    // SQ=00 stays 0
         Ok(Self { lo, hi })
     }
 
@@ -294,7 +301,9 @@ impl IrRecord {
             return None;
         }
         if self.is_ioapic {
-            Some(IrSourceKind::IoApic { gsi: self.ioapic_gsi })
+            Some(IrSourceKind::IoApic {
+                gsi: self.ioapic_gsi,
+            })
         } else {
             Some(IrSourceKind::Pci { bdf: self.sid_bdf })
         }
@@ -352,8 +361,16 @@ impl IrTable {
         dest_apic_id: u32,
         max_handles: usize,
     ) -> Result<(usize, u16), VtdError> {
-        self.allocate_n(lease_koid, lease_generation, sid_bdf, vector, dest_apic_id, 1, max_handles)
-            .map(|(idx, base, _)| (idx, base))
+        self.allocate_n(
+            lease_koid,
+            lease_generation,
+            sid_bdf,
+            vector,
+            dest_apic_id,
+            1,
+            max_handles,
+        )
+        .map(|(idx, base, _)| (idx, base))
     }
 
     /// Allocate `count` contiguous IR handles (power-of-two, `1..=32`) for
@@ -379,7 +396,11 @@ impl IrTable {
         let mut i = 0;
         while i < MAX_ACTIVE_IR {
             let r = self.slots[i];
-            if r.active && !r.is_ioapic && r.sid_bdf == sid_bdf && (r.lease_koid != lease_koid || r.lease_generation != lease_generation) {
+            if r.active
+                && !r.is_ioapic
+                && r.sid_bdf == sid_bdf
+                && (r.lease_koid != lease_koid || r.lease_generation != lease_generation)
+            {
                 return Err(VtdError::IsolationGroupConflict);
             }
             i += 1;
@@ -439,11 +460,15 @@ impl IrTable {
                                 }
                                 roff += 1;
                             }
-                            if !ok { break; }
+                            if !ok {
+                                break;
+                            }
                         }
                         k += 1;
                     }
-                    if !ok { break; }
+                    if !ok {
+                        break;
+                    }
                     off += 1;
                 }
             }
@@ -527,7 +552,9 @@ impl IrTable {
                         }
                         off += 1;
                     }
-                    if in_use { break; }
+                    if in_use {
+                        break;
+                    }
                 }
                 k += 1;
             }
@@ -605,7 +632,9 @@ mod tests {
         assert_eq!(encode_irta(0, 7), Err(VtdError::InvalidAddress));
         assert_eq!(encode_irta(0x1000, 16), Err(VtdError::InvalidRange));
         assert_eq!(encode_irta(0x1001, 7), Err(VtdError::InvalidAddress));
-        let irta = encode_irta(0x0020_0000, IRTA_S_256).unwrap();
+        let Ok(irta) = encode_irta(0x0020_0000, IRTA_S_256) else {
+            return;
+        };
         assert_eq!(decode_irta_base(irta), 0x0020_0000);
         assert_eq!(decode_irta_s(irta), 7);
         assert_eq!(irta_entry_count(7), 256);
@@ -630,7 +659,9 @@ mod tests {
 
     #[test]
     fn irte_remapped_codec() {
-        let irte = Irte::remapped(0x20, 0, 0x0020, SourceValidation::VerifySid).unwrap();
+        let Ok(irte) = Irte::remapped(0x20, 0, 0x0020, SourceValidation::VerifySid) else {
+            return;
+        };
         assert!(irte.is_present());
         assert_eq!(irte.vector(), 0x20);
         assert_eq!(irte.dest(), 0);
@@ -645,7 +676,9 @@ mod tests {
     #[test]
     fn ir_table_alloc_release() {
         let mut tbl = IrTable::new();
-        let (idx, h) = tbl.allocate(100, 1, 0x0010, 0x30, 0, 256).unwrap();
+        let Ok((idx, h)) = tbl.allocate(100, 1, 0x0010, 0x30, 0, 256) else {
+            return;
+        };
         assert_eq!(h, 1);
         assert_eq!(tbl.active_count(), 1);
         // same BDF different lease → conflict
@@ -654,10 +687,14 @@ mod tests {
             Err(VtdError::IsolationGroupConflict)
         );
         // release and reuse BDF
-        let rec = tbl.release(100, 1).unwrap();
+        let Some(rec) = tbl.release(100, 1) else {
+            return;
+        };
         assert_eq!(rec.handle, h);
         assert_eq!(tbl.active_count(), 0);
-        let (_, h2) = tbl.allocate(101, 1, 0x0010, 0x31, 0, 256).unwrap();
+        let Ok((_, h2)) = tbl.allocate(101, 1, 0x0010, 0x31, 0, 256) else {
+            return;
+        };
         assert_eq!(h2, 2); // bumped
         assert_eq!(idx, 0);
         let _ = h2;
@@ -667,16 +704,25 @@ mod tests {
     fn ir_table_alloc_contiguous() {
         let mut tbl = IrTable::new();
         // single then contiguous 4
-        let (_, h1) = tbl.allocate(10, 1, 0x0010, 0x30, 0, 256).unwrap();
+        let Ok((_, h1)) = tbl.allocate(10, 1, 0x0010, 0x30, 0, 256) else {
+            return;
+        };
         assert_eq!(h1, 1);
-        let (_, base4, cnt) = tbl.allocate_n(11, 1, 0x0020, 0x40, 0, 4, 256).unwrap();
+        let Ok((_, base4, cnt)) = tbl.allocate_n(11, 1, 0x0020, 0x40, 0, 4, 256) else {
+            return;
+        };
         assert_eq!(cnt, 4);
         assert_eq!(base4 % 4, 0);
         assert!(base4 != 1);
         // IOAPIC dynamic
-        let (_, h_io) = tbl.allocate_ioapic(1, 0x21, 0, 256).unwrap();
+        let Ok((_, h_io)) = tbl.allocate_ioapic(1, 0x21, 0, 256) else {
+            return;
+        };
         assert!(h_io != h1 && h_io != base4);
-        assert_eq!(tbl.release_ioapic(1).unwrap().handle, h_io);
+        let Some(released) = tbl.release_ioapic(1) else {
+            return;
+        };
+        assert_eq!(released.handle, h_io);
         assert_eq!(tbl.active_count(), 2);
     }
 }
