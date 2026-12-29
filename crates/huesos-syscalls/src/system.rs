@@ -140,6 +140,22 @@ pub(crate) fn sys_system_iommu_status(
     Ok(0)
 }
 
+pub(crate) fn sys_system_iommu_alloc_ir(
+    args_ptr: *const huesos_abi::pci_iommu::SystemIommuAllocIrArgs,
+    out_handle: *mut u16,
+) -> SyscallResult {
+    user_memory::validate_write(out_handle)?;
+    let args = user_memory::read_value(args_ptr)?;
+    if !args.validate() {
+        return Err(huesos_abi::ErrorCode::InvalidArgs);
+    }
+    let alloc =
+        (*crate::callbacks::IOMMU_ALLOC_IR_FN.lock()).ok_or(huesos_abi::ErrorCode::NotSupported)?;
+    let handle = alloc(args)?;
+    user_memory::write_value(out_handle, &handle)?;
+    Ok(0)
+}
+
 pub(crate) fn sys_system_cpu_thermal(
     out_info: *mut huesos_abi::power::CpuThermalInfo,
 ) -> SyscallResult {

@@ -766,6 +766,51 @@ fn kernel_iommu_bind_dma(
         .map_err(|_| huesos_object::DeviceLeaseError::IommuBindFailed)
 }
 
+fn kernel_iommu_alloc_ir(
+    args: huesos_abi::pci_iommu::SystemIommuAllocIrArgs,
+) -> Result<u16, huesos_abi::ErrorCode> {
+    use huesos_abi::ErrorCode;
+    use huesos_object::{current_process, DeviceLease, KernelObjectExt, Rights};
+    let caller = current_process().ok_or(ErrorCode::NotSupported)?;
+    let entry = caller.handles.get(args.lease).ok_or(ErrorCode::BadHandle)?;
+    if !entry.has_rights(Rights::WRITE) {
+        return Err(ErrorCode::AccessDenied);
+    }
+    let obj = huesos_object::lookup_object(entry.koid).ok_or(ErrorCode::BadHandle)?;
+    let lease = obj
+        .downcast_ref::<DeviceLease>()
+        .ok_or(ErrorCode::WrongType)?;
+    if !lease.is_generation_active(args.expected_generation) {
+        return Err(ErrorCode::Busy);
+    }
+    let snap = lease.info();
+    if snap.pci_address_packed != args.pci_address_packed {
+        return Err(ErrorCode::InvalidArgs);
+    }
+    huesos_arch::iommu::alloc_ir(
+        args.pci_address_packed,
+        entry.koid.0,
+        args.expected_generation,
+        args.base_vector as u8,
+        args.vector_count as usize,
+        args.destination_apic_id,
+    )
+    .map_err(|e| match e {
+        huesos_arch::vtd::VtdHwError::OutOfMemory => ErrorCode::NoMemory,
+        huesos_arch::vtd::VtdHwError::NoMatchingUnit => ErrorCode::InvalidArgs,
+        huesos_arch::vtd::VtdHwError::Policy(
+            huesos_iommu::VtdError::InvalidAddress | huesos_iommu::VtdError::InvalidRange,
+        ) => ErrorCode::InvalidArgs,
+        huesos_arch::vtd::VtdHwError::Policy(huesos_iommu::VtdError::IsolationGroupConflict) => {
+            ErrorCode::Busy
+        }
+        huesos_arch::vtd::VtdHwError::Policy(
+            huesos_iommu::VtdError::DomainTableFull | huesos_iommu::VtdError::DomainIdOutOfRange,
+        ) => ErrorCode::NoMemory,
+        _ => ErrorCode::Busy,
+    })
+}
+
 /// Discover `DMAR` (Intel VT-d) or `IVRS` (AMD-Vi) from the validated boot ACPI
 /// archive, verify that no hardware MMIO base aliases usable RAM, initialize
 /// hardware second-stage DMA translation, and wire `DeviceLease` lifecycle hooks
@@ -776,6 +821,7 @@ fn initialize_hardware_iommu(archive: Option<&[u8]>, memory_regions: &[MemoryReg
     use huesos_pci::iommu::{discover_from_acpi_tables, FirmwareIommuKind, FirmwareIommuStatus};
 
     huesos_syscalls::set_iommu_status_fn(huesos_arch::iommu::status);
+    huesos_syscalls::set_iommu_alloc_ir_fn(kernel_iommu_alloc_ir);
     huesos_object::set_iommu_lease_hooks(Some(huesos_object::IommuLeaseHooks {
         bind_dma: kernel_iommu_bind_dma,
         teardown: huesos_arch::iommu::teardown_lease,

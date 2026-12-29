@@ -21,6 +21,7 @@
 
 extern crate alloc;
 
+pub mod hal;
 pub mod io;
 pub mod pool;
 pub mod registry;
@@ -37,6 +38,7 @@ use huesos_pe::sys_abi::{
 };
 use huesos_pe::{PeBackend, PeError, PeImage};
 
+pub use crate::hal::{BarGrant, BusInterfaceInfo, HalGrant, HalState, HalTransport, PortGrant};
 use crate::io::IoState;
 use crate::pool::{LookasideTable, TaggedPool, DEFAULT_POOL_CAPACITY};
 pub use crate::registry::{DriverHiveSpec, KeyInfo, PrivateHive, SeedValue};
@@ -637,6 +639,18 @@ pub const PHASE1_KERNEL_EXPORTS: &[KernelExportEntry] = &[
         kind: ExportKind::Function,
         slot_id: 203,
     },
+    KernelExportEntry {
+        name: "HalGetBusDataByOffset",
+        module: ExportModule::Hal,
+        kind: ExportKind::Function,
+        slot_id: 204,
+    },
+    KernelExportEntry {
+        name: "HalSetBusDataByOffset",
+        module: ExportModule::Hal,
+        kind: ExportKind::Function,
+        slot_id: 205,
+    },
     // WDFLDR.SYS (KMDF stub table locked for Phase 5)
     KernelExportEntry {
         name: "WdfVersionBind",
@@ -694,6 +708,8 @@ pub struct CrashReport {
     pub remaining_devices: usize,
     /// Registry key handles still open in the private HIVE at teardown (Phase 2).
     pub open_registry_handles: usize,
+    /// MSI vectors still allocated in the hal shim at teardown (Phase 3).
+    pub open_msi_vectors: usize,
 }
 
 /// Sandbox lifecycle state.
@@ -724,6 +740,9 @@ pub struct SandboxRuntime {
     /// Per-driver private HIVE jail (`Zw*Key`/`Rtl*Registry*` backing store).
     /// `None` until the host generates/attaches it in Phase 2.
     pub private_hive: Option<PrivateHive>,
+    /// `hal.sys` lease-grant policy state (Phase 3). Empty until the host
+    /// attaches a `DeviceLease`-backed [`HalGrant`].
+    pub hal: HalState,
     pub state: SandboxState,
     pub os_version: OsVersionInfoW,
     /// Set once Phase 3 attaches a kernel `DeviceLease` backing `hal.sys`.
@@ -752,6 +771,7 @@ impl SandboxRuntime {
             ke: KeState::new(),
             io: IoState::new(),
             private_hive: None,
+            hal: HalState::new(),
             state: SandboxState::Ready,
             os_version: OsVersionInfoW::WIN10_22H2,
             has_device_lease: false,
@@ -829,11 +849,109 @@ impl SandboxRuntime {
 
     /// `hal.sys` `READ_PORT_*` gate: denied cleanly unless a `DeviceLease` is attached.
     pub fn hal_read_port_denied(&mut self) -> i32 {
-        if !self.has_device_lease {
+        if !self.hal.has_active_grant() && !self.has_device_lease {
             self.denied_port_ops = self.denied_port_ops.saturating_add(1);
             return STATUS_ACCESS_DENIED;
         }
         STATUS_SUCCESS
+    }
+
+    // ---- Phase 3: hal.sys shim on DeviceLease grants ----
+
+    /// Attach the host's `DeviceLease`-backed grant (also marks `has_device_lease`).
+    pub fn attach_hal_grant(&mut self, grant: HalGrant) -> Result<(), i32> {
+        self.hal.attach_grant(grant)?;
+        self.has_device_lease = true;
+        Ok(())
+    }
+
+    pub fn hal_read_port_u8(&mut self, port: u16, t: &mut impl HalTransport) -> Result<u8, i32> {
+        let out = self.hal.read_port_u8(port, t);
+        if out.is_err() {
+            self.denied_port_ops = self.denied_port_ops.saturating_add(1);
+        }
+        out
+    }
+
+    pub fn hal_write_port_u8(
+        &mut self,
+        port: u16,
+        value: u8,
+        t: &mut impl HalTransport,
+    ) -> Result<(), i32> {
+        let out = self.hal.write_port_u8(port, value, t);
+        if out.is_err() {
+            self.denied_port_ops = self.denied_port_ops.saturating_add(1);
+        }
+        out
+    }
+
+    pub fn hal_read_bar(
+        &mut self,
+        bar_index: u8,
+        offset: u64,
+        size: u8,
+        t: &mut impl HalTransport,
+    ) -> Result<u32, i32> {
+        self.hal.read_bar(bar_index, offset, size, t)
+    }
+
+    pub fn hal_write_bar(
+        &mut self,
+        bar_index: u8,
+        offset: u64,
+        size: u8,
+        value: u32,
+        t: &mut impl HalTransport,
+    ) -> Result<(), i32> {
+        self.hal.write_bar(bar_index, offset, size, value, t)
+    }
+
+    pub fn hal_config_read(
+        &mut self,
+        offset: u16,
+        size: u8,
+        t: &mut impl HalTransport,
+    ) -> Result<u32, i32> {
+        self.hal.config_read(offset, size, t)
+    }
+
+    pub fn hal_config_write(
+        &mut self,
+        offset: u16,
+        size: u8,
+        value: u32,
+        t: &mut impl HalTransport,
+    ) -> Result<(), i32> {
+        self.hal.config_write(offset, size, value, t)
+    }
+
+    pub fn hal_query_bus_interface(&self) -> Option<BusInterfaceInfo> {
+        self.hal.query_bus_interface()
+    }
+
+    pub fn hal_alloc_msi(&mut self, count: u16) -> Result<u16, i32> {
+        self.hal.alloc_msi(count)
+    }
+
+    pub fn hal_program_msi(
+        &mut self,
+        vector_index: u16,
+        address: u64,
+        data: u32,
+        t: &mut impl HalTransport,
+    ) -> Result<(), i32> {
+        self.hal.program_msi(vector_index, address, data, t)
+    }
+
+    /// Revoke the lease through the hal shim (clears Bus Master in config
+    /// space). Called on sandbox teardown so a crashed driver stops DMA.
+    pub fn hal_revoke(&mut self, t: &mut impl HalTransport) -> i32 {
+        let code = self.hal.revoke(t);
+        if code == STATUS_SUCCESS {
+            self.has_device_lease = false;
+        }
+        code
     }
 
     /// Handle a direct `#GP` from `in`/`out`, `cli`/`sti`, `rdmsr`, or `mov cr*`.
@@ -1030,6 +1148,8 @@ impl SandboxRuntime {
             .as_mut()
             .map(|h| h.close_all_handles())
             .unwrap_or(0);
+        let open_msi_vectors = self.hal.force_revoke_local();
+        self.has_device_lease = false;
         let report = CrashReport {
             reason,
             code,
@@ -1038,6 +1158,7 @@ impl SandboxRuntime {
             leaked_pool_allocs: leaked,
             remaining_devices,
             open_registry_handles,
+            open_msi_vectors,
         };
         self.state = SandboxState::Terminated(report);
         report
