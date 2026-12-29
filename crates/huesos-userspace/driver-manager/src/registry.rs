@@ -1,8 +1,16 @@
-//! Small fixed-size service registry owned by DriverManager.
+//! Dynamic service registry owned by DriverManager (Driver Manager v2).
+//!
+//! Phase 3 replaced the fixed `[Option<ServiceEntry>; MAX_SERVICES]` table
+//! (16 slots, silently dropping services past the cap) with a growable
+//! `Vec`, and backed host selection by [`DriverIndex`](crate::driver_index)
+//! so imported Windows `.sys` drivers can register as `fallback` candidates
+//! behind native hosts (`native > win-sys` precedence, enforced by the
+//! index — see `driver_index.rs`).
 
+use alloc::vec::Vec;
+
+use crate::driver_index::{DriverIndex, DriverKind};
 use crate::manifest::{DriverHostManifest, DRIVER_HOSTS};
-
-const MAX_SERVICES: usize = 16;
 
 /// Runtime service state.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,33 +34,66 @@ pub struct ServiceEntry {
     pub state: ServiceState,
 }
 
-/// Fixed service registry.
+/// Dynamic service registry (no fixed capacity).
 pub struct ServiceRegistry {
-    services: [Option<ServiceEntry>; MAX_SERVICES],
+    services: Vec<ServiceEntry>,
+    index: DriverIndex,
 }
 
 impl ServiceRegistry {
-    /// Build registry from static manifests.
+    /// Empty registry; populate from manifests or dynamically.
     pub const fn new() -> Self {
         Self {
-            services: [None; MAX_SERVICES],
+            services: Vec::new(),
+            index: DriverIndex::new(),
         }
     }
 
-    /// Populate from `DRIVER_HOSTS` manifest table.
+    /// Number of registered services.
+    #[allow(dead_code)] // Phase 4 importer / supervisor selection wiring
+    pub fn service_count(&self) -> usize {
+        self.services.len()
+    }
+
+    /// Populate from `DRIVER_HOSTS` manifest table. Each host also enters
+    /// the driver-index as a native (non-fallback) candidate keyed by its
+    /// host name, so Phase 4 `.sys` imports can register behind it.
     pub fn populate_from_manifests(&mut self) {
         let mut host_idx = 0;
         while host_idx < DRIVER_HOSTS.len() {
             self.add_host(DRIVER_HOSTS[host_idx]);
+            let host = DRIVER_HOSTS[host_idx];
+            self.index
+                .register(host.name, host.name, DriverKind::Native, 0, false);
             host_idx += 1;
         }
+    }
+
+    /// Register an imported Windows `.sys` driver as a fallback candidate
+    /// behind whatever native host owns `device_key` (Phase 4 importer hook).
+    #[allow(dead_code)] // Phase 4 importer / supervisor selection wiring
+    pub fn register_win_sys_driver(&mut self, device_key: &str, driver_id: &str, priority: i32) {
+        self.index
+            .register(device_key, driver_id, DriverKind::WinSys, priority, true);
+    }
+
+    /// Best driver id for `device_key` by index precedence
+    /// (`native > win-sys`, priority, registration order).
+    #[allow(dead_code)] // Phase 4 importer / supervisor selection wiring
+    pub fn select_host(&self, device_key: &str) -> Option<&str> {
+        self.index.select(device_key).map(|e| e.driver_id.as_str())
+    }
+
+    /// Borrow the underlying driver-index (selection audits/tests).
+    #[allow(dead_code)] // Phase 4 importer / supervisor selection wiring
+    pub fn driver_index(&self) -> &DriverIndex {
+        &self.index
     }
 
     /// Return the manifest owner for a registered service.
     pub fn owner(&self, name: &str) -> Option<&'static str> {
         self.services
             .iter()
-            .flatten()
             .find(|service| service.name == name)
             .map(|service| service.host)
     }
@@ -69,53 +110,29 @@ impl ServiceRegistry {
 
     /// Return service state by name.
     pub fn state(&self, name: &str) -> Option<ServiceState> {
-        let mut idx = 0;
-        while idx < self.services.len() {
-            if let Some(service) = self.services[idx] {
-                if service.name.as_bytes() == name.as_bytes() {
-                    return Some(service.state);
-                }
-            }
-            idx += 1;
-        }
-        None
+        self.services
+            .iter()
+            .find(|service| service.name.as_bytes() == name.as_bytes())
+            .map(|service| service.state)
     }
 
     fn add_host(&mut self, host: DriverHostManifest) {
-        let mut service_idx = 0;
-        while service_idx < host.services.len() {
-            let service = host.services[service_idx];
-            self.insert(ServiceEntry {
+        for service in host.services {
+            self.services.push(ServiceEntry {
                 name: service.name,
                 host: host.name,
                 state: ServiceState::Offline,
             });
-            service_idx += 1;
-        }
-    }
-
-    fn insert(&mut self, entry: ServiceEntry) {
-        let mut idx = 0;
-        while idx < self.services.len() {
-            if self.services[idx].is_none() {
-                self.services[idx] = Some(entry);
-                return;
-            }
-            idx += 1;
         }
     }
 
     fn set_state(&mut self, name: &str, state: ServiceState) {
-        let mut idx = 0;
-        while idx < self.services.len() {
-            if let Some(mut service) = self.services[idx] {
-                if service.name.as_bytes() == name.as_bytes() {
-                    service.state = state;
-                    self.services[idx] = Some(service);
-                    return;
-                }
-            }
-            idx += 1;
+        if let Some(service) = self
+            .services
+            .iter_mut()
+            .find(|service| service.name.as_bytes() == name.as_bytes())
+        {
+            service.state = state;
         }
     }
 }

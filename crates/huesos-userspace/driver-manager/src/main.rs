@@ -20,6 +20,7 @@ static HEAP: libcanvas::heap::ScudoHeap = libcanvas::heap::ScudoHeap::new();
 mod blobfs_service;
 mod bootfs;
 mod devfs_service;
+mod driver_index;
 mod esp_state;
 mod fs_service;
 mod hive_manifest;
