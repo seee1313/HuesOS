@@ -457,10 +457,130 @@ fn thunk_table() -> [u64; THUNK_COUNT] {
 
 type DriverEntryFn = unsafe extern "win64" fn(usize, usize) -> i32;
 
+/// Map the synthetic image sections from `backing` into the caller's own
+/// VMAR at `DRIVER_BASE` (header page + per-section W^X flags). The guest
+/// runs this itself: the kernel only lets a process map into its own VMAR
+/// once it has started (launch-window rule), so the parent cannot do it.
+fn guest_map_image(
+    self_vmar: &Vmar,
+    backing: &Vmo,
+    scenario: SyntheticScenario,
+) -> ParentResult<()> {
+    let pe_bytes = build_synthetic_pe(scenario);
+    let pe = PeImage::parse(&pe_bytes.bytes).map_err(|_| "guest pe parse")?;
+    let hdr_len = align_up(u64::from(pe.optional().size_of_headers), PAGE_SIZE);
+    if hdr_len > 0 {
+        map_page(
+            self_vmar,
+            backing,
+            0,
+            DRIVER_BASE,
+            hdr_len,
+            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC,
+        )?;
+    }
+    for sec in pe.sections() {
+        let span = u64::from(sec.mapped_len());
+        if span == 0 {
+            continue;
+        }
+        let sec_start = align_down(u64::from(sec.virtual_address), PAGE_SIZE);
+        let sec_end = align_up(u64::from(sec.virtual_address) + span, PAGE_SIZE);
+        let sec_len = sec_end.saturating_sub(sec_start);
+        if sec_len == 0 {
+            continue;
+        }
+        let flags = if sec.is_executable() {
+            vmar_flags::READ | vmar_flags::EXECUTE | vmar_flags::USER | vmar_flags::SPECIFIC
+        } else if sec.is_writable() {
+            vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC
+        } else {
+            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC
+        };
+        map_page(
+            self_vmar,
+            backing,
+            sec_start,
+            DRIVER_BASE + sec_start,
+            sec_len,
+            flags,
+        )?;
+    }
+    Ok(())
+}
+
+/// Blocking receive of the next handle message, expecting `want` as its
+/// label. `read_handle` is non-blocking (ChannelReadEtc without wait), so
+/// poll with `read_optional_handle_timeout` until the parent delivers.
+fn guest_recv_handle(want: &[u8], code: i64) -> libcanvas::Handle {
+    let deadline = libcanvas::system::monotonic_ns()
+        .unwrap_or(0)
+        .saturating_add(10_000_000_000);
+    loop {
+        let guard = guest_state().lock();
+        let mut label = [0u8; 32];
+        match guard.boot.read_optional_handle_timeout(&mut label, 50) {
+            Ok((n, Some(handle))) if &label[..n] == want => return handle,
+            Ok((n, Some(handle))) => {
+                println!(
+                    "[driver-host-win64] guest: unexpected handle label {}",
+                    String::from_utf8_lossy(&label[..n])
+                );
+                drop(handle);
+                libcanvas::process::exit(code);
+            }
+            Ok(_) => libcanvas::process::exit(code),
+            Err(_) => {
+                drop(guard);
+                if libcanvas::system::monotonic_ns().unwrap_or(0) >= deadline {
+                    println!("[driver-host-win64] guest: timeout waiting for handle");
+                    libcanvas::process::exit(code);
+                }
+            }
+        }
+    }
+}
+
 fn guest_main(boot: Channel) -> ! {
     init_guest_state(boot);
-    // Publish the thunk table into the shared info page (parent mapped it
-    // at INFO_VA before sending "guest"). Ready flag goes last.
+    // Self-mapping handshake (acpi-manager pattern): the parent hands us
+    // our own root VMAR plus the shared VMOs, then the scenario; we map
+    // everything into our own address space, publish the thunk table,
+    // and only then report ready.
+    let (self_vmar, info_vmo, pool_vmo, obj_vmo, scenario) = {
+        let self_vmar = Vmar::from_handle(guest_recv_handle(b"self-vmar", -40));
+        let info_vmo = Vmo::from_handle(guest_recv_handle(b"info-vmo", -41));
+        let pool_vmo = Vmo::from_handle(guest_recv_handle(b"pool-vmo", -42));
+        let obj_vmo = Vmo::from_handle(guest_recv_handle(b"obj-vmo", -43));
+        let guard = guest_state().lock();
+        let mut text = [0u8; 64];
+        let scenario = match guard.boot.read_into_blocking(&mut text) {
+            Ok(n) if &text[..n] == b"scenario=bugcheck" => SyntheticScenario::Bugcheck,
+            Ok(n) if &text[..n] == b"scenario=hardfault" => SyntheticScenario::HardFault,
+            _ => {
+                println!("[driver-host-win64] guest: scenario recv failed");
+                libcanvas::process::exit(-44)
+            }
+        };
+        (self_vmar, info_vmo, pool_vmo, obj_vmo, scenario)
+    };
+    let shared_flags =
+        vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC;
+    for (vmo, addr, len) in [
+        (&info_vmo, INFO_VA, PAGE_SIZE),
+        (&pool_vmo, POOL_VA, POOL_WINDOW_LEN),
+        (&obj_vmo, OBJ_VA, PAGE_SIZE),
+    ] {
+        if let Err(e) = map_page(&self_vmar, vmo, 0, addr, len, shared_flags) {
+            println!("[driver-host-win64] guest: shared map failed addr=0x{addr:x}: {e}");
+            libcanvas::process::exit(-45);
+        }
+    }
+    drop(info_vmo);
+    drop(pool_vmo);
+    drop(obj_vmo);
+    // Publish the thunk table into the shared info page at INFO_VA.
+    // Ready flag goes last.
     let mut table_bytes = [0u8; THUNK_COUNT * 8];
     for (i, va) in thunk_table().iter().enumerate() {
         table_bytes[i * 8..i * 8 + 8].copy_from_slice(&va.to_le_bytes());
@@ -480,6 +600,16 @@ fn guest_main(boot: Channel) -> ! {
             libcanvas::process::exit(-46);
         }
     }
+    // Image backing arrives after the parent patches the IAT; map it
+    // W^X into our own VMAR, then wait for "go".
+    let backing = Vmo::from_handle(guest_recv_handle(b"image-vmo", -47));
+    println!("[driver-host-win64] guest: image-vmo received, mapping");
+    if let Err(e) = guest_map_image(&self_vmar, &backing, scenario) {
+        println!("[driver-host-win64] guest: image map failed: {e}");
+        libcanvas::process::exit(-48);
+    }
+    println!("[driver-host-win64] guest: image mapped");
+    drop(backing);
     let mut command = [0u8; 32];
     let length = {
         let guard = guest_state().lock();
@@ -494,8 +624,9 @@ fn guest_main(boot: Channel) -> ! {
     println!("[driver-host-win64] guest jumping to DriverEntry");
     let entry_va = DRIVER_BASE + u64::from(SYNTHETIC_ENTRY_RVA);
     let status = {
-        // SAFETY: the parent mapped the synthetic image RX at DRIVER_BASE
-        // and completed before sending "go"; entry follows the win64 ABI
+        // SAFETY: the guest mapped the synthetic image RX at DRIVER_BASE
+        // itself and the parent completed the IAT patch before sending
+        // the backing VMO; entry follows the win64 ABI
         // (RCX = driver object, RDX = registry path scratch).
         unsafe {
             let entry: DriverEntryFn = core::mem::transmute(entry_va as usize);
@@ -510,7 +641,6 @@ fn guest_main(boot: Channel) -> ! {
     }
     libcanvas::process::exit(GUEST_EXIT_RETURNED);
 }
-
 // ---------------------------------------------------------------------------
 // Parent side: spawn guest, map PE, patch IAT, collect report
 // ---------------------------------------------------------------------------
@@ -569,20 +699,24 @@ fn map_page(
     root_vmar
         .map(vmo, vmo_offset, addr, len, flags)
         .map(|_| ())
-        .map_err(|_| "guest vmar map")
+        .map_err(|e| {
+            println!(
+                "[driver-host-win64] vmar map failed addr=0x{addr:x} len=0x{len:x} \
+             vmo_off=0x{vmo_offset:x} flags=0x{flags:x}: {}",
+                e.as_str()
+            );
+            "guest vmar map"
+        })
 }
 
 fn create_vmo(len: u64, flags: u32) -> ParentResult<Vmo> {
     Vmo::create_with_flags(len, flags).map_err(|_| "guest vmo create")
 }
 
-/// Materialize the synthetic PE into staging, patch its IAT to the guest
-/// thunk VAs, and map it W^X into the guest VMAR at `DRIVER_BASE`.
-fn map_driver_image(
-    root_vmar: &Vmar,
-    pe_bytes: &[u8],
-    thunk_vas: &[u64; THUNK_COUNT],
-) -> ParentResult<()> {
+/// Materialize the synthetic PE into a fresh backing VMO with its IAT
+/// patched to the guest thunk VAs. The guest maps the sections into its
+/// own VMAR (see `guest_map_image`); the parent must not.
+fn build_image_vmo(pe_bytes: &[u8], thunk_vas: &[u64; THUNK_COUNT]) -> ParentResult<Vmo> {
     let pe = PeImage::parse(pe_bytes).map_err(|_| "synthetic PE parse")?;
     if pe.backend().map_err(|_| "synthetic PE backend")? != PeBackend::WinKernelDriver {
         return Err("synthetic PE is not a kernel driver");
@@ -635,47 +769,8 @@ fn map_driver_image(
 
     let backing = create_vmo(aligned_len, vmo_create_flags::EXECUTABLE)?;
     backing.write(0, &staging).map_err(|_| "image vmo write")?;
-    let hdr_len = align_up(u64::from(pe.optional().size_of_headers), PAGE_SIZE);
-    if hdr_len > 0 {
-        map_page(
-            root_vmar,
-            &backing,
-            0,
-            DRIVER_BASE,
-            hdr_len,
-            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC,
-        )?;
-    }
-    for sec in pe.sections() {
-        let span = u64::from(sec.mapped_len());
-        if span == 0 {
-            continue;
-        }
-        let sec_start = align_down(u64::from(sec.virtual_address), PAGE_SIZE);
-        let sec_end = align_up(u64::from(sec.virtual_address) + span, PAGE_SIZE);
-        let sec_len = sec_end.saturating_sub(sec_start);
-        if sec_len == 0 {
-            continue;
-        }
-        let flags = if sec.is_executable() {
-            vmar_flags::READ | vmar_flags::EXECUTE | vmar_flags::USER | vmar_flags::SPECIFIC
-        } else if sec.is_writable() {
-            vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC
-        } else {
-            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC
-        };
-        map_page(
-            root_vmar,
-            &backing,
-            sec_start,
-            DRIVER_BASE + sec_start,
-            sec_len,
-            flags,
-        )?;
-    }
-    Ok(())
+    Ok(backing)
 }
-
 fn parse_kv(message: &str, key: &str) -> Option<i64> {
     let needle = alloc::format!("{key}=");
     let start = message.find(&needle)? + needle.len();
@@ -723,20 +818,22 @@ fn run_scenario(
         SyntheticScenario::Bugcheck => "bugcheck",
         SyntheticScenario::HardFault => "hardfault",
     };
-    let (process, root_vmar, guest_boot) = libcanvas::process::spawn_elf_from_vmo_with_vmar(
-        "win64-guest",
-        bootfs,
-        elf_offset,
-        elf_len,
-    )
-    .map_err(|_| "spawn guest")?;
+    // The guest materializes a by-value SandboxRuntime (~0.9 MiB frame)
+    // in init_guest_state; the default 512 KiB stack overflows there.
+    let (process, root_vmar, guest_boot) =
+        libcanvas::process::spawn_elf_from_vmo_with_vmar_and_stack(
+            "win64-guest",
+            bootfs,
+            elf_offset,
+            elf_len,
+            huesos_abi::USER_STACK_MAX_SIZE,
+        )
+        .map_err(|_| "spawn guest")?;
     let fail = |stage: &'static str, process: &libcanvas::process::Process| -> ParentResult<()> {
         let _ = process.terminate(1);
         Err(stage)
     };
 
-    // Shared pages first: the guest writes its thunk table into INFO_VA as
-    // soon as it receives "guest".
     let info_vmo = match create_vmo(PAGE_SIZE, 0) {
         Ok(vmo) => vmo,
         Err(e) => return fail(e, &process),
@@ -749,24 +846,50 @@ fn run_scenario(
         Ok(vmo) => vmo,
         Err(e) => return fail(e, &process),
     };
-    for (vmo, addr, len) in [
-        (&info_vmo, INFO_VA, PAGE_SIZE),
-        (&pool_vmo, POOL_VA, POOL_WINDOW_LEN),
-        (&obj_vmo, OBJ_VA, PAGE_SIZE),
-    ] {
-        if let Err(e) = map_page(
-            &root_vmar,
-            vmo,
-            0,
-            addr,
-            len,
-            vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC,
-        ) {
-            return fail(e, &process);
+    // Self-mapping handshake: we cannot map into a started guest's VMAR
+    // (kernel launch-window rule), so hand the guest its own root VMAR
+    // plus duplicates of the shared VMOs and let it map them itself.
+    // Duplicates carry the rights the guest needs (MAP|READ|WRITE on the
+    // shared pages); our originals stay alive here for the table read.
+    let shared_rights = libcanvas::rights::READ
+        | libcanvas::rights::WRITE
+        | libcanvas::rights::MAP
+        | libcanvas::rights::DUPLICATE
+        | libcanvas::rights::TRANSFER;
+    let send = |label: &[u8], handle: libcanvas::Handle, process: &libcanvas::process::Process| {
+        match guest_boot.write_handle(label, handle) {
+            Ok(()) => Ok(()),
+            Err((error, _)) => {
+                println!(
+                    "[driver-host-win64] send {} failed: {}",
+                    String::from_utf8_lossy(label),
+                    error.as_str()
+                );
+                fail("guest handle send", process)
+            }
         }
-    }
+    };
     if guest_boot.write(b"guest").is_err() {
         return fail("guest handshake write", &process);
+    }
+    send(b"self-vmar", root_vmar.into_handle(), &process)?;
+    for (label, source) in [
+        (b"info-vmo".as_slice(), &info_vmo),
+        (b"pool-vmo".as_slice(), &pool_vmo),
+        (b"obj-vmo".as_slice(), &obj_vmo),
+    ] {
+        let dup = match source.duplicate(shared_rights) {
+            Ok(vmo) => vmo,
+            Err(_) => return fail("shared vmo duplicate", &process),
+        };
+        send(label, dup.into_handle(), &process)?;
+    }
+    let scenario_text = match scenario {
+        SyntheticScenario::Bugcheck => b"scenario=bugcheck".as_slice(),
+        SyntheticScenario::HardFault => b"scenario=hardfault".as_slice(),
+    };
+    if guest_boot.write(scenario_text).is_err() {
+        return fail("guest scenario write", &process);
     }
     match wait_message(&guest_boot, &process, 10_000_000_000) {
         Some(msg) if msg == "guest-ready" => {}
@@ -800,9 +923,11 @@ fn run_scenario(
     }
 
     let pe = build_synthetic_pe(scenario);
-    if let Err(e) = map_driver_image(&root_vmar, &pe.bytes, &thunk_vas) {
-        return fail(e, &process);
-    }
+    let backing = match build_image_vmo(&pe.bytes, &thunk_vas) {
+        Ok(vmo) => vmo,
+        Err(e) => return fail(e, &process),
+    };
+    send(b"image-vmo", backing.into_handle(), &process)?;
     if guest_boot.write(b"go").is_err() {
         return fail("guest go write", &process);
     }

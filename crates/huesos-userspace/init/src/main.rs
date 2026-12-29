@@ -3190,8 +3190,13 @@ mod selftests {
             let (process, bootstrap) =
                 libcanvas::process::spawn_elf("driver-host-win64", DRIVER_HOST_WIN64_ELF)?;
             bootstrap.write(b"win64-parent")?;
+            // Same rights as send_bootfs_vmo: DUPLICATE is required on the
+            // source or the kernel denies duplicating further (the earlier
+            // READ|MAP|TRANSFER set failed with access denied).
             let dup = bootfs.duplicate(
-                huesos_abi::rights::READ | huesos_abi::rights::MAP | huesos_abi::rights::TRANSFER,
+                libcanvas::rights::READ
+                    | libcanvas::rights::DUPLICATE
+                    | libcanvas::rights::TRANSFER,
             )?;
             bootstrap
                 .write_handle(b"bootfs", dup.into_handle())

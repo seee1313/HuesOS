@@ -7,7 +7,13 @@ const HEADER_SIZE: u64 = 16;
 const ENTRY_SIZE: u64 = 216;
 const PATH_SIZE: usize = 192;
 const HASH_MANIFEST_PATH: &str = "/manifests/bootfs.sha256";
-const MAX_HASH_MANIFEST_BYTES: usize = 8192;
+/// Sanity cap for the hash manifest. The manifest grows with the number of
+/// trusted files (one `path hash` line each); the old fixed 8 KiB stack
+/// buffer silently bricked boot once the image crossed ~100 executables
+/// (driver-host-win64 tipped it to 8203 bytes) — BOOTFS then failed to load
+/// and no driver-host service could start. Read into a heap buffer instead
+/// and keep only a generous sanity bound.
+const MAX_HASH_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// BOOTFS archive backed by a transferred VMO.
 pub struct BootFs {
@@ -42,10 +48,8 @@ impl BootFs {
         if manifest.len as usize > MAX_HASH_MANIFEST_BYTES {
             return Err(libcanvas::ErrorCode::InvalidArgs);
         }
-        let mut bytes = [0u8; MAX_HASH_MANIFEST_BYTES];
-        let length = self
-            .vmo
-            .read(manifest.offset, &mut bytes[..manifest.len as usize])?;
+        let mut bytes = alloc::vec![0u8; manifest.len as usize];
+        let length = self.vmo.read(manifest.offset, &mut bytes)?;
         if length != manifest.len as usize {
             return Err(libcanvas::ErrorCode::InvalidArgs);
         }

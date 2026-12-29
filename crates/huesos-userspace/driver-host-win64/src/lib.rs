@@ -12,8 +12,11 @@
 //! an unmapped address on entry, proving a hard fault kills only the guest.
 //!
 //! Layout mirrors `huesos-win-sys`'s day-1 PKRU domain plan: driver image at
-//! `0x0010_0000_0000`, shim region above it, KPCR and private-HIVE regions
-//! after that. The host maps the image, a pool scratch window, the shared
+//! `0x0040_0000_0000`, shim region above it, KPCR and private-HIVE regions
+//! after that. The base sits above the guest ELF ASLR window
+//! (`MAIN_ASLR_BASE` 0x1_0000_0000 + up to 4 GiB): the original
+//! 0x10_0000_0000 base collided with the guest's own image, so SPECIFIC
+//! maps failed with Busy. The host maps the image, a pool scratch window, the shared
 //! guest-info page, and a driver-object page inside those regions in the
 //! guest VMAR. WRPKRU marking is reserved (Phase 3b); v1 relies on the
 //! per-process VMAR isolation itself.
@@ -26,17 +29,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// Preferred (and actual) load base of the synthetic driver image.
-pub const DRIVER_BASE: u64 = 0x0010_0000_0000;
+pub const DRIVER_BASE: u64 = 0x0040_0000_0000;
 /// Length of the driver PKRU domain region.
 pub const DRIVER_REGION_LEN: u64 = 0x0010_0000;
 /// Base of the shim PKRU domain region (shared pages live here).
-pub const SHIM_BASE: u64 = 0x0010_0100_0000;
+pub const SHIM_BASE: u64 = 0x0040_0100_0000;
 /// Length of the shim PKRU domain region.
 pub const SHIM_REGION_LEN: u64 = 0x0080_0000;
 /// Base of the synthetic KPCR region.
-pub const KPCR_BASE: u64 = 0x0010_0200_0000;
+pub const KPCR_BASE: u64 = 0x0040_0200_0000;
 /// Base of the private-HIVE region.
-pub const PRIVATE_HIVE_BASE: u64 = 0x0010_0300_0000;
+pub const PRIVATE_HIVE_BASE: u64 = 0x0040_0300_0000;
 
 /// Shared guest-info page VA (guest writes its thunk table here).
 pub const INFO_VA: u64 = SHIM_BASE + 0x1_0000;
