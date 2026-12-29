@@ -648,6 +648,7 @@ version = "0.1.0"
 name = "huesos-win-sys"
 version = "0.1.0"
 dependencies = [
+ "huesos-hive",
  "huesos-pe",
 ]
 

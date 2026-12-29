@@ -12,12 +12,18 @@
 //!   `STATUS_NOT_SUPPORTED` until Phase 5 wires full KMDF bindings.
 //! - **Fail-stop:** `KeBugCheck` / `KeBugCheckEx` record a [`CrashReport`],
 //!   reclaim pool allocations, and never panic the host OS.
+//! - **Private HIVE (Phase 2):** per-driver jailed `Zw*Key` /
+//!   `Rtl*Registry*` store ([`registry::PrivateHive`]) over a `hive-core`
+//!   tree; Windows paths are rebased under the driver's own jail subtree.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 pub mod io;
 pub mod pool;
+pub mod registry;
 pub mod rtl;
 pub mod sync_ke;
 
@@ -33,6 +39,7 @@ use huesos_pe::{PeBackend, PeError, PeImage};
 
 use crate::io::IoState;
 use crate::pool::{LookasideTable, TaggedPool, DEFAULT_POOL_CAPACITY};
+pub use crate::registry::{DriverHiveSpec, KeyInfo, PrivateHive, SeedValue};
 use crate::rtl::OsVersionInfoW;
 use crate::sync_ke::KeState;
 
@@ -431,8 +438,105 @@ pub const PHASE1_KERNEL_EXPORTS: &[KernelExportEntry] = &[
     KernelExportEntry {
         name: "IoOpenDeviceRegistryKey",
         module: ExportModule::Ntoskrnl,
-        kind: ExportKind::Stub,
+        kind: ExportKind::Function,
         slot_id: 87,
+    },
+    // Private-HIVE registry jail (Phase 2)
+    KernelExportEntry {
+        name: "ZwCreateKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 88,
+    },
+    KernelExportEntry {
+        name: "ZwOpenKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 89,
+    },
+    KernelExportEntry {
+        name: "ZwClose",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 90,
+    },
+    KernelExportEntry {
+        name: "ZwSetValueKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 91,
+    },
+    KernelExportEntry {
+        name: "ZwQueryValueKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 92,
+    },
+    KernelExportEntry {
+        name: "ZwQueryKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 93,
+    },
+    KernelExportEntry {
+        name: "ZwEnumerateKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 94,
+    },
+    KernelExportEntry {
+        name: "ZwEnumerateValueKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 95,
+    },
+    KernelExportEntry {
+        name: "ZwDeleteKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 96,
+    },
+    KernelExportEntry {
+        name: "ZwDeleteValueKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 97,
+    },
+    KernelExportEntry {
+        name: "ZwFlushKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 98,
+    },
+    KernelExportEntry {
+        name: "ZwLoadKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 112,
+    },
+    KernelExportEntry {
+        name: "ZwUnloadKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 113,
+    },
+    KernelExportEntry {
+        name: "RtlCreateRegistryKey",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 114,
+    },
+    KernelExportEntry {
+        name: "RtlWriteRegistryValue",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 115,
+    },
+    KernelExportEntry {
+        name: "RtlQueryRegistryValues",
+        module: ExportModule::Ntoskrnl,
+        kind: ExportKind::Function,
+        slot_id: 116,
     },
     // Rtl & CRT / SEH / stack cookie symbols
     KernelExportEntry {
@@ -588,6 +692,8 @@ pub struct CrashReport {
     pub last_irql: u8,
     pub leaked_pool_allocs: usize,
     pub remaining_devices: usize,
+    /// Registry key handles still open in the private HIVE at teardown (Phase 2).
+    pub open_registry_handles: usize,
 }
 
 /// Sandbox lifecycle state.
@@ -615,6 +721,9 @@ pub struct SandboxRuntime {
     pub lookasides: LookasideTable,
     pub ke: KeState,
     pub io: IoState,
+    /// Per-driver private HIVE jail (`Zw*Key`/`Rtl*Registry*` backing store).
+    /// `None` until the host generates/attaches it in Phase 2.
+    pub private_hive: Option<PrivateHive>,
     pub state: SandboxState,
     pub os_version: OsVersionInfoW,
     /// Set once Phase 3 attaches a kernel `DeviceLease` backing `hal.sys`.
@@ -642,6 +751,7 @@ impl SandboxRuntime {
             lookasides: LookasideTable::new(),
             ke: KeState::new(),
             io: IoState::new(),
+            private_hive: None,
             state: SandboxState::Ready,
             os_version: OsVersionInfoW::WIN10_22H2,
             has_device_lease: false,
@@ -749,6 +859,163 @@ impl SandboxRuntime {
         self.terminate(SandboxTermination::BugCheck, code, [p1, p2, p3, p4])
     }
 
+    // ---- Phase 2: private-HIVE registry jail (delegates to `PrivateHive`) ----
+
+    /// Generate and attach this sandbox's private HIVE (one per sandbox).
+    pub fn attach_private_hive(&mut self, spec: DriverHiveSpec) -> Result<(), i32> {
+        if self.private_hive.is_some() {
+            self.denied_port_ops = self.denied_port_ops.saturating_add(1);
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        self.private_hive = Some(PrivateHive::generate(spec)?);
+        Ok(())
+    }
+
+    /// Attach a private HIVE previously serialized with `to_hcr_bytes`.
+    pub fn attach_private_hive_hcr(&mut self, bytes: &[u8]) -> Result<(), i32> {
+        if self.private_hive.is_some() {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        self.private_hive = Some(PrivateHive::from_hcr_bytes(bytes)?);
+        Ok(())
+    }
+
+    fn hive_mut(&mut self) -> Result<&mut PrivateHive, i32> {
+        self.private_hive.as_mut().ok_or(STATUS_NOT_SUPPORTED)
+    }
+
+    pub fn zw_open_key(
+        &mut self,
+        root_handle: Option<u64>,
+        path: &str,
+        desired_access: u32,
+    ) -> Result<u64, i32> {
+        self.hive_mut()?
+            .zw_open_key(root_handle, path, desired_access)
+    }
+
+    pub fn zw_create_key(
+        &mut self,
+        root_handle: Option<u64>,
+        path: &str,
+        desired_access: u32,
+    ) -> Result<(u64, u32), i32> {
+        self.hive_mut()?
+            .zw_create_key(root_handle, path, desired_access)
+    }
+
+    pub fn zw_close_key(&mut self, handle: u64) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.zw_close_key(handle),
+            Err(code) => code,
+        }
+    }
+
+    pub fn zw_set_value_key(&mut self, handle: u64, name: &str, reg_type: u32, data: &[u8]) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.zw_set_value_key(handle, name, reg_type, data),
+            Err(code) => code,
+        }
+    }
+
+    pub fn zw_query_value_key(
+        &mut self,
+        handle: u64,
+        name: &str,
+    ) -> Result<(u32, alloc::vec::Vec<u8>), i32> {
+        self.hive_mut()?.zw_query_value_key(handle, name)
+    }
+
+    pub fn zw_query_key(&mut self, handle: u64) -> Result<KeyInfo, i32> {
+        self.hive_mut()?.zw_query_key(handle)
+    }
+
+    pub fn zw_enumerate_key(
+        &mut self,
+        handle: u64,
+        index: usize,
+    ) -> Result<alloc::string::String, i32> {
+        self.hive_mut()?.zw_enumerate_key(handle, index)
+    }
+
+    pub fn zw_enumerate_value_key(
+        &mut self,
+        handle: u64,
+        index: usize,
+    ) -> Result<(alloc::string::String, u32, alloc::vec::Vec<u8>), i32> {
+        self.hive_mut()?.zw_enumerate_value_key(handle, index)
+    }
+
+    pub fn zw_delete_value_key(&mut self, handle: u64, name: &str) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.zw_delete_value_key(handle, name),
+            Err(code) => code,
+        }
+    }
+
+    pub fn zw_delete_key(&mut self, handle: u64) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.zw_delete_key(handle),
+            Err(code) => code,
+        }
+    }
+
+    pub fn zw_flush_key(&mut self, handle: u64) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.zw_flush_key(handle),
+            Err(code) => code,
+        }
+    }
+
+    pub fn zw_load_key(&mut self, target_path: &str, hive_bytes: &[u8]) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.zw_load_key(target_path, hive_bytes),
+            Err(code) => code,
+        }
+    }
+
+    pub fn zw_unload_key(&mut self, target_path: &str) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.zw_unload_key(target_path),
+            Err(code) => code,
+        }
+    }
+
+    pub fn io_open_device_registry_key(&mut self, desired_access: u32) -> Result<u64, i32> {
+        self.hive_mut()?.io_open_device_registry_key(desired_access)
+    }
+
+    pub fn rtl_create_registry_key(&mut self, handle: u64, subkey_path: &str) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.rtl_create_registry_key(handle, subkey_path),
+            Err(code) => code,
+        }
+    }
+
+    pub fn rtl_write_registry_value(
+        &mut self,
+        handle: u64,
+        subkey_path: &str,
+        name: &str,
+        reg_type: u32,
+        data: &[u8],
+    ) -> i32 {
+        match self.hive_mut() {
+            Ok(h) => h.rtl_write_registry_value(handle, subkey_path, name, reg_type, data),
+            Err(code) => code,
+        }
+    }
+
+    pub fn rtl_query_registry_value(
+        &mut self,
+        handle: u64,
+        subkey_path: &str,
+        name: &str,
+    ) -> Result<(u32, alloc::vec::Vec<u8>), i32> {
+        self.hive_mut()?
+            .rtl_query_registry_value(handle, subkey_path, name)
+    }
+
     /// Cleanly reclaim sandbox resources and freeze state to [`SandboxState::Terminated`].
     pub fn terminate(
         &mut self,
@@ -758,6 +1025,11 @@ impl SandboxRuntime {
     ) -> CrashReport {
         let leaked = self.pool.audit_and_reclaim_all();
         let remaining_devices = self.io.active_device_count();
+        let open_registry_handles = self
+            .private_hive
+            .as_mut()
+            .map(|h| h.close_all_handles())
+            .unwrap_or(0);
         let report = CrashReport {
             reason,
             code,
@@ -765,6 +1037,7 @@ impl SandboxRuntime {
             last_irql: self.ke.irql,
             leaked_pool_allocs: leaked,
             remaining_devices,
+            open_registry_handles,
         };
         self.state = SandboxState::Terminated(report);
         report

@@ -1,6 +1,6 @@
 # HuesOS Windows `.sys` Driver Sandbox & Driver Manager v2 Roadmap
 
-- **Status:** Phase 1 core implemented (`arena/win-sys-sandbox-phase1`: `huesos-pe::sys_abi`, `PeBackend::WinKernelDriver`, `ld-pe` refusal guard, zero-unsafe `huesos-win-sys` core + clean-room tests); Ring-3 `driver-host-win64` execution, private HIVE jail (Phase 2), and `DeviceLease`/`IRTE`/hardware `WRPKRU` (Phase 3) remain open
+- **Status:** Phase 1 core implemented (`arena/win-sys-sandbox-phase1`: `huesos-pe::sys_abi`, `PeBackend::WinKernelDriver`, `ld-pe` refusal guard, zero-unsafe `huesos-win-sys` core + clean-room tests); **Phase 2 core implemented** (`arena/win-sys-sandbox-phase2`: per-driver private HIVE generator over `hive-core` + jailed `Zw*Key`/`Rtl*Registry*`/`IoOpenDeviceRegistryKey`/`ZwLoadKey` with negative cross-hive tests); Ring-3 `driver-host-win64` execution, HIVE persistence via `hived`, `DeviceLease`/`IRTE`/hardware `WRPKRU` (Phase 3) remain open
 - **Scope:** Genode-style Ring-3 isolation for x86_64 Windows kernel drivers (`.sys`), per-driver private HIVE configuration, Driver Manager v2 redesign, and a phased path covering **Ethernet/Wi-Fi**, **Audio**, and **GPU** (via a thin `dxgkrnl.sys` shim)
 - **Related Docs:** [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md), [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [IOMMU_VTD.md](IOMMU_VTD.md), [HIVE_FORMAT.md](HIVE_FORMAT.md), [HIVE_SECURITY_FUTURE.md](HIVE_SECURITY_FUTURE.md), [QUOTAS.md](QUOTAS.md), [ROADMAP.md](ROADMAP.md)
 
@@ -212,10 +212,10 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 - Implement core `ntoskrnl.sys` shim (~60–80 functions): `ExAllocatePool2`/`ExFreePool*`, lookaside lists, `Ke*Event`/`Wait`/`SpinLock`/`Timer`/`Dpc`/virtual IRQL, `IoCreateDevice`/IRP/`MDL`, `MmGetSystemRoutineAddress`, `Rtl*UnicodeString`/memory/bitmap/`RtlGetVersion`, `KeBugCheckEx`, SEH/cookie exports.
 - Ship clean-room **`huesos-test-drv.sys`** in CI verifying load, alloc/free, DPC/timer, IRP completion, and `KeBugCheckEx` isolation (only sandbox dies).
 
-### Phase 2 — Per-Driver Private HIVE Generator & Jail
-- Define per-driver HIVE schema (`/Services/<drv>/...`, `/Enum/PCI/...`, `/meta/sha256`, `/meta/bind`).
-- Wire `Zw*Key`, `Rtl*Registry*`, and `IoOpenDeviceRegistryKey` strictly to the driver's private HIVE overlay (no cross-hive escape).
-- Add negative tests proving a driver cannot open `/hives/init.hcr`, `key-broker` keys, or another driver's HIVE.
+### Phase 2 — Per-Driver Private HIVE Generator & Jail ✅ core implemented
+- Define per-driver HIVE schema (`/Services/<drv>/...`, `/Enum/PCI/...`, `/meta/sha256`, `/meta/bind`). **Done:** `DriverHiveSpec` → `PrivateHive::generate` in `crates/huesos-win-sys/src/registry.rs` (`/meta/{driver_id,sha256,class,platform,bind,merkle}`, seeded service values, Enum instance `VEN_xxxx&DEV_xxxx` derived from PCI bind); `.hcr` roundtrip via `hive-core` (`to_hcr_bytes`/`from_hcr_bytes`). Persistence through `hived` is deferred to Phase 3/4.
+- Wire `Zw*Key`, `Rtl*Registry*`, and `IoOpenDeviceRegistryKey` strictly to the driver's private HIVE overlay (no cross-hive escape). **Done:** virtual `\Registry\Machine\...` paths rebase into the jail (`Services/<drv>` RW; own Enum instance read-only except `Device Parameters` RW; `/meta` system-only), case-insensitive keys/values, handle access masks, stale-handle detection. `ZwLoadKey`/`ZwUnloadKey` are implemented as a *jailed mount* (validated `HiveFile`, no `Encrypted` values or traversal segments, merged only below the driver's own writable subtree) — never as a system-hive mount. `REG_MULTI_SZ`/`REG_EXPAND_SZ` writes return `STATUS_NOT_SUPPORTED`.
+- Add negative tests proving a driver cannot open `/hives/init.hcr`, `key-broker` keys, or another driver's HIVE. **Done:** `phase2_jail_negative_suite` + `phase2_load_unload_key_is_jailed` (other service/instance, absolute internal paths, `..` traversal, Enum identity writes, protected-root deletes, encrypted/traversal load payloads).
 
 ### Phase 3 — Driver Manager v2 + `hal.sys` + Hardened `DeviceLease`
 - Split `supervisor.rs` and replace static `MAX_SERVICES = 16` with dynamic `driver-index` + Node DAG + `native > win-sys` precedence.
@@ -255,13 +255,20 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
 
 ---
 
-## 9. Decisions Locked Before Phase 1 Code
+## 9. Decisions Locked
 
 1. **`in`/`out` instruction policy:** **LOCKED — strictly `HAL-only`** (`IoPortPolicy::HalOnly`: direct `in`/`out` traps kill only the offending sandbox; ports go exclusively via `hal.sys` → `DeviceLease`).
 2. **MPK / `PKRU` timing:** **LOCKED — day-1 page-aligned layout** (`SandboxMemoryLayout` separates `driver = 0`, `shim = 1`, `kpcr = 2`, `private_hive = 3` from Phase 1; hardware `WRPKRU` activation lands in Phase 3b).
 3. **First `ndis.sys` validation target:** **LOCKED — QEMU `e1000e`** (with native driver disabled via explicit test boot knob in Phase 5).
 4. **`wdfldr.sys` scope:** **LOCKED — Phase 1 includes the `wdfldr.sys` stub table** (`WdfVersionBind`/`Unbind`/`BindClass`/`UnbindClass`/`WdfLdrQueryInterface` return `STATUS_NOT_SUPPORTED` until Phase 5).
 5. **Driver signing policy:** *(still open for Phase 4)* require user-confirmed SHA-256 pinning from Phase 4 onward, and full Ed25519 signing once `Hive Security v2` + `TPM Track D.2` land.
+
+### 9.1 Phase 2 Decisions (Locked)
+
+6. **Private HIVE storage:** **`hive-core` `TreeNode` backend** — `huesos-win-sys` depends on `huesos-hive` with `default-features = false` (no AES/aead pulled in); mutations are in-memory with full `.hcr` serialization roundtrips; durable persistence via `hived` lands in Phase 3/4.
+7. **Windows path mapping:** **virtual `\Registry\Machine` overlay over the jail** (`Services/<drv>` RW, own-Enum read-only except `Device Parameters` RW, `/meta` + bind system-only; everything else `STATUS_ACCESS_DENIED`).
+8. **`Zw*Key` surface:** **full core CRUD** including **jailed `ZwLoadKey`/`ZwUnloadKey`** (validated payload merged only below the driver's own writable subtree; mounting over protected roots or carrying `Encrypted` values is denied) — deliberately *not* a Windows-style system hive mount.
+9. **`REG_*` mapping:** **advapi32-compatible** (`REG_SZ↔Str`, `REG_DWORD↔Int(u32)`, `REG_QWORD↔Int(i64)`, `REG_BINARY↔Bytes`; `REG_MULTI_SZ`/`REG_EXPAND_SZ` writes → `STATUS_NOT_SUPPORTED`; `Encrypted` values never leave the jail).
 
 ---
 
