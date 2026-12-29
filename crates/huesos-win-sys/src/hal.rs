@@ -13,6 +13,8 @@
 //! `SandboxRuntime::hal_read_port_denied` probe now reports success only
 //! while a live grant is attached.
 
+use alloc::collections::VecDeque;
+
 use huesos_pe::sys_abi::{
     BUS_INTERFACE_VERSION, PCI_COMMAND_BUS_MASTER, PCI_COMMAND_MEMORY_SPACE,
     PCI_COMMAND_REGISTER_OFFSET, PCI_CONFIGURATION_SPACE_SIZE, STATUS_ACCESS_DENIED,
@@ -138,6 +140,181 @@ pub struct BusInterfaceInfo {
     pub msi_vector_total: u16,
 }
 
+/// Default capacity of the ShadowProxy configuration-op journal (Phase 4).
+pub const SHADOW_JOURNAL_CAPACITY: usize = 1024;
+
+/// One grant-checked hardware *write* performed by the driver.
+///
+/// Reads are not journaled: the ShadowProxy log only needs to restore
+/// device configuration state after a crash (Nooks/shadow-driver model,
+/// roadmap §4/§6). Every op recorded here already passed the grant checks
+/// at record time — denied accesses (unowned ports/BARs, forged MSI,
+/// use-after-revoke) never enter the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowOp {
+    PortWrite {
+        port: u16,
+        size: u8,
+        value: u32,
+    },
+    BarWrite {
+        bar_index: u8,
+        offset: u64,
+        size: u8,
+        value: u32,
+    },
+    ConfigWrite {
+        offset: u16,
+        size: u8,
+        value: u32,
+    },
+    /// MSI programming is journaled for audit, but replay *skips* it: the
+    /// fresh host must re-allocate vectors (and re-bind the IRTE remapped
+    /// address) under the new lease generation before programming again.
+    MsiProgram {
+        vector_index: u16,
+        address: u64,
+        data: u32,
+    },
+}
+
+/// A [`ShadowOp`] stamped with its journal sequence number and the lease
+/// generation it was recorded under (audit/lineage only — see
+/// [`ShadowJournal::replay`] for why replay does not filter on it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournaledOp {
+    pub seq: u64,
+    pub generation: u64,
+    pub op: ShadowOp,
+}
+
+/// Outcome of replaying a [`ShadowJournal`] onto a fresh transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayReport {
+    /// Port/BAR/config writes re-applied to the transport.
+    pub applied: usize,
+    /// `MsiProgram` ops skipped (vectors must be re-allocated first).
+    pub skipped_msi: usize,
+}
+
+/// Bounded FIFO configuration-op log (ShadowProxy v1).
+///
+/// The host extracts the journal from a crashed sandbox
+/// ([`HalState::take_shadow_journal`]), kills the host process, relaunches
+/// a clean image, attaches the new `DeviceLease` grant, and replays the
+/// journal through the new transport to restore device configuration
+/// without rebooting the OS. The journal is shim-owned state: a buggy or
+/// malicious driver can neither forge nor edit entries.
+#[derive(Debug, Clone)]
+pub struct ShadowJournal {
+    ops: VecDeque<JournaledOp>,
+    capacity: usize,
+    next_seq: u64,
+    dropped_ops: u64,
+}
+
+impl ShadowJournal {
+    /// Empty journal keeping at most `capacity` newest ops (`0` disables
+    /// recording entirely; evictions are counted, never silent).
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            ops: VecDeque::new(),
+            capacity,
+            next_seq: 1,
+            dropped_ops: 0,
+        }
+    }
+
+    /// Append `op` recorded under lease `generation`; returns its sequence
+    /// number (1-based, monotonic). When the journal is full the oldest
+    /// entry is evicted and counted in [`ShadowJournal::dropped_ops`].
+    pub fn record(&mut self, generation: u64, op: ShadowOp) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        if self.capacity == 0 {
+            self.dropped_ops = self.dropped_ops.saturating_add(1);
+            return seq;
+        }
+        if self.ops.len() >= self.capacity {
+            self.ops.pop_front();
+            self.dropped_ops = self.dropped_ops.saturating_add(1);
+        }
+        self.ops.push_back(JournaledOp {
+            seq,
+            generation,
+            op,
+        });
+        seq
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &JournaledOp> {
+        self.ops.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Ops evicted (or refused by a zero-capacity journal) since creation.
+    pub fn dropped_ops(&self) -> u64 {
+        self.dropped_ops
+    }
+
+    /// Sequence number of the oldest retained op, if any.
+    pub fn oldest_seq(&self) -> Option<u64> {
+        self.ops.front().map(|entry| entry.seq)
+    }
+
+    /// Re-apply every journaled write to `t` in sequence order.
+    ///
+    /// The caller (host) guarantees `t` is bound to the *same device
+    /// lineage* as the journal — replaying onto a different device would
+    /// restore the wrong configuration. Grant re-checks are unnecessary
+    /// here: entries were checked when recorded, and the journal itself is
+    /// unreachable by the driver. `MsiProgram` ops are skipped (counted in
+    /// [`ReplayReport::skipped_msi`]) because vector indices and the IRTE
+    /// remapped address are only valid under the original lease generation.
+    pub fn replay(&self, t: &mut impl HalTransport) -> ReplayReport {
+        let mut report = ReplayReport {
+            applied: 0,
+            skipped_msi: 0,
+        };
+        for entry in self.ops.iter() {
+            match entry.op {
+                ShadowOp::PortWrite { port, size, value } => {
+                    t.port_write(size, port, value);
+                    report.applied += 1;
+                }
+                ShadowOp::BarWrite {
+                    bar_index,
+                    offset,
+                    size,
+                    value,
+                } => {
+                    t.bar_write(bar_index, offset, size, value);
+                    report.applied += 1;
+                }
+                ShadowOp::ConfigWrite {
+                    offset,
+                    size,
+                    value,
+                } => {
+                    t.config_write(offset, size, value);
+                    report.applied += 1;
+                }
+                ShadowOp::MsiProgram { .. } => {
+                    report.skipped_msi += 1;
+                }
+            }
+        }
+        report
+    }
+}
+
 /// Hal shim policy state for one sandbox.
 #[derive(Debug, Clone)]
 pub struct HalState {
@@ -147,6 +324,7 @@ pub struct HalState {
     memory_space: bool,
     allocated_vectors: u32,
     denied_ops: u64,
+    shadow: Option<ShadowJournal>,
 }
 
 impl HalState {
@@ -158,6 +336,49 @@ impl HalState {
             memory_space: false,
             allocated_vectors: 0,
             denied_ops: 0,
+            shadow: None,
+        }
+    }
+
+    /// Start (or restart) the ShadowProxy journal with the given capacity.
+    /// Existing entries are discarded; call
+    /// [`HalState::take_shadow_journal`] first to preserve them across a
+    /// crash/restart cycle.
+    pub fn enable_shadow(&mut self, capacity: usize) {
+        self.shadow = Some(ShadowJournal::new(capacity));
+    }
+
+    pub fn shadow_enabled(&self) -> bool {
+        self.shadow.is_some()
+    }
+
+    /// Number of ops currently retained in the shadow journal (0 when the
+    /// journal is disabled).
+    pub fn shadow_ops_len(&self) -> usize {
+        match self.shadow.as_ref() {
+            Some(journal) => journal.len(),
+            None => 0,
+        }
+    }
+
+    pub fn shadow_journal(&self) -> Option<&ShadowJournal> {
+        self.shadow.as_ref()
+    }
+
+    /// Detach the journal (e.g. the host extracts it right before killing
+    /// a crashed host process). The journal remains fully replayable after
+    /// this `HalState` is torn down.
+    pub fn take_shadow_journal(&mut self) -> Option<ShadowJournal> {
+        self.shadow.take()
+    }
+
+    fn record_shadow(&mut self, op: ShadowOp) {
+        let generation = match self.grant {
+            Some(g) => g.generation,
+            None => return,
+        };
+        if let Some(journal) = self.shadow.as_mut() {
+            journal.record(generation, op);
         }
     }
 
@@ -256,6 +477,11 @@ impl HalState {
     ) -> Result<(), i32> {
         self.check_port(port, 1)?;
         t.port_write(1, port, u32::from(value));
+        self.record_shadow(ShadowOp::PortWrite {
+            port,
+            size: 1,
+            value: u32::from(value),
+        });
         Ok(())
     }
 
@@ -267,6 +493,11 @@ impl HalState {
     ) -> Result<(), i32> {
         self.check_port(port, 2)?;
         t.port_write(2, port, u32::from(value));
+        self.record_shadow(ShadowOp::PortWrite {
+            port,
+            size: 2,
+            value: u32::from(value),
+        });
         Ok(())
     }
 
@@ -278,6 +509,11 @@ impl HalState {
     ) -> Result<(), i32> {
         self.check_port(port, 4)?;
         t.port_write(4, port, value);
+        self.record_shadow(ShadowOp::PortWrite {
+            port,
+            size: 4,
+            value,
+        });
         Ok(())
     }
 
@@ -322,6 +558,12 @@ impl HalState {
         }
         self.check_bar(bar_index, offset, u64::from(size))?;
         t.bar_write(bar_index, offset, size, value);
+        self.record_shadow(ShadowOp::BarWrite {
+            bar_index,
+            offset,
+            size,
+            value,
+        });
         Ok(())
     }
 
@@ -362,6 +604,11 @@ impl HalState {
         }
         self.check_config(offset, u16::from(size))?;
         t.config_write(offset, size, value);
+        self.record_shadow(ShadowOp::ConfigWrite {
+            offset,
+            size,
+            value,
+        });
         Ok(())
     }
 
@@ -434,6 +681,11 @@ impl HalState {
         }
         debug_assert_eq!(expected, address);
         t.msi_write(address, data);
+        self.record_shadow(ShadowOp::MsiProgram {
+            vector_index,
+            address,
+            data,
+        });
         Ok(())
     }
 
@@ -448,6 +700,11 @@ impl HalState {
             next &= !(PCI_COMMAND_BUS_MASTER | PCI_COMMAND_MEMORY_SPACE);
         }
         t.config_write(PCI_COMMAND_REGISTER_OFFSET, 2, u32::from(next));
+        self.record_shadow(ShadowOp::ConfigWrite {
+            offset: PCI_COMMAND_REGISTER_OFFSET,
+            size: 2,
+            value: u32::from(next),
+        });
         self.bus_master = enable;
         self.memory_space = enable;
         Ok(())

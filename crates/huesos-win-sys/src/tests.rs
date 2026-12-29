@@ -25,7 +25,7 @@ use huesos_pe::{
     IMAGE_SUBSYSTEM_WINDOWS_CUI,
 };
 
-use crate::hal::{BarGrant, HalGrant, HalState, HalTransport};
+use crate::hal::{BarGrant, HalGrant, HalState, HalTransport, ShadowOp};
 use crate::pool::PoolError;
 use crate::registry::{DriverHiveSpec, PrivateHive, SeedValue};
 use crate::rtl::{
@@ -1162,4 +1162,153 @@ fn phase3_sandbox_hal_integration_and_bugcheck_revokes_msi() {
     assert!(!sb.hal.has_active_grant());
     assert!(!sb.has_device_lease);
     assert_eq!(sb.hal_read_port_denied(), STATUS_ACCESS_DENIED);
+}
+
+#[test]
+fn phase4_shadow_replay_restores_config_after_crash() {
+    let mut hal = HalState::new();
+    let mut t = FakeHalTransport::new();
+    hal.enable_shadow(64);
+    assert!(hal.shadow_enabled());
+    assert_eq!(hal.attach_grant(hal_grant()), Ok(()));
+
+    assert_eq!(hal.write_port_u8(0x300, 0x11, &mut t), Ok(()));
+    assert_eq!(hal.write_bar(0, 16, 4, 0xCAFE_F00D, &mut t), Ok(()));
+    assert_eq!(hal.config_write(0x40, 4, 0x1234_5678, &mut t), Ok(()));
+    assert_eq!(hal.set_bus_master(true, &mut t), Ok(()));
+    assert_eq!(hal.shadow_ops_len(), 4);
+    assert!(hal
+        .shadow_journal()
+        .is_some_and(|j| j.oldest_seq() == Some(1) && j.dropped_ops() == 0));
+
+    // Crash: local revoke freezes the grant, journal must survive intact.
+    hal.force_revoke_local();
+    let journal_opt = hal.take_shadow_journal();
+    assert!(journal_opt.is_some());
+    if let Some(journal) = journal_opt {
+        assert!(journal.iter().all(|e| e.generation == 7));
+        // Fresh host instance + fresh device model under a NEW generation.
+        let mut hal2 = HalState::new();
+        let mut t2 = FakeHalTransport::new();
+        let mut g2 = hal_grant();
+        g2.generation = 8;
+        assert_eq!(hal2.attach_grant(g2), Ok(()));
+        let report = journal.replay(&mut t2);
+        assert_eq!(report.applied, 4);
+        assert_eq!(report.skipped_msi, 0);
+        assert_eq!(t2.ports[0x300], 0x11);
+        assert_eq!(FakeHalTransport::get_le(&t2.bars[0], 16, 4), 0xCAFE_F00D);
+        assert_eq!(FakeHalTransport::get_le(&t2.config, 0x40, 4), 0x1234_5678);
+        // Bus Master + Memory Space restored by the replayed Command write.
+        assert_eq!(FakeHalTransport::get_le(&t2.config, 4, 2) & 0x0006, 0x0006);
+    }
+}
+
+#[test]
+fn phase4_shadow_denied_ops_never_journaled_and_msi_skipped_on_replay() {
+    let mut hal = HalState::new();
+    let mut t = FakeHalTransport::new();
+    hal.enable_shadow(64);
+    assert_eq!(hal.attach_grant(hal_grant()), Ok(()));
+
+    assert_eq!(hal.write_port_u8(0x300, 0x22, &mut t), Ok(()));
+    // Unowned port: denied, must not enter the journal.
+    assert_eq!(
+        hal.write_port_u8(0x2FF, 1, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    // Legit MSI programming is journaled for audit...
+    assert_eq!(hal.alloc_msi(2), Ok(0));
+    assert_eq!(hal.program_msi(0, 0xFEE0_0000, 0x4020, &mut t), Ok(()));
+    // ...but a forged MSI address is denied and not journaled.
+    assert_eq!(
+        hal.program_msi(1, 0x1234_0000, 0x4020, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    // Out-of-range config write likewise.
+    assert_eq!(
+        hal.config_write(0x100, 1, 0, &mut t),
+        Err(STATUS_ACCESS_DENIED)
+    );
+
+    assert_eq!(hal.shadow_ops_len(), 2);
+    let journal_opt = hal.take_shadow_journal();
+    assert!(journal_opt.is_some());
+    if let Some(journal) = journal_opt {
+        let mut t2 = FakeHalTransport::new();
+        let report = journal.replay(&mut t2);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.skipped_msi, 1);
+        assert_eq!(t2.ports[0x300], 0x22);
+        assert!(t2.msi_log.is_empty());
+    }
+}
+
+#[test]
+fn phase4_shadow_capacity_evicts_oldest_counted() {
+    let mut hal = HalState::new();
+    let mut t = FakeHalTransport::new();
+    hal.enable_shadow(3);
+    assert_eq!(hal.attach_grant(hal_grant()), Ok(()));
+    for v in 1..=5u8 {
+        assert_eq!(hal.write_port_u8(0x300, v, &mut t), Ok(()));
+    }
+
+    let journal_opt = hal.take_shadow_journal();
+    assert!(journal_opt.is_some());
+    if let Some(journal) = journal_opt {
+        assert_eq!(journal.len(), 3);
+        assert_eq!(journal.dropped_ops(), 2);
+        assert_eq!(journal.oldest_seq(), Some(3));
+        assert_eq!(journal.iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 4, 5]);
+        if let Some(first) = journal.iter().next() {
+            assert_eq!(
+                first.op,
+                ShadowOp::PortWrite {
+                    port: 0x300,
+                    size: 1,
+                    value: 3
+                }
+            );
+        }
+        let mut t2 = FakeHalTransport::new();
+        let report = journal.replay(&mut t2);
+        assert_eq!(report.applied, 3);
+        assert_eq!(t2.ports[0x300], 5);
+    }
+
+    // Zero capacity disables recording but still counts refusals.
+    let mut hal3 = HalState::new();
+    hal3.enable_shadow(0);
+    assert_eq!(hal3.attach_grant(hal_grant()), Ok(()));
+    let mut t3 = FakeHalTransport::new();
+    assert_eq!(hal3.write_port_u8(0x300, 0x99, &mut t3), Ok(()));
+    assert_eq!(hal3.shadow_ops_len(), 0);
+}
+
+#[test]
+fn phase4_shadow_journal_survives_sandbox_terminate() {
+    let Ok(mut sb) = SandboxRuntime::new(test_layout(), 4096) else {
+        return;
+    };
+    let mut t = FakeHalTransport::new();
+    sb.hal_enable_shadow(64);
+    assert_eq!(sb.attach_hal_grant(hal_grant()), Ok(()));
+    assert_eq!(sb.hal_write_port_u8(0x300, 0x77, &mut t), Ok(()));
+    assert_eq!(sb.hal_shadow_len(), 1);
+
+    let crash = sb.ke_bug_check_ex(0xDEAD_0004, 0, 0, 0, 0);
+    assert_eq!(crash.reason, SandboxTermination::BugCheck);
+    assert_eq!(crash.shadow_journal_ops, 1);
+
+    // Host extracts the journal after teardown and replays it on the
+    // fresh instance's transport — the Nooks recovery path.
+    let journal_opt = sb.hal_take_shadow_journal();
+    assert!(journal_opt.is_some());
+    if let Some(journal) = journal_opt {
+        let mut t2 = FakeHalTransport::new();
+        let report = journal.replay(&mut t2);
+        assert_eq!(report.applied, 1);
+        assert_eq!(t2.ports[0x300], 0x77);
+    }
 }

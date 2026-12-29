@@ -38,7 +38,10 @@ use huesos_pe::sys_abi::{
 };
 use huesos_pe::{PeBackend, PeError, PeImage};
 
-pub use crate::hal::{BarGrant, BusInterfaceInfo, HalGrant, HalState, HalTransport, PortGrant};
+pub use crate::hal::{
+    BarGrant, BusInterfaceInfo, HalGrant, HalState, HalTransport, JournaledOp, PortGrant,
+    ReplayReport, ShadowJournal, ShadowOp, SHADOW_JOURNAL_CAPACITY,
+};
 use crate::io::IoState;
 use crate::pool::{LookasideTable, TaggedPool, DEFAULT_POOL_CAPACITY};
 pub use crate::registry::{DriverHiveSpec, KeyInfo, PrivateHive, SeedValue};
@@ -710,6 +713,9 @@ pub struct CrashReport {
     pub open_registry_handles: usize,
     /// MSI vectors still allocated in the hal shim at teardown (Phase 3).
     pub open_msi_vectors: usize,
+    /// ShadowProxy journal ops retained at teardown, still extractable via
+    /// `hal_take_shadow_journal` for crash recovery replay (Phase 4).
+    pub shadow_journal_ops: usize,
 }
 
 /// Sandbox lifecycle state.
@@ -954,6 +960,25 @@ impl SandboxRuntime {
         code
     }
 
+    /// Enable the ShadowProxy configuration-op journal (Phase 4). While
+    /// enabled, every grant-checked hal write is journaled for crash
+    /// recovery replay; denied accesses never enter the log.
+    pub fn hal_enable_shadow(&mut self, capacity: usize) {
+        self.hal.enable_shadow(capacity);
+    }
+
+    /// Number of ops retained in the shadow journal (0 when disabled).
+    pub fn hal_shadow_len(&self) -> usize {
+        self.hal.shadow_ops_len()
+    }
+
+    /// Extract the shadow journal so the host can replay it onto a fresh
+    /// instance after this sandbox crashes (Nooks-style recovery). The
+    /// journal also remains extractable after `terminate()`.
+    pub fn hal_take_shadow_journal(&mut self) -> Option<ShadowJournal> {
+        self.hal.take_shadow_journal()
+    }
+
     /// Handle a direct `#GP` from `in`/`out`, `cli`/`sti`, `rdmsr`, or `mov cr*`.
     /// Under [`IoPortPolicy::HalOnly`], this always terminates **only** this sandbox.
     pub fn handle_privileged_instruction_fault(&mut self, trap_code: u32) -> CrashReport {
@@ -1149,6 +1174,10 @@ impl SandboxRuntime {
             .map(|h| h.close_all_handles())
             .unwrap_or(0);
         let open_msi_vectors = self.hal.force_revoke_local();
+        // The shadow journal intentionally survives teardown: the host
+        // extracts it after recording the crash and replays it onto the
+        // fresh instance's transport (Phase 4 recovery path).
+        let shadow_journal_ops = self.hal.shadow_ops_len();
         self.has_device_lease = false;
         let report = CrashReport {
             reason,
@@ -1159,6 +1188,7 @@ impl SandboxRuntime {
             remaining_devices,
             open_registry_handles,
             open_msi_vectors,
+            shadow_journal_ops,
         };
         self.state = SandboxState::Terminated(report);
         report
