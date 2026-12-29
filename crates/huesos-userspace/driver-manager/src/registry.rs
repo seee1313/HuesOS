@@ -84,6 +84,23 @@ impl ServiceRegistry {
         self.index.select(device_key).map(|e| e.driver_id.as_str())
     }
 
+    /// Best *available* driver id for `device_key`: same precedence ladder
+    /// as [`ServiceRegistry::select_host`], but entries whose driver id the
+    /// `available` predicate rejects are skipped. The supervisor passes a
+    /// quarantine-aware predicate (`CrashTracker::is_available` via its
+    /// per-host trackers), so a crash-looping win-sys driver parked by the
+    /// circuit breaker falls back instead of being reselected.
+    #[allow(dead_code)] // Phase 4 wiring: supervisor quarantine selection path
+    pub fn select_host_when(
+        &self,
+        device_key: &str,
+        available: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        self.index
+            .select_with(device_key, |e| available(&e.driver_id))
+            .map(|e| e.driver_id.as_str())
+    }
+
     /// Borrow the underlying driver-index (selection audits/tests).
     #[allow(dead_code)] // Phase 4 importer / supervisor selection wiring
     pub fn driver_index(&self) -> &DriverIndex {
