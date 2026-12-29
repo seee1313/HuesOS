@@ -884,6 +884,16 @@ fn pe_loader_main() -> i32 {
         }
     };
 
+    // Backend 3 (`IMAGE_SUBSYSTEM_NATIVE = 1`): Windows kernel `.sys` drivers must
+    // never execute inside a regular usermode Win64 process — they require the
+    // isolated `driver-host-win64` sandbox (`docs/WINDOWS_DRIVER_SANDBOX_ROADMAP.md`).
+    if backend == PeBackend::WinKernelDriver {
+        eprintln!(
+            "ld-pe: refusing to execute IMAGE_SUBSYSTEM_NATIVE driver `{exe_name}` in usermode Win64 context (use driver-host-win64)"
+        );
+        return 126;
+    }
+
     // Backend 2 (`IMAGE_SUBSYSTEM_HUESOS = 17`): native HuesOS PE32+ executable.
     // Skips `ntdll.dll`/`kernel32.dll` and Win64 `PEB`/`TEB`/`GS_BASE` completely
     // and passes a stack-allocated `HuesosPeBootInfo` with `canvas_syscall` in
@@ -897,7 +907,7 @@ fn pe_loader_main() -> i32 {
         };
         (base, None, Some((image_size, argc)))
     } else {
-        // Backend 1 (`IMAGE_SUBSYSTEM_WINDOWS_CUI` / `WINDOWS_GUI` / `NATIVE`):
+        // Backend 1 (`IMAGE_SUBSYSTEM_WINDOWS_CUI` / `WINDOWS_GUI`):
         // Ensure `ntdll.dll` and `kernel32.dll` are loaded first in canonical NT order.
         if let Err(msg) = ensure_dll_loaded("ntdll.dll", 0) {
             eprintln!("ld-pe: ntdll.dll load failed: {msg}");

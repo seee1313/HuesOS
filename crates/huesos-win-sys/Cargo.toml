@@ -1,0 +1,10 @@
+[package]
+name = "huesos-win-sys"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Clean-room, zero-unsafe no_std Windows .sys kernel API shim core (ntoskrnl/hal/wdfldr stub) for HuesOS driver-host-win64."
+
+[dependencies]
+huesos-pe = { path = "../huesos-pe" }

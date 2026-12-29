@@ -45,6 +45,7 @@ members = [
     "crates/huesos-hsh",
     "crates/huesos-gpt",
     "crates/huesos-pe",
+    "crates/huesos-win-sys",
     "crates/huesos-net",
     "crates/huesos-ieee80211",
     "crates/huesos-wpa",
