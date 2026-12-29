@@ -1,0 +1,32 @@
+[package]
+name = "huesos-driver-host-win64"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "huesos_driver_host_win64"
+path = "src/lib.rs"
+
+[[bin]]
+name = "huesos-driver-host-win64"
+path = "src/main.rs"
+
+[dependencies]
+libcanvas = { path = "../libcanvas" }
+huesos-abi = { path = "../../huesos-abi" }
+huesos-pe = { path = "../../huesos-pe" }
+huesos-win-sys = { path = "../../huesos-win-sys" }
+spin = { version = "0.9", default-features = false, features = ["mutex", "once"] }
+
+[dev-dependencies]
+huesos-pe = { path = "../../huesos-pe" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]
