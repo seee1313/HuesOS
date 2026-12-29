@@ -81,7 +81,10 @@ impl SystemIommuAllocIrArgs {
         if self.reserved != 0 {
             return false;
         }
-        if self.vector_count == 0 || self.vector_count > 32 || (self.vector_count & (self.vector_count - 1)) != 0 {
+        if self.vector_count == 0
+            || self.vector_count > 32
+            || (self.vector_count & (self.vector_count - 1)) != 0
+        {
             return false;
         }
         if self.base_vector < 0x20 || self.base_vector > 0xFE {

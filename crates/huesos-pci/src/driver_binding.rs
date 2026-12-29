@@ -694,25 +694,6 @@ fn msi_mme_bits(vector_count: u16) -> u32 {
     (shift << 4).min(0x70)
 }
 
-fn build_msi_enable_writes(
-    address: PciAddress,
-    msi: MsiCapabilityInfo,
-    destination_apic_id: u32,
-    base_vector: u32,
-    vector_count: u16,
-    current_command: u16,
-) -> Vec<WriteRequest> {
-    build_msi_enable_writes_with_remap(
-        address,
-        msi,
-        destination_apic_id,
-        base_vector,
-        vector_count,
-        current_command,
-        None,
-    )
-}
-
 fn build_msi_enable_writes_with_remap(
     address: PciAddress,
     msi: MsiCapabilityInfo,
@@ -737,10 +718,15 @@ fn build_msi_enable_writes_with_remap(
         } else {
             encode_remapped_msi_address(handle, false)
         };
-        let data = if vector_count > 1 { 0u32 } else { 0 };
-        (u32::from(addr), data)
+        // Remapped format carries the vector in the IRTE, so Data is 0 in
+        // both the single-vector and SHV multi-vector encodings above.
+        let data: u32 = 0;
+        (addr, data)
     } else {
-        (0xFEE0_0000 | ((destination_apic_id & 0xFF) << 12), base_vector & 0xFF)
+        (
+            0xFEE0_0000 | ((destination_apic_id & 0xFF) << 12),
+            base_vector & 0xFF,
+        )
     };
 
     // Disable legacy INTx.
@@ -1026,7 +1012,7 @@ mod tests {
             per_vector_masking: false,
             max_vectors: 8,
         };
-        let writes = build_msi_enable_writes(addr, msi, 1, 0xC0, 8, 0x0006);
+        let writes = build_msi_enable_writes_with_remap(addr, msi, 1, 0xC0, 8, 0x0006, None);
         let enable = writes
             .iter()
             .find(|w| w.offset == 0x50 + 2)

@@ -1639,7 +1639,7 @@ pub const USER_STACK_SIZE: u64 = USER_STACK_DEFAULT_SIZE;
 
 /// Validate a requested userspace stack size.
 pub const fn valid_user_stack_size(size: u64) -> bool {
-    size >= USER_STACK_MIN_SIZE && size <= USER_STACK_MAX_SIZE && size % 4096 == 0
+    size >= USER_STACK_MIN_SIZE && size <= USER_STACK_MAX_SIZE && size.is_multiple_of(4096)
 }
 
 /// Base of the userspace heap region mapped by the process launcher.

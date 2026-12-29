@@ -4159,12 +4159,21 @@ fn run_driver_binding_and_handoff(
                 if first_ctx.interrupt_remapping_active {
                     let wants_remap = matches!(
                         irq_plan.mode,
-                        driver_binding::InterruptMode::Msi { .. } | driver_binding::InterruptMode::Msix { .. }
+                        driver_binding::InterruptMode::Msi { .. }
+                            | driver_binding::InterruptMode::Msix { .. }
                     );
                     if wants_remap {
                         let (base_vec, vec_cnt) = match irq_plan.mode {
-                            driver_binding::InterruptMode::Msi { base_vector, vector_count, .. } => (base_vector as u32, vector_count),
-                            driver_binding::InterruptMode::Msix { base_vector, vector_count, .. } => (base_vector, vector_count),
+                            driver_binding::InterruptMode::Msi {
+                                base_vector,
+                                vector_count,
+                                ..
+                            } => (base_vector, vector_count),
+                            driver_binding::InterruptMode::Msix {
+                                base_vector,
+                                vector_count,
+                                ..
+                            } => (base_vector, vector_count),
                             _ => (0, 0),
                         };
                         if vec_cnt > 0 {
@@ -4187,18 +4196,20 @@ fn run_driver_binding_and_handoff(
                                             remap_handle: Some(handle),
                                             ..first_ctx
                                         };
-                                        if let Ok(second_plan) = driver_binding::plan_interrupt_transaction(
-                                            lease.address,
-                                            &policy,
-                                            gen_id,
-                                            manifest,
-                                            plan,
-                                            msix_info,
-                                            msi_info,
-                                            prt_info,
-                                            second_ctx,
-                                            current_command,
-                                        ) {
+                                        if let Ok(second_plan) =
+                                            driver_binding::plan_interrupt_transaction(
+                                                lease.address,
+                                                &policy,
+                                                gen_id,
+                                                manifest,
+                                                plan,
+                                                msix_info,
+                                                msi_info,
+                                                prt_info,
+                                                second_ctx,
+                                                current_command,
+                                            )
+                                        {
                                             println!(
                                                 "[pci-manager] obs i1-ir bdf={:02x}:{:02x}.{} vectors={} base_vec=0x{:x} handle={} status=remapped",
                                                 lease.address.bus(),

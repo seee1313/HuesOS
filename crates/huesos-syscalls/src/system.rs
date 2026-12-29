@@ -149,8 +149,9 @@ pub(crate) fn sys_system_iommu_alloc_ir(
     if !args.validate() {
         return Err(huesos_abi::ErrorCode::InvalidArgs);
     }
-    let alloc = (*crate::callbacks::IOMMU_ALLOC_IR_FN.lock()).ok_or(huesos_abi::ErrorCode::NotSupported)?;
-    let handle = alloc(args).map_err(|e| e)?;
+    let alloc =
+        (*crate::callbacks::IOMMU_ALLOC_IR_FN.lock()).ok_or(huesos_abi::ErrorCode::NotSupported)?;
+    let handle = alloc(args)?;
     user_memory::write_value(out_handle, &handle)?;
     Ok(0)
 }

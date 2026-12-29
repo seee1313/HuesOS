@@ -777,7 +777,9 @@ fn kernel_iommu_alloc_ir(
         return Err(ErrorCode::AccessDenied);
     }
     let obj = huesos_object::lookup_object(entry.koid).ok_or(ErrorCode::BadHandle)?;
-    let lease = obj.downcast_ref::<DeviceLease>().ok_or(ErrorCode::WrongType)?;
+    let lease = obj
+        .downcast_ref::<DeviceLease>()
+        .ok_or(ErrorCode::WrongType)?;
     if !lease.is_generation_active(args.expected_generation) {
         return Err(ErrorCode::Busy);
     }
@@ -787,22 +789,22 @@ fn kernel_iommu_alloc_ir(
     }
     huesos_arch::iommu::alloc_ir(
         args.pci_address_packed,
-        entry.koid,
+        entry.koid.0,
         args.expected_generation,
         args.base_vector as u8,
         args.vector_count as usize,
         args.destination_apic_id,
     )
     .map_err(|e| match e {
-        huesos_arch::x86_64::vtd::VtdHwError::OutOfMemory => ErrorCode::NoMemory,
-        huesos_arch::x86_64::vtd::VtdHwError::NoMatchingUnit => ErrorCode::InvalidArgs,
-        huesos_arch::x86_64::vtd::VtdHwError::Policy(
+        huesos_arch::vtd::VtdHwError::OutOfMemory => ErrorCode::NoMemory,
+        huesos_arch::vtd::VtdHwError::NoMatchingUnit => ErrorCode::InvalidArgs,
+        huesos_arch::vtd::VtdHwError::Policy(
             huesos_iommu::VtdError::InvalidAddress | huesos_iommu::VtdError::InvalidRange,
         ) => ErrorCode::InvalidArgs,
-        huesos_arch::x86_64::vtd::VtdHwError::Policy(
-            huesos_iommu::VtdError::IsolationGroupConflict,
-        ) => ErrorCode::Busy,
-        huesos_arch::x86_64::vtd::VtdHwError::Policy(
+        huesos_arch::vtd::VtdHwError::Policy(huesos_iommu::VtdError::IsolationGroupConflict) => {
+            ErrorCode::Busy
+        }
+        huesos_arch::vtd::VtdHwError::Policy(
             huesos_iommu::VtdError::DomainTableFull | huesos_iommu::VtdError::DomainIdOutOfRange,
         ) => ErrorCode::NoMemory,
         _ => ErrorCode::Busy,
