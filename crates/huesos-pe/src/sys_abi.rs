@@ -53,6 +53,33 @@ pub const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 pub const STATUS_DEVICE_REMOVED: i32 = 0xC000_02B6u32 as i32;
 pub const STATUS_CANCELLED: i32 = 0xC000_0120u32 as i32;
 pub const STATUS_TIMEOUT: i32 = 0x0000_0102;
+pub const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+pub const STATUS_KEY_DELETED: i32 = 0xC000_0039u32 as i32;
+
+/// Registry value types (`REG_*`, Microsoft `winnt.h`) used by the Phase 2
+/// private-HIVE `Zw*Key` / `Rtl*Registry*` jail in `huesos-win-sys`.
+pub const REG_NONE: u32 = 0;
+pub const REG_SZ: u32 = 1;
+pub const REG_EXPAND_SZ: u32 = 2;
+pub const REG_BINARY: u32 = 3;
+pub const REG_DWORD: u32 = 4;
+pub const REG_MULTI_SZ: u32 = 7;
+pub const REG_QWORD: u32 = 11;
+
+/// Registry key access masks (`KEY_*`, Microsoft `winreg.h`).
+pub const KEY_QUERY_VALUE: u32 = 0x0001;
+pub const KEY_SET_VALUE: u32 = 0x0002;
+pub const KEY_CREATE_SUB_KEY: u32 = 0x0004;
+pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+pub const KEY_NOTIFY: u32 = 0x0010;
+pub const KEY_CREATE_LINK: u32 = 0x0020;
+pub const KEY_WOW64_32KEY: u32 = 0x0200;
+pub const KEY_WOW64_64KEY: u32 = 0x0100;
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+
+/// `ZwCreateKey` dispositions (`REG_CREATED_NEW_KEY` / `REG_OPENED_EXISTING_KEY`).
+pub const REG_CREATED_NEW_KEY: u32 = 1;
+pub const REG_OPENED_EXISTING_KEY: u32 = 2;
 
 /// Virtual Interrupt Request Level (`KIRQL`) values modeled inside Ring-3.
 pub const PASSIVE_LEVEL: u8 = 0;
