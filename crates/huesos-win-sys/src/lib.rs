@@ -23,6 +23,7 @@ extern crate alloc;
 
 pub mod hal;
 pub mod io;
+pub mod ndis;
 pub mod pool;
 pub mod registry;
 pub mod rtl;
@@ -43,6 +44,10 @@ pub use crate::hal::{
     ReplayReport, ShadowJournal, ShadowOp, SHADOW_JOURNAL_CAPACITY,
 };
 use crate::io::IoState;
+pub use crate::ndis::{
+    FrameRing, NdisAdapterConfig, NdisState, NdisStats, NetStackBridge, PACKET_FILTER_BROADCAST,
+    PACKET_FILTER_DIRECTED, PACKET_FILTER_MULTICAST, PACKET_FILTER_PROMISCUOUS,
+};
 use crate::pool::{LookasideTable, TaggedPool, DEFAULT_POOL_CAPACITY};
 pub use crate::registry::{DriverHiveSpec, KeyInfo, PrivateHive, SeedValue};
 use crate::rtl::OsVersionInfoW;
@@ -54,6 +59,7 @@ pub enum ExportModule {
     Ntoskrnl,
     Hal,
     Wdfldr,
+    Ndis,
 }
 
 /// Kind of kernel export entry.
@@ -685,6 +691,44 @@ pub const PHASE1_KERNEL_EXPORTS: &[KernelExportEntry] = &[
         kind: ExportKind::Stub,
         slot_id: 304,
     },
+    // NDIS.SYS (Phase 5 miniport-shim surface; state machine lives in
+    // crate::ndis, slot dispatch lands with driver-host-win64)
+    KernelExportEntry {
+        name: "NdisRegisterMiniportDriver",
+        module: ExportModule::Ndis,
+        kind: ExportKind::Stub,
+        slot_id: 400,
+    },
+    KernelExportEntry {
+        name: "NdisMSetMiniportAttributes",
+        module: ExportModule::Ndis,
+        kind: ExportKind::Stub,
+        slot_id: 401,
+    },
+    KernelExportEntry {
+        name: "NdisMIndicateReceiveNetBufferLists",
+        module: ExportModule::Ndis,
+        kind: ExportKind::Stub,
+        slot_id: 402,
+    },
+    KernelExportEntry {
+        name: "NdisMSendNetBufferListsComplete",
+        module: ExportModule::Ndis,
+        kind: ExportKind::Stub,
+        slot_id: 403,
+    },
+    KernelExportEntry {
+        name: "NdisAllocateNetBufferListPool",
+        module: ExportModule::Ndis,
+        kind: ExportKind::Stub,
+        slot_id: 404,
+    },
+    KernelExportEntry {
+        name: "NdisFreeNetBufferListPool",
+        module: ExportModule::Ndis,
+        kind: ExportKind::Stub,
+        slot_id: 405,
+    },
 ];
 
 /// Termination reason recorded when a sandbox exits or faults cleanly.
@@ -716,6 +760,8 @@ pub struct CrashReport {
     /// ShadowProxy journal ops retained at teardown, still extractable via
     /// `hal_take_shadow_journal` for crash recovery replay (Phase 4).
     pub shadow_journal_ops: usize,
+    /// Frames still queued in the NDIS TX ring at teardown (Phase 5).
+    pub pending_tx_frames: usize,
 }
 
 /// Sandbox lifecycle state.
@@ -749,6 +795,9 @@ pub struct SandboxRuntime {
     /// `hal.sys` lease-grant policy state (Phase 3). Empty until the host
     /// attaches a `DeviceLease`-backed [`HalGrant`].
     pub hal: HalState,
+    /// `ndis.sys` miniport adapter state (Phase 5). Defaults to a synthetic
+    /// 1 Gbps Ethernet adapter until the host attaches real config.
+    pub ndis: NdisState,
     pub state: SandboxState,
     pub os_version: OsVersionInfoW,
     /// Set once Phase 3 attaches a kernel `DeviceLease` backing `hal.sys`.
@@ -778,6 +827,7 @@ impl SandboxRuntime {
             io: IoState::new(),
             private_hive: None,
             hal: HalState::new(),
+            ndis: NdisState::default(),
             state: SandboxState::Ready,
             os_version: OsVersionInfoW::WIN10_22H2,
             has_device_lease: false,
@@ -979,6 +1029,75 @@ impl SandboxRuntime {
         self.hal.take_shadow_journal()
     }
 
+    /// NDIS OID query against the adapter state (Phase 5). Queries are
+    /// never journaled.
+    pub fn ndis_oid_query(&mut self, oid: u32, out: &mut [u8]) -> Result<usize, i32> {
+        self.ndis.oid_query(oid, out)
+    }
+
+    /// NDIS OID set. Accepted configuration changes (packet filter,
+    /// multicast list, current MAC, maximum frame size) are journaled
+    /// into the ShadowProxy log for crash replay; rejected sets are not.
+    pub fn ndis_oid_set(&mut self, oid: u32, data: &[u8]) -> Result<(), i32> {
+        let result = self.ndis.oid_set(oid, data);
+        if result.is_ok() {
+            match oid {
+                crate::ndis::OID_GEN_CURRENT_PACKET_FILTER => {
+                    let filter = self.ndis.packet_filter();
+                    self.hal
+                        .record_class_op(ShadowOp::NetSetPacketFilter { filter });
+                }
+                crate::ndis::OID_GEN_MAXIMUM_FRAME_SIZE => {
+                    let max_frame_size = self.ndis.config().max_frame_size;
+                    self.hal
+                        .record_class_op(ShadowOp::NetSetMtu { max_frame_size });
+                }
+                crate::ndis::OID_802_3_CURRENT_ADDRESS => {
+                    let mac = self.ndis.current_mac();
+                    self.hal.record_class_op(ShadowOp::NetSetMac { mac });
+                }
+                crate::ndis::OID_802_3_MULTICAST_LIST => {
+                    let op = self.ndis.multicast_op();
+                    self.hal.record_class_op(op);
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// Record a link-state change and journal it for crash replay.
+    pub fn ndis_set_link(&mut self, up: bool) {
+        self.ndis.set_link(up);
+        self.hal.record_class_op(ShadowOp::NetSetLink { up });
+    }
+
+    /// Halt the NDIS adapter (miniport unload/teardown path).
+    pub fn ndis_halt(&mut self) {
+        self.ndis.halt();
+    }
+
+    /// Queue one Ethernet frame from the miniport into the TX ring.
+    pub fn ndis_send_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+        self.ndis.send_frame(frame)
+    }
+
+    /// Indicate one received frame from the host side; `Ok(true)` when the
+    /// packet filter accepted it into the RX ring.
+    pub fn ndis_receive_frame(&mut self, frame: &[u8]) -> Result<bool, i32> {
+        self.ndis.receive_frame(frame)
+    }
+
+    /// Dequeue one received frame for the miniport.
+    pub fn ndis_poll_rx(&mut self, out: &mut alloc::vec::Vec<u8>) -> Option<usize> {
+        self.ndis.poll_rx(out)
+    }
+
+    /// Move frames between the shim rings and the host stack bridge.
+    pub fn ndis_pump(&mut self, bridge: &mut impl NetStackBridge) {
+        self.ndis.pump(bridge);
+    }
+
     /// Handle a direct `#GP` from `in`/`out`, `cli`/`sti`, `rdmsr`, or `mov cr*`.
     /// Under [`IoPortPolicy::HalOnly`], this always terminates **only** this sandbox.
     pub fn handle_privileged_instruction_fault(&mut self, trap_code: u32) -> CrashReport {
@@ -1178,6 +1297,7 @@ impl SandboxRuntime {
         // extracts it after recording the crash and replays it onto the
         // fresh instance's transport (Phase 4 recovery path).
         let shadow_journal_ops = self.hal.shadow_ops_len();
+        let pending_tx_frames = self.ndis.tx_len();
         self.has_device_lease = false;
         let report = CrashReport {
             reason,
@@ -1189,6 +1309,7 @@ impl SandboxRuntime {
             open_registry_handles,
             open_msi_vectors,
             shadow_journal_ops,
+            pending_tx_frames,
         };
         self.state = SandboxState::Terminated(report);
         report
