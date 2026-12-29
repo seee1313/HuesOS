@@ -8,3 +8,6 @@ description = "Clean-room, zero-unsafe no_std Windows .sys kernel API shim core 
 
 [dependencies]
 huesos-pe = { path = "../huesos-pe" }
+# Phase 2 private HIVE: hive-core tree + .hcr codec only (no crypto feature,
+# so no AES/aead deps are pulled into the sandbox shim).
+huesos-hive = { path = "../huesos-hive", default-features = false }
