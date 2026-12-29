@@ -27,6 +27,7 @@ mod hive_manifest;
 mod manifest;
 mod package_resolver;
 mod protocol;
+mod quarantine;
 mod registry;
 mod supervisor;
 mod volume_service;
