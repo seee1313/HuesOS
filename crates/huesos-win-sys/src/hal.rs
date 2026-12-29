@@ -143,13 +143,18 @@ pub struct BusInterfaceInfo {
 /// Default capacity of the ShadowProxy configuration-op journal (Phase 4).
 pub const SHADOW_JOURNAL_CAPACITY: usize = 1024;
 
-/// One grant-checked hardware *write* performed by the driver.
+/// Maximum multicast addresses tracked in one [`ShadowOp::NetSetMulticast`].
+pub const MAX_MULTICAST_LIST: usize = 32;
+
+/// One grant-checked hardware *write* or class-stack config operation
+/// performed by the driver (Phase 5 added the `Net*` adapter ops).
 ///
 /// Reads are not journaled: the ShadowProxy log only needs to restore
 /// device configuration state after a crash (Nooks/shadow-driver model,
-/// roadmap §4/§6). Every op recorded here already passed the grant checks
-/// at record time — denied accesses (unowned ports/BARs, forged MSI,
-/// use-after-revoke) never enter the journal.
+/// roadmap §4/§6). Every op recorded here already passed the relevant
+/// policy checks at record time — denied accesses (unowned ports/BARs,
+/// forged MSI, use-after-revoke, rejected OID sets) never enter the
+/// journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowOp {
     PortWrite {
@@ -176,6 +181,24 @@ pub enum ShadowOp {
         address: u64,
         data: u32,
     },
+    /// NDIS adapter configuration ops (Phase 5). Replayed into the fresh
+    /// adapter state by the class-stack shim, not via the hal transport.
+    NetSetMac {
+        mac: [u8; 6],
+    },
+    NetSetMtu {
+        max_frame_size: u32,
+    },
+    NetSetMulticast {
+        count: u8,
+        entries: [[u8; 6]; MAX_MULTICAST_LIST],
+    },
+    NetSetLink {
+        up: bool,
+    },
+    NetSetPacketFilter {
+        filter: u32,
+    },
 }
 
 /// A [`ShadowOp`] stamped with its journal sequence number and the lease
@@ -191,10 +214,14 @@ pub struct JournaledOp {
 /// Outcome of replaying a [`ShadowJournal`] onto a fresh transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayReport {
-    /// Port/BAR/config writes re-applied to the transport.
+    /// Port/BAR/config writes re-applied to the hal transport.
     pub applied: usize,
+    /// Class-stack (`Net*`) ops re-applied via the replay callback.
+    pub applied_net: usize,
     /// `MsiProgram` ops skipped (vectors must be re-allocated first).
     pub skipped_msi: usize,
+    /// `Net*` ops not consumed (hal-only replay, or callback refused).
+    pub skipped_net: usize,
 }
 
 /// Bounded FIFO configuration-op log (ShadowProxy v1).
@@ -279,9 +306,22 @@ impl ShadowJournal {
     /// [`ReplayReport::skipped_msi`]) because vector indices and the IRTE
     /// remapped address are only valid under the original lease generation.
     pub fn replay(&self, t: &mut impl HalTransport) -> ReplayReport {
+        self.replay_full(t, &mut |_| false)
+    }
+
+    /// Replay with a class-stack sink: hal writes go to `t`, `Net*` ops are
+    /// offered to `on_net` (the fresh NDIS adapter applies them and returns
+    /// `true` when consumed). MSI ops are always skipped (see [`ShadowOp`]).
+    pub fn replay_full(
+        &self,
+        t: &mut impl HalTransport,
+        on_net: &mut impl FnMut(&ShadowOp) -> bool,
+    ) -> ReplayReport {
         let mut report = ReplayReport {
             applied: 0,
+            applied_net: 0,
             skipped_msi: 0,
+            skipped_net: 0,
         };
         for entry in self.ops.iter() {
             match entry.op {
@@ -308,6 +348,13 @@ impl ShadowJournal {
                 }
                 ShadowOp::MsiProgram { .. } => {
                     report.skipped_msi += 1;
+                }
+                net_op => {
+                    if on_net(&net_op) {
+                        report.applied_net += 1;
+                    } else {
+                        report.skipped_net += 1;
+                    }
                 }
             }
         }
@@ -370,6 +417,13 @@ impl HalState {
     /// this `HalState` is torn down.
     pub fn take_shadow_journal(&mut self) -> Option<ShadowJournal> {
         self.shadow.take()
+    }
+
+    /// Journal a class-stack config op (e.g. NDIS adapter state) into the
+    /// same ShadowProxy log. No-op when the journal is disabled, exactly
+    /// like direct hal writes. Callers must only record *accepted* ops.
+    pub fn record_class_op(&mut self, op: ShadowOp) {
+        self.record_shadow(op);
     }
 
     fn record_shadow(&mut self, op: ShadowOp) {
