@@ -579,6 +579,16 @@ else
     exit 1
 fi
 
+# hived HXFS persistence: adoption either loads the persisted image
+# from a previous boot of this volume or writes the BOOTFS seed
+# through on first adoption. Both log lines prove the write/read
+# path against the real volume.
+if ! grep -Eq '\[hived\] (adopted persisted services\.hcr from HXFS|persisted services\.hcr to HXFS)' "$log"; then
+    echo "[soak] missing hived HXFS persistence marker" >&2
+    wc -l "$log" >&2; head -2000 "$log" >&2 || true
+    exit 1
+fi
+
 for marker in "${required[@]}"; do
     if ! grep -Fq "$marker" "$log"; then
         echo "[soak] missing marker: $marker" >&2
