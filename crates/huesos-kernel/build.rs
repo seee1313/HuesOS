@@ -134,7 +134,7 @@ fn main() {
     // trigger: driver-manager verifies + forwards it at boot.
     let win64_test_bundle = if win64_smoke {
         match manifest_dir.parent().and_then(|p| p.parent()) {
-            Some(repo_root) => Some(build_win64_test_bundle(&repo_root.to_path_buf())),
+            Some(repo_root) => Some(build_win64_test_bundle(repo_root)),
             None => {
                 eprintln!("cannot derive repo root from {}", manifest_dir.display());
                 std::process::exit(1);
@@ -982,6 +982,7 @@ fn find_named_file(root: &Path, name: &str) -> Option<PathBuf> {
 ///      rlib at the host day-1 base (`DRIVER_BASE` = 0x4000000000);
 ///   5. `tools/win-drv-import.py` bundles `.sys` + INF (SHA-pinned
 ///      manifest) for BOOTFS staging.
+///
 /// Runs only under `HUESOS_WIN64_SMOKE=1`; any tool failure aborts the
 /// build loudly rather than silently skipping the bundle.
 fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
