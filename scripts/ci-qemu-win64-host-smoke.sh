@@ -125,7 +125,7 @@ if ! grep -q 'win64 bundle huesostestdrv verified' "$log"; then
     dump_win64_lines
     exit 1
 fi
-if ! grep -q 'win64 bundle huesostestdrv forwarded' "$log"; then
+if ! grep -q 'win64 bundle huesostestdrv forwarded to driver-host-win64 for device 8086:10d3' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: driver-manager did not forward the test-driver bundle"
     dump_win64_lines
     exit 1

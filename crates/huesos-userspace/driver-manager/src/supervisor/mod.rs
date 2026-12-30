@@ -40,6 +40,29 @@ struct PendingBundle {
     driver_id: String,
     sys_bytes: Vec<u8>,
     hive_hcr: Vec<u8>,
+    /// PCI binds from the manifest (`(vendor, device)` pairs);
+    /// matched against the handed-off device at host spawn.
+    pci_binds: Vec<(u16, u16)>,
+}
+
+/// Parse a <=4-digit hex label segment (pci-manager embeds plain
+/// `{:04x}` vendor/device in resource labels; no `0x` prefix).
+#[cfg(feature = "win64-smoke")]
+fn parse_hex_u16_bytes(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
+    let mut value: u16 = 0;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => return None,
+        };
+        value = (value << 4) | digit;
+    }
+    Some(value)
 }
 
 struct QuiesceState {
@@ -246,6 +269,15 @@ pub struct DriverManager {
     win64_lease_rw: Option<Handle>,
     #[cfg(feature = "win64-smoke")]
     win64_bundles: Vec<PendingBundle>,
+    /// Vendor/device parsed from the win64 MMIO resource label
+    /// (pci-manager mints it there); importer-bundle matching key.
+    #[cfg(feature = "win64-smoke")]
+    win64_device: Option<(u16, u16)>,
+    /// Set when the win64 host exited cleanly (single-shot scenarios
+    /// completed); blocks respawn loops. Crash exits take the
+    /// quarantine circuit-breaker path instead.
+    #[cfg(feature = "win64-smoke")]
+    win64_done: bool,
     btl_service: Option<ManagedHost>,
     btl_generation: u64,
     btl_failed: bool,
@@ -781,6 +813,10 @@ impl DriverManager {
             win64_lease_rw: None,
             #[cfg(feature = "win64-smoke")]
             win64_bundles: Vec::new(),
+            #[cfg(feature = "win64-smoke")]
+            win64_device: None,
+            #[cfg(feature = "win64-smoke")]
+            win64_done: false,
             btl_service: None,
             btl_generation: 0,
             btl_failed: false,
@@ -993,6 +1029,20 @@ impl DriverManager {
     }
 
     fn record_resource_handle(&mut self, label: &[u8], handle: Handle) {
+        // win64-smoke: capture the vendor/device pci-manager embeds
+        // in the win64 MMIO label (`...:mmio:<ven>:<dev>:...`) for
+        // importer-bundle matching at host spawn time.
+        #[cfg(feature = "win64-smoke")]
+        {
+            if let Some(rest) = label.strip_prefix(b"resource:driver-host-win64:mmio:") {
+                let mut parts = rest.split(|&b| b == b':');
+                let ven = parts.next().and_then(parse_hex_u16_bytes);
+                let dev = parts.next().and_then(parse_hex_u16_bytes);
+                if let (Some(ven), Some(dev)) = (ven, dev) {
+                    self.win64_device = Some((ven, dev));
+                }
+            }
+        }
         // Label format is `resource:<driver>:<kind>:<base>:<len>:<mode>`.
         let tail = &label[RESOURCE_LABEL_PREFIX.len()..];
         let Some(colon) = tail.iter().position(|&b| b == b':') else {
@@ -1083,6 +1133,12 @@ impl DriverManager {
 
     /// Launch the input DriverHost and wait until mandatory services are ready.
     pub fn start_input_host(&mut self) {
+        // Quarantine circuit breaker: KEYBOARD_SERVICE_FAILED records
+        // crashes; a failing input host parks here until backoff
+        // expires instead of respawn-looping.
+        if !self.driver_host_available("input-host", self.quarantine_now_ms()) {
+            return;
+        }
         self.describe_manifest();
         let bootfs = match self.fs.bootfs() {
             Some(b) => b,
@@ -1233,6 +1289,13 @@ impl DriverManager {
     }
 
     fn start_nvme_host(&mut self) {
+        // Quarantine circuit breaker: a crash-looping NVMe host
+        // parks here until its backoff expires (launch failures
+        // record crashes via on_driver_host_crash); the pending-hosts
+        // tick retries after expiry.
+        if !self.driver_host_available("driver-host-nvme", self.quarantine_now_ms()) {
+            return;
+        }
         let Some(spec) = self.nvme_boot_driver else {
             return;
         };
@@ -2453,6 +2516,7 @@ impl DriverManager {
                 driver_id: driver.driver_id.clone(),
                 sys_bytes,
                 hive_hcr,
+                pci_binds: driver.pci_binds.clone(),
             });
         }
     }
@@ -2461,11 +2525,18 @@ impl DriverManager {
     fn try_start_win64_host(&mut self) {
         if self.win64_host.is_some()
             || self.win64_failed
+            || self.win64_done
             || !self.bootfs_loaded
             || !self.pci_bindings_settled
             || self.win64_lease_ro.is_none()
             || !self.driver_grants_ready(b"driver-host-win64")
         {
+            return;
+        }
+        // Quarantine circuit breaker: a crash-looping win64 host
+        // parks here until its backoff expires; the pending-hosts
+        // tick re-invokes us, so expiry retries the spawn.
+        if !self.driver_host_available("driver-host-win64", self.quarantine_now_ms()) {
             return;
         }
         let Some(bootfs) = self.fs.bootfs() else {
@@ -2487,7 +2558,10 @@ impl DriverManager {
             huesos_abi::USER_STACK_HXFS_SIZE,
         ) else {
             println!("[driver-manager] failed to launch driver-host-win64");
-            self.win64_failed = true;
+            // Launch failure counts as a crash for the circuit
+            // breaker (input/nvme pattern); quarantine gates the
+            // retry — no permanent-failed latch for spawn errors.
+            let _ = self.on_driver_host_crash("driver-host-win64");
             return;
         };
         self.win64_generation = self.win64_generation.saturating_add(1);
@@ -2502,12 +2576,29 @@ impl DriverManager {
         if let Some(ro_lease) = self.win64_lease_ro.take() {
             let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_WIN64_RO_LABEL, ro_lease);
         }
-        // Verified bundle (if any): forward sys + HIVE VMOs under
-        // `bundle:sys:<len>` / `bundle:hive:<len>` labels so the host's
-        // bootstrap drain captures them before the transfer-complete
-        // sentinel. v1 attaches the first pending bundle (single
-        // win64 lease slot); extras stay queued and are logged.
-        if let Some(bundle) = self.win64_bundles.first() {
+        // Verified bundle whose PCI bind matches the handed-off
+        // device (vendor/device parsed from the MMIO label into
+        // `win64_device`); a bindless (service-only) bundle is the
+        // fallback for any device. sys + HIVE VMOs ride
+        // `bundle:sys:<len>` / `bundle:hive:<len>` labels so the
+        // host's bootstrap drain captures them before the
+        // transfer-complete sentinel. The bundle stays queued: a
+        // crash/quarantine relaunch re-attaches it (bounded by the
+        // circuit breaker above).
+        let chosen = self
+            .win64_bundles
+            .iter()
+            .position(|b| match self.win64_device {
+                Some(vd) => b.pci_binds.contains(&vd),
+                None => b.pci_binds.is_empty(),
+            })
+            .or_else(|| {
+                self.win64_bundles
+                    .iter()
+                    .position(|b| b.pci_binds.is_empty())
+            });
+        if let Some(idx) = chosen {
+            let bundle = &self.win64_bundles[idx];
             let mut attached = true;
             match Vmo::create_with_flags(bundle.sys_bytes.len() as u64, 0) {
                 Ok(sys_vmo) => {
@@ -2537,8 +2628,12 @@ impl DriverManager {
             }
             if attached {
                 println!(
-                    "[driver-manager] win64 bundle {} forwarded to driver-host-win64 (sys {}B, hive {}B)",
+                    "[driver-manager] win64 bundle {} forwarded to driver-host-win64 for device {} (sys {}B, hive {}B)",
                     bundle.driver_id,
+                    self.win64_device.map_or_else(
+                        || String::from("unknown"),
+                        |(v, d)| alloc::format!("{v:04x}:{d:04x}")
+                    ),
                     bundle.sys_bytes.len(),
                     bundle.hive_hcr.len()
                 );
@@ -2548,12 +2643,19 @@ impl DriverManager {
                     bundle.driver_id
                 );
             }
-            if self.win64_bundles.len() > 1 {
-                println!(
-                    "[driver-manager] {} more win64 bundle(s) pending (v1 single-slot attach)",
-                    self.win64_bundles.len() - 1
-                );
-            }
+        } else if !self.win64_bundles.is_empty() {
+            println!(
+                "[driver-manager] no win64 bundle matches device {}; pending: {}",
+                self.win64_device.map_or_else(
+                    || String::from("unknown"),
+                    |(v, d)| alloc::format!("{v:04x}:{d:04x}")
+                ),
+                self.win64_bundles
+                    .iter()
+                    .map(|b| b.driver_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         self.forward_pending_resources("driver-host-win64", &bootstrap, &process);
         println!(
@@ -3244,12 +3346,12 @@ impl DriverManager {
         }
     }
 
-    /// Quarantine-aware availability for driver-index selection: a
-    /// quarantined host is skipped so the next ladder entry (native or
-    /// win-sys fallback) can take the device. Consumed via
-    /// `ServiceRegistry::select_host_when` once device→host selection
-    /// queries the registry (index seam landed in Phase 3).
-    #[allow(dead_code)] // selection wiring follow-up (panic-abort boot path)
+    /// Quarantine-aware availability, consumed by the host spawn
+    /// gates (`try_start_win64_host`, `start_nvme_host`,
+    /// `start_input_host`): a quarantined host parks until its
+    /// backoff expires, then the next `try_start_pending_hosts`
+    /// tick retries. Also the predicate driver-index selection
+    /// consults via `ServiceRegistry::select_host_when`.
     pub fn driver_host_available(&self, host: &str, now_ms: u64) -> bool {
         match self.crash_trackers.iter().find(|(name, _)| name == host) {
             Some((_name, tracker)) => tracker.is_available(now_ms),
@@ -6649,6 +6751,7 @@ impl DriverManager {
                     println!("[driver-manager] driver-host-win64 reported ready");
                     self.win64_ready = true;
                     self.win64_failed = false;
+                    self.on_driver_host_healthy("driver-host-win64");
                     self.win64_host = Some(host);
                     self.maybe_bridge_net_and_win64();
                     return;
@@ -6671,7 +6774,28 @@ impl DriverManager {
                         err.as_str()
                     );
                     self.revoke_driver_lease("driver-host-win64");
-                    self.win64_failed = true;
+                    // Clean scenario completion (exit 0) is success:
+                    // forgive crash history and mark done so the
+                    // single-shot host is not respawned in a loop.
+                    // Any other exit feeds the quarantine circuit
+                    // breaker (availability gates the relaunch).
+                    let mut exit_code = host.process.poll_exit().ok().flatten();
+                    let mut waited_ms = 0u64;
+                    while exit_code.is_none() && waited_ms < 200 {
+                        libcanvas::system::sleep_ms(1);
+                        waited_ms += 1;
+                        exit_code = host.process.poll_exit().ok().flatten();
+                    }
+                    match exit_code {
+                        Some(0) => {
+                            println!("[driver-manager] driver-host-win64 exited cleanly");
+                            self.on_driver_host_healthy("driver-host-win64");
+                            self.win64_done = true;
+                        }
+                        _ => {
+                            let _ = self.on_driver_host_crash("driver-host-win64");
+                        }
+                    }
                     self.win64_ready = false;
                     self.net_win64_bridged = false;
                     return;

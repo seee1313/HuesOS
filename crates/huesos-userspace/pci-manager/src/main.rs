@@ -5190,10 +5190,16 @@ fn run_driver_binding_and_handoff(
                             true,
                         ) {
                             let mut mmio_label = StackLabel::new();
+                            // Vendor/device ride the label so
+                            // driver-manager can match an importer
+                            // bundle to this device at host spawn.
                             let _ = write!(
                                 mmio_label,
-                                "resource:driver-host-win64:mmio:{:#x}:{:#x}:excl",
-                                mmio_base, mmio_len
+                                "resource:driver-host-win64:mmio:{:04x}:{:04x}:{:#x}:{:#x}:excl",
+                                node.function.vendor_id,
+                                node.function.device_id,
+                                mmio_base,
+                                mmio_len
                             );
                             let _ = bootstrap.write_handle(mmio_label.as_bytes(), mmio_handle);
                             let vd = (u64::from(node.function.vendor_id) << 16)

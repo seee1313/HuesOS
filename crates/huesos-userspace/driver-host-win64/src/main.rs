@@ -1842,9 +1842,21 @@ fn drain_bootstrap(
                 let text = core::str::from_utf8(&label[..n]).unwrap_or("");
                 if mmio.is_none() {
                     if let Some(rest) = text.strip_prefix("resource:driver-host-win64:mmio:") {
-                        let mut parts = rest.split(':');
-                        let base = parts.next().and_then(parse_hex_u64).unwrap_or(0);
-                        let len = parts.next().and_then(parse_hex_u64).unwrap_or(0);
+                        // New format carries vendor:device first
+                        // (`mmio:<ven>:<dev>:<base>:<len>:excl`);
+                        // the host needs only base/len (driver-manager
+                        // does bundle matching from ven/dev). Legacy
+                        // labels without ven/dev still parse.
+                        let segs: Vec<&str> = rest.split(':').collect();
+                        let (base_s, len_s) = if segs.len() >= 4 {
+                            (segs[2], segs[3])
+                        } else if segs.len() >= 2 {
+                            (segs[0], segs[1])
+                        } else {
+                            ("", "")
+                        };
+                        let base = parse_hex_u64(base_s).unwrap_or(0);
+                        let len = parse_hex_u64(len_s).unwrap_or(0);
                         if len > 0 {
                             mmio = Some((handle, base, len));
                             continue;
