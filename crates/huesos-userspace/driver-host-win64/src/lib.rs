@@ -1,0 +1,697 @@
+//! Pure (host-testable) core of `driver-host-win64`: sandbox memory layout
+//! constants, the shim thunk-slot contract, and the hand-assembled synthetic
+//! PE32+ kernel driver used to prove the loader end to end.
+//!
+//! The synthetic driver is emitted byte by byte by [`build_synthetic_pe`]:
+//! a minimal `Subsystem = 1` (native/kernel-driver) image whose `DriverEntry`
+//! calls seven shim imports through a real IAT — pool allocation, a HAL BAR
+//! write/read round-trip on the loopback transport, an NDIS frame
+//! send/receive echo — and finishes with a graceful `KeBugCheckEx` so the
+//! guest shim can extract the ShadowProxy journal before the guest process
+//! exits. The [`SyntheticScenario::HardFault`] variant instead dereferences
+//! an unmapped address on entry, proving a hard fault kills only the guest.
+//!
+//! Layout mirrors `huesos-win-sys`'s day-1 PKRU domain plan: driver image at
+//! `0x0040_0000_0000`, shim region above it, KPCR and private-HIVE regions
+//! after that. The base sits above the guest ELF ASLR window
+//! (`MAIN_ASLR_BASE` 0x1_0000_0000 + up to 4 GiB): the original
+//! 0x10_0000_0000 base collided with the guest's own image, so SPECIFIC
+//! maps failed with Busy. The host maps the image, a pool scratch window, the shared
+//! guest-info page, and a driver-object page inside those regions in the
+//! guest VMAR. WRPKRU marking is reserved (Phase 3b); v1 relies on the
+//! per-process VMAR isolation itself.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Preferred (and actual) load base of the synthetic driver image.
+pub const DRIVER_BASE: u64 = 0x0040_0000_0000;
+/// Length of the driver PKRU domain region.
+pub const DRIVER_REGION_LEN: u64 = 0x0010_0000;
+/// Base of the shim PKRU domain region (shared pages live here).
+pub const SHIM_BASE: u64 = 0x0040_0100_0000;
+/// Length of the shim PKRU domain region.
+pub const SHIM_REGION_LEN: u64 = 0x0080_0000;
+/// Base of the synthetic KPCR region.
+pub const KPCR_BASE: u64 = 0x0040_0200_0000;
+/// Base of the private-HIVE region.
+pub const PRIVATE_HIVE_BASE: u64 = 0x0040_0300_0000;
+
+/// Shared guest-info page VA (guest writes its thunk table here).
+pub const INFO_VA: u64 = SHIM_BASE + 0x1_0000;
+/// Driver-object / registry-path scratch page VA.
+pub const OBJ_VA: u64 = SHIM_BASE + 0x2_0000;
+/// Pool scratch window VA: `PoolPtr` offsets map to `POOL_VA + offset`.
+pub const POOL_VA: u64 = DRIVER_BASE + 0x8_0000;
+/// Length of the pool scratch window mapped in the guest.
+pub const POOL_WINDOW_LEN: u64 = 0x1_0000;
+
+/// Magic written by the guest at `INFO_VA` once its thunk table is ready.
+pub const GUEST_INFO_MAGIC: u64 = 0x4745_5354_5749_4E36;
+/// Offset of the ready flag (u32) inside the guest-info page.
+pub const INFO_READY_OFFSET: usize = 8;
+/// Offset of thunk slot 0 (u64 array) inside the guest-info page.
+pub const INFO_THUNKS_OFFSET: usize = 16;
+
+/// Number of shim thunk slots every guest must publish.
+pub const THUNK_COUNT: usize = 7;
+/// Thunk slot: `ExAllocatePool2(flags, size, tag) -> VA`.
+pub const SLOT_EX_ALLOCATE_POOL2: usize = 0;
+/// Thunk slot: `ExFreePool(ptr)`.
+pub const SLOT_EX_FREE_POOL: usize = 1;
+/// Thunk slot: `KeBugCheckEx(code, p1, p2, p3, p4)` (never returns).
+pub const SLOT_KE_BUGCHECK_EX: usize = 2;
+/// Thunk slot: `HalWriteBarU8(bar_index, offset, value) -> NTSTATUS`.
+pub const SLOT_HAL_WRITE_BAR_U8: usize = 3;
+/// Thunk slot: `HalReadBarU8(bar_index, offset) -> u32`.
+pub const SLOT_HAL_READ_BAR_U8: usize = 4;
+/// Thunk slot: `NdisSendFrame(ptr, len) -> NTSTATUS` (whole-frame shim API).
+pub const SLOT_NDIS_SEND_FRAME: usize = 5;
+/// Thunk slot: `NdisReceiveFrame(ptr, cap) -> len` (whole-frame shim API).
+pub const SLOT_NDIS_RECEIVE_FRAME: usize = 6;
+
+/// Bugcheck code the synthetic driver raises on the happy path.
+pub const HAPPY_BUGCHECK_CODE: u32 = 0xE100_0001;
+/// Bugcheck code for any failed mid-driver check.
+pub const FAIL_BUGCHECK_CODE: u32 = 0xE100_0002;
+/// Pool tag used by the synthetic driver (`"winT"` little-endian).
+pub const SYNTHETIC_POOL_TAG: u32 = 0x546E_6977;
+/// Marker byte the synthetic driver writes/reads through pool and BAR.
+pub const SYNTHETIC_MARKER: u8 = 0xAB;
+/// BAR offset the synthetic driver exercises.
+pub const SYNTHETIC_BAR_OFFSET: usize = 0x10;
+/// Ethernet frame length used by the synthetic driver.
+pub const SYNTHETIC_FRAME_LEN: usize = 60;
+/// Receive buffer capacity in the synthetic driver's `.data`.
+pub const SYNTHETIC_RX_CAPACITY: usize = 256;
+
+/// Which synthetic driver image to emit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticScenario {
+    /// Full happy path ending in a graceful `KeBugCheckEx`.
+    Bugcheck,
+    /// Dereferences an unmapped VA immediately (hard `#PF` containment).
+    HardFault,
+}
+
+/// A generated synthetic `.sys`-shaped PE32+ image.
+#[derive(Debug, Clone)]
+pub struct SyntheticPe {
+    /// Complete PE32+ file bytes.
+    pub bytes: Vec<u8>,
+    /// `AddressOfEntryPoint` (`DriverEntry` RVA inside `.text`).
+    pub entry_rva: u32,
+}
+
+const NTOS_DLL: &str = "ntoskrnl.exe";
+const HAL_DLL: &str = "hal.dll";
+const NDIS_DLL: &str = "ndis.sys";
+
+const NTOS_SYMBOLS: [&str; 3] = ["ExAllocatePool2", "ExFreePool", "KeBugCheckEx"];
+const HAL_SYMBOLS: [&str; 2] = ["HalWriteBarU8", "HalReadBarU8"];
+const NDIS_SYMBOLS: [&str; 2] = ["NdisSendFrame", "NdisReceiveFrame"];
+
+/// Resolve one `(dll, symbol)` import to its guest thunk slot, if the v1
+/// shim surface implements it. Case-insensitive DLL/symbol match like the
+/// real loader.
+fn slot_in_table(table: &[&str], base: usize, symbol: &str) -> Option<usize> {
+    table
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(symbol))
+        .map(|idx| base + idx)
+}
+
+pub fn thunk_slot_for(dll: &str, symbol: &str) -> Option<usize> {
+    if dll.eq_ignore_ascii_case(NTOS_DLL) {
+        slot_in_table(&NTOS_SYMBOLS, 0, symbol)
+    } else if dll.eq_ignore_ascii_case(HAL_DLL) {
+        slot_in_table(&HAL_SYMBOLS, 3, symbol)
+    } else if dll.eq_ignore_ascii_case(NDIS_DLL) {
+        slot_in_table(&NDIS_SYMBOLS, 5, symbol)
+    } else {
+        None
+    }
+}
+
+const TEXT_RVA: u32 = 0x1000;
+/// `DriverEntry` RVA inside `.text` (same for both synthetic scenarios).
+pub const SYNTHETIC_ENTRY_RVA: u32 = TEXT_RVA;
+const TEXT_RAW: usize = 0x400;
+const RDATA_RVA: u32 = 0x2000;
+const RDATA_RAW: usize = 0x800;
+const DATA_RVA: u32 = 0x3000;
+const DATA_RAW: usize = 0x200;
+const SIZE_OF_IMAGE: u32 = 0x4000;
+const SIZE_OF_HEADERS: u32 = 0x200;
+const FILE_TEXT_OFF: usize = 0x200;
+const FILE_RDATA_OFF: usize = 0x600;
+const FILE_DATA_OFF: usize = 0xE00;
+
+/// IAT slot RVAs recorded while laying out `.rdata`.
+struct IatSlots {
+    alloc: u32,
+    free: u32,
+    bugcheck: u32,
+    hal_write: u32,
+    hal_read: u32,
+    ndis_send: u32,
+    ndis_receive: u32,
+}
+
+/// Build the `.rdata` section: import descriptors, ILT/IAT arrays, DLL and
+/// symbol names, and the synthetic Ethernet frame. Returns the section
+/// bytes plus the recorded IAT slot RVAs, frame RVA, and import dir span.
+struct RdataLayout {
+    bytes: Vec<u8>,
+    slots: IatSlots,
+    frame_rva: u32,
+    import_dir: (u32, u32),
+    iat_dir: (u32, u32),
+}
+
+fn build_rdata() -> RdataLayout {
+    let mut data = vec![0u8; RDATA_RAW];
+    let rva_of = |off: usize| RDATA_RVA + off as u32;
+
+    // Layout: 4 descriptors (80 B), then per-DLL ILT+IAT, then strings.
+    let desc_off = 0usize;
+    let mut cursor = desc_off + 4 * 20;
+    // Global thunk-slot index of each DLL's first symbol (matches
+    // `thunk_slot_for`): ntoskrnl = 0, hal = 3, ndis = 5.
+    let slot_bases = [0usize, 3, 5];
+    let mut slot_rvas = [0u32; THUNK_COUNT];
+    let mut dll_meta: [(usize, usize, usize); 3] = [(0, 0, 0); 3]; // (ilt, iat, name)
+    let tables: [(&str, &[&str]); 3] = [
+        (NTOS_DLL, &NTOS_SYMBOLS),
+        (HAL_DLL, &HAL_SYMBOLS),
+        (NDIS_DLL, &NDIS_SYMBOLS),
+    ];
+    for (idx, (dll, symbols)) in tables.iter().enumerate() {
+        let ilt_off = cursor;
+        cursor += (symbols.len() + 1) * 8;
+        let iat_off = cursor;
+        cursor += (symbols.len() + 1) * 8;
+        let name_off = cursor;
+        cursor += dll.len() + 1;
+        if !cursor.is_multiple_of(2) {
+            cursor += 1;
+        }
+        dll_meta[idx] = (ilt_off, iat_off, name_off);
+        // Hint/name entries follow all tables; reserve them now (computed
+        // after every table), fill names here, patch thunks afterwards.
+        data[name_off..name_off + dll.len()].copy_from_slice(dll.as_bytes());
+        for sym_idx in 0..symbols.len() {
+            slot_rvas[slot_bases[idx] + sym_idx] = rva_of(iat_off + sym_idx * 8);
+        }
+    }
+    let slots = IatSlots {
+        alloc: slot_rvas[SLOT_EX_ALLOCATE_POOL2],
+        free: slot_rvas[SLOT_EX_FREE_POOL],
+        bugcheck: slot_rvas[SLOT_KE_BUGCHECK_EX],
+        hal_write: slot_rvas[SLOT_HAL_WRITE_BAR_U8],
+        hal_read: slot_rvas[SLOT_HAL_READ_BAR_U8],
+        ndis_send: slot_rvas[SLOT_NDIS_SEND_FRAME],
+        ndis_receive: slot_rvas[SLOT_NDIS_RECEIVE_FRAME],
+    };
+    // Hint/name strings + ILT/IAT contents.
+    for (idx, (_dll, symbols)) in tables.iter().enumerate() {
+        let (ilt_off, iat_off, _name_off) = dll_meta[idx];
+        for (sym_idx, symbol) in symbols.iter().enumerate() {
+            if !cursor.is_multiple_of(2) {
+                cursor += 1;
+            }
+            let ibn_off = cursor;
+            data[ibn_off + 2..ibn_off + 2 + symbol.len()].copy_from_slice(symbol.as_bytes());
+            cursor += 2 + symbol.len() + 1;
+            put_u64(&mut data, ilt_off + sym_idx * 8, u64::from(rva_of(ibn_off)));
+            put_u64(&mut data, iat_off + sym_idx * 8, u64::from(rva_of(ibn_off)));
+        }
+    }
+    // Frame (60 B): dst = adapter permanent MAC, src = peer, type IPv4.
+    if !cursor.is_multiple_of(2) {
+        cursor += 1;
+    }
+    let frame_off = cursor;
+    let frame_rva = rva_of(frame_off);
+    let mut frame = [0u8; SYNTHETIC_FRAME_LEN];
+    frame[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    frame[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    for (i, byte) in frame.iter_mut().enumerate().skip(14) {
+        *byte = (i as u8).wrapping_mul(7).wrapping_add(0x31);
+    }
+    data[frame_off..frame_off + frame.len()].copy_from_slice(&frame);
+
+    // Descriptors (4th stays zeroed as terminator).
+    for (idx, _table) in tables.iter().enumerate() {
+        let (ilt_off, iat_off, name_off) = dll_meta[idx];
+        let base = desc_off + idx * 20;
+        put_u32(&mut data, base, rva_of(ilt_off));
+        put_u32(&mut data, base + 12, rva_of(name_off));
+        put_u32(&mut data, base + 16, rva_of(iat_off));
+    }
+    let import_dir = (RDATA_RVA, 4 * 20);
+    let iat_dir = (slots.alloc, 3 * 8);
+    RdataLayout {
+        bytes: data,
+        slots,
+        frame_rva,
+        import_dir,
+        iat_dir,
+    }
+}
+
+fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Minimal two-pass x86-64 emitter for the synthetic `DriverEntry` bodies.
+/// Supports the handful of instruction forms the synthetic driver needs —
+/// no general assembler, every byte is reviewable in `emit_text`.
+struct CodeBuf {
+    bytes: Vec<u8>,
+    base_rva: u32,
+    rip_fixups: Vec<(usize, u32)>,        // (disp32 offset, target RVA)
+    labels: Vec<(u32, u32)>,              // (label id, RVA)
+    label_fixups: Vec<(usize, u32, u32)>, // (disp32 offset, instr-end RVA, label id)
+}
+
+const LABEL_FAIL: u32 = 1;
+const LABEL_DONE: u32 = 2;
+
+impl CodeBuf {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            base_rva: TEXT_RVA,
+            rip_fixups: Vec::new(),
+            labels: Vec::new(),
+            label_fixups: Vec::new(),
+        }
+    }
+
+    fn here(&self) -> u32 {
+        self.base_rva + self.bytes.len() as u32
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn label(&mut self, id: u32) {
+        self.labels.push((id, self.here()));
+    }
+
+    /// `call qword [rip+slot]` — indirect through an IAT slot.
+    fn call_iat(&mut self, slot_rva: u32) {
+        self.emit(&[0xFF, 0x15]);
+        let disp_pos = self.bytes.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.rip_fixups.push((disp_pos, slot_rva));
+    }
+
+    /// `lea rcx, [rip+target]`.
+    fn lea_rcx(&mut self, target_rva: u32) {
+        self.emit(&[0x48, 0x8D, 0x0D]);
+        let disp_pos = self.bytes.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.rip_fixups.push((disp_pos, target_rva));
+    }
+
+    fn jump_if(&mut self, cond: u8, label: u32) {
+        // cond: 0x84 = je, 0x85 = jne (0F 8x rel32 forms).
+        self.emit(&[0x0F, cond]);
+        let disp_pos = self.bytes.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.label_fixups.push((disp_pos, self.here(), label));
+    }
+
+    fn jmp(&mut self, label: u32) {
+        self.emit(&[0xE9]);
+        let disp_pos = self.bytes.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.label_fixups.push((disp_pos, self.here(), label));
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (pos, target) in self.rip_fixups {
+            let disp = target as i64 - (self.base_rva as i64 + (pos + 4) as i64);
+            put_u32(&mut self.bytes, pos, disp as i32 as u32);
+        }
+        for (pos, instr_end, label) in self.label_fixups {
+            let target = self
+                .labels
+                .iter()
+                .find(|(id, _)| *id == label)
+                .map(|(_, rva)| *rva)
+                .unwrap_or(0);
+            let disp = target as i64 - instr_end as i64;
+            put_u32(&mut self.bytes, pos, disp as i32 as u32);
+        }
+        self.bytes
+    }
+}
+
+fn mov_ecx(buf: &mut CodeBuf, imm: u32) {
+    buf.emit(&[0xB9]);
+    buf.emit(&imm.to_le_bytes());
+}
+
+fn mov_edx(buf: &mut CodeBuf, imm: u32) {
+    buf.emit(&[0xBA]);
+    buf.emit(&imm.to_le_bytes());
+}
+
+fn mov_r8d(buf: &mut CodeBuf, imm: u32) {
+    buf.emit(&[0x41, 0xB8]);
+    buf.emit(&imm.to_le_bytes());
+}
+
+fn bugcheck_call(buf: &mut CodeBuf, slots: &IatSlots, code: u32, param1: u32) {
+    mov_ecx(buf, code);
+    if param1 != 0 {
+        mov_edx(buf, param1);
+    } else {
+        buf.emit(&[0x31, 0xD2]); // xor edx, edx
+    }
+    buf.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+    buf.emit(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+    buf.call_iat(slots.bugcheck);
+}
+
+/// Emit the happy-path `DriverEntry` body (see module docs for the script).
+fn emit_text(scenario: SyntheticScenario, slots: &IatSlots, frame_rva: u32) -> Vec<u8> {
+    let mut buf = CodeBuf::new();
+    match scenario {
+        SyntheticScenario::HardFault => {
+            buf.emit(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+                                                 // mov rax, [0x0000_DEAD_0000] — unmapped, hard #PF in the guest.
+            buf.emit(&[0xA1]);
+            buf.emit(&0x0000_DEAD_0000u64.to_le_bytes());
+            buf.emit(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28 (unreached)
+            buf.emit(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (unreached)
+        }
+        SyntheticScenario::Bugcheck => {
+            buf.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
+            buf.emit(&[0x53]); // push rbx (rsp now 16-aligned for calls)
+                               // ExAllocatePool2(POOL_FLAG_NON_PAGED=0x40, 64, SYNTHETIC_POOL_TAG)
+            mov_ecx(&mut buf, 0x40);
+            mov_edx(&mut buf, 64);
+            mov_r8d(&mut buf, SYNTHETIC_POOL_TAG);
+            buf.call_iat(slots.alloc);
+            buf.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+            buf.jump_if(0x84, LABEL_FAIL); // je fail
+            buf.emit(&[0x48, 0x89, 0xC3]); // mov rbx, rax
+            buf.emit(&[0xC6, 0x03, SYNTHETIC_MARKER]); // mov byte [rbx], 0xAB
+            buf.emit(&[0x8A, 0x03]); // mov al, [rbx]
+            buf.emit(&[0x3C, SYNTHETIC_MARKER]); // cmp al, 0xAB
+            buf.jump_if(0x85, LABEL_FAIL); // jne fail
+                                           // HalWriteBarU8(0, SYNTHETIC_BAR_OFFSET, 0xAB)
+            buf.emit(&[0x31, 0xC9]); // xor ecx, ecx
+            mov_edx(&mut buf, SYNTHETIC_BAR_OFFSET as u32);
+            mov_r8d(&mut buf, u32::from(SYNTHETIC_MARKER));
+            buf.call_iat(slots.hal_write);
+            buf.emit(&[0x85, 0xC0]); // test eax, eax
+            buf.jump_if(0x85, LABEL_FAIL);
+            // HalReadBarU8(0, SYNTHETIC_BAR_OFFSET) == 0xAB
+            buf.emit(&[0x31, 0xC9]); // xor ecx, ecx
+            mov_edx(&mut buf, SYNTHETIC_BAR_OFFSET as u32);
+            buf.call_iat(slots.hal_read);
+            buf.emit(&[0x3D]); // cmp eax, 0xAB
+            buf.emit(&u32::from(SYNTHETIC_MARKER).to_le_bytes());
+            buf.jump_if(0x85, LABEL_FAIL);
+            // NdisSendFrame(frame, 60), then loopback-echo receive.
+            buf.lea_rcx(frame_rva);
+            mov_edx(&mut buf, SYNTHETIC_FRAME_LEN as u32);
+            buf.call_iat(slots.ndis_send);
+            buf.emit(&[0x85, 0xC0]); // test eax, eax
+            buf.jump_if(0x85, LABEL_FAIL);
+            buf.lea_rcx(DATA_RVA);
+            mov_edx(&mut buf, SYNTHETIC_RX_CAPACITY as u32);
+            buf.call_iat(slots.ndis_receive);
+            buf.emit(&[0x3D]); // cmp eax, 60
+            buf.emit(&(SYNTHETIC_FRAME_LEN as u32).to_le_bytes());
+            buf.jump_if(0x85, LABEL_FAIL);
+            // ExFreePool(pool_ptr)
+            buf.emit(&[0x48, 0x89, 0xD9]); // mov rcx, rbx
+            buf.call_iat(slots.free);
+            // Graceful bugcheck (the guest thunk extracts the journal and
+            // exits the guest; control only returns here if it ever didn't).
+            bugcheck_call(
+                &mut buf,
+                slots,
+                HAPPY_BUGCHECK_CODE,
+                u32::from(SYNTHETIC_MARKER),
+            );
+            buf.emit(&[0xB8]); // mov eax, 1
+            buf.emit(&1u32.to_le_bytes());
+            buf.jmp(LABEL_DONE);
+            buf.label(LABEL_FAIL);
+            bugcheck_call(&mut buf, slots, FAIL_BUGCHECK_CODE, 0);
+            buf.emit(&[0xB8]); // mov eax, 2
+            buf.emit(&2u32.to_le_bytes());
+            buf.label(LABEL_DONE);
+            buf.emit(&[0x5B]); // pop rbx
+            buf.emit(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 0x20
+            buf.emit(&[0xC3]); // ret
+        }
+    }
+    buf.finish()
+}
+
+struct SectionSpec {
+    name: [u8; 8],
+    virtual_size: u32,
+    virtual_address: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+    characteristics: u32,
+}
+
+fn put_section_header(buf: &mut [u8], off: usize, spec: &SectionSpec) {
+    buf[off..off + 8].copy_from_slice(&spec.name);
+    put_u32(buf, off + 8, spec.virtual_size);
+    put_u32(buf, off + 12, spec.virtual_address);
+    put_u32(buf, off + 16, spec.raw_size);
+    put_u32(buf, off + 20, spec.raw_ptr);
+    put_u32(buf, off + 36, spec.characteristics);
+}
+
+/// Generate the synthetic kernel-driver PE32+ image for `scenario`.
+pub fn build_synthetic_pe(scenario: SyntheticScenario) -> SyntheticPe {
+    let layout = build_rdata();
+    let RdataLayout {
+        bytes: rdata,
+        slots,
+        frame_rva,
+        import_dir,
+        iat_dir,
+    } = layout;
+    let text = emit_text(scenario, &slots, frame_rva);
+    let mut file = vec![0u8; FILE_DATA_OFF + DATA_RAW];
+    // DOS header.
+    file[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+    put_u32(&mut file, 0x3C, 0x80);
+    // NT signature + COFF header at 0x80.
+    file[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+    let coff = 0x84;
+    put_u16(&mut file, coff, 0x8664); // Machine = AMD64
+    put_u16(&mut file, coff + 2, 3); // NumberOfSections
+    put_u16(&mut file, coff + 16, 240); // SizeOfOptionalHeader
+    put_u16(&mut file, coff + 18, 0x0002 | 0x0020); // EXECUTABLE | LARGE_ADDRESS_AWARE
+                                                    // PE32+ optional header at 0x98.
+    let opt = 0x98;
+    put_u16(&mut file, opt, 0x020B);
+    put_u32(&mut file, opt + 4, TEXT_RAW as u32); // SizeOfCode
+    put_u32(&mut file, opt + 8, (RDATA_RAW + DATA_RAW) as u32); // SizeOfInitializedData
+    put_u32(&mut file, opt + 16, TEXT_RVA); // AddressOfEntryPoint
+    put_u32(&mut file, opt + 20, TEXT_RVA); // BaseOfCode
+    put_u64(&mut file, opt + 24, DRIVER_BASE); // ImageBase (preferred == actual)
+    put_u32(&mut file, opt + 32, 0x1000); // SectionAlignment
+    put_u32(&mut file, opt + 36, 0x200); // FileAlignment
+    put_u16(&mut file, opt + 40, 10); // OperatingSystemVersion major
+    put_u16(&mut file, opt + 48, 10); // SubsystemVersion major
+    put_u32(&mut file, opt + 56, SIZE_OF_IMAGE);
+    put_u32(&mut file, opt + 60, SIZE_OF_HEADERS);
+    put_u16(&mut file, opt + 68, 1); // Subsystem = NATIVE (kernel driver)
+    put_u64(&mut file, opt + 72, 0x10_0000); // SizeOfStackReserve
+    put_u64(&mut file, opt + 80, 0x1000); // SizeOfStackCommit
+    put_u32(&mut file, opt + 108, 16); // NumberOfRvaAndSizes
+                                       // Data directories: IMPORT (1) at +112+8, IAT (12) at +112+96.
+    put_u32(&mut file, opt + 120, import_dir.0);
+    put_u32(&mut file, opt + 124, import_dir.1);
+    put_u32(&mut file, opt + 208, iat_dir.0);
+    put_u32(&mut file, opt + 212, iat_dir.1);
+    // Section headers.
+    let sec = opt + 240;
+    put_section_header(
+        &mut file,
+        sec,
+        &SectionSpec {
+            name: *b".text\0\0\0",
+            virtual_size: TEXT_RAW as u32,
+            virtual_address: TEXT_RVA,
+            raw_size: TEXT_RAW as u32,
+            raw_ptr: FILE_TEXT_OFF as u32,
+            characteristics: 0x6000_0020, // CODE | EXECUTE | READ
+        },
+    );
+    put_section_header(
+        &mut file,
+        sec + 40,
+        &SectionSpec {
+            name: *b".rdata\0\0",
+            virtual_size: RDATA_RAW as u32,
+            virtual_address: RDATA_RVA,
+            raw_size: RDATA_RAW as u32,
+            raw_ptr: FILE_RDATA_OFF as u32,
+            characteristics: 0x4000_0040, // INITIALIZED_DATA | READ
+        },
+    );
+    put_section_header(
+        &mut file,
+        sec + 80,
+        &SectionSpec {
+            name: *b".data\0\0\0",
+            virtual_size: DATA_RAW as u32,
+            virtual_address: DATA_RVA,
+            raw_size: DATA_RAW as u32,
+            raw_ptr: FILE_DATA_OFF as u32,
+            characteristics: 0xC000_0040, // INITIALIZED_DATA | READ | WRITE
+        },
+    );
+    // Section payloads.
+    file[FILE_TEXT_OFF..FILE_TEXT_OFF + text.len()].copy_from_slice(&text);
+    file[FILE_RDATA_OFF..FILE_RDATA_OFF + RDATA_RAW].copy_from_slice(&rdata);
+    // `.data` stays zeroed (receive buffer).
+    SyntheticPe {
+        bytes: file,
+        entry_rva: TEXT_RVA,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use huesos_pe::{
+        parse_import_binding, parse_import_descriptor, ImportSymbol, PeBackend, PeImage,
+        IMAGE_DIRECTORY_ENTRY_IMPORT,
+    };
+
+    fn collect_imports(
+        pe: &SyntheticPe,
+    ) -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)> {
+        let parsed = PeImage::parse(&pe.bytes).expect("synthetic PE must parse");
+        assert_eq!(parsed.backend(), Ok(PeBackend::WinKernelDriver));
+        assert_eq!(parsed.optional().address_of_entry_point, pe.entry_rva);
+        let mut staging = vec![0u8; parsed.optional().size_of_image as usize];
+        parsed.materialize_into(&mut staging).expect("materialize");
+        let dir = parsed.data_directory(IMAGE_DIRECTORY_ENTRY_IMPORT);
+        let mut out = alloc::vec::Vec::new();
+        let mut desc_idx = 0usize;
+        while let Some(desc) = parse_import_descriptor(&staging, dir, desc_idx).expect("desc") {
+            let mut thunk_idx = 0usize;
+            while let Some(binding) =
+                parse_import_binding(&staging, &desc, thunk_idx).expect("binding")
+            {
+                match binding.symbol {
+                    ImportSymbol::ByName { name, .. } => {
+                        out.push((
+                            alloc::string::ToString::to_string(desc.dll_name),
+                            alloc::string::ToString::to_string(name),
+                        ));
+                    }
+                    ImportSymbol::ByOrdinal(_) => panic!("ordinal import unexpected"),
+                }
+                thunk_idx += 1;
+            }
+            desc_idx += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn synthetic_bugcheck_pe_parses_with_expected_imports() {
+        let pe = build_synthetic_pe(SyntheticScenario::Bugcheck);
+        let imports = collect_imports(&pe);
+        let expected: [(&str, &str); THUNK_COUNT] = [
+            ("ntoskrnl.exe", "ExAllocatePool2"),
+            ("ntoskrnl.exe", "ExFreePool"),
+            ("ntoskrnl.exe", "KeBugCheckEx"),
+            ("hal.dll", "HalWriteBarU8"),
+            ("hal.dll", "HalReadBarU8"),
+            ("ndis.sys", "NdisSendFrame"),
+            ("ndis.sys", "NdisReceiveFrame"),
+        ];
+        assert_eq!(imports.len(), expected.len());
+        for ((dll, sym), (edll, esym)) in imports.iter().zip(expected.iter()) {
+            assert_eq!((dll.as_str(), sym.as_str()), (*edll, *esym));
+            assert!(thunk_slot_for(dll, sym).is_some(), "unresolved {dll}!{sym}");
+        }
+        // W^X: no section is both executable and writable.
+        let parsed = PeImage::parse(&pe.bytes).expect("parse");
+        for sec in parsed.sections() {
+            assert!(
+                !(sec.is_executable() && sec.is_writable()),
+                "W^X violation in {}",
+                sec.name_str()
+            );
+        }
+        // First instruction of happy path: sub rsp, 0x20.
+        let entry_off = pe.entry_rva as usize;
+        let mut staging = vec![0u8; parsed.optional().size_of_image as usize];
+        parsed.materialize_into(&mut staging).expect("materialize");
+        assert_eq!(
+            &staging[entry_off..entry_off + 4],
+            &[0x48, 0x83, 0xEC, 0x20]
+        );
+    }
+
+    #[test]
+    fn synthetic_hardfault_pe_parses_and_differs() {
+        let pe = build_synthetic_pe(SyntheticScenario::HardFault);
+        let imports = collect_imports(&pe);
+        assert_eq!(imports.len(), THUNK_COUNT);
+        let parsed = PeImage::parse(&pe.bytes).expect("parse");
+        let mut staging = vec![0u8; parsed.optional().size_of_image as usize];
+        parsed.materialize_into(&mut staging).expect("materialize");
+        let entry_off = pe.entry_rva as usize;
+        // mov rax, [0x0000_DEAD_0000]
+        assert_eq!(staging[entry_off + 4], 0xA1);
+        let addr = u64::from_le_bytes(staging[entry_off + 5..entry_off + 13].try_into().unwrap());
+        assert_eq!(addr, 0x0000_DEAD_0000);
+        let happy = build_synthetic_pe(SyntheticScenario::Bugcheck);
+        assert_ne!(happy.bytes, pe.bytes);
+    }
+
+    #[test]
+    fn thunk_slot_resolution_is_case_insensitive() {
+        assert_eq!(
+            thunk_slot_for("NTOSKRNL.EXE", "exallocatepool2"),
+            Some(SLOT_EX_ALLOCATE_POOL2)
+        );
+        assert_eq!(
+            thunk_slot_for("hal.dll", "HalWriteBarU8"),
+            Some(SLOT_HAL_WRITE_BAR_U8)
+        );
+        assert_eq!(
+            thunk_slot_for("ndis.sys", "NdisReceiveFrame"),
+            Some(SLOT_NDIS_RECEIVE_FRAME)
+        );
+        assert_eq!(thunk_slot_for("kernel32.dll", "ExAllocatePool2"), None);
+        assert_eq!(thunk_slot_for("ntoskrnl.exe", "NoSuchApi"), None);
+    }
+}

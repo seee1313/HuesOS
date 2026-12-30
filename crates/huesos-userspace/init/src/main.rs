@@ -2951,6 +2951,8 @@ mod selftests {
         ui.step(b"selftest", 75);
         run_fault_isolation_check(logger, bootfs);
         ui.step(b"selftest", 80);
+        #[cfg(feature = "win64-smoke")]
+        run_win64_host_smoke(logger, bootfs);
         run_dynamic_linking_smoke(logger, bootfs);
         ui.step(b"selftest", 90);
         run_shutdown_authorization_check(logger, bootfs);
@@ -3174,6 +3176,57 @@ mod selftests {
                 "[init] shutdown authorization FAILED ({})",
                 error.as_str()
             ),
+        }
+    }
+
+    /// Boot smoke for the minimal real `driver-host-win64`: the host spawns
+    /// a guest copy of itself from BOOTFS (receiving this VMO by handle),
+    /// maps the synthetic PE32+ driver into the guest VMAR, patches its IAT
+    /// to the guest shim thunks, and must extract the ShadowProxy journal
+    /// on the graceful bugcheck plus contain a hard #PF in the guest.
+    #[cfg(feature = "win64-smoke")]
+    fn run_win64_host_smoke(logger: &mut InitLogger, bootfs: &Vmo) {
+        let result = (|| -> libcanvas::Result<i64> {
+            // Spawn the parent from its BOOTFS entry (no embedded copy in
+            // init: the generic debug boot job is within a few MiB of OOM
+            // and every embedded KiB counts against it).
+            let entry = find_bootfs_entry(bootfs, b"/drivers/driver-host-win64.elf")?;
+            let (process, bootstrap) = libcanvas::process::spawn_elf_from_vmo(
+                "driver-host-win64",
+                bootfs,
+                entry.offset,
+                entry.len,
+            )?;
+            bootstrap.write(b"win64-parent")?;
+            // Same rights as send_bootfs_vmo: DUPLICATE is required on the
+            // source or the kernel denies duplicating further (the earlier
+            // READ|MAP|TRANSFER set failed with access denied).
+            let dup = bootfs.duplicate(
+                libcanvas::rights::READ
+                    | libcanvas::rights::DUPLICATE
+                    | libcanvas::rights::TRANSFER,
+            )?;
+            bootstrap
+                .write_handle(b"bootfs", dup.into_handle())
+                .map_err(|(error, _handle)| error)?;
+            drop(bootstrap);
+            wait_process_exit(&process)
+        })();
+        match result {
+            Ok(0) => init_logln!(logger, "[init] win64 driver-host smoke OK"),
+            Ok(code) => {
+                init_logln!(
+                    logger,
+                    "[init] win64 driver-host smoke FAILED (exit {code})"
+                )
+            }
+            Err(error) => {
+                init_logln!(
+                    logger,
+                    "[init] win64 driver-host smoke FAILED ({})",
+                    error.as_str()
+                )
+            }
         }
     }
 
