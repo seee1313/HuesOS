@@ -14,12 +14,21 @@
 #     hardware paths. Both finish with a graceful KeBugCheckEx; a second
 #     scenario dereferences an unmapped address (guest-only #PF).
 #
+# The dm-spawned parent additionally runs the Phase-4 bundle scenario
+# FIRST over the real bridges: driver-manager verifies the staged
+# clean-room `huesos-test-drv.sys` bundle (SHA-256 pin + generated
+# private HIVE), forwards sys + HIVE VMOs, and the guest loads the
+# arbitrary PE — miniport registration, OID query/set, MmMapIoSpace,
+# registry seed read, ARP round-trip — ending in its own happy-path
+# bugcheck (0xE1000010 = 3774873616) with BAR + net journal ops. The
+# synthetic bugcheck scenario then runs over loopback (bridges spent).
+#
 # Success requires the standard boot markers (via ci-qemu-smoke.sh) AND:
 #   * WIN64_HOST_PASS from the parent(s),
 #   * the bugcheck report line with the happy-path code, a journaled BAR
 #     op, and exactly one received frame (loopback echo or ARP reply),
 #   * real-mode evidence: pci-manager win64 handoff + dm net bridge +
-#     a `mode=real` bugcheck line,
+#     the bundle `mode=real` bugcheck line (code 3774873616),
 #   * the hard-fault containment line,
 #   * init's "[init] win64 driver-host smoke OK" (and no FAILED line).
 set -euo pipefail
@@ -100,8 +109,29 @@ if ! grep -q 'bridged net-service <-> driver-host-win64' "$log"; then
     dump_win64_lines
     exit 1
 fi
-if ! grep -Eq 'WIN64BUGCHECK code=3774873601 .* rx_frames=1 mode=real' "$log"; then
+if ! grep -Eq 'WIN64BUGCHECK code=3774873601 .* rx_frames=1 mode=real' "$log" && \
+   ! grep -Eq 'WIN64BUGCHECK code=3774873616 .* rx_frames=1 mode=real' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: missing real-mode bugcheck report (mode=real)"
+    dump_win64_lines
+    exit 1
+fi
+
+# Bundle end to end: dm verified the staged clean-room miniport bundle
+# (SHA-256 pin) and forwarded sys + HIVE to the win64 host, whose guest
+# reached the bundle happy-path bugcheck with BAR + net-class journal
+# ops over the real bridges.
+if ! grep -q 'win64 bundle huesostestdrv verified' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: driver-manager did not verify the test-driver bundle"
+    dump_win64_lines
+    exit 1
+fi
+if ! grep -q 'win64 bundle huesostestdrv forwarded' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: driver-manager did not forward the test-driver bundle"
+    dump_win64_lines
+    exit 1
+fi
+if ! grep -Eq 'WIN64BUGCHECK code=3774873616 journal_ops=[1-9][0-9]* bar_ops=[1-9][0-9]* net_ops=[1-9][0-9]* echoed=[0-9]+ rx_frames=1 mode=real' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: missing bundle happy-path bugcheck report"
     dump_win64_lines
     exit 1
 fi

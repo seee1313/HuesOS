@@ -1,0 +1,8 @@
+LIBRARY "ntoskrnl.exe"
+EXPORTS
+ExAllocatePool2
+ExFreePool
+KeBugCheckEx
+MmMapIoSpace
+KeStallExecutionProcessor
+RtlQueryRegistryValue

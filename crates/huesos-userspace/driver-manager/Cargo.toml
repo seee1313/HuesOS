@@ -29,6 +29,9 @@ huesos-blobfs = { path = "../../huesos-blobfs" }
 # pure-Rust FAT32 implementation the installer uses. `#![forbid(unsafe_code)]`.
 huesos-fat = { path = "../../huesos-fat" }
 huesos-hive = { path = "../../huesos-hive", default-features = false }
+# Phase-4 bundle wiring (win64-smoke): generate private HIVEs from
+# verified importer bundles (DriverHiveSpec -> HCR bytes for the host).
+huesos-win-sys = { path = "../../huesos-win-sys" }
 
 [profile.release]
 opt-level = 1
