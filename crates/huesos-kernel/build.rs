@@ -202,6 +202,9 @@ fn main() {
     if boot_selftest {
         driver_manager_features.push("hotplug-test");
     }
+    if win64_smoke {
+        driver_manager_features.push("win64-smoke");
+    }
     if key_broker_features
         .split(',')
         .any(|feature| feature.trim() == "fail-after-first-grant")
@@ -227,11 +230,20 @@ fn main() {
     } else {
         [].as_slice()
     };
-    let pci_manager_args = if pci_force_legacy {
-        ["--features", "force-legacy"].as_slice()
-    } else {
-        [].as_slice()
-    };
+    let mut pci_manager_features: Vec<String> = Vec::new();
+    if pci_force_legacy {
+        pci_manager_features.push("force-legacy".to_string());
+    }
+    if win64_smoke {
+        pci_manager_features.push("win64-smoke".to_string());
+    }
+    let mut pci_manager_args_owned: Vec<String> = Vec::new();
+    if !pci_manager_features.is_empty() {
+        pci_manager_args_owned.push("--features".to_string());
+        pci_manager_args_owned.push(pci_manager_features.join(","));
+    }
+    let pci_manager_args_refs: Vec<&str> =
+        pci_manager_args_owned.iter().map(String::as_str).collect();
     let driver_manager = build_userspace_program(
         &userspace_root,
         "driver-manager",
@@ -257,7 +269,7 @@ fn main() {
         "huesos-pci-manager",
         profile,
         &[],
-        pci_manager_args,
+        &pci_manager_args_refs,
     );
     let shutdown_broker = build_userspace_program(
         &userspace_root,

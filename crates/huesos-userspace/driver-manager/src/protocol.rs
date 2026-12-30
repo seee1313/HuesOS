@@ -278,6 +278,13 @@ pub const ATTACH_SND_CLIENT: &str = "snd-client";
 
 /// PCIe Gigabit Ethernet (`driver-host-eth`) reported ready.
 pub const ETH_HOST_READY: &str = "driver-host:eth:ready";
+/// `driver-host-win64` finished its real-bridge bootstrap (resources +
+/// uplink attached) and started the guest scenarios.
+#[allow(dead_code)]
+pub const WIN64_HOST_READY: &str = "driver-host:win64:ready";
+/// `driver-host-win64` could not obtain its MMIO window / net uplink.
+#[allow(dead_code)]
+pub const WIN64_HOST_DEGRADED: &str = "driver-host:win64:degraded";
 /// PCIe Gigabit Ethernet (`driver-host-eth`) started without hardware.
 pub const ETH_HOST_DEGRADED: &str = "driver-host:eth:degraded";
 

@@ -219,6 +219,20 @@ pub struct DriverManager {
     eth_generation: u64,
     eth_failed: bool,
     eth_ready: bool,
+    #[allow(dead_code)]
+    win64_host: Option<ManagedHost>,
+    #[allow(dead_code)]
+    win64_generation: u64,
+    #[allow(dead_code)]
+    win64_failed: bool,
+    #[allow(dead_code)]
+    win64_ready: bool,
+    #[allow(dead_code)]
+    net_win64_bridged: bool,
+    #[allow(dead_code)]
+    win64_lease_ro: Option<Handle>,
+    #[allow(dead_code)]
+    win64_lease_rw: Option<Handle>,
     btl_service: Option<ManagedHost>,
     btl_generation: u64,
     btl_failed: bool,
@@ -745,6 +759,13 @@ impl DriverManager {
             eth_generation: 0,
             eth_failed: false,
             eth_ready: false,
+            win64_host: None,
+            win64_generation: 0,
+            win64_failed: false,
+            win64_ready: false,
+            net_win64_bridged: false,
+            win64_lease_ro: None,
+            win64_lease_rw: None,
             btl_service: None,
             btl_generation: 0,
             btl_failed: false,
@@ -950,6 +971,8 @@ impl DriverManager {
         self.try_start_xhci_host();
         self.try_start_snd_host();
         self.try_start_eth_host();
+        #[cfg(feature = "win64-smoke")]
+        self.try_start_win64_host();
         self.try_start_btl_service();
         self.try_start_audio_service();
     }
@@ -1315,6 +1338,8 @@ impl DriverManager {
             self.poll_xhci_host();
             self.poll_snd_host();
             self.poll_eth_host();
+            #[cfg(feature = "win64-smoke")]
+            self.poll_win64_host();
             self.poll_keyboard_mux();
             self.poll_mouse_mux();
             // Attach keyboard/mouse sources that came online after
@@ -1397,6 +1422,8 @@ impl DriverManager {
         }
         push_ch(self.snd_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.eth_host.as_ref().map(|h| &h.bootstrap));
+        #[cfg(feature = "win64-smoke")]
+        push_ch(self.win64_host.as_ref().map(|h| &h.bootstrap));
         push_ch(self.ps2_kbd_rx.as_ref());
         push_ch(self.hxfs_service.as_ref().map(|h| &h.bootstrap));
         push_ch(self.installer.as_ref().map(|h| &h.bootstrap));
@@ -2037,6 +2064,8 @@ impl DriverManager {
         self.net_service = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_net_and_wlan();
         self.maybe_bridge_net_and_eth();
+        #[cfg(feature = "win64-smoke")]
+        self.maybe_bridge_net_and_win64();
     }
 
     fn try_start_wlan_service(&mut self) {
@@ -2243,6 +2272,60 @@ impl DriverManager {
         );
         self.eth_host = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_net_and_eth();
+    }
+
+    #[cfg(feature = "win64-smoke")]
+    fn try_start_win64_host(&mut self) {
+        if self.win64_host.is_some()
+            || self.win64_failed
+            || !self.bootfs_loaded
+            || !self.pci_bindings_settled
+            || self.win64_lease_ro.is_none()
+            || !self.driver_grants_ready(b"driver-host-win64")
+        {
+            return;
+        }
+        let Some(bootfs) = self.fs.bootfs() else {
+            return;
+        };
+        let Ok(Some(entry)) = bootfs.get_entry("/drivers/driver-host-win64.elf") else {
+            println!("[driver-manager] driver-host-win64 ELF missing from BOOTFS");
+            self.win64_failed = true;
+            return;
+        };
+        let Some(bootfs_vmo) = self.fs.vmo() else {
+            return;
+        };
+        let Ok((process, bootstrap)) = libcanvas::process::spawn_elf_from_vmo_with_stack(
+            "driver-host-win64",
+            bootfs_vmo,
+            entry.offset,
+            entry.len,
+            huesos_abi::USER_STACK_HXFS_SIZE,
+        ) else {
+            println!("[driver-manager] failed to launch driver-host-win64");
+            self.win64_failed = true;
+            return;
+        };
+        self.win64_generation = self.win64_generation.saturating_add(1);
+        // The parent spawns its guest from the same BOOTFS ELF, so it
+        // needs its own duplicate of the archive VMO (same rights init
+        // hands driver-manager at boot).
+        if let Ok(dup) = bootfs_vmo.duplicate(
+            libcanvas::rights::READ | libcanvas::rights::DUPLICATE | libcanvas::rights::TRANSFER,
+        ) {
+            let _ = bootstrap.write_handle(b"bootfs-vmo", dup.into_handle());
+        }
+        if let Some(ro_lease) = self.win64_lease_ro.take() {
+            let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_WIN64_RO_LABEL, ro_lease);
+        }
+        self.forward_pending_resources("driver-host-win64", &bootstrap, &process);
+        println!(
+            "[driver-manager] launched driver-host-win64 gen={}",
+            self.win64_generation
+        );
+        self.win64_host = Some(ManagedHost { process, bootstrap });
+        self.maybe_bridge_net_and_win64();
     }
 
     fn try_start_btl_service(&mut self) {
@@ -2576,6 +2659,31 @@ impl DriverManager {
         {
             self.net_eth_bridged = true;
             println!("[driver-manager] bridged net-service <-> driver-host-eth L2 uplink");
+        }
+    }
+
+    #[cfg(feature = "win64-smoke")]
+    fn maybe_bridge_net_and_win64(&mut self) {
+        if self.net_win64_bridged || !self.win64_ready {
+            return;
+        }
+        let (Some(net), Some(win64)) = (self.net_service.as_ref(), self.win64_host.as_ref()) else {
+            return;
+        };
+        let Ok((net_end, host_end)) = Channel::pair() else {
+            return;
+        };
+        if net
+            .bootstrap
+            .write_handle(b"uplink:win64", net_end.into_handle())
+            .is_ok()
+            && win64
+                .bootstrap
+                .write_handle(b"uplink:win64", host_end.into_handle())
+                .is_ok()
+        {
+            self.net_win64_bridged = true;
+            println!("[driver-manager] bridged net-service <-> driver-host-win64 L2 uplink");
         }
     }
 
@@ -3459,6 +3567,7 @@ impl DriverManager {
             "driver-host-xhci-3" => self.xhci_slots[3].lease_rw.take(),
             "driver-host-snd" => self.snd_lease_rw.take(),
             "driver-host-eth" => self.eth_lease_rw.take(),
+            "driver-host-win64" => self.win64_lease_rw.take(),
             _ => None,
         };
         let Some(lease_rw) = lease_opt else {
@@ -6284,6 +6393,55 @@ impl DriverManager {
         }
     }
 
+    #[cfg(feature = "win64-smoke")]
+    fn poll_win64_host(&mut self) {
+        let Some(host) = self.win64_host.take() else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut budget = POLL_BUDGET_PER_TICK;
+        loop {
+            let Some(rem) = budget.checked_sub(1) else {
+                self.win64_host = Some(host);
+                return;
+            };
+            budget = rem;
+            match host.bootstrap.read_into(&mut buf) {
+                Ok(n) if &buf[..n] == protocol::WIN64_HOST_READY.as_bytes() => {
+                    println!("[driver-manager] driver-host-win64 reported ready");
+                    self.win64_ready = true;
+                    self.win64_failed = false;
+                    self.win64_host = Some(host);
+                    self.maybe_bridge_net_and_win64();
+                    return;
+                }
+                Ok(n) if &buf[..n] == protocol::WIN64_HOST_DEGRADED.as_bytes() => {
+                    println!("[driver-manager] driver-host-win64 reported degraded");
+                    self.win64_ready = false;
+                    self.win64_failed = true;
+                    self.win64_host = Some(host);
+                    return;
+                }
+                Ok(_) => {}
+                Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                    self.win64_host = Some(host);
+                    return;
+                }
+                Err(err) => {
+                    println!(
+                        "[driver-manager] driver-host-win64 channel closed: {}",
+                        err.as_str()
+                    );
+                    self.revoke_driver_lease("driver-host-win64");
+                    self.win64_failed = true;
+                    self.win64_ready = false;
+                    self.net_win64_bridged = false;
+                    return;
+                }
+            }
+        }
+    }
+
     fn poll_btl_service(&mut self) {
         let Some(host) = self.btl_service.take() else {
             return;
@@ -7134,6 +7292,18 @@ impl DriverManager {
                     } else if label == pci_manager::DEVICE_LEASE_ETH_RW_LABEL {
                         if libcanvas::device_lease::query(&handle).is_ok() {
                             self.eth_lease_rw = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if label == pci_manager::DEVICE_LEASE_WIN64_RO_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.win64_lease_ro = Some(handle);
+                        } else {
+                            drop(handle);
+                        }
+                    } else if label == pci_manager::DEVICE_LEASE_WIN64_RW_LABEL {
+                        if libcanvas::device_lease::query(&handle).is_ok() {
+                            self.win64_lease_rw = Some(handle);
                         } else {
                             drop(handle);
                         }

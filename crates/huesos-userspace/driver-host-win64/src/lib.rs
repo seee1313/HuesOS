@@ -5,8 +5,10 @@
 //! The synthetic driver is emitted byte by byte by [`build_synthetic_pe`]:
 //! a minimal `Subsystem = 1` (native/kernel-driver) image whose `DriverEntry`
 //! calls seven shim imports through a real IAT — pool allocation, a HAL BAR
-//! write/read round-trip on the loopback transport, an NDIS frame
-//! send/receive echo — and finishes with a graceful `KeBugCheckEx` so the
+//! write/read round-trip (loopback fake, or the real e1000e BAR0 when the
+//! host runs bridged), and an NDIS ARP-probe send/receive (loopback echo,
+//! or a genuine ARP reply from net-service over the real uplink) — and
+//! finishes with a graceful `KeBugCheckEx` so the
 //! guest shim can extract the ShadowProxy journal before the guest process
 //! exits. The [`SyntheticScenario::HardFault`] variant instead dereferences
 //! an unmapped address on entry, proving a hard fault kills only the guest.
@@ -82,10 +84,14 @@ pub const FAIL_BUGCHECK_CODE: u32 = 0xE100_0002;
 pub const SYNTHETIC_POOL_TAG: u32 = 0x546E_6977;
 /// Marker byte the synthetic driver writes/reads through pool and BAR.
 pub const SYNTHETIC_MARKER: u8 = 0xAB;
-/// BAR offset the synthetic driver exercises.
-pub const SYNTHETIC_BAR_OFFSET: usize = 0x10;
-/// Ethernet frame length used by the synthetic driver.
-pub const SYNTHETIC_FRAME_LEN: usize = 60;
+/// BAR offset the synthetic driver exercises: e1000e `RAL0` (receive
+/// address low register 0), a plain read/write register whose byte 0
+/// round-trips a written marker without side effects. (The original
+/// `0x10` was the loopback fake's scratch; on real e1000e hardware that
+/// offset is `EERD`, an EEPROM command register that must not be poked.)
+pub const SYNTHETIC_BAR_OFFSET: usize = 0x5400;
+/// Ethernet frame length used by the synthetic driver (ARP probe/reply).
+pub const SYNTHETIC_FRAME_LEN: usize = 42;
 /// Receive buffer capacity in the synthetic driver's `.data`.
 pub const SYNTHETIC_RX_CAPACITY: usize = 256;
 
@@ -231,20 +237,31 @@ fn build_rdata() -> RdataLayout {
             put_u64(&mut data, iat_off + sym_idx * 8, u64::from(rva_of(ibn_off)));
         }
     }
-    // Frame (60 B): dst = adapter permanent MAC, src = peer, type IPv4.
+    // Frame (42 B): broadcast ARP request "who has 10.0.5.2, tell
+    // 10.0.5.15" from the adapter MAC 02:00:00:00:00:01 (the sandbox
+    // permanent MAC, so net-service's directed reply passes the packet
+    // filter). The loopback bridge echoes it verbatim; the real uplink
+    // delivers net-service's 42-byte ARP reply instead — both satisfy
+    // the synthetic receive-length check.
     if !cursor.is_multiple_of(2) {
         cursor += 1;
     }
     let frame_off = cursor;
     let frame_rva = rva_of(frame_off);
     let mut frame = [0u8; SYNTHETIC_FRAME_LEN];
-    frame[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
-    frame[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame[0..6].copy_from_slice(&[0xFF; 6]);
+    frame[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
     frame[12] = 0x08;
-    frame[13] = 0x00;
-    for (i, byte) in frame.iter_mut().enumerate().skip(14) {
-        *byte = (i as u8).wrapping_mul(7).wrapping_add(0x31);
-    }
+    frame[13] = 0x06; // EtherType ARP
+    frame[14..16].copy_from_slice(&1u16.to_be_bytes()); // htype: Ethernet
+    frame[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // ptype: IPv4
+    frame[18] = 6; // hlen
+    frame[19] = 4; // plen
+    frame[20..22].copy_from_slice(&1u16.to_be_bytes()); // oper: request
+    frame[22..28].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]); // sha
+    frame[28..32].copy_from_slice(&[10, 0, 5, 15]); // spa
+                                                    // tha stays zeroed (unknown target hardware address).
+    frame[38..42].copy_from_slice(&[10, 0, 5, 2]); // tpa
     data[frame_off..frame_off + frame.len()].copy_from_slice(&frame);
 
     // Descriptors (4th stays zeroed as terminator).
@@ -433,7 +450,8 @@ fn emit_text(scenario: SyntheticScenario, slots: &IatSlots, frame_rva: u32) -> V
             buf.emit(&[0x3D]); // cmp eax, 0xAB
             buf.emit(&u32::from(SYNTHETIC_MARKER).to_le_bytes());
             buf.jump_if(0x85, LABEL_FAIL);
-            // NdisSendFrame(frame, 60), then loopback-echo receive.
+            // NdisSendFrame(frame, 42), then receive the echo (loopback)
+            // or the net-service ARP reply (real uplink); both are 42 B.
             buf.lea_rcx(frame_rva);
             mov_edx(&mut buf, SYNTHETIC_FRAME_LEN as u32);
             buf.call_iat(slots.ndis_send);
@@ -442,7 +460,7 @@ fn emit_text(scenario: SyntheticScenario, slots: &IatSlots, frame_rva: u32) -> V
             buf.lea_rcx(DATA_RVA);
             mov_edx(&mut buf, SYNTHETIC_RX_CAPACITY as u32);
             buf.call_iat(slots.ndis_receive);
-            buf.emit(&[0x3D]); // cmp eax, 60
+            buf.emit(&[0x3D]); // cmp eax, SYNTHETIC_FRAME_LEN (42)
             buf.emit(&(SYNTHETIC_FRAME_LEN as u32).to_le_bytes());
             buf.jump_if(0x85, LABEL_FAIL);
             // ExFreePool(pool_ptr)

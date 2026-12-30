@@ -317,10 +317,13 @@ jobs:
         run: bash scripts/ci-qemu-ec-sim.sh release 2 180
 
   qemu-win64-host:
-    # Minimal-real driver-host-win64 smoke: init spawns the parent, the
-    # parent/guest process-jump runs a synthetic clean-room .sys through
-    # the win-sys SandboxRuntime and must report WIN64_HOST_PASS (graceful
-    # bugcheck journal extraction + hard-#PF guest containment).
+    # Minimal-real driver-host-win64 smoke: init spawns a loopback parent
+    # and driver-manager spawns a real-bridge parent (pci-manager leases
+    # a dedicated e1000e MMIO window; net-service answers the synthetic
+    # ARP probe over a win64 uplink). The parent/guest process-jump runs
+    # a synthetic clean-room .sys through the win-sys SandboxRuntime and
+    # must report WIN64_HOST_PASS (graceful bugcheck journal extraction
+    # + hard-#PF guest containment) in both modes.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

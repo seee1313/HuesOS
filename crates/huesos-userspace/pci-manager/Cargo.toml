@@ -2,6 +2,9 @@
 default = []
 # AP-10 conformance knob: require the legacy CF8/CFC backend for reads.
 force-legacy = []
+# Real-bridge win64 host smoke: dedicated e1000e manifest + handoff in
+# pci-manager (matching `win64-smoke` feature in driver-manager/init).
+win64-smoke = []
 
 [package]
 name = "huesos-pci-manager"

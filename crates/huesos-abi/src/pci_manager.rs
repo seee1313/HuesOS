@@ -71,6 +71,14 @@ pub const DEVICE_LEASE_ETH_RO_LABEL: &[u8] = b"pci-lease-ro:eth";
 /// TRANSFER`) for `driver-host-eth` so `DriverManager` attaches its `DmaPool`
 /// into the hardware IOMMU domain and revokes on exit.
 pub const DEVICE_LEASE_ETH_RW_LABEL: &[u8] = b"pci-lease-rw:eth";
+/// Label carrying the read-only `DeviceLease` handle (`READ | TRANSFER`) for
+/// `driver-host-win64` (dedicated `Intel e1000e` `8086:10D3` in the win64
+/// host smoke; the synthetic `.sys` pokes its BAR through the real HAL
+/// bridge while net-service keeps the virtio uplink).
+pub const DEVICE_LEASE_WIN64_RO_LABEL: &[u8] = b"pci-lease-ro:win64";
+/// Supervisor-only RW lease for `driver-host-win64` (revoke on host exit,
+/// mirroring the eth/snd pattern; the host itself only receives the RO dup).
+pub const DEVICE_LEASE_WIN64_RW_LABEL: &[u8] = b"pci-lease-rw:win64";
 /// Label carrying a narrow lease-bound `Resource` handle (`Mmio`, `IoPort`,
 /// `Irq`, or `DmaPool`) minted via `DeviceLeaseMintResource` (AP-21).
 pub const LEASE_RESOURCE_LABEL: &[u8] = b"pci-lease-res";
