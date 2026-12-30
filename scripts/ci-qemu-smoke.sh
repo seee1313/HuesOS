@@ -98,6 +98,17 @@ if [[ -n "${HUESOS_SMOKE_NVME:-}" ]]; then
     )
 fi
 
+win64_args=()
+if [[ "${HUESOS_WIN64_SMOKE:-0}" == "1" ]]; then
+    # Dedicated e1000e (8086:10D3) for the driver-host-win64 real-bridge
+    # smoke; pci-manager's win64-smoke manifest claims it (exact match
+    # outscores driver-host-eth's class match) in gated builds only.
+    win64_args=(
+        -netdev user,id=n1,net=10.0.5.0/24
+        -device e1000e,netdev=n1
+    )
+fi
+
 snd_args=()
 if [[ "${HUESOS_NO_SND:-0}" != "1" ]] && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-snd-pci"'; then
     snd_args=(
@@ -111,6 +122,7 @@ timeout "${timeout_seconds}s" qemu-system-x86_64 \
     -machine q35 -cpu qemu64 -smp "$cpus" -m 512M \
     -bios third_party/ovmf/OVMF.fd -cdrom build/huesos.iso \
     "${nvme_args[@]}" \
+    "${win64_args[@]}" \
     "${snd_args[@]}" \
     -netdev user,id=n0 \
     -device virtio-net-pci,netdev=n0,disable-legacy=off,disable-modern=on \

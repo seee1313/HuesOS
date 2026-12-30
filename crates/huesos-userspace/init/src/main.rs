@@ -1297,6 +1297,20 @@ fn send_boot_dma_pool_grant(
         }
     }
 
+    // Zero-grant barrier for the win64 smoke host: it has no hive
+    // `@caps` grants (pci-manager leases its e1000e instead), but
+    // DriverManager only spawns it once grants-complete is signalled.
+    #[cfg(feature = "win64-smoke")]
+    {
+        let mut done = [0u8; 64];
+        let dn = format_grants_complete_label(&mut done, "driver-host-win64");
+        let _ = dm_bootstrap.write(&done[..dn.min(done.len())]);
+        init_logln!(
+            logger,
+            "[init] driver-host-win64 grants-complete signalled (zero hive grants)"
+        );
+    }
+
     for extra_idx in 0..storage_boot::XHCI_EXTRA_DMA_COUNT {
         let offset = storage_boot::XHCI_EXTRA_DMA_OFFSET
             + storage_boot::XHCI_EXTRA_DMA_LEN * extra_idx as u64;

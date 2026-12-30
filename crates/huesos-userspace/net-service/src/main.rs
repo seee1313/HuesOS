@@ -890,6 +890,7 @@ pub extern "C" fn _start() -> ! {
     let mut vt10_info: Option<Vt10CapInfo> = None;
     let mut wlan_uplink_ch: Option<Channel> = None;
     let mut eth_uplink_ch: Option<Channel> = None;
+    let mut win64_uplink_ch: Option<Channel> = None;
 
     // Drain manifest/PCI resources until `resource:transfer-complete`
     let mut label_buf = [0u8; 128];
@@ -907,6 +908,10 @@ pub extern "C" fn _start() -> ! {
                 } else if msg == "uplink:eth0" {
                     if let Some(h) = handle_opt {
                         eth_uplink_ch = Some(Channel::from_handle(h));
+                    }
+                } else if msg == "uplink:win64" {
+                    if let Some(h) = handle_opt {
+                        win64_uplink_ch = Some(Channel::from_handle(h));
                     }
                 } else if let Some(rest) = msg.strip_prefix("resource:net-service:") {
                     let mut parts = rest.split(':');
@@ -1021,6 +1026,15 @@ pub extern "C" fn _start() -> ! {
     pcie_eth_stack.cfg.link_up = false;
     let mut tx_pcie_eth_out: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
 
+    // Dedicated peer for the driver-host-win64 real-bridge smoke: the
+    // synthetic miniport's frames arrive over `uplink:win64` and this
+    // stack (configured by the host's STATE message) answers its ARP
+    // probe. Not exposed as a client iface (all four slots are taken).
+    let mut win64_present = false;
+    let mut win64_stack = NetStack::new(MacAddr::ZERO);
+    win64_stack.cfg.link_up = false;
+    let mut tx_win64_out: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
+
     if let Some(n) = nic.as_mut() {
         match &n.transport {
             VirtioTransport::ModernMmio { bdf_packed, .. } => println!(
@@ -1075,6 +1089,8 @@ pub extern "C" fn _start() -> ! {
                         wlan_uplink_ch = Some(Channel::from_handle(h));
                     } else if tag == b"uplink:eth0" {
                         eth_uplink_ch = Some(Channel::from_handle(h));
+                    } else if tag == b"uplink:win64" {
+                        win64_uplink_ch = Some(Channel::from_handle(h));
                     }
                 }
                 Ok(_) => {}
@@ -1116,6 +1132,15 @@ pub extern "C" fn _start() -> ! {
         );
         flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
 
+        poll_uplink_rx(
+            win64_uplink_ch.as_ref(),
+            &mut win64_present,
+            &mut win64_stack,
+            &mut tx_win64_out,
+            now_ms,
+        );
+        flush_uplink_tx(win64_uplink_ch.as_ref(), &mut tx_win64_out);
+
         if now_ms.saturating_sub(last_timer_ms) >= 50 {
             last_timer_ms = now_ms;
             eth_stack.poll_timers(now_ms, &mut tx_eth_out);
@@ -1129,6 +1154,10 @@ pub extern "C" fn _start() -> ! {
             if pcie_eth_stack.cfg.link_up {
                 pcie_eth_stack.poll_timers(now_ms, &mut tx_pcie_eth_out);
                 flush_uplink_tx(eth_uplink_ch.as_ref(), &mut tx_pcie_eth_out);
+            }
+            if win64_stack.cfg.link_up {
+                win64_stack.poll_timers(now_ms, &mut tx_win64_out);
+                flush_uplink_tx(win64_uplink_ch.as_ref(), &mut tx_win64_out);
             }
         }
 

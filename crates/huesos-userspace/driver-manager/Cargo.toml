@@ -6,6 +6,7 @@ edition = "2021"
 [features]
 default = []
 acpi-restart-smoke = []
+win64-smoke = []
 acpi-restart-budget-smoke = []
 key-broker-fail-smoke = []
 # Boot-selftest launches the separate ring-3 syscall-98 hotplug probe after

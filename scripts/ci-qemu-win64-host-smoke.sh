@@ -2,20 +2,24 @@
 # QEMU boot smoke for the minimal real `driver-host-win64` (Ring-3 .sys host).
 #
 # `HUESOS_WIN64_SMOKE=1` (exported below) gates the host ELF into BOOTFS
-# and init's `win64-smoke` feature; generic boot smokes skip all of it
-# (the debug job is within a few MiB of OOM). Init spawns the parent
-# from its BOOTFS entry,
-# which spawns a guest copy of itself from BOOTFS, maps the synthetic PE32+
-# kernel driver into the guest VMAR, patches its IAT to the guest shim
-# thunks (pool + HAL loopback BAR + NDIS loopback echo), and finishes with
-# a graceful KeBugCheckEx so the guest extracts the ShadowProxy journal.
-# A second scenario dereferences an unmapped address and must be contained
-# as a guest-only #PF.
+# and the `win64-smoke` features of init / driver-manager / pci-manager;
+# generic boot smokes skip all of it (the debug job is within a few MiB
+# of OOM). ci-qemu-smoke.sh adds a dedicated e1000e (8086:10D3) under the
+# same gate. Two parents then run the synthetic PE32+ driver scenarios:
+#   * init spawns one for the loopback transports (fake BAR + echo), and
+#   * driver-manager spawns one over the REAL bridges — pci-manager
+#     leases the e1000e (MMIO window mapped in the guest for HAL BAR
+#     access) and net-service answers the synthetic ARP probe over a
+#     dedicated uplink — proving BAR readback and L2 round-trip on
+#     hardware paths. Both finish with a graceful KeBugCheckEx; a second
+#     scenario dereferences an unmapped address (guest-only #PF).
 #
 # Success requires the standard boot markers (via ci-qemu-smoke.sh) AND:
-#   * WIN64_HOST_PASS from the parent,
+#   * WIN64_HOST_PASS from the parent(s),
 #   * the bugcheck report line with the happy-path code, a journaled BAR
-#     op, and exactly one loopback-echoed frame,
+#     op, and exactly one received frame (loopback echo or ARP reply),
+#   * real-mode evidence: pci-manager win64 handoff + dm net bridge +
+#     a `mode=real` bugcheck line,
 #   * the hard-fault containment line,
 #   * init's "[init] win64 driver-host smoke OK" (and no FAILED line).
 set -euo pipefail
@@ -53,7 +57,7 @@ dump_win64_lines() {
         echo "markers: pass=$(grep -c 'WIN64_HOST_PASS' "$log" || true)"
         echo "markers: init_ok=$(grep -c 'win64 driver-host smoke OK' "$log" || true)"
         echo "markers: init_failed=$(grep -c 'win64 driver-host smoke FAILED' "$log" || true)"
-        grep -E 'driver-host-win64|WIN64|win64 driver-host' "$log" | tail -8
+        grep -E 'driver-host-win64|WIN64|win64 driver-host|obs win64|bridged net-service' "$log" | tail -12
     } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
 }
 
@@ -74,9 +78,30 @@ if ! grep -q '\[init\] win64 driver-host smoke OK' "$log"; then
 fi
 
 # Graceful bugcheck: happy-path code 0xE1000001 = 3774873601, at least one
-# journaled BAR write, exactly one loopback-echoed frame.
-if ! grep -Eq 'WIN64BUGCHECK code=3774873601 journal_ops=[1-9][0-9]* bar_ops=[1-9][0-9]* net_ops=[0-9]+ echoed=1' "$log"; then
+# journaled BAR write, exactly one received frame. The init-spawned
+# parent echoes it over loopback; the dm-spawned parent receives
+# net-service's ARP reply over the real uplink (mode=real).
+if ! grep -Eq 'WIN64BUGCHECK code=3774873601 journal_ops=[1-9][0-9]* bar_ops=[1-9][0-9]* net_ops=[0-9]+ echoed=[0-9]+ rx_frames=1 mode=(loopback|real)' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: missing/incorrect bugcheck journal report (profile=$profile smp=$cpus)"
+    dump_win64_lines
+    exit 1
+fi
+
+# Real bridges end to end: pci-manager handed the e1000e to
+# driver-host-win64, dm bridged net-service <-> win64 parent, and the
+# dm-spawned guest completed its BAR + ARP round-trip in mode=real.
+if ! grep -Eq 'obs win64 .* status=handed-off' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: missing pci-manager win64 e1000e handoff"
+    dump_win64_lines
+    exit 1
+fi
+if ! grep -q 'bridged net-service <-> driver-host-win64' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: missing net-service <-> win64 uplink bridge"
+    dump_win64_lines
+    exit 1
+fi
+if ! grep -Eq 'WIN64BUGCHECK code=3774873601 .* rx_frames=1 mode=real' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: missing real-mode bugcheck report (mode=real)"
     dump_win64_lines
     exit 1
 fi

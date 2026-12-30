@@ -13,15 +13,18 @@
 //!   before exiting; a hard fault (`#PF`) kills only the guest process.
 //! * **Guest**: publishes its `extern "win64"` shim thunk table into a shared
 //!   info page, waits for `go`, jumps into the driver's `DriverEntry`, and
-//!   serves the thunks (`ExAllocatePool2`, HAL BAR access over a loopback
-//!   transport, whole-frame NDIS send/receive over a loopback bridge) backed
-//!   by a real `huesos-win-sys` `SandboxRuntime`.
+//!   serves the thunks (`ExAllocatePool2`, HAL BAR access, whole-frame NDIS
+//!   send/receive) backed by a real `huesos-win-sys` `SandboxRuntime`.
+//!   Transports are selected by the parent's mode line: loopback fakes for
+//!   init's boot self-test, or the real bridges — HAL over the
+//!   `pci-manager`-minted MMIO `Resource` mapped at `MMIO_BAR_VA`, NDIS
+//!   over the `uplink:win64` channel to `net-service` — when
+//!   `driver-manager` spawns the parent (win64-smoke builds).
 //!
 //! v1 scope locks (roadmap §9.5): the driver under test is the hand-assembled
 //! synthetic image from the crate lib (a live proprietary `.sys` run is the
-//! next increment); bridges are loopback fakes (real `pci-manager` /
-//! `net-service` IPC comes later); WRPKRU marking is reserved for Phase 3b —
-//! isolation here is the per-process VMAR boundary itself.
+//! next increment); WRPKRU marking is reserved for Phase 3b — isolation
+//! here is the per-process VMAR boundary itself.
 
 #![no_std]
 #![no_main]
@@ -57,7 +60,8 @@ use huesos_win_sys::{
     SHADOW_JOURNAL_CAPACITY,
 };
 use libcanvas::process::Vmar;
-use libcanvas::{channel::Channel, println, system, Vmo};
+use libcanvas::resource::MappedWindow;
+use libcanvas::{channel::Channel, println, system, ErrorCode, Vmo};
 
 #[global_allocator]
 static HEAP: libcanvas::heap::ScudoHeap = libcanvas::heap::ScudoHeap::new();
@@ -72,17 +76,40 @@ const GUEST_EXIT_BUGCHECK: i64 = 77;
 /// Guest exit code when `DriverEntry` returned instead of bugchecking.
 const GUEST_EXIT_RETURNED: i64 = 78;
 
+/// VA the guest maps the real e1000e BAR0 window at (own VMAR, clear of
+/// the driver/shim day-1 regions and the ELF ASLR window).
+const MMIO_BAR_VA: u64 = 0x7520_0000_0000;
+/// Capacity of the loopback fake BARs (grow-on-write up to this size).
+const LOOPBACK_BAR_CAP: usize = 0x1_0000;
+/// `net-service` uplink opcodes (mirror of driver-host-eth/net-service).
+const UPLINK_OP_STATE: u8 = 0x01;
+const UPLINK_OP_ETH_FRAME: u8 = 0x02;
+
+/// `driver-manager` protocol: parent is bridged and ready to spawn guests.
+const DM_READY: &[u8] = b"driver-host:win64:ready";
+/// `driver-manager` protocol: parent could not obtain real bridges.
+const DM_DEGRADED: &[u8] = b"driver-host:win64:degraded";
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    let trimmed = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u64::from_str_radix(trimmed, 16).ok()
+}
+
 // ---------------------------------------------------------------------------
 // Guest side: loopback transports, SandboxRuntime, win64 thunks
 // ---------------------------------------------------------------------------
 
 /// In-memory `HalTransport`: port space, config space, and six BAR windows
-/// backed by byte arrays. This is the v1 loopback fake — the real bridge
-/// forwards to `pci-manager` over a DeviceLease RPC later.
+/// backed by grow-on-write byte vectors (zero-filled past the written
+/// high-water mark, reads beyond it return 0). This is the loopback fake
+/// used by init's boot self-test; the real bridge is [`LeaseHalTransport`].
 struct LoopbackHal {
     ports: [u8; 0x400],
     config: [u8; 256],
-    bars: [[u8; 64]; 6],
+    bars: [Vec<u8>; 6],
     msi_log: Vec<(u64, u32)>,
 }
 
@@ -91,8 +118,21 @@ impl LoopbackHal {
         Self {
             ports: [0; 0x400],
             config: [0; 256],
-            bars: [[0; 64]; 6],
+            bars: [const { Vec::new() }; 6],
             msi_log: Vec::new(),
+        }
+    }
+
+    fn put_le_vec(bytes: &mut Vec<u8>, off: usize, size: u8, value: u32) {
+        let end = off.saturating_add(size as usize);
+        if end > LOOPBACK_BAR_CAP {
+            return; // beyond the fake BAR: dropped, like the old fixed array
+        }
+        if end > bytes.len() {
+            bytes.resize(end, 0);
+        }
+        for i in 0..size as usize {
+            bytes[off + i] = (value >> (8 * i)) as u8;
         }
     }
 
@@ -136,7 +176,7 @@ impl HalTransport for LoopbackHal {
     }
     fn bar_write(&mut self, bar_index: u8, offset: u64, size: u8, value: u32) {
         if let Some(bar) = self.bars.get_mut(bar_index as usize) {
-            Self::put_le(bar, offset as usize, size, value);
+            Self::put_le_vec(bar, offset as usize, size, value);
         }
     }
     fn msi_write(&mut self, address: u64, data: u32) {
@@ -151,6 +191,7 @@ struct LoopbackBridge {
     pending: VecDeque<Vec<u8>>,
     echoed: u32,
     drained: u32,
+    rx_frames: u32,
 }
 
 impl LoopbackBridge {
@@ -159,6 +200,7 @@ impl LoopbackBridge {
             pending: VecDeque::new(),
             echoed: 0,
             drained: 0,
+            rx_frames: 0,
         }
     }
 }
@@ -173,6 +215,7 @@ impl NetStackBridge for LoopbackBridge {
     fn next_rx(&mut self, out: &mut Vec<u8>) -> bool {
         match self.pending.pop_front() {
             Some(frame) => {
+                self.rx_frames = self.rx_frames.saturating_add(1);
                 *out = frame;
                 true
             }
@@ -181,10 +224,203 @@ impl NetStackBridge for LoopbackBridge {
     }
 }
 
+/// Real HAL transport: BAR accesses go to the `pci-manager`-minted MMIO
+/// `Resource` window mapped in this guest (the e1000e BAR0). Port/config
+/// space has no grant in real mode (reads return 0, writes are dropped)
+/// and MSI is unused by the synthetic driver.
+struct LeaseHalTransport {
+    window: MappedWindow,
+}
+
+impl HalTransport for LeaseHalTransport {
+    fn port_read(&mut self, _size: u8, _port: u16) -> u32 {
+        0
+    }
+    fn port_write(&mut self, _size: u8, _port: u16, _value: u32) {}
+    fn config_read(&mut self, _offset: u16, _size: u8) -> u32 {
+        0
+    }
+    fn config_write(&mut self, _offset: u16, _size: u8, _value: u32) {}
+    fn bar_read(&mut self, bar_index: u8, offset: u64, size: u8) -> u32 {
+        if bar_index != 0 {
+            return 0;
+        }
+        let off = offset as usize;
+        match size {
+            1 => u32::from(self.window.read_u8(off)),
+            2 => u32::from(self.window.read_u16(off)),
+            4 => self.window.read_u32(off),
+            _ => 0,
+        }
+    }
+    fn bar_write(&mut self, bar_index: u8, offset: u64, size: u8, value: u32) {
+        if bar_index != 0 {
+            return;
+        }
+        let off = offset as usize;
+        match size {
+            1 => {
+                let _ = self.window.write_u8(off, value as u8);
+            }
+            2 => {
+                let _ = self.window.write_u16(off, value as u16);
+            }
+            4 => {
+                let _ = self.window.write_u32(off, value);
+            }
+            _ => {}
+        }
+    }
+    fn msi_write(&mut self, _address: u64, _data: u32) {}
+}
+
+/// Real NDIS bridge: whole Ethernet frames ride the `uplink:win64`
+/// channel to `net-service` (eth-host wire format: `UPLINK_OP_ETH_FRAME`
+/// prefix on TX, stripped on RX; STATE messages are parent-owned).
+struct UplinkNetBridge {
+    ch: Channel,
+    tx_frames: u32,
+    rx_frames: u32,
+}
+
+impl UplinkNetBridge {
+    fn new(ch: Channel) -> Self {
+        Self {
+            ch,
+            tx_frames: 0,
+            rx_frames: 0,
+        }
+    }
+}
+
+impl NetStackBridge for UplinkNetBridge {
+    fn drain_tx(&mut self, frame: &[u8]) {
+        let mut pkt = alloc::vec![0u8; 1 + frame.len()];
+        pkt[0] = UPLINK_OP_ETH_FRAME;
+        pkt[1..].copy_from_slice(frame);
+        if self.ch.write(&pkt).is_ok() {
+            self.tx_frames = self.tx_frames.saturating_add(1);
+        }
+    }
+
+    fn next_rx(&mut self, out: &mut Vec<u8>) -> bool {
+        let mut buf = [0u8; 2048];
+        match self.ch.read_into(&mut buf) {
+            Ok(n) if n > 1 && buf[0] == UPLINK_OP_ETH_FRAME => {
+                out.clear();
+                out.extend_from_slice(&buf[1..n]);
+                self.rx_frames = self.rx_frames.saturating_add(1);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// HAL transport selected at guest finalize time (loopback placeholder
+/// until the parent's mode line arrives, then swapped for the lease
+/// window in real mode — before `DriverEntry` ever runs).
+enum HalKind {
+    Loopback(Box<LoopbackHal>),
+    Lease(LeaseHalTransport),
+}
+
+impl HalTransport for HalKind {
+    fn port_read(&mut self, size: u8, port: u16) -> u32 {
+        match self {
+            HalKind::Loopback(hal) => hal.port_read(size, port),
+            HalKind::Lease(hal) => hal.port_read(size, port),
+        }
+    }
+    fn port_write(&mut self, size: u8, port: u16, value: u32) {
+        match self {
+            HalKind::Loopback(hal) => hal.port_write(size, port, value),
+            HalKind::Lease(hal) => hal.port_write(size, port, value),
+        }
+    }
+    fn config_read(&mut self, offset: u16, size: u8) -> u32 {
+        match self {
+            HalKind::Loopback(hal) => hal.config_read(offset, size),
+            HalKind::Lease(hal) => hal.config_read(offset, size),
+        }
+    }
+    fn config_write(&mut self, offset: u16, size: u8, value: u32) {
+        match self {
+            HalKind::Loopback(hal) => hal.config_write(offset, size, value),
+            HalKind::Lease(hal) => hal.config_write(offset, size, value),
+        }
+    }
+    fn bar_read(&mut self, bar_index: u8, offset: u64, size: u8) -> u32 {
+        match self {
+            HalKind::Loopback(hal) => hal.bar_read(bar_index, offset, size),
+            HalKind::Lease(hal) => hal.bar_read(bar_index, offset, size),
+        }
+    }
+    fn bar_write(&mut self, bar_index: u8, offset: u64, size: u8, value: u32) {
+        match self {
+            HalKind::Loopback(hal) => hal.bar_write(bar_index, offset, size, value),
+            HalKind::Lease(hal) => hal.bar_write(bar_index, offset, size, value),
+        }
+    }
+    fn msi_write(&mut self, address: u64, data: u32) {
+        match self {
+            HalKind::Loopback(hal) => hal.msi_write(address, data),
+            HalKind::Lease(hal) => hal.msi_write(address, data),
+        }
+    }
+}
+
+/// Net bridge selected at guest finalize time (see [`HalKind`]).
+enum BridgeKind {
+    Loopback(LoopbackBridge),
+    Uplink(UplinkNetBridge),
+}
+
+impl BridgeKind {
+    /// Frames echoed by the loopback fake (0 in real mode).
+    fn echoed(&self) -> u32 {
+        match self {
+            BridgeKind::Loopback(bridge) => bridge.echoed,
+            BridgeKind::Uplink(_) => 0,
+        }
+    }
+
+    /// Frames delivered to the shim RX path through `next_rx`.
+    fn rx_frames(&self) -> u32 {
+        match self {
+            BridgeKind::Loopback(bridge) => bridge.rx_frames,
+            BridgeKind::Uplink(bridge) => bridge.rx_frames,
+        }
+    }
+
+    fn mode_str(&self) -> &'static str {
+        match self {
+            BridgeKind::Loopback(_) => "loopback",
+            BridgeKind::Uplink(_) => "real",
+        }
+    }
+}
+
+impl NetStackBridge for BridgeKind {
+    fn drain_tx(&mut self, frame: &[u8]) {
+        match self {
+            BridgeKind::Loopback(bridge) => bridge.drain_tx(frame),
+            BridgeKind::Uplink(bridge) => bridge.drain_tx(frame),
+        }
+    }
+
+    fn next_rx(&mut self, out: &mut Vec<u8>) -> bool {
+        match self {
+            BridgeKind::Loopback(bridge) => bridge.next_rx(out),
+            BridgeKind::Uplink(bridge) => bridge.next_rx(out),
+        }
+    }
+}
+
 struct GuestState {
     runtime: Box<SandboxRuntime>,
-    hal: LoopbackHal,
-    bridge: LoopbackBridge,
+    hal: HalKind,
+    bridge: BridgeKind,
     boot: Channel,
 }
 
@@ -241,28 +477,92 @@ fn init_guest_state(boot: Channel) {
         Ok(runtime) => runtime,
         Err(_) => libcanvas::process::exit(-42),
     };
-    let mut grant = HalGrant::new(1);
-    grant.add_port(0x300, 8);
-    grant.add_bar(BarGrant {
-        bar_index: 0,
-        phys_base: 0xF800_0000,
-        len: 64,
-        io_space: false,
-    });
-    grant.msi_vector_total = 4;
-    grant.msi_address_base = 0xFEE0_0000;
-    if runtime.attach_hal_grant(grant).is_err() {
-        libcanvas::process::exit(-43);
-    }
     runtime.hal_enable_shadow(SHADOW_JOURNAL_CAPACITY);
+    // Transports start as loopback placeholders and the HAL grant is
+    // attached later by `finalize_guest_transports` once the parent's
+    // mode line says which bridges this guest runs over (the shim
+    // allows exactly one grant attach, and no thunk runs before then).
     GUEST_STATE.call_once(|| {
         spin::Mutex::new(GuestState {
             runtime: Box::new(runtime),
-            hal: LoopbackHal::new(),
-            bridge: LoopbackBridge::new(),
+            hal: HalKind::Loopback(Box::new(LoopbackHal::new())),
+            bridge: BridgeKind::Loopback(LoopbackBridge::new()),
             boot,
         })
     });
+}
+
+/// Parse the parent's bridge-mode line: `mode=loopback` (init smoke) or
+/// `mode=real 0x<mmio_base> 0x<mmio_len>` (dm-spawned parent forwarding
+/// the minted MMIO resource + net-service uplink handles next).
+/// `None` is malformed.
+fn parse_guest_mode(text: &[u8]) -> Option<Option<(u64, u64)>> {
+    if text == b"mode=loopback" {
+        return Some(None);
+    }
+    let text = core::str::from_utf8(text).ok()?;
+    let rest = text.strip_prefix("mode=real ")?;
+    let mut parts = rest.split_whitespace();
+    let mmio_base = parse_hex_u64(parts.next()?)?;
+    let mmio_len = parse_hex_u64(parts.next()?)?;
+    Some(Some((mmio_base, mmio_len)))
+}
+
+/// Attach the HAL grant and swap in the mode's transports. Runs during
+/// the guest handshake, before thunk publication — no driver code can
+/// observe the placeholder loopback transports.
+fn finalize_guest_transports(
+    mmio: Option<libcanvas::Handle>,
+    uplink: Option<Channel>,
+    mmio_base: u64,
+    mmio_len: u64,
+) {
+    let mut guard = guest_state().lock();
+    let mut grant = HalGrant::new(1);
+    grant.add_port(0x300, 8);
+    match (mmio, uplink) {
+        (Some(mmio_handle), Some(uplink_ch)) => {
+            let map_len = mmio_len & !0xFFF;
+            if map_len == 0 {
+                println!("[driver-host-win64] guest: real MMIO len {mmio_len:#x} unusable");
+                libcanvas::process::exit(-49);
+            }
+            let flags =
+                vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC;
+            match MappedWindow::map(mmio_handle, 0, MMIO_BAR_VA, map_len, flags) {
+                Ok(window) => {
+                    grant.add_bar(BarGrant {
+                        bar_index: 0,
+                        phys_base: mmio_base,
+                        len: mmio_len,
+                        io_space: false,
+                    });
+                    guard.hal = HalKind::Lease(LeaseHalTransport { window });
+                    guard.bridge = BridgeKind::Uplink(UplinkNetBridge::new(uplink_ch));
+                    println!(
+                        "[driver-host-win64] guest: real bridges attached                          mmio=0x{mmio_base:x}+0x{mmio_len:x} va=0x{MMIO_BAR_VA:x}"
+                    );
+                }
+                Err(e) => {
+                    println!("[driver-host-win64] guest: MMIO map failed: {}", e.as_str());
+                    libcanvas::process::exit(-49);
+                }
+            }
+        }
+        _ => {
+            grant.add_bar(BarGrant {
+                bar_index: 0,
+                phys_base: 0xF800_0000,
+                len: LOOPBACK_BAR_CAP as u64,
+                io_space: false,
+            });
+        }
+    }
+    grant.msi_vector_total = 4;
+    grant.msi_address_base = 0xFEE0_0000;
+    if guard.runtime.attach_hal_grant(grant).is_err() {
+        libcanvas::process::exit(-43);
+    }
 }
 
 /// True when `[ptr, ptr+len)` lies inside a mapped guest region the shim is
@@ -369,12 +669,14 @@ extern "win64" fn thunk_ke_bug_check_ex(code: u32, p1: u64, p2: u64, p3: u64, p4
             None => (guard.runtime.hal_shadow_len(), 0, 0),
         };
         alloc::format!(
-            "WIN64BUGCHECK code={} journal_ops={} bar_ops={} net_ops={} echoed={} pending_tx={} leaked_pool={}",
+            "WIN64BUGCHECK code={} journal_ops={} bar_ops={} net_ops={} echoed={} rx_frames={} mode={} pending_tx={} leaked_pool={}",
             report.code,
             journal_ops,
             bar_ops,
             net_ops,
-            guard.bridge.echoed,
+            guard.bridge.echoed(),
+            guard.bridge.rx_frames(),
+            guard.bridge.mode_str(),
             report.pending_tx_frames,
             report.leaked_pool_allocs,
         )
@@ -408,7 +710,7 @@ extern "win64" fn thunk_hal_read_bar_u8(bar_index: usize, offset: usize) -> u32 
 
 /// `NdisSendFrame(ptr, len) -> NTSTATUS`: copies the whole frame out of
 /// guest memory, queues it in the shim TX ring, and pumps it through the
-/// loopback bridge (which echoes it back to RX).
+/// bridge (loopback echo, or out the real uplink to net-service).
 extern "win64" fn thunk_ndis_send_frame(ptr: usize, len: usize) -> i32 {
     let Some(frame) = guest_read(ptr, len) else {
         return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
@@ -426,20 +728,36 @@ extern "win64" fn thunk_ndis_send_frame(ptr: usize, len: usize) -> i32 {
     }
 }
 
-/// `NdisReceiveFrame(ptr, cap) -> len`: copies the next echoed frame into
-/// guest memory; 0 when the RX ring is empty.
+/// `NdisReceiveFrame(ptr, cap) -> len`: drives the bridge until a frame
+/// lands in the shim RX ring, then copies it into guest memory. The
+/// loopback echo is already queued by the send pump; the real uplink
+/// needs a round trip through net-service, so poll briefly (bounded).
+/// Returns 0 when nothing arrives within the budget.
 extern "win64" fn thunk_ndis_receive_frame(ptr: usize, cap: usize) -> usize {
-    let mut guard = guest_state().lock();
-    let mut frame: Vec<u8> = Vec::new();
-    match guard.runtime.ndis_poll_rx(&mut frame) {
-        Some(len) => {
-            let copied = len.min(cap);
-            if copied > 0 && !guest_write(ptr, &frame[..copied]) {
-                return 0;
+    const RX_BUDGET_NS: u64 = 2_000_000_000;
+    let deadline = system::monotonic_ns()
+        .unwrap_or(0)
+        .saturating_add(RX_BUDGET_NS);
+    loop {
+        {
+            let mut guard = guest_state().lock();
+            let GuestState {
+                runtime, bridge, ..
+            } = &mut *guard;
+            runtime.ndis_pump(bridge);
+            let mut frame: Vec<u8> = Vec::new();
+            if let Some(len) = runtime.ndis_poll_rx(&mut frame) {
+                let copied = len.min(cap);
+                if copied > 0 && !guest_write(ptr, &frame[..copied]) {
+                    return 0;
+                }
+                return copied;
             }
-            copied
         }
-        None => 0,
+        if system::monotonic_ns().unwrap_or(0) >= deadline {
+            return 0;
+        }
+        libcanvas::system::sleep_ms(1);
     }
 }
 
@@ -547,8 +865,41 @@ fn guest_main(boot: Channel) -> ! {
     // our own root VMAR plus the shared VMOs, then the scenario; we map
     // everything into our own address space, publish the thunk table,
     // and only then report ready.
-    let (self_vmar, info_vmo, pool_vmo, obj_vmo, scenario) = {
+    let (self_vmar, info_vmo, pool_vmo, obj_vmo, scenario, mode_bridges) = {
+        // Bridge-mode line first: loopback (init smoke) or real
+        // (dm-spawned parent forwards the MMIO window + uplink handles
+        // right after `self-vmar`, before the shared pages).
+        let mode_mmio = {
+            let guard = guest_state().lock();
+            let mut text = [0u8; 64];
+            match guard.boot.read_into_blocking(&mut text) {
+                Ok(n) => match parse_guest_mode(&text[..n]) {
+                    Some(mode) => mode,
+                    None => {
+                        println!("[driver-host-win64] guest: malformed mode line");
+                        libcanvas::process::exit(-39)
+                    }
+                },
+                Err(_) => {
+                    println!("[driver-host-win64] guest: mode recv failed");
+                    libcanvas::process::exit(-39)
+                }
+            }
+        };
         let self_vmar = Vmar::from_handle(guest_recv_handle(b"self-vmar", -40));
+        let mode_bridges = match mode_mmio {
+            Some((mmio_base, mmio_len)) => {
+                let mmio_handle = guest_recv_handle(b"mmio-vmo", -49);
+                let uplink_handle = guest_recv_handle(b"uplink-net", -49);
+                (
+                    Some(mmio_handle),
+                    Some(Channel::from_handle(uplink_handle)),
+                    mmio_base,
+                    mmio_len,
+                )
+            }
+            None => (None, None, 0, 0),
+        };
         let info_vmo = Vmo::from_handle(guest_recv_handle(b"info-vmo", -41));
         let pool_vmo = Vmo::from_handle(guest_recv_handle(b"pool-vmo", -42));
         let obj_vmo = Vmo::from_handle(guest_recv_handle(b"obj-vmo", -43));
@@ -562,8 +913,17 @@ fn guest_main(boot: Channel) -> ! {
                 libcanvas::process::exit(-44)
             }
         };
-        (self_vmar, info_vmo, pool_vmo, obj_vmo, scenario)
+        (
+            self_vmar,
+            info_vmo,
+            pool_vmo,
+            obj_vmo,
+            scenario,
+            mode_bridges,
+        )
     };
+    let (mmio_handle, uplink_ch, mmio_base, mmio_len) = mode_bridges;
+    finalize_guest_transports(mmio_handle, uplink_ch, mmio_base, mmio_len);
     let shared_flags =
         vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC;
     for (vmo, addr, len) in [
@@ -808,11 +1168,19 @@ fn wait_message(
     None
 }
 
+/// Real-bridge handles collected from the bootstrap channel (dm spawn
+/// only). Consumed by the first scenario that runs in real mode.
+struct ScenarioBridges {
+    mmio: Option<(libcanvas::Handle, u64, u64)>,
+    uplink: Option<Channel>,
+}
+
 fn run_scenario(
     bootfs: &Vmo,
     elf_offset: u64,
     elf_len: u64,
     scenario: SyntheticScenario,
+    bridges: &mut ScenarioBridges,
 ) -> ParentResult<()> {
     let name = match scenario {
         SyntheticScenario::Bugcheck => "bugcheck",
@@ -869,10 +1237,36 @@ fn run_scenario(
             }
         }
     };
+    // Real bridges are consumed by the bugcheck scenario only; the
+    // hard-fault scenario dereferences an unmapped address before any
+    // transport access and always runs loopback.
+    let use_real = matches!(scenario, SyntheticScenario::Bugcheck)
+        && bridges.mmio.is_some()
+        && bridges.uplink.is_some();
+    let (mmio_handle, mmio_base, mmio_len, uplink_ch) = if use_real {
+        match (bridges.mmio.take(), bridges.uplink.take()) {
+            (Some((handle, base, len)), Some(channel)) => (Some(handle), base, len, Some(channel)),
+            _ => return fail("bridges vanished between check and take", &process),
+        }
+    } else {
+        (None, 0, 0, None)
+    };
     if guest_boot.write(b"guest").is_err() {
         return fail("guest handshake write", &process);
     }
+    let mode_text = if mmio_handle.is_some() {
+        alloc::format!("mode=real {mmio_base:#x} {mmio_len:#x}")
+    } else {
+        alloc::string::String::from("mode=loopback")
+    };
+    if guest_boot.write(mode_text.as_bytes()).is_err() {
+        return fail("guest mode write", &process);
+    }
     send(b"self-vmar", root_vmar.into_handle(), &process)?;
+    if let (Some(handle), Some(channel)) = (mmio_handle, uplink_ch) {
+        send(b"mmio-vmo", handle, &process)?;
+        send(b"uplink-net", channel.into_handle(), &process)?;
+    }
     for (label, source) in [
         (b"info-vmo".as_slice(), &info_vmo),
         (b"pool-vmo".as_slice(), &pool_vmo),
@@ -947,12 +1341,18 @@ fn run_scenario(
             let code = parse_kv(msg, "code").unwrap_or(-1);
             let journal_ops = parse_kv(msg, "journal_ops").unwrap_or(-1);
             let bar_ops = parse_kv(msg, "bar_ops").unwrap_or(-1);
-            let echoed = parse_kv(msg, "echoed").unwrap_or(-1);
+            let rx_frames = parse_kv(msg, "rx_frames").unwrap_or(-1);
+            let mode_ok = if use_real {
+                msg.contains("mode=real")
+            } else {
+                msg.contains("mode=loopback")
+            };
             println!("[driver-host-win64] {name}: {msg} guest_exit={exit_code}");
             if code != i64::from(HAPPY_BUGCHECK_CODE)
                 || journal_ops < 1
                 || bar_ops < 1
-                || echoed != 1
+                || rx_frames != 1
+                || !mode_ok
                 || exit_code != GUEST_EXIT_BUGCHECK
             {
                 return Err("bugcheck report assertions failed");
@@ -972,6 +1372,82 @@ fn run_scenario(
     }
 }
 
+/// Drain the bootstrap channel after the bootfs VMO: driver-manager
+/// forwards the RO lease dup, the minted `resource:driver-host-win64:*`
+/// handles (MMIO window, pciid VMO), then `resource:transfer-complete`.
+/// Init's smoke sends nothing more (its end closes, which terminates
+/// the drain). Returns `(mmio grant, saw transfer-complete)`; anything
+/// that is not the MMIO window is dropped (the lease was only a spawn
+/// gate for dm; the guest maps the window itself).
+fn drain_bootstrap(boot: &Channel) -> (Option<(libcanvas::Handle, u64, u64)>, bool) {
+    let mut mmio = None;
+    let mut transfer_complete = false;
+    let mut label = [0u8; 128];
+    for _ in 0..256 {
+        match boot.read_optional_handle_timeout(&mut label, 100) {
+            Ok((n, Some(handle))) => {
+                let text = core::str::from_utf8(&label[..n]).unwrap_or("");
+                if mmio.is_none() {
+                    if let Some(rest) = text.strip_prefix("resource:driver-host-win64:mmio:") {
+                        let mut parts = rest.split(':');
+                        let base = parts.next().and_then(parse_hex_u64).unwrap_or(0);
+                        let len = parts.next().and_then(parse_hex_u64).unwrap_or(0);
+                        if len > 0 {
+                            mmio = Some((handle, base, len));
+                            continue;
+                        }
+                    }
+                }
+                drop(handle);
+            }
+            Ok((n, None)) => {
+                if &label[..n] == b"resource:transfer-complete" {
+                    transfer_complete = true;
+                    break;
+                }
+            }
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+    (mmio, transfer_complete)
+}
+
+/// Wait for driver-manager to bridge the net-service uplink end onto
+/// our bootstrap channel (it does so after we signal `DM_READY`).
+/// Bounded (~60 s): net-service may still be spawning.
+fn wait_for_uplink(boot: &Channel) -> Option<Channel> {
+    let mut label = [0u8; 64];
+    for _ in 0..600 {
+        match boot.read_optional_handle_timeout(&mut label, 100) {
+            Ok((n, Some(handle))) if &label[..n] == b"uplink:win64" => {
+                return Some(Channel::from_handle(handle));
+            }
+            Ok((_, Some(handle))) => drop(handle),
+            Ok(_) => {}
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Announce the peer identity to net-service's win64 stack: MAC
+/// `02:00:00:00:00:02`, static `10.0.5.2/24` (the synthetic probe's ARP
+/// target), gateway `10.0.5.15` (the guest adapter's own address).
+fn send_uplink_state(ch: &Channel) {
+    let mut msg = [0u8; 19];
+    msg[0] = UPLINK_OP_STATE;
+    msg[1] = 1; // present
+    msg[2] = 1; // link up
+    msg[3..9].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    msg[9] = 0; // static configuration, no DHCP
+    msg[10..14].copy_from_slice(&[10, 0, 5, 2]);
+    msg[14] = 24;
+    msg[15..19].copy_from_slice(&[10, 0, 5, 15]);
+    let _ = ch.write(&msg);
+}
+
 fn receive_bootfs(boot: &Channel) -> ParentResult<Vmo> {
     let mut buf = [0u8; 64];
     if let Ok((_len, handle)) = boot.read_handle(&mut buf) {
@@ -984,14 +1460,17 @@ fn receive_bootfs(boot: &Channel) -> ParentResult<Vmo> {
     }
 }
 
-fn parent_main(boot: Channel) -> ! {
+fn parent_main(boot: Channel, pending_bootfs: Option<libcanvas::Handle>) -> ! {
     println!("[driver-host-win64] parent starting");
-    let bootfs = match receive_bootfs(&boot) {
-        Ok(vmo) => vmo,
-        Err(e) => {
-            println!("[driver-host-win64] parent: {e}");
-            libcanvas::process::exit(-50);
-        }
+    let bootfs = match pending_bootfs {
+        Some(handle) => Vmo::from_handle(handle),
+        None => match receive_bootfs(&boot) {
+            Ok(vmo) => vmo,
+            Err(e) => {
+                println!("[driver-host-win64] parent: {e}");
+                libcanvas::process::exit(-50);
+            }
+        },
     };
     let (elf_offset, elf_len) = match bootfs_find_entry(&bootfs, SELF_ELF_PATH) {
         Ok(span) => span,
@@ -1001,9 +1480,45 @@ fn parent_main(boot: Channel) -> ! {
         }
     };
     println!("[driver-host-win64] guest ELF at bootfs+{elf_offset:#x} len={elf_len:#x}");
+
+    // Bridge acquisition. An MMIO grant means driver-manager spawned
+    // us: signal ready so it bridges the net-service uplink, then wait
+    // for that channel end before spawning any guest (the guest cannot
+    // adopt handles once `DriverEntry` blocks it). Transfer-complete
+    // without a grant means dm spawned us but pci-manager never handed
+    // off the e1000e — degrade loudly rather than pass vacuously on
+    // loopback inside a dm boot. Neither (init smoke) = loopback.
+    let (mmio_grant, transfer_complete) = drain_bootstrap(&boot);
+    let mut bridges = ScenarioBridges {
+        mmio: None,
+        uplink: None,
+    };
+    if let Some((mmio_handle, mmio_base, mmio_len)) = mmio_grant {
+        let _ = boot.write(DM_READY);
+        match wait_for_uplink(&boot) {
+            Some(uplink_ch) => {
+                send_uplink_state(&uplink_ch);
+                println!(
+                    "[driver-host-win64] real bridges ready: mmio=0x{mmio_base:x}+0x{mmio_len:x} uplink=bridged"
+                );
+                bridges.mmio = Some((mmio_handle, mmio_base, mmio_len));
+                bridges.uplink = Some(uplink_ch);
+            }
+            None => {
+                println!("[driver-host-win64] no uplink bridge from driver-manager (timeout)");
+                let _ = boot.write(DM_DEGRADED);
+                libcanvas::process::exit(-62);
+            }
+        }
+    } else if transfer_complete {
+        println!("[driver-host-win64] spawned by driver-manager without MMIO grant; degraded");
+        let _ = boot.write(DM_DEGRADED);
+        libcanvas::process::exit(-62);
+    }
+
     let mut failures = 0i64;
     for scenario in [SyntheticScenario::Bugcheck, SyntheticScenario::HardFault] {
-        match run_scenario(&bootfs, elf_offset, elf_len, scenario) {
+        match run_scenario(&bootfs, elf_offset, elf_len, scenario, &mut bridges) {
             Ok(()) => {}
             Err(e) => {
                 println!("[driver-host-win64] scenario failed: {e}");
@@ -1029,11 +1544,33 @@ pub extern "C" fn _start() -> ! {
         libcanvas::process::exit(-10);
     }
     let boot = libcanvas::channel::bootstrap();
+    // The first message selects the role, in three shapes:
+    //  * parent -> guest: text `guest` (no handle);
+    //  * init -> parent: text `win64-parent`, then the bootfs handle;
+    //  * driver-manager -> parent: the bootfs-vmo HANDLE first (then
+    //    lease/resources). Peek with handle support — a plain text read
+    //    would silently drop dm's bootfs handle.
     let mut first = [0u8; 64];
-    match boot.read_into_blocking(&mut first) {
-        Ok(len) if &first[..len] == b"guest" => guest_main(boot),
-        Ok(_) => parent_main(boot),
-        Err(_) => parent_main(boot),
+    let mut pending_bootfs: Option<libcanvas::Handle> = None;
+    let mut is_guest = false;
+    for _ in 0..300 {
+        match boot.read_optional_handle_timeout(&mut first, 100) {
+            Ok((_n, Some(handle))) => {
+                pending_bootfs = Some(handle);
+                break;
+            }
+            Ok((n, None)) => {
+                is_guest = &first[..n] == b"guest";
+                break;
+            }
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+    if is_guest {
+        guest_main(boot)
+    } else {
+        parent_main(boot, pending_bootfs)
     }
 }
 

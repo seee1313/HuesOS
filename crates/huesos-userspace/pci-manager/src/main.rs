@@ -3695,7 +3695,8 @@ fn run_driver_binding_and_handoff(
         return;
     };
 
-    let manifests = [
+    #[allow(unused_mut)] // mutated only by the win64-smoke push below
+    let mut manifests: Vec<DriverManifestSpec> = alloc::vec![
         DriverManifestSpec {
             driver_name: "nvme-host",
             match_rule: DeviceMatchRule {
@@ -3877,6 +3878,27 @@ fn run_driver_binding_and_handoff(
             allow_polling_fallback: true,
         },
     ];
+    // Dedicated win64-host smoke device (QEMU adds an e1000e only under
+    // HUESOS_WIN64_SMOKE=1): exact vendor/device match (score 200)
+    // outscores the eth class-only match (score 20) for this NIC, but
+    // only in win64-smoke builds — generic boots keep eth's claim.
+    #[cfg(feature = "win64-smoke")]
+    manifests.push(DriverManifestSpec {
+        driver_name: "driver-host-win64",
+        match_rule: DeviceMatchRule {
+            vendor_id: Some(0x8086),
+            device_id: Some(0x10D3),
+            subsystem_vendor_id: None,
+            subsystem_id: None,
+            revision_id: None,
+            class: None,
+            required_capability_id: None,
+        },
+        relocation: RelocationClass::Fixed,
+        irq_preference: IrqPreference::IntxOnly,
+        max_vectors: 1,
+        allow_polling_fallback: true,
+    });
 
     let mut transport = ReadWriteTransport {
         windows: &authority.windows,
@@ -3888,6 +3910,7 @@ fn run_driver_binding_and_handoff(
     let mut bound_count = 0u32;
     let mut xhci_handed_off_count = 0usize;
     let mut eth_handed_off = false;
+    let mut win64_handed_off = false;
     let mut meta_updates: Vec<(
         PciAddress,
         pci_inventory::InventoryIrqMode,
@@ -5100,6 +5123,120 @@ fn run_driver_binding_and_handoff(
                             );
                             println!(
                                 "[pci-manager] obs wlan bdf={:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} mmio=0x{:x}+0x{:x} cmd_ok={} status=handed-off",
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                                node.function.vendor_id,
+                                node.function.device_id,
+                                mmio_base,
+                                mmio_len,
+                                cmd_ok
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                if cfg!(feature = "win64-smoke") && manifest.driver_name == "driver-host-win64" {
+                    // Real HAL bridge for the win64 host smoke: mint the
+                    // e1000e MMIO BAR window + pciid + leases exactly like
+                    // eth, minus DMA (the synthetic .sys only pokes BAR
+                    // registers). Labels route into dm's per-driver bucket
+                    // and forward to the win64 parent at spawn.
+                    if win64_handed_off {
+                        continue;
+                    }
+                    let max_config_bytes = if cfg!(feature = "force-legacy") {
+                        CONVENTIONAL_CONFIG_BYTES
+                    } else {
+                        ENHANCED_CONFIG_BYTES
+                    };
+                    enable_ancestor_bridges(
+                        &inv.snapshot,
+                        lease.address,
+                        &mut transport,
+                        max_config_bytes,
+                    );
+                    let mmio_bar = (0..6u8).find_map(|bidx| {
+                        plan.find(lease.address, ResourceRegister::Bar(bidx))
+                            .filter(|r| r.class != ResourceClass::Io && r.len >= 0x1000)
+                    });
+                    if let Some(mmio) = mmio_bar {
+                        let cmd_req = WriteRequest {
+                            address: lease.address,
+                            header_kind: HeaderKind::Type0Endpoint,
+                            class: WriteClass::CommandControl,
+                            offset: OFFSET_COMMAND,
+                            width: ConfigWidth::Word,
+                            max_config_bytes,
+                            value: (u32::from(current_command)
+                                | u32::from(pci_inventory::COMMAND_DECODE_BITS))
+                                & !u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            write_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS)
+                                | u32::from(pci_inventory::COMMAND_INTX_DISABLE),
+                            expected_readback_mask: u32::from(pci_inventory::COMMAND_DECODE_BITS),
+                            allowlist_entry: None,
+                        };
+                        let cmd_ok =
+                            write_policy::execute_checked_write(&mut transport, &cmd_req).is_ok();
+                        let mmio_base = mmio.cpu_base;
+                        let mmio_len = mmio.len;
+                        if let Ok(mmio_handle) = libcanvas::device_lease::mint_resource(
+                            &lease.handle,
+                            ResourceKindAbi::Mmio,
+                            lease.generation,
+                            mmio_base,
+                            mmio_len,
+                            true,
+                        ) {
+                            let mut mmio_label = StackLabel::new();
+                            let _ = write!(
+                                mmio_label,
+                                "resource:driver-host-win64:mmio:{:#x}:{:#x}:excl",
+                                mmio_base, mmio_len
+                            );
+                            let _ = bootstrap.write_handle(mmio_label.as_bytes(), mmio_handle);
+                            let vd = (u64::from(node.function.vendor_id) << 16)
+                                | u64::from(node.function.device_id);
+                            let bdf_packed = pack_pci_address(
+                                lease.address.segment(),
+                                lease.address.bus(),
+                                lease.address.device(),
+                                lease.address.function(),
+                            )
+                            .unwrap_or(0);
+                            let mut id_bytes = [0u8; 16];
+                            id_bytes[0..8].copy_from_slice(&vd.to_le_bytes());
+                            id_bytes[8..16].copy_from_slice(&bdf_packed.to_le_bytes());
+                            if let Some(id_vmo) = mint_ro_metadata_vmo(&id_bytes) {
+                                let mut id_label = StackLabel::new();
+                                let _ = write!(
+                                    id_label,
+                                    "resource:driver-host-win64:pciid:{:#x}:{:#x}:ro",
+                                    vd, bdf_packed
+                                );
+                                let _ = bootstrap.write_handle(id_label.as_bytes(), id_vmo);
+                            }
+                            if let Ok(ro_lease) =
+                                lease.handle.duplicate(rights::READ | rights::TRANSFER)
+                            {
+                                let _ = bootstrap.write_handle(
+                                    pci_manager::DEVICE_LEASE_WIN64_RO_LABEL,
+                                    ro_lease,
+                                );
+                            }
+                            if let Ok(rw_lease) = lease
+                                .handle
+                                .duplicate(rights::READ | rights::WRITE | rights::TRANSFER)
+                            {
+                                let _ = bootstrap.write_handle(
+                                    pci_manager::DEVICE_LEASE_WIN64_RW_LABEL,
+                                    rw_lease,
+                                );
+                            }
+                            win64_handed_off = true;
+                            println!(
+                                "[pci-manager] obs win64 bdf={:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} mmio=0x{:x}+0x{:x} cmd_ok={} status=handed-off",
                                 lease.address.bus(),
                                 lease.address.device(),
                                 lease.address.function(),
