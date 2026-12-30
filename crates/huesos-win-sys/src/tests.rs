@@ -29,7 +29,9 @@ use huesos_pe::{
 
 use crate::hal::{BarGrant, HalGrant, HalState, HalTransport, ShadowOp};
 use crate::ndis::{
-    NdisState, NetStackBridge, OID_802_3_CURRENT_ADDRESS, OID_802_3_MULTICAST_LIST,
+    NdisState, NetStackBridge, OID_802_11_AUTHENTICATION_MODE, OID_802_11_BSSID_LIST_SCAN,
+    OID_802_11_NETWORK_TYPE_IN_USE, OID_802_11_PRIVACY_FILTER, OID_802_11_SSID,
+    OID_802_11_SSID_LIST, OID_802_3_CURRENT_ADDRESS, OID_802_3_MULTICAST_LIST,
     OID_802_3_PERMANENT_ADDRESS, OID_GEN_CURRENT_LOOKAHEAD, OID_GEN_CURRENT_PACKET_FILTER,
     OID_GEN_LINK_SPEED, OID_GEN_MAXIMUM_FRAME_SIZE, OID_GEN_SUPPORTED_LIST, OID_GEN_XMIT_OK,
     PACKET_FILTER_PROMISCUOUS, SUPPORTED_OIDS,
@@ -1411,6 +1413,70 @@ fn phase5_ndis_oid_query_broad_surface() {
         Err(STATUS_NOT_SUPPORTED)
     );
     assert_eq!(ndis.denied_ops(), 1);
+}
+
+#[test]
+fn phase5_wifi_oid11_base_surface() {
+    let mut ndis = NdisState::default();
+    let mut buf = [0u8; 64];
+
+    // Desired SSID set (NDIS_802_11_SSID { len=6, "HuesOS" }) + query back.
+    let mut ssid = [0u8; 36];
+    ssid[0..4].copy_from_slice(&6u32.to_le_bytes());
+    ssid[4..10].copy_from_slice(b"HuesOS");
+    assert_eq!(ndis.oid_set(OID_802_11_SSID, &ssid), Ok(()));
+    assert_eq!(ndis.wifi_ssid().0, 6);
+    assert_eq!(&ndis.wifi_ssid().1[..6], b"HuesOS");
+    assert_eq!(ndis.oid_query(OID_802_11_SSID, &mut buf[..36]), Ok(36));
+    assert_eq!(&buf[4..10], b"HuesOS");
+    // Oversized SSID is rejected, not truncated.
+    let mut big = [0u8; 40];
+    big[0..4].copy_from_slice(&33u32.to_le_bytes());
+    assert_eq!(
+        ndis.oid_set(OID_802_11_SSID, &big),
+        Err(huesos_pe::sys_abi::STATUS_INVALID_PARAMETER)
+    );
+
+    // Network type in use reports OFDM (802.11g); empty scan list.
+    assert_eq!(
+        ndis.oid_query(OID_802_11_NETWORK_TYPE_IN_USE, &mut buf[..4]),
+        Ok(4)
+    );
+    assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 6);
+    assert_eq!(ndis.oid_query(OID_802_11_SSID_LIST, &mut buf[..4]), Ok(4));
+    assert_eq!(
+        ndis.oid_query(OID_802_11_BSSID_LIST_SCAN, &mut buf[..4]),
+        Ok(4)
+    );
+    assert_eq!(&buf[..4], &0u32.to_le_bytes());
+
+    // Auth / privacy round-trip.
+    assert_eq!(
+        ndis.oid_set(OID_802_11_AUTHENTICATION_MODE, &7u32.to_le_bytes()),
+        Ok(())
+    );
+    assert_eq!(
+        ndis.oid_query(OID_802_11_AUTHENTICATION_MODE, &mut buf[..4]),
+        Ok(4)
+    );
+    assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 7);
+    assert_eq!(
+        ndis.oid_set(OID_802_11_PRIVACY_FILTER, &1u32.to_le_bytes()),
+        Ok(())
+    );
+
+    // All 802.11 OIDs advertise in OID_GEN_SUPPORTED_LIST.
+    assert!(SUPPORTED_OIDS.contains(&OID_802_11_SSID));
+    assert!(SUPPORTED_OIDS.contains(&OID_802_11_NETWORK_TYPE_IN_USE));
+
+    // Journal replay restores the desired SSID onto a fresh adapter.
+    let mut fresh = NdisState::default();
+    let (len, data) = ndis.wifi_ssid();
+    assert!(fresh.apply_config_op(&ShadowOp::WifiSetSsid {
+        ssid_len: len,
+        ssid: data
+    }));
+    assert_eq!(&fresh.wifi_ssid().1[..6], b"HuesOS");
 }
 
 #[test]

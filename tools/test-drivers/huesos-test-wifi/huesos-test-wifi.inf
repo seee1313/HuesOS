@@ -1,0 +1,44 @@
+; HuesOS clean-room KMDF-shaped Wi-Fi test driver INF
+; (huesos-test-wifi.sys). Mirror of huesos-test-drv.inf with a
+; different service/driver id. The PCI bind matches the QEMU
+; e1000e the win64-smoke harness adds — build.rs env-selects
+; (HUESOS_WIN64_WIFI_SMOKE) which fixture bundle is staged, so
+; the two fixtures never compete for the device. Positional
+; AddService + full HKLM seed path, importer grammar.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/30/2026,1.0.0.0
+CatalogFile=huesos-test-wifi.cat
+
+[Manufacturer]
+%Provider%=Devices,NTamd64
+
+[Devices.NTamd64]
+%TestWifiDesc%=Install, PCI\VEN_8086&DEV_10D3
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+huesos-test-wifi.sys = 1,,
+
+[Install]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+huesos-test-wifi.sys
+
+[Install.Services]
+AddService=HuesosTestWifi,0x00000002,1,3,1,%12%\huesos-test-wifi.sys,,ServiceAddReg
+
+[ServiceAddReg]
+HKLM,System\CurrentControlSet\Services\HuesosTestWifi,DebugLevel,0x00040000,3
+
+[Strings]
+Provider="HuesOS"
+TestWifiDesc="HuesOS Test Wi-Fi Miniport (clean-room, KMDF-shaped)"
+DiskName="HuesOS test driver disk"

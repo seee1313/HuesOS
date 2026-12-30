@@ -73,6 +73,25 @@ pub const OID_802_3_RCV_ERROR_CRC: u32 = 0x0101_010B;
 
 /// Every OID this shim answers. Returned verbatim by `OID_GEN_SUPPORTED_LIST`
 /// so upper layers discover the exact surface (self-describing contract).
+/// `OID_802_11_*` base (standard NDIS wireless OIDs, fixture track).
+/// The jail answers a small self-describing subset: desired SSID,
+/// BSSID, infrastructure/authentication/privacy mode, network type
+/// in use, supported rates, configuration, and empty scan lists —
+/// enough for a clean-room KMDF-shaped Wi-Fi miniport fixture to
+/// bring its adapter "up" without radio hardware.
+pub const OID_802_11_BSSID: u32 = 0x0601_0101;
+pub const OID_802_11_SSID: u32 = 0x0601_0102;
+pub const OID_802_11_INFRASTRUCTURE_MODE: u32 = 0x0601_0106;
+pub const OID_802_11_AUTHENTICATION_MODE: u32 = 0x0601_010B;
+pub const OID_802_11_PRIVACY_FILTER: u32 = 0x0601_010E;
+pub const OID_802_11_BSSID_LIST_SCAN: u32 = 0x0601_0112;
+pub const OID_802_11_NETWORK_TYPE_IN_USE: u32 = 0x0601_0114;
+pub const OID_802_11_CONFIGURATION: u32 = 0x0601_0105;
+pub const OID_802_11_SUPPORTED_RATES: u32 = 0x0601_0109;
+pub const OID_802_11_SSID_LIST: u32 = 0x0601_010A;
+/// `NDIS_802_11_NETWORK_TYPE_OFDM` (802.11g) — what the jail reports.
+pub const WIFI_NETWORK_TYPE_OFDM: u32 = 6;
+
 pub const SUPPORTED_OIDS: &[u32] = &[
     OID_GEN_SUPPORTED_LIST,
     OID_GEN_HARDWARE_INFORMATION,
@@ -110,6 +129,16 @@ pub const SUPPORTED_OIDS: &[u32] = &[
     OID_802_3_XMIT_MAX_COLLISIONS,
     OID_802_3_RCV_ERROR_RUNT,
     OID_802_3_RCV_ERROR_CRC,
+    OID_802_11_BSSID,
+    OID_802_11_SSID,
+    OID_802_11_INFRASTRUCTURE_MODE,
+    OID_802_11_AUTHENTICATION_MODE,
+    OID_802_11_PRIVACY_FILTER,
+    OID_802_11_BSSID_LIST_SCAN,
+    OID_802_11_NETWORK_TYPE_IN_USE,
+    OID_802_11_CONFIGURATION,
+    OID_802_11_SUPPORTED_RATES,
+    OID_802_11_SSID_LIST,
 ];
 
 /// Packet filter bits (`NDIS_PACKET_TYPE_*`, Microsoft Learn).
@@ -298,6 +327,12 @@ pub struct NdisState {
     multicast_count: usize,
     link_up: bool,
     halted: bool,
+    wifi_ssid_len: u8,
+    wifi_ssid: [u8; 32],
+    wifi_bssid: [u8; 6],
+    wifi_auth_mode: u32,
+    wifi_privacy: u32,
+    wifi_infra_mode: u32,
     stats: NdisStats,
     denied_ops: u64,
     tx_ring: FrameRing,
@@ -332,6 +367,12 @@ impl NdisState {
             multicast_count: 0,
             link_up: true,
             halted: false,
+            wifi_ssid_len: 0,
+            wifi_ssid: [0; 32],
+            wifi_bssid: config.permanent_mac,
+            wifi_auth_mode: 0,
+            wifi_privacy: 0,
+            wifi_infra_mode: 1,
             stats: NdisStats::default(),
             denied_ops: 0,
             tx_ring: FrameRing::new(),
@@ -417,6 +458,11 @@ impl NdisState {
         }
     }
 
+    /// Current desired-SSID state for journaling (OID_802_11 set path).
+    pub fn wifi_ssid(&self) -> (u8, [u8; 32]) {
+        (self.wifi_ssid_len, self.wifi_ssid)
+    }
+
     /// Apply one journaled class op during crash recovery. Returns `false`
     /// for non-net ops (the caller routes those elsewhere).
     pub fn apply_config_op(&mut self, op: &ShadowOp) -> bool {
@@ -443,6 +489,12 @@ impl NdisState {
                 self.packet_filter = filter;
                 true
             }
+            ShadowOp::WifiSetSsid { ssid_len, ssid } => {
+                self.wifi_ssid_len = ssid_len.min(32);
+                self.wifi_ssid = ssid;
+                true
+            }
+            ShadowOp::WdfBound { .. } => true,
             _ => false,
         }
     }
@@ -555,6 +607,50 @@ impl NdisState {
             | OID_802_3_XMIT_MAX_COLLISIONS
             | OID_802_3_RCV_ERROR_RUNT
             | OID_802_3_RCV_ERROR_CRC => write_u32_le(out, 0),
+            OID_802_11_BSSID => {
+                if out.len() < 6 {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                out[0..6].copy_from_slice(&self.wifi_bssid);
+                Ok(6)
+            }
+            OID_802_11_SSID => {
+                // NDIS_802_11_SSID { Length: u32, Ssid: [u8; 32] }.
+                if out.len() < 36 {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                out[0..4].copy_from_slice(&u32::from(self.wifi_ssid_len).to_le_bytes());
+                out[4..36].copy_from_slice(&self.wifi_ssid);
+                Ok(36)
+            }
+            OID_802_11_INFRASTRUCTURE_MODE => write_u32_le(out, self.wifi_infra_mode),
+            OID_802_11_AUTHENTICATION_MODE => write_u32_le(out, self.wifi_auth_mode),
+            OID_802_11_PRIVACY_FILTER => write_u32_le(out, self.wifi_privacy),
+            OID_802_11_NETWORK_TYPE_IN_USE => write_u32_le(out, WIFI_NETWORK_TYPE_OFDM),
+            OID_802_11_SUPPORTED_RATES => {
+                if out.len() < 4 {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                out[0..4].copy_from_slice(&[2, 4, 11, 22]);
+                Ok(4)
+            }
+            // No radio behind the jail: scan lists are honestly empty.
+            OID_802_11_SSID_LIST | OID_802_11_BSSID_LIST_SCAN => write_u32_le(out, 0),
+            OID_802_11_CONFIGURATION => {
+                // NDIS_802_11_CONFIGURATION (32B): Length, BeaconPeriod,
+                // ATIMWindow, DSConfigFrequency, HopPattern,
+                // TransmitPower, BasicRateSet[8].
+                if out.len() < 32 {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                let mut cfg = [0u8; 32];
+                cfg[0..4].copy_from_slice(&32u32.to_le_bytes());
+                cfg[4..8].copy_from_slice(&100u32.to_le_bytes());
+                cfg[12..16].copy_from_slice(&2437u32.to_le_bytes());
+                cfg[28..32].copy_from_slice(&[2, 4, 11, 22]);
+                out[0..32].copy_from_slice(&cfg);
+                Ok(32)
+            }
             _ => Err(self.deny()),
         }
     }
@@ -608,6 +704,44 @@ impl NdisState {
                 self.multicast_count = count;
                 Ok(())
             }
+            OID_802_11_SSID => {
+                // NDIS_802_11_SSID { Length, Ssid[32] } (desired SSID).
+                if data.len() < 4 {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                let n = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                if n > 32 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                if data.len() < 4 + n {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                self.wifi_ssid = [0; 32];
+                self.wifi_ssid[..n].copy_from_slice(&data[4..4 + n]);
+                self.wifi_ssid_len = n as u8;
+                Ok(())
+            }
+            OID_802_11_BSSID => {
+                if data.len() < 6 {
+                    return Err(STATUS_BUFFER_TOO_SMALL);
+                }
+                self.wifi_bssid.copy_from_slice(&data[0..6]);
+                Ok(())
+            }
+            OID_802_11_INFRASTRUCTURE_MODE => {
+                self.wifi_infra_mode = read_u32_le(data)?;
+                Ok(())
+            }
+            OID_802_11_AUTHENTICATION_MODE => {
+                self.wifi_auth_mode = read_u32_le(data)?;
+                Ok(())
+            }
+            OID_802_11_PRIVACY_FILTER => {
+                self.wifi_privacy = read_u32_le(data)?;
+                Ok(())
+            }
+            // Scan trigger: accepted, results stay empty (no radio).
+            OID_802_11_BSSID_LIST_SCAN => Ok(()),
             _ => Err(self.deny()),
         }
     }

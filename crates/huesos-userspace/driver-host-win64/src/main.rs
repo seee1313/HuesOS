@@ -49,7 +49,8 @@ use huesos_driver_host_win64::{
     SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX, SLOT_KE_STALL_EXECUTION_PROCESSOR,
     SLOT_MM_MAP_IO_SPACE, SLOT_NDIS_OID_REQUEST, SLOT_NDIS_OID_SET, SLOT_NDIS_RECEIVE_FRAME,
     SLOT_NDIS_REGISTER_MINIPORT, SLOT_NDIS_SEND_FRAME, SLOT_RTL_QUERY_REGISTRY_VALUE,
-    SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE, THUNK_COUNT,
+    SLOT_WDF_VERSION_BIND, SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE, THUNK_COUNT,
+    WIFI_TEST_DRV_HAPPY_CODE,
 };
 use huesos_pe::sys_abi::{
     SandboxMemoryLayout, HUESOS_SYS_ABI_VERSION, HUESOS_SYS_MAGIC, KEY_ALL_ACCESS, PKRU_KEY_DRIVER,
@@ -998,6 +999,121 @@ extern "win64" fn thunk_rtl_query_registry_value(
     0
 }
 
+/// KMDF-shaped stub entry points handed to the guest through the
+/// `WdfVersionBind` function table (fixture track). They run in the
+/// guest jail process as plain `extern "win64"` functions: create
+/// calls only publish a synthetic handle through the out-pointer and
+/// return success — the jail has no framework objects to model, and
+/// the driver's real configuration path afterwards is NDIS OIDs.
+extern "win64" fn wdf_stub_driver_create(
+    _driver_object: usize,
+    _registry_path: usize,
+    _attrs: usize,
+    _config: usize,
+    out_handle: usize,
+) -> i32 {
+    wdf_write_handle(out_handle, 0x0000_1000_0001)
+}
+
+extern "win64" fn wdf_stub_device_create(
+    _device_init: usize,
+    _attrs: usize,
+    out_handle: usize,
+) -> i32 {
+    wdf_write_handle(out_handle, 0x0000_2000_0001)
+}
+
+extern "win64" fn wdf_stub_queue_create(
+    _device: usize,
+    _config: usize,
+    _attrs: usize,
+    out_handle: usize,
+) -> i32 {
+    wdf_write_handle(out_handle, 0x0000_3000_0001)
+}
+
+extern "win64" fn wdf_stub_noop() -> i32 {
+    0
+}
+
+fn wdf_write_handle(out_ptr: usize, handle: u64) -> i32 {
+    if out_ptr == 0 {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    }
+    if guest_write(out_ptr, &handle.to_le_bytes()) {
+        0
+    } else {
+        huesos_pe::sys_abi::STATUS_INVALID_PARAMETER
+    }
+}
+
+/// `WdfVersionBind(bind_info_ptr) -> NTSTATUS` (wdfldr.sys). The guest
+/// passes a `WdfBindInfoStub`-layout struct (48B) naming its function
+/// table and version; the jail validates the header, fills the table
+/// with the stub entry points above (extra slots get the no-op), and
+/// journals the bind. This is the fixture-first minimal WDF surface:
+/// exactly the create-shaped calls the clean-room fixture makes.
+extern "win64" fn thunk_wdf_version_bind(bind_info_ptr: usize) -> i32 {
+    const BIND_INFO_LEN: usize = 48;
+    // func_count@28 (u32), func_table_va@32 (u64) in the repr(C) layout.
+    let Some(raw) = guest_read(bind_info_ptr, BIND_INFO_LEN) else {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    };
+    let u32_at =
+        |off: usize| u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+    let u64_at = |off: usize| {
+        u64::from_le_bytes([
+            raw[off],
+            raw[off + 1],
+            raw[off + 2],
+            raw[off + 3],
+            raw[off + 4],
+            raw[off + 5],
+            raw[off + 6],
+            raw[off + 7],
+        ])
+    };
+    let info = huesos_pe::sys_abi::WdfBindInfoStub {
+        size: u32_at(0),
+        reserved: u32_at(4),
+        component_va: u64_at(8),
+        version: huesos_pe::sys_abi::WdfVersion {
+            major: u32_at(16),
+            minor: u32_at(20),
+            build: u32_at(24),
+        },
+        func_count: u32_at(28),
+        func_table_va: u64_at(32),
+        module_va: u64_at(40),
+    };
+    if huesos_pe::sys_abi::validate_wdf_bind_info(&info).is_err()
+        || info.func_count == 0
+        || info.func_count > 4096
+        || info.func_table_va == 0
+    {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    }
+    let stubs: [u64; 4] = [
+        wdf_stub_driver_create as *const () as usize as u64,
+        wdf_stub_device_create as *const () as usize as u64,
+        wdf_stub_queue_create as *const () as usize as u64,
+        wdf_stub_noop as *const () as usize as u64,
+    ];
+    let mut table = alloc::vec![0u8; info.func_count as usize * 8];
+    for (i, slot) in table.chunks_exact_mut(8).enumerate() {
+        let addr = stubs[i.min(stubs.len() - 1)];
+        slot.copy_from_slice(&addr.to_le_bytes());
+    }
+    if !guest_write(info.func_table_va as usize, &table) {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    }
+    guest_state()
+        .lock()
+        .runtime
+        .record_wdf_bound(info.func_count);
+    0
+}
+
 fn thunk_table() -> [u64; THUNK_COUNT] {
     let mut table = [0u64; THUNK_COUNT];
     table[SLOT_EX_ALLOCATE_POOL2] = thunk_ex_allocate_pool2 as *const () as usize as u64;
@@ -1015,6 +1131,7 @@ fn thunk_table() -> [u64; THUNK_COUNT] {
         thunk_ke_stall_execution_processor as *const () as usize as u64;
     table[SLOT_RTL_QUERY_REGISTRY_VALUE] =
         thunk_rtl_query_registry_value as *const () as usize as u64;
+    table[SLOT_WDF_VERSION_BIND] = thunk_wdf_version_bind as *const () as usize as u64;
     table
 }
 
@@ -1761,7 +1878,19 @@ fn run_scenario(
         let net_ops = parse_kv(msg, "net_ops").unwrap_or(-1);
         let rx_frames = parse_kv(msg, "rx_frames").unwrap_or(-1);
         println!("[driver-host-win64] {name}: {msg} guest_exit={exit_code}");
-        // The bundle happy path journals at least: HAL marker write
+        // Wi-Fi/WDF fixture happy path: WDF bind + desired-SSID set
+        // journaled (no BAR/RX in that fixture by design).
+        if code == i64::from(WIFI_TEST_DRV_HAPPY_CODE) {
+            if journal_ops < 2
+                || !msg.contains("mode=real")
+                || !msg.contains("p1=0xab")
+                || exit_code != GUEST_EXIT_BUGCHECK
+            {
+                return Err("wifi bundle bugcheck report assertions failed");
+            }
+            return Ok(());
+        }
+        // The ethernet bundle happy path journals at least: HAL marker write
         // (bar op) + OID current-MAC and packet-filter sets (net ops).
         if code != i64::from(TEST_DRV_HAPPY_CODE)
             || journal_ops < 3

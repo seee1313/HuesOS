@@ -199,6 +199,19 @@ pub enum ShadowOp {
     NetSetPacketFilter {
         filter: u32,
     },
+    /// Wi-Fi desired-SSID configuration (OID_802_11 base, Phase 5
+    /// fixture track). Replayed into the adapter state like the
+    /// `Net*` ops above; scan results are not modeled (empty lists).
+    WifiSetSsid {
+        ssid_len: u8,
+        ssid: [u8; 32],
+    },
+    /// KMDF function-table bind completed (`wdfldr` fixture path).
+    /// Audit-only: replay needs no state, but the journal records
+    /// that the guest driver bound through the minimal WDF table.
+    WdfBound {
+        func_count: u32,
+    },
 }
 
 /// A [`ShadowOp`] stamped with its journal sequence number and the lease

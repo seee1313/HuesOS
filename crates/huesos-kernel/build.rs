@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
     println!("cargo:rerun-if-env-changed=HUESOS_BOOT_SELFTEST");
     println!("cargo:rerun-if-env-changed=HUESOS_WIN64_SMOKE");
+    println!("cargo:rerun-if-env-changed=HUESOS_WIN64_WIFI_SMOKE");
     println!("cargo:rerun-if-env-changed=HUESOS_LIFECYCLE_WAIT_STRESS");
 
     // Stage D bootloader key blob: the soak harness (and a real
@@ -132,9 +133,33 @@ fn main() {
     // built from in-tree source via the Phase 4 importer (see
     // `build_win64_test_bundle`). Its presence in BOOTFS is the only
     // trigger: driver-manager verifies + forwards it at boot.
+    // HUESOS_WIN64_WIFI_SMOKE=1 stages the KMDF-shaped Wi-Fi fixture
+    // bundle INSTEAD of the ethernet one (both bind the smoke
+    // device; the gated script picks one boot mode per env).
+    let win64_wifi_smoke = matches!(env::var("HUESOS_WIN64_WIFI_SMOKE").as_deref(), Ok("1"));
     let win64_test_bundle = if win64_smoke {
         match manifest_dir.parent().and_then(|p| p.parent()) {
-            Some(repo_root) => Some(build_win64_test_bundle(repo_root)),
+            Some(repo_root) => Some(if win64_wifi_smoke {
+                build_win64_test_bundle(
+                    repo_root,
+                    "huesos-test-wifi",
+                    "huesos-test-wifi.sys",
+                    "libhuesos_test_wifi.rlib",
+                    &["ntoskrnl", "ndis", "wdfldr"],
+                    "wifi-target",
+                    "bundle-wifi",
+                )
+            } else {
+                build_win64_test_bundle(
+                    repo_root,
+                    "huesos-test-drv",
+                    "huesos-test-drv.sys",
+                    "libhuesos_test_drv.rlib",
+                    &["ntoskrnl", "hal", "ndis"],
+                    "test-drv-target",
+                    "bundle",
+                )
+            }),
             None => {
                 eprintln!("cannot derive repo root from {}", manifest_dir.display());
                 std::process::exit(1);
@@ -439,6 +464,7 @@ fn main() {
             eth_driver_host: &eth_driver_host,
             driver_host_win64: driver_host_win64.as_deref(),
             win64_test_bundle: win64_test_bundle.as_deref(),
+            win64_wifi_smoke,
             hxfs_service: &hxfs_service,
             net_service: &net_service,
             wlan_service: &wlan_service,
@@ -972,8 +998,8 @@ fn find_named_file(root: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Build the clean-room test miniport (`tools/test-drivers/huesos-test-drv`)
-/// into a Phase-4 importer bundle at `<OUT_DIR>/bundle` and return its
+/// Build a clean-room test fixture (`tools/test-drivers/<fixture_name>`)
+/// into a Phase-4 importer bundle under `<OUT_DIR>` and return its
 /// directory. Pipeline (verified in the PE spike):
 ///   1. print the stock `x86_64-pc-windows-msvc` target spec (verbatim);
 ///   2. `cargo build -Z build-std` the fixture crate to a COFF rlib;
@@ -983,20 +1009,34 @@ fn find_named_file(root: &Path, name: &str) -> Option<PathBuf> {
 ///   5. `tools/win-drv-import.py` bundles `.sys` + INF (SHA-pinned
 ///      manifest) for BOOTFS staging.
 ///
-/// Runs only under `HUESOS_WIN64_SMOKE=1`; any tool failure aborts the
-/// build loudly rather than silently skipping the bundle.
-fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
+/// Runs only under `HUESOS_WIN64_SMOKE=1`; `HUESOS_WIN64_WIFI_SMOKE=1`
+/// selects the KMDF-shaped Wi-Fi fixture instead of the ethernet one.
+/// Any tool failure aborts the build loudly rather than silently
+/// skipping the bundle.
+fn build_win64_test_bundle(
+    repo_root: &Path,
+    fixture_name: &str,
+    sys_file: &str,
+    rlib_file: &str,
+    defs: &[&str],
+    target_subdir: &str,
+    bundle_subdir: &str,
+) -> PathBuf {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
-    let fixture = repo_root.join("tools/test-drivers/huesos-test-drv");
-    for rel in [
-        "src/lib.rs",
-        "Cargo.toml",
-        "huesos-test-drv.inf",
-        "defs/ntoskrnl.def",
-        "defs/hal.def",
-        "defs/ndis.def",
-    ] {
+    let fixture = repo_root.join("tools/test-drivers").join(fixture_name);
+    let inf_file = format!("{fixture_name}.inf");
+    for rel in ["src/lib.rs", "Cargo.toml"] {
         println!("cargo:rerun-if-changed={}", fixture.join(rel).display());
+    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        fixture.join(&inf_file).display()
+    );
+    for name in defs {
+        println!(
+            "cargo:rerun-if-changed={}",
+            fixture.join("defs").join(format!("{name}.def")).display()
+        );
     }
     println!(
         "cargo:rerun-if-changed={}",
@@ -1044,7 +1084,7 @@ fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
     }
 
     // (2) COFF rlib via build-std.
-    let target_dir = out_dir.join("test-drv-target");
+    let target_dir = out_dir.join(target_subdir);
     let mut cargo = cargo_userspace_command(&fixture);
     cargo
         .args(["build", "--release", "--offline", "--target"])
@@ -1057,12 +1097,12 @@ fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
             "-Z",
             "build-std-features=compiler-builtins-mem",
         ]);
-    checked(&mut cargo, "cargo build huesos-test-drv");
-    let rlib = match find_named_file(&target_dir, "libhuesos_test_drv.rlib") {
+    checked(&mut cargo, "cargo build test fixture");
+    let rlib = match find_named_file(&target_dir, rlib_file) {
         Some(p) => p,
         None => {
             eprintln!(
-                "huesos-test-drv rlib not found under {}",
+                "test fixture rlib {rlib_file} not found under {}",
                 target_dir.display()
             );
             std::process::exit(1);
@@ -1071,7 +1111,7 @@ fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
 
     // (3) Import libraries from the def files.
     let mut libs: Vec<PathBuf> = Vec::new();
-    for def in ["ntoskrnl", "hal", "ndis"] {
+    for def in defs {
         let lib = out_dir.join(format!("{def}.lib"));
         let def_path = fixture.join("defs").join(format!("{def}.def"));
         let mut cmd = Command::new(&lld);
@@ -1083,7 +1123,7 @@ fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
     }
 
     // (4) Link the .sys at the host day-1 driver base.
-    let sys = out_dir.join("huesos-test-drv.sys");
+    let sys = out_dir.join(sys_file);
     let mut cmd = Command::new(&lld);
     cmd.args([
         "-flavor",
@@ -1100,15 +1140,15 @@ fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
         cmd.arg(lib);
     }
     cmd.arg(format!("/out:{}", sys.display()));
-    checked(&mut cmd, "rust-lld link huesos-test-drv.sys");
+    checked(&mut cmd, "rust-lld link fixture .sys");
 
     // (5) Importer bundle (manifest SHA pinned here, re-verified by
     // driver-manager at boot).
-    let bundle = out_dir.join("bundle");
+    let bundle = out_dir.join(bundle_subdir);
     let mut cmd = Command::new("python3");
     cmd.arg(repo_root.join("tools/win-drv-import.py"))
         .arg(&sys)
-        .arg(fixture.join("huesos-test-drv.inf"))
+        .arg(fixture.join(&inf_file))
         .arg("--out")
         .arg(&bundle)
         .arg("--force");
@@ -1600,6 +1640,8 @@ struct BootfsInputs<'a> {
     eth_driver_host: &'a Path,
     driver_host_win64: Option<&'a Path>,
     win64_test_bundle: Option<&'a Path>,
+    /// Which fixture the staged bundle is (staging paths differ).
+    win64_wifi_smoke: bool,
     hxfs_service: &'a Path,
     net_service: &'a Path,
     wlan_service: &'a Path,
@@ -2084,25 +2126,41 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         });
     }
     if let Some(bundle) = inputs.win64_test_bundle {
-        // Phase-4 importer bundle for the clean-room test miniport
+        // Phase-4 importer bundle for the clean-room test fixture
         // (win64-smoke only): driver-manager discovers
         // /drivers/bundles/*/manifest.json at BOOTFS install, verifies
         // the SHA-256 pin, and forwards sys + generated HIVE to the
-        // win64 host.
+        // win64 host. Exactly one fixture is staged per build
+        // (HUESOS_WIN64_WIFI_SMOKE selects); paths are literals
+        // because BootFsFile paths are &'static str.
+        let (inf_name, sys_name) = if inputs.win64_wifi_smoke {
+            ("huesos-test-wifi.inf", "huesos-test-wifi.sys")
+        } else {
+            ("huesos-test-drv.inf", "huesos-test-drv.sys")
+        };
         files.push(BootFsFile {
-            path: "/drivers/bundles/huesostestdrv/manifest.json",
-            data: read_build_input(&bundle.join("manifest.json"), "test-drv manifest.json"),
+            path: if inputs.win64_wifi_smoke {
+                "/drivers/bundles/huesostestwifi/manifest.json"
+            } else {
+                "/drivers/bundles/huesostestdrv/manifest.json"
+            },
+            data: read_build_input(&bundle.join("manifest.json"), "fixture manifest.json"),
         });
         files.push(BootFsFile {
-            path: "/drivers/bundles/huesostestdrv/huesos-test-drv.inf",
-            data: read_build_input(&bundle.join("huesos-test-drv.inf"), "test-drv inf"),
+            path: if inputs.win64_wifi_smoke {
+                "/drivers/bundles/huesostestwifi/huesos-test-wifi.inf"
+            } else {
+                "/drivers/bundles/huesostestdrv/huesos-test-drv.inf"
+            },
+            data: read_build_input(&bundle.join(inf_name), "fixture inf"),
         });
         files.push(BootFsFile {
-            path: "/drivers/bundles/huesostestdrv/binaries/huesos-test-drv.sys",
-            data: read_build_input(
-                &bundle.join("binaries/huesos-test-drv.sys"),
-                "huesos-test-drv.sys",
-            ),
+            path: if inputs.win64_wifi_smoke {
+                "/drivers/bundles/huesostestwifi/binaries/huesos-test-wifi.sys"
+            } else {
+                "/drivers/bundles/huesostestdrv/binaries/huesos-test-drv.sys"
+            },
+            data: read_build_input(&bundle.join("binaries").join(sys_name), "fixture sys"),
         });
     }
     if let Some(smoke_plugin_so) = inputs.smoke_plugin_so {

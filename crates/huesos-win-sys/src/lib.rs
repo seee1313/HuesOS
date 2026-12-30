@@ -1060,10 +1060,21 @@ impl SandboxRuntime {
                     let op = self.ndis.multicast_op();
                     self.hal.record_class_op(op);
                 }
+                crate::ndis::OID_802_11_SSID => {
+                    let (ssid_len, ssid) = self.ndis.wifi_ssid();
+                    self.hal
+                        .record_class_op(ShadowOp::WifiSetSsid { ssid_len, ssid });
+                }
                 _ => {}
             }
         }
         result
+    }
+
+    /// Record a completed KMDF function-table bind (wdfldr fixture
+    /// path) into the ShadowProxy journal for audit.
+    pub fn record_wdf_bound(&mut self, func_count: u32) {
+        self.hal.record_class_op(ShadowOp::WdfBound { func_count });
     }
 
     /// Record a link-state change and journal it for crash replay.
