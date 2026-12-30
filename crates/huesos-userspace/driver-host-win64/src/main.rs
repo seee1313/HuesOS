@@ -14,17 +14,21 @@
 //! * **Guest**: publishes its `extern "win64"` shim thunk table into a shared
 //!   info page, waits for `go`, jumps into the driver's `DriverEntry`, and
 //!   serves the thunks (`ExAllocatePool2`, HAL BAR access, whole-frame NDIS
-//!   send/receive) backed by a real `huesos-win-sys` `SandboxRuntime`.
+//!   send/receive, miniport registration, OID query/set, `MmMapIoSpace`,
+//!   registry seed queries) backed by a real `huesos-win-sys`
+//!   `SandboxRuntime`.
 //!   Transports are selected by the parent's mode line: loopback fakes for
 //!   init's boot self-test, or the real bridges — HAL over the
 //!   `pci-manager`-minted MMIO `Resource` mapped at `MMIO_BAR_VA`, NDIS
 //!   over the `uplink:win64` channel to `net-service` — when
 //!   `driver-manager` spawns the parent (win64-smoke builds).
 //!
-//! v1 scope locks (roadmap §9.5): the driver under test is the hand-assembled
-//! synthetic image from the crate lib (a live proprietary `.sys` run is the
-//! next increment); WRPKRU marking is reserved for Phase 3b — isolation
-//! here is the per-process VMAR boundary itself.
+//! v1 scope locks (roadmap §9.5): drivers under test are the hand-assembled
+//! synthetic image from the crate lib and, when driver-manager forwards a
+//! verified Phase-4 bundle, the clean-room `huesos-test-drv.sys` built from
+//! `tools/test-drivers/` (arbitrary PE: parent materializes + IAT-patches
+//! it); WRPKRU marking is reserved for Phase 3b — isolation here is the
+//! per-process VMAR boundary itself.
 
 #![no_std]
 #![no_main]
@@ -42,12 +46,14 @@ use huesos_driver_host_win64::{
     build_synthetic_pe, thunk_slot_for, SyntheticScenario, DRIVER_BASE, GUEST_INFO_MAGIC,
     HAPPY_BUGCHECK_CODE, INFO_READY_OFFSET, INFO_THUNKS_OFFSET, INFO_VA, OBJ_VA, POOL_VA,
     POOL_WINDOW_LEN, SHIM_BASE, SLOT_EX_ALLOCATE_POOL2, SLOT_EX_FREE_POOL, SLOT_HAL_READ_BAR_U8,
-    SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX, SLOT_NDIS_RECEIVE_FRAME, SLOT_NDIS_SEND_FRAME,
-    SYNTHETIC_ENTRY_RVA, THUNK_COUNT,
+    SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX, SLOT_KE_STALL_EXECUTION_PROCESSOR,
+    SLOT_MM_MAP_IO_SPACE, SLOT_NDIS_OID_REQUEST, SLOT_NDIS_OID_SET, SLOT_NDIS_RECEIVE_FRAME,
+    SLOT_NDIS_REGISTER_MINIPORT, SLOT_NDIS_SEND_FRAME, SLOT_RTL_QUERY_REGISTRY_VALUE,
+    SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE, THUNK_COUNT,
 };
 use huesos_pe::sys_abi::{
-    SandboxMemoryLayout, HUESOS_SYS_ABI_VERSION, HUESOS_SYS_MAGIC, PKRU_KEY_DRIVER, PKRU_KEY_KPCR,
-    PKRU_KEY_PRIVATE_HIVE, PKRU_KEY_SHIM, SYS_PAGE_SIZE,
+    SandboxMemoryLayout, HUESOS_SYS_ABI_VERSION, HUESOS_SYS_MAGIC, KEY_ALL_ACCESS, PKRU_KEY_DRIVER,
+    PKRU_KEY_KPCR, PKRU_KEY_PRIVATE_HIVE, PKRU_KEY_SHIM, STATUS_BUFFER_TOO_SMALL, SYS_PAGE_SIZE,
 };
 use huesos_pe::{
     apply_base_relocations, parse_import_binding, parse_import_descriptor, write_iat_slot,
@@ -422,7 +428,19 @@ struct GuestState {
     hal: HalKind,
     bridge: BridgeKind,
     boot: Channel,
+    /// `MiniportTraits::initialize_ex` VA recorded at registration.
+    miniport_init: usize,
+    /// `MiniportTraits::driver_context` recorded at registration.
+    miniport_ctx: usize,
+    /// `MiniportTraits::halt` VA recorded at registration (informational).
+    miniport_halt: usize,
+    /// Mapped length of the real BAR window (0 in loopback mode);
+    /// backs the `MmMapIoSpace` thunk's range answer.
+    mmio_mapped_len: u64,
 }
+
+/// The single adapter handle the v1 shim hands to miniport callbacks.
+const SINGLE_ADAPTER_HANDLE: usize = 1;
 
 static GUEST_STATE: spin::Once<spin::Mutex<GuestState>> = spin::Once::new();
 
@@ -488,24 +506,47 @@ fn init_guest_state(boot: Channel) {
             hal: HalKind::Loopback(Box::new(LoopbackHal::new())),
             bridge: BridgeKind::Loopback(LoopbackBridge::new()),
             boot,
+            miniport_init: 0,
+            miniport_ctx: 0,
+            miniport_halt: 0,
+            mmio_mapped_len: 0,
         })
     });
 }
 
-/// Parse the parent's bridge-mode line: `mode=loopback` (init smoke) or
-/// `mode=real 0x<mmio_base> 0x<mmio_len>` (dm-spawned parent forwarding
-/// the minted MMIO resource + net-service uplink handles next).
-/// `None` is malformed.
-fn parse_guest_mode(text: &[u8]) -> Option<Option<(u64, u64)>> {
+/// Bridge mode selected by the parent's mode line.
+enum GuestMode {
+    /// `mode=loopback`: init boot self-test over in-memory fakes.
+    Loopback,
+    /// `mode=real <base> <len>`: dm parent, synthetic driver over the
+    /// real MMIO window + net-service uplink.
+    Real(u64, u64),
+    /// `mode=bundle <base> <len>`: dm parent forwarding a verified
+    /// Phase-4 bundle (arbitrary PE + private HIVE) over the same real
+    /// bridges as `Real`.
+    Bundle(u64, u64),
+}
+
+fn parse_mode_pair(rest: &[u8]) -> Option<(u64, u64)> {
+    let text = core::str::from_utf8(rest).ok()?;
+    let mut parts = text.split_whitespace();
+    Some((parse_hex_u64(parts.next()?)?, parse_hex_u64(parts.next()?)?))
+}
+
+/// Parse the parent's bridge-mode line. `None` is malformed.
+fn parse_guest_mode(text: &[u8]) -> Option<GuestMode> {
     if text == b"mode=loopback" {
-        return Some(None);
+        return Some(GuestMode::Loopback);
     }
-    let text = core::str::from_utf8(text).ok()?;
-    let rest = text.strip_prefix("mode=real ")?;
-    let mut parts = rest.split_whitespace();
-    let mmio_base = parse_hex_u64(parts.next()?)?;
-    let mmio_len = parse_hex_u64(parts.next()?)?;
-    Some(Some((mmio_base, mmio_len)))
+    if let Some(rest) = text.strip_prefix(b"mode=real ") {
+        let (base, len) = parse_mode_pair(rest)?;
+        return Some(GuestMode::Real(base, len));
+    }
+    if let Some(rest) = text.strip_prefix(b"mode=bundle ") {
+        let (base, len) = parse_mode_pair(rest)?;
+        return Some(GuestMode::Bundle(base, len));
+    }
+    None
 }
 
 /// Attach the HAL grant and swap in the mode's transports. Runs during
@@ -537,6 +578,7 @@ fn finalize_guest_transports(
                         len: mmio_len,
                         io_space: false,
                     });
+                    guard.mmio_mapped_len = map_len;
                     guard.hal = HalKind::Lease(LeaseHalTransport { window });
                     guard.bridge = BridgeKind::Uplink(UplinkNetBridge::new(uplink_ch));
                     println!(
@@ -598,6 +640,62 @@ fn guest_write(ptr: usize, data: &[u8]) -> bool {
     let bytes = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, data.len()) };
     bytes.copy_from_slice(data);
     true
+}
+
+/// Read a NUL-terminated string out of guest memory. Byte-wise through
+/// the range-checked `guest_read`, so the scan never overreads a page
+/// boundary; bounded at 512 bytes.
+fn guest_read_cstr(ptr: usize) -> Option<alloc::string::String> {
+    const MAX_CSTR: usize = 512;
+    let mut bytes: Vec<u8> = Vec::new();
+    for i in 0..MAX_CSTR {
+        let byte = guest_read(ptr.checked_add(i)?, 1)?[0];
+        if byte == 0 {
+            return Some(alloc::string::String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(byte);
+    }
+    None
+}
+
+/// Normalize a driver-supplied registry path to the jail's absolute
+/// NT form (`\\Registry\\Machine\\System\\CurrentControlSet\\...`)
+/// that `zw_open_key(None, ...)` resolves: the full form passes
+/// through; the `/Services/<id>/...` shorthand gains the prefix;
+/// anything else is joined verbatim and left for the win-sys jail
+/// parser to accept or reject (relative paths need an open handle,
+/// which this thunk does not fabricate in v1).
+fn registry_jail_path(path: &str) -> alloc::string::String {
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split(['/', '\\']) {
+        if !seg.is_empty() && seg != "." {
+            segments.push(seg);
+        }
+    }
+    let rooted = segments
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("Registry"));
+    let services = segments.len() >= 2 && segments[0].eq_ignore_ascii_case("Services");
+    if rooted {
+        segments.join("\\")
+    } else if services {
+        let mut out = alloc::string::String::from("Registry\\Machine\\System\\CurrentControlSet");
+        for seg in &segments {
+            out.push('\\');
+            out.push_str(seg);
+        }
+        out
+    } else {
+        segments.join("\\")
+    }
+}
+
+fn le_usize(bytes: &[u8]) -> usize {
+    let mut value = 0usize;
+    for (i, byte) in bytes.iter().enumerate() {
+        value |= (*byte as usize) << (8 * i);
+    }
+    value
 }
 
 /// `ExAllocatePool2(flags, size, tag) -> PVOID`. The returned VA points into
@@ -669,7 +767,7 @@ extern "win64" fn thunk_ke_bug_check_ex(code: u32, p1: u64, p2: u64, p3: u64, p4
             None => (guard.runtime.hal_shadow_len(), 0, 0),
         };
         alloc::format!(
-            "WIN64BUGCHECK code={} journal_ops={} bar_ops={} net_ops={} echoed={} rx_frames={} mode={} pending_tx={} leaked_pool={}",
+            "WIN64BUGCHECK code={} journal_ops={} bar_ops={} net_ops={} echoed={} rx_frames={} mode={} pending_tx={} leaked_pool={} p1={:#x} p2={:#x}",
             report.code,
             journal_ops,
             bar_ops,
@@ -679,6 +777,8 @@ extern "win64" fn thunk_ke_bug_check_ex(code: u32, p1: u64, p2: u64, p3: u64, p4
             guard.bridge.mode_str(),
             report.pending_tx_frames,
             report.leaked_pool_allocs,
+            report.params[0],
+            report.params[1],
         )
     };
     {
@@ -761,6 +861,143 @@ extern "win64" fn thunk_ndis_receive_frame(ptr: usize, cap: usize) -> usize {
     }
 }
 
+/// `NdisMRegisterMiniportDriver(driver_object, registry_path, traits)`:
+/// records the traits, then calls `InitializeEx(adapter, context,
+/// registry_path)` synchronously (real NDIS registers asynchronously;
+/// v1 keeps the single-adapter smoke deterministic). The callback runs
+/// *without* the state lock held — it re-enters other thunks.
+extern "win64" fn thunk_ndis_register_miniport(
+    _driver_object: usize,
+    registry_path: usize,
+    traits_ptr: usize,
+) -> i32 {
+    let invalid = huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    let Some(traits) = guest_read(traits_ptr, 32) else {
+        return invalid;
+    };
+    let size = u32::from_le_bytes([traits[0], traits[1], traits[2], traits[3]]);
+    let context = le_usize(&traits[8..16]);
+    let init = le_usize(&traits[16..24]);
+    let halt = le_usize(&traits[24..32]);
+    if size < 32 || init == 0 {
+        return invalid;
+    }
+    {
+        let mut guard = guest_state().lock();
+        guard.miniport_init = init;
+        guard.miniport_ctx = context;
+        guard.miniport_halt = halt;
+    }
+    // SAFETY: `init` came from the driver's own traits table, which the
+    // shim just range-checked inside the mapped image; the win64 call
+    // (single adapter handle, driver context, registry path) matches
+    // the MiniportInitializeEx contract the thunk table documents. The
+    // callback runs in the guest jail and may re-enter thunks (which
+    // take the now-unlocked state mutex).
+    unsafe {
+        let callback: unsafe extern "win64" fn(usize, usize, usize) -> i32 =
+            core::mem::transmute(init);
+        callback(SINGLE_ADAPTER_HANDLE, context, registry_path)
+    }
+}
+
+/// `NdisOidRequest(adapter, oid, out, out_cap) -> byte count | NTSTATUS`:
+/// served synchronously from the sandbox NDIS engine (the same engine
+/// whose accepted sets journal ShadowProxy class ops).
+extern "win64" fn thunk_ndis_oid_request(
+    _adapter: usize,
+    oid: u32,
+    out_ptr: usize,
+    out_cap: usize,
+) -> i32 {
+    const MAX_OID_BUFFER: usize = 65_536;
+    if out_cap == 0 {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    }
+    let mut buf = alloc::vec![0u8; out_cap.min(MAX_OID_BUFFER)];
+    let n = {
+        let mut guard = guest_state().lock();
+        match guard.runtime.ndis_oid_query(oid, &mut buf) {
+            Ok(n) => n,
+            Err(status) => return status,
+        }
+    };
+    if n > 0 && !guest_write(out_ptr, &buf[..n]) {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    }
+    n as i32
+}
+
+/// `NdisOidSet(adapter, oid, ptr, len) -> NTSTATUS`.
+extern "win64" fn thunk_ndis_oid_set(_adapter: usize, oid: u32, ptr: usize, len: usize) -> i32 {
+    let Some(data) = guest_read(ptr, len) else {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    };
+    let mut guard = guest_state().lock();
+    match guard.runtime.ndis_oid_set(oid, &data) {
+        Ok(()) => 0,
+        Err(status) => status,
+    }
+}
+
+/// `MmMapIoSpace(phys, len) -> VA`: v1 returns the guest's single real
+/// BAR window (`MMIO_BAR_VA`, mapped by `finalize_guest_transports`);
+/// the physical argument is advisory (one device per jail). Returns 0
+/// when no real window is attached (loopback) or `len` exceeds it.
+extern "win64" fn thunk_mm_map_io_space(_phys: u64, len: usize) -> usize {
+    let mapped = guest_state().lock().mmio_mapped_len;
+    if len == 0 || mapped == 0 || len as u64 > mapped {
+        return 0;
+    }
+    MMIO_BAR_VA as usize
+}
+
+/// `KeStallExecutionProcessor(microseconds)`: bounded busy-wait (capped
+/// at 1 s so a bogus argument cannot wedge the guest forever).
+extern "win64" fn thunk_ke_stall_execution_processor(microseconds: u32) {
+    const MAX_STALL_US: u64 = 1_000_000;
+    let budget_ns = u64::from(microseconds).min(MAX_STALL_US) * 1_000;
+    let start = system::monotonic_ns().unwrap_or(0);
+    while system::monotonic_ns().unwrap_or(0).saturating_sub(start) < budget_ns {
+        core::hint::spin_loop();
+    }
+}
+
+/// `RtlQueryRegistryValue(path, name, out, out_cap) -> NTSTATUS`:
+/// resolves against the attached private HIVE (bundle seeds land here).
+/// `STATUS_BUFFER_TOO_SMALL` still copies the `out_cap` prefix.
+extern "win64" fn thunk_rtl_query_registry_value(
+    path_ptr: usize,
+    name_ptr: usize,
+    out_ptr: usize,
+    out_cap: usize,
+) -> i32 {
+    let invalid = huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    let (Some(path), Some(name)) = (guest_read_cstr(path_ptr), guest_read_cstr(name_ptr)) else {
+        return invalid;
+    };
+    let key_path = registry_jail_path(&path);
+    let mut guard = guest_state().lock();
+    let key = match guard.runtime.zw_open_key(None, &key_path, KEY_ALL_ACCESS) {
+        Ok(key) => key,
+        Err(status) => return status,
+    };
+    let queried = guard.runtime.zw_query_value_key(key, &name);
+    let _ = guard.runtime.zw_close_key(key);
+    let (_reg_type, data) = match queried {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let copied = data.len().min(out_cap);
+    if copied > 0 && !guest_write(out_ptr, &data[..copied]) {
+        return invalid;
+    }
+    if data.len() > out_cap {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    0
+}
+
 fn thunk_table() -> [u64; THUNK_COUNT] {
     let mut table = [0u64; THUNK_COUNT];
     table[SLOT_EX_ALLOCATE_POOL2] = thunk_ex_allocate_pool2 as *const () as usize as u64;
@@ -770,6 +1007,14 @@ fn thunk_table() -> [u64; THUNK_COUNT] {
     table[SLOT_HAL_READ_BAR_U8] = thunk_hal_read_bar_u8 as *const () as usize as u64;
     table[SLOT_NDIS_SEND_FRAME] = thunk_ndis_send_frame as *const () as usize as u64;
     table[SLOT_NDIS_RECEIVE_FRAME] = thunk_ndis_receive_frame as *const () as usize as u64;
+    table[SLOT_NDIS_REGISTER_MINIPORT] = thunk_ndis_register_miniport as *const () as usize as u64;
+    table[SLOT_NDIS_OID_REQUEST] = thunk_ndis_oid_request as *const () as usize as u64;
+    table[SLOT_NDIS_OID_SET] = thunk_ndis_oid_set as *const () as usize as u64;
+    table[SLOT_MM_MAP_IO_SPACE] = thunk_mm_map_io_space as *const () as usize as u64;
+    table[SLOT_KE_STALL_EXECUTION_PROCESSOR] =
+        thunk_ke_stall_execution_processor as *const () as usize as u64;
+    table[SLOT_RTL_QUERY_REGISTRY_VALUE] =
+        thunk_rtl_query_registry_value as *const () as usize as u64;
     table
 }
 
@@ -827,6 +1072,58 @@ fn guest_map_image(
     Ok(())
 }
 
+/// Map an arbitrary *materialized* PE (the parent's backing VMO holds
+/// headers at offset 0 and sections at their RVAs) into the caller's own
+/// VMAR at `DRIVER_BASE`, returning the entry-point RVA. Only the
+/// headers are parsed (one 64 KiB window read) — the parent already
+/// validated and materialized the whole image.
+fn guest_map_bundle_image(self_vmar: &Vmar, backing: &Vmo) -> ParentResult<u32> {
+    let mut window = alloc::vec![0u8; 64 * 1024];
+    let read = backing
+        .read(0, &mut window)
+        .map_err(|_| "bundle header read")?;
+    let pe = PeImage::parse_headers(&window[..read]).map_err(|_| "bundle pe parse")?;
+    let hdr_len = align_up(u64::from(pe.optional().size_of_headers), PAGE_SIZE);
+    if hdr_len > 0 {
+        map_page(
+            self_vmar,
+            backing,
+            0,
+            DRIVER_BASE,
+            hdr_len,
+            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC,
+        )?;
+    }
+    for sec in pe.sections() {
+        let span = u64::from(sec.mapped_len());
+        if span == 0 {
+            continue;
+        }
+        let sec_start = align_down(u64::from(sec.virtual_address), PAGE_SIZE);
+        let sec_end = align_up(u64::from(sec.virtual_address) + span, PAGE_SIZE);
+        let sec_len = sec_end.saturating_sub(sec_start);
+        if sec_len == 0 {
+            continue;
+        }
+        let flags = if sec.is_executable() {
+            vmar_flags::READ | vmar_flags::EXECUTE | vmar_flags::USER | vmar_flags::SPECIFIC
+        } else if sec.is_writable() {
+            vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC
+        } else {
+            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC
+        };
+        map_page(
+            self_vmar,
+            backing,
+            sec_start,
+            DRIVER_BASE + sec_start,
+            sec_len,
+            flags,
+        )?;
+    }
+    Ok(pe.optional().address_of_entry_point)
+}
+
 /// Blocking receive of the next handle message, expecting `want` as its
 /// label. `read_handle` is non-blocking (ChannelReadEtc without wait), so
 /// poll with `read_optional_handle_timeout` until the parent delivers.
@@ -865,11 +1162,12 @@ fn guest_main(boot: Channel) -> ! {
     // our own root VMAR plus the shared VMOs, then the scenario; we map
     // everything into our own address space, publish the thunk table,
     // and only then report ready.
-    let (self_vmar, info_vmo, pool_vmo, obj_vmo, scenario, mode_bridges) = {
-        // Bridge-mode line first: loopback (init smoke) or real
+    let (self_vmar, info_vmo, pool_vmo, obj_vmo, hive_vmo, scenario, mode_bridges) = {
+        // Bridge-mode line first: loopback (init smoke), real
         // (dm-spawned parent forwards the MMIO window + uplink handles
-        // right after `self-vmar`, before the shared pages).
-        let mode_mmio = {
+        // right after `self-vmar`, before the shared pages), or bundle
+        // (real bridges plus a `hive-vmo` after the shared pages).
+        let mode = {
             let guard = guest_state().lock();
             let mut text = [0u8; 64];
             match guard.boot.read_into_blocking(&mut text) {
@@ -886,9 +1184,10 @@ fn guest_main(boot: Channel) -> ! {
                 }
             }
         };
+        let bundle = matches!(mode, GuestMode::Bundle(..));
         let self_vmar = Vmar::from_handle(guest_recv_handle(b"self-vmar", -40));
-        let mode_bridges = match mode_mmio {
-            Some((mmio_base, mmio_len)) => {
+        let mode_bridges = match mode {
+            GuestMode::Real(mmio_base, mmio_len) | GuestMode::Bundle(mmio_base, mmio_len) => {
                 let mmio_handle = guest_recv_handle(b"mmio-vmo", -49);
                 let uplink_handle = guest_recv_handle(b"uplink-net", -49);
                 (
@@ -898,16 +1197,28 @@ fn guest_main(boot: Channel) -> ! {
                     mmio_len,
                 )
             }
-            None => (None, None, 0, 0),
+            GuestMode::Loopback => (None, None, 0, 0),
         };
         let info_vmo = Vmo::from_handle(guest_recv_handle(b"info-vmo", -41));
         let pool_vmo = Vmo::from_handle(guest_recv_handle(b"pool-vmo", -42));
         let obj_vmo = Vmo::from_handle(guest_recv_handle(b"obj-vmo", -43));
+        let hive_vmo = if bundle {
+            Some(Vmo::from_handle(guest_recv_handle(b"hive-vmo", -44)))
+        } else {
+            None
+        };
         let guard = guest_state().lock();
         let mut text = [0u8; 64];
+        // `None` scenario = bundle mode (arbitrary PE from the backing
+        // VMO, entry RVA read from its own headers).
         let scenario = match guard.boot.read_into_blocking(&mut text) {
-            Ok(n) if &text[..n] == b"scenario=bugcheck" => SyntheticScenario::Bugcheck,
-            Ok(n) if &text[..n] == b"scenario=hardfault" => SyntheticScenario::HardFault,
+            Ok(n) if &text[..n] == b"scenario=bugcheck" && !bundle => {
+                Some(SyntheticScenario::Bugcheck)
+            }
+            Ok(n) if &text[..n] == b"scenario=hardfault" && !bundle => {
+                Some(SyntheticScenario::HardFault)
+            }
+            Ok(n) if &text[..n] == b"scenario=bundle" && bundle => None,
             _ => {
                 println!("[driver-host-win64] guest: scenario recv failed");
                 libcanvas::process::exit(-44)
@@ -918,11 +1229,32 @@ fn guest_main(boot: Channel) -> ! {
             info_vmo,
             pool_vmo,
             obj_vmo,
+            hive_vmo,
             scenario,
             mode_bridges,
         )
     };
     let (mmio_handle, uplink_ch, mmio_base, mmio_len) = mode_bridges;
+    // Bundle mode: attach the parent-forwarded private HIVE (HCR bytes
+    // driver-manager generated from the verified bundle) so the
+    // driver's registry seed queries resolve inside the jail.
+    if let Some(hive_vmo) = &hive_vmo {
+        let mut hive = alloc::vec![0u8; PRIVATE_HIVE_REGION_LEN as usize];
+        let read = match hive_vmo.read(0, &mut hive) {
+            Ok(n) => n,
+            Err(_) => libcanvas::process::exit(-52),
+        };
+        hive.truncate(read);
+        let mut guard = guest_state().lock();
+        if guard.runtime.attach_private_hive_hcr(&hive).is_err() {
+            println!("[driver-host-win64] guest: private HIVE attach failed");
+            libcanvas::process::exit(-52);
+        }
+        println!(
+            "[driver-host-win64] guest: private HIVE attached ({}B)",
+            hive.len()
+        );
+    }
     finalize_guest_transports(mmio_handle, uplink_ch, mmio_base, mmio_len);
     let shared_flags =
         vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC;
@@ -964,10 +1296,22 @@ fn guest_main(boot: Channel) -> ! {
     // W^X into our own VMAR, then wait for "go".
     let backing = Vmo::from_handle(guest_recv_handle(b"image-vmo", -47));
     println!("[driver-host-win64] guest: image-vmo received, mapping");
-    if let Err(e) = guest_map_image(&self_vmar, &backing, scenario) {
-        println!("[driver-host-win64] guest: image map failed: {e}");
-        libcanvas::process::exit(-48);
-    }
+    let entry_rva = match scenario {
+        Some(scenario) => {
+            if let Err(e) = guest_map_image(&self_vmar, &backing, scenario) {
+                println!("[driver-host-win64] guest: image map failed: {e}");
+                libcanvas::process::exit(-48);
+            }
+            SYNTHETIC_ENTRY_RVA
+        }
+        None => match guest_map_bundle_image(&self_vmar, &backing) {
+            Ok(rva) => rva,
+            Err(e) => {
+                println!("[driver-host-win64] guest: bundle map failed: {e}");
+                libcanvas::process::exit(-48);
+            }
+        },
+    };
     println!("[driver-host-win64] guest: image mapped");
     drop(backing);
     let mut command = [0u8; 32];
@@ -982,7 +1326,7 @@ fn guest_main(boot: Channel) -> ! {
         libcanvas::process::exit(-48);
     }
     println!("[driver-host-win64] guest jumping to DriverEntry");
-    let entry_va = DRIVER_BASE + u64::from(SYNTHETIC_ENTRY_RVA);
+    let entry_va = DRIVER_BASE + u64::from(entry_rva);
     let status = {
         // SAFETY: the guest mapped the synthetic image RX at DRIVER_BASE
         // itself and the parent completed the IAT patch before sending
@@ -1073,21 +1417,31 @@ fn create_vmo(len: u64, flags: u32) -> ParentResult<Vmo> {
     Vmo::create_with_flags(len, flags).map_err(|_| "guest vmo create")
 }
 
-/// Materialize the synthetic PE into a fresh backing VMO with its IAT
-/// patched to the guest thunk VAs. The guest maps the sections into its
-/// own VMAR (see `guest_map_image`); the parent must not.
-fn build_image_vmo(pe_bytes: &[u8], thunk_vas: &[u64; THUNK_COUNT]) -> ParentResult<Vmo> {
-    let pe = PeImage::parse(pe_bytes).map_err(|_| "synthetic PE parse")?;
-    if pe.backend().map_err(|_| "synthetic PE backend")? != PeBackend::WinKernelDriver {
-        return Err("synthetic PE is not a kernel driver");
+/// Materialize a PE (synthetic or bundle) into a fresh backing VMO
+/// with its IAT patched to the guest thunk VAs, rebased to `base`.
+/// The guest maps the sections into its own VMAR (see
+/// `guest_map_image`/`guest_map_bundle_image`); the parent must not.
+fn build_image_vmo(
+    pe_bytes: &[u8],
+    thunk_vas: &[u64; THUNK_COUNT],
+    base: u64,
+) -> ParentResult<Vmo> {
+    let pe = PeImage::parse(pe_bytes).map_err(|_| "PE parse")?;
+    if pe.backend().map_err(|_| "PE backend")? != PeBackend::WinKernelDriver {
+        return Err("PE is not a kernel driver");
+    }
+    // Day-1 layout limit: the pool window sits at a fixed offset
+    // inside the driver region; images must fit below it.
+    if u64::from(pe.optional().size_of_image) > POOL_VA - DRIVER_BASE {
+        return Err("PE image exceeds day-1 driver region");
     }
     let aligned_len = align_up(u64::from(pe.optional().size_of_image), PAGE_SIZE);
     let mut staging = alloc::vec![0u8; aligned_len as usize];
     pe.materialize_into(&mut staging)
-        .map_err(|_| "synthetic PE materialize")?;
+        .map_err(|_| "PE materialize")?;
     let reloc_dir = pe.data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC);
-    apply_base_relocations(&mut staging, reloc_dir, DRIVER_BASE, DRIVER_BASE)
-        .map_err(|_| "synthetic PE relocations")?;
+    apply_base_relocations(&mut staging, reloc_dir, pe.optional().image_base, base)
+        .map_err(|_| "PE relocations")?;
 
     // Resolve imports against the guest thunk table (staging patch first,
     // so the mapped pages never need write access on code paths).
@@ -1121,7 +1475,7 @@ fn build_image_vmo(pe_bytes: &[u8], thunk_vas: &[u64; THUNK_COUNT]) -> ParentRes
     }
     if let Some(name) = unresolved {
         println!("[driver-host-win64] unsupported import: {name}");
-        return Err("unsupported synthetic import");
+        return Err("unsupported driver import");
     }
     for (slot_rva, va) in patches {
         write_iat_slot(&mut staging, slot_rva, va).map_err(|_| "iat patch")?;
@@ -1168,24 +1522,53 @@ fn wait_message(
     None
 }
 
+/// A verified importer bundle forwarded by driver-manager: the `.sys`
+/// image bytes and the generated private-HIVE (HCR) bytes, each in its
+/// own VMO (lengths ride the bootstrap labels).
+struct BundlePayload {
+    sys: Vmo,
+    sys_len: u64,
+    hive: Vmo,
+    hive_len: u64,
+}
+
 /// Real-bridge handles collected from the bootstrap channel (dm spawn
 /// only). Consumed by the first scenario that runs in real mode.
 struct ScenarioBridges {
     mmio: Option<(libcanvas::Handle, u64, u64)>,
     uplink: Option<Channel>,
+    bundle: Option<BundlePayload>,
+}
+
+/// Which driver image a scenario run loads into the guest.
+enum RunKind {
+    Synthetic(SyntheticScenario),
+    /// Arbitrary PE from the driver-manager-forwarded bundle.
+    Bundle,
 }
 
 fn run_scenario(
     bootfs: &Vmo,
     elf_offset: u64,
     elf_len: u64,
-    scenario: SyntheticScenario,
+    kind: RunKind,
     bridges: &mut ScenarioBridges,
 ) -> ParentResult<()> {
-    let name = match scenario {
-        SyntheticScenario::Bugcheck => "bugcheck",
-        SyntheticScenario::HardFault => "hardfault",
+    let synthetic = matches!(kind, RunKind::Synthetic(_));
+    let want_real = !synthetic || matches!(kind, RunKind::Synthetic(SyntheticScenario::Bugcheck));
+    let name = match kind {
+        RunKind::Synthetic(SyntheticScenario::Bugcheck) => "bugcheck",
+        RunKind::Synthetic(SyntheticScenario::HardFault) => "hardfault",
+        RunKind::Bundle => "bundle",
     };
+    let bundle_payload = if synthetic {
+        None
+    } else {
+        bridges.bundle.take()
+    };
+    if !synthetic && bundle_payload.is_none() {
+        return Err("bundle scenario without bundle payload");
+    }
     // The guest materializes a by-value SandboxRuntime (~0.9 MiB frame)
     // in init_guest_state; the default 512 KiB stack overflows there.
     let (process, root_vmar, guest_boot) =
@@ -1237,12 +1620,14 @@ fn run_scenario(
             }
         }
     };
-    // Real bridges are consumed by the bugcheck scenario only; the
-    // hard-fault scenario dereferences an unmapped address before any
-    // transport access and always runs loopback.
-    let use_real = matches!(scenario, SyntheticScenario::Bugcheck)
-        && bridges.mmio.is_some()
-        && bridges.uplink.is_some();
+    // Real bridges are consumed by the first real scenario (bundle if
+    // present, else the synthetic bugcheck); the hard-fault scenario
+    // dereferences an unmapped address before any transport access and
+    // always runs loopback.
+    let use_real = want_real && bridges.mmio.is_some() && bridges.uplink.is_some();
+    if !synthetic && !use_real {
+        return fail("bundle scenario needs real bridges", &process);
+    }
     let (mmio_handle, mmio_base, mmio_len, uplink_ch) = if use_real {
         match (bridges.mmio.take(), bridges.uplink.take()) {
             (Some((handle, base, len)), Some(channel)) => (Some(handle), base, len, Some(channel)),
@@ -1255,7 +1640,11 @@ fn run_scenario(
         return fail("guest handshake write", &process);
     }
     let mode_text = if mmio_handle.is_some() {
-        alloc::format!("mode=real {mmio_base:#x} {mmio_len:#x}")
+        if synthetic {
+            alloc::format!("mode=real {mmio_base:#x} {mmio_len:#x}")
+        } else {
+            alloc::format!("mode=bundle {mmio_base:#x} {mmio_len:#x}")
+        }
     } else {
         alloc::string::String::from("mode=loopback")
     };
@@ -1278,9 +1667,18 @@ fn run_scenario(
         };
         send(label, dup.into_handle(), &process)?;
     }
-    let scenario_text = match scenario {
-        SyntheticScenario::Bugcheck => b"scenario=bugcheck".as_slice(),
-        SyntheticScenario::HardFault => b"scenario=hardfault".as_slice(),
+    if let Some(payload) = &bundle_payload {
+        let dup = match payload.hive.duplicate(shared_rights) {
+            Ok(vmo) => vmo,
+            Err(_) => return fail("hive vmo duplicate", &process),
+        };
+        send(b"hive-vmo", dup.into_handle(), &process)?;
+        let _ = payload.hive_len; // length rides the guest-side read, not the handshake
+    }
+    let scenario_text: &[u8] = match name {
+        "bugcheck" => b"scenario=bugcheck",
+        "hardfault" => b"scenario=hardfault",
+        _ => b"scenario=bundle",
     };
     if guest_boot.write(scenario_text).is_err() {
         return fail("guest scenario write", &process);
@@ -1316,10 +1714,30 @@ fn run_scenario(
         );
     }
 
-    let pe = build_synthetic_pe(scenario);
-    let backing = match build_image_vmo(&pe.bytes, &thunk_vas) {
-        Ok(vmo) => vmo,
-        Err(e) => return fail(e, &process),
+    let backing = if synthetic {
+        let scenario = match name {
+            "hardfault" => SyntheticScenario::HardFault,
+            _ => SyntheticScenario::Bugcheck,
+        };
+        let pe = build_synthetic_pe(scenario);
+        match build_image_vmo(&pe.bytes, &thunk_vas, DRIVER_BASE) {
+            Ok(vmo) => vmo,
+            Err(e) => return fail(e, &process),
+        }
+    } else {
+        let payload = match &bundle_payload {
+            Some(payload) => payload,
+            None => return fail("bundle payload vanished", &process),
+        };
+        let mut sys_bytes = alloc::vec![0u8; payload.sys_len as usize];
+        match payload.sys.read(0, &mut sys_bytes) {
+            Ok(n) if n == sys_bytes.len() => {}
+            _ => return fail("bundle sys short read", &process),
+        }
+        match build_image_vmo(&sys_bytes, &thunk_vas, DRIVER_BASE) {
+            Ok(vmo) => vmo,
+            Err(e) => return fail(e, &process),
+        }
     };
     send(b"image-vmo", backing.into_handle(), &process)?;
     if guest_boot.write(b"go").is_err() {
@@ -1332,8 +1750,33 @@ fn run_scenario(
     };
     drop(guest_boot);
 
-    match scenario {
-        SyntheticScenario::Bugcheck => {
+    if !synthetic {
+        let Some(msg) = report.as_deref().filter(|m| m.starts_with("WIN64BUGCHECK")) else {
+            println!("[driver-host-win64] {name}: no bugcheck report (exit {exit_code})");
+            return Err("missing bundle bugcheck report");
+        };
+        let code = parse_kv(msg, "code").unwrap_or(-1);
+        let journal_ops = parse_kv(msg, "journal_ops").unwrap_or(-1);
+        let bar_ops = parse_kv(msg, "bar_ops").unwrap_or(-1);
+        let net_ops = parse_kv(msg, "net_ops").unwrap_or(-1);
+        let rx_frames = parse_kv(msg, "rx_frames").unwrap_or(-1);
+        println!("[driver-host-win64] {name}: {msg} guest_exit={exit_code}");
+        // The bundle happy path journals at least: HAL marker write
+        // (bar op) + OID current-MAC and packet-filter sets (net ops).
+        if code != i64::from(TEST_DRV_HAPPY_CODE)
+            || journal_ops < 3
+            || bar_ops < 1
+            || net_ops < 2
+            || rx_frames != 1
+            || !msg.contains("mode=real")
+            || exit_code != GUEST_EXIT_BUGCHECK
+        {
+            return Err("bundle bugcheck report assertions failed");
+        }
+        return Ok(());
+    }
+    match name {
+        "bugcheck" => {
             let Some(msg) = report.as_deref().filter(|m| m.starts_with("WIN64BUGCHECK")) else {
                 println!("[driver-host-win64] {name}: no bugcheck report (exit {exit_code})");
                 return Err("missing bugcheck report");
@@ -1359,7 +1802,7 @@ fn run_scenario(
             }
             Ok(())
         }
-        SyntheticScenario::HardFault => {
+        _ => {
             println!(
                 "[driver-host-win64] {name}: guest contained, exit={exit_code} (expected {})",
                 fault_exit::PAGE_FAULT
@@ -1373,14 +1816,24 @@ fn run_scenario(
 }
 
 /// Drain the bootstrap channel after the bootfs VMO: driver-manager
-/// forwards the RO lease dup, the minted `resource:driver-host-win64:*`
-/// handles (MMIO window, pciid VMO), then `resource:transfer-complete`.
-/// Init's smoke sends nothing more (its end closes, which terminates
-/// the drain). Returns `(mmio grant, saw transfer-complete)`; anything
-/// that is not the MMIO window is dropped (the lease was only a spawn
+/// forwards the RO lease dup, an optional verified bundle
+/// (`bundle:sys:<len>` + `bundle:hive:<len>` VMOs), the minted
+/// `resource:driver-host-win64:*` handles (MMIO window, pciid VMO),
+/// then `resource:transfer-complete`. Init's smoke sends nothing more
+/// (its end closes, which terminates the drain). Returns `(mmio
+/// grant, saw transfer-complete, bundle)`; anything that is not the
+/// MMIO window or a bundle half is dropped (the lease was only a spawn
 /// gate for dm; the guest maps the window itself).
-fn drain_bootstrap(boot: &Channel) -> (Option<(libcanvas::Handle, u64, u64)>, bool) {
+fn drain_bootstrap(
+    boot: &Channel,
+) -> (
+    Option<(libcanvas::Handle, u64, u64)>,
+    bool,
+    Option<BundlePayload>,
+) {
     let mut mmio = None;
+    let mut bundle_sys: Option<(Vmo, u64)> = None;
+    let mut bundle_hive: Option<(Vmo, u64)> = None;
     let mut transfer_complete = false;
     let mut label = [0u8; 128];
     for _ in 0..256 {
@@ -1398,6 +1851,24 @@ fn drain_bootstrap(boot: &Channel) -> (Option<(libcanvas::Handle, u64, u64)>, bo
                         }
                     }
                 }
+                if bundle_sys.is_none() {
+                    if let Some(rest) = text.strip_prefix("bundle:sys:") {
+                        let len = parse_hex_u64(rest).unwrap_or(0);
+                        if len > 0 {
+                            bundle_sys = Some((Vmo::from_handle(handle), len));
+                            continue;
+                        }
+                    }
+                }
+                if bundle_hive.is_none() {
+                    if let Some(rest) = text.strip_prefix("bundle:hive:") {
+                        let len = parse_hex_u64(rest).unwrap_or(0);
+                        if len > 0 {
+                            bundle_hive = Some((Vmo::from_handle(handle), len));
+                            continue;
+                        }
+                    }
+                }
                 drop(handle);
             }
             Ok((n, None)) => {
@@ -1410,7 +1881,22 @@ fn drain_bootstrap(boot: &Channel) -> (Option<(libcanvas::Handle, u64, u64)>, bo
             Err(_) => break,
         }
     }
-    (mmio, transfer_complete)
+    // A bundle is only usable whole: half a bundle (sys without its
+    // HIVE or vice versa) is dropped loudly, never run half-loaded.
+    let bundle = match (bundle_sys, bundle_hive) {
+        (Some((sys, sys_len)), Some((hive, hive_len))) => Some(BundlePayload {
+            sys,
+            sys_len,
+            hive,
+            hive_len,
+        }),
+        (Some(_), None) | (None, Some(_)) => {
+            println!("[driver-host-win64] incomplete bundle from driver-manager; ignoring");
+            None
+        }
+        (None, None) => None,
+    };
+    (mmio, transfer_complete, bundle)
 }
 
 /// Wait for driver-manager to bridge the net-service uplink end onto
@@ -1488,10 +1974,11 @@ fn parent_main(boot: Channel, pending_bootfs: Option<libcanvas::Handle>) -> ! {
     // without a grant means dm spawned us but pci-manager never handed
     // off the e1000e — degrade loudly rather than pass vacuously on
     // loopback inside a dm boot. Neither (init smoke) = loopback.
-    let (mmio_grant, transfer_complete) = drain_bootstrap(&boot);
+    let (mmio_grant, transfer_complete, boot_bundle) = drain_bootstrap(&boot);
     let mut bridges = ScenarioBridges {
         mmio: None,
         uplink: None,
+        bundle: boot_bundle,
     };
     if let Some((mmio_handle, mmio_base, mmio_len)) = mmio_grant {
         let _ = boot.write(DM_READY);
@@ -1517,8 +2004,26 @@ fn parent_main(boot: Channel, pending_bootfs: Option<libcanvas::Handle>) -> ! {
     }
 
     let mut failures = 0i64;
+    // Bundle first: it is the only scenario that needs the real
+    // bridges. The synthetic bugcheck scenario then runs over the
+    // loopback fakes (and the hard-fault scenario always does).
+    if bridges.bundle.is_some() {
+        match run_scenario(&bootfs, elf_offset, elf_len, RunKind::Bundle, &mut bridges) {
+            Ok(()) => {}
+            Err(e) => {
+                println!("[driver-host-win64] bundle scenario failed: {e}");
+                failures += 1;
+            }
+        }
+    }
     for scenario in [SyntheticScenario::Bugcheck, SyntheticScenario::HardFault] {
-        match run_scenario(&bootfs, elf_offset, elf_len, scenario, &mut bridges) {
+        match run_scenario(
+            &bootfs,
+            elf_offset,
+            elf_len,
+            RunKind::Synthetic(scenario),
+            &mut bridges,
+        ) {
             Ok(()) => {}
             Err(e) => {
                 println!("[driver-host-win64] scenario failed: {e}");

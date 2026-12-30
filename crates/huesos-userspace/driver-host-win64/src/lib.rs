@@ -59,8 +59,10 @@ pub const INFO_READY_OFFSET: usize = 8;
 /// Offset of thunk slot 0 (u64 array) inside the guest-info page.
 pub const INFO_THUNKS_OFFSET: usize = 16;
 
-/// Number of shim thunk slots every guest must publish.
-pub const THUNK_COUNT: usize = 7;
+/// Number of shim thunk slots every guest must publish (v1 slots
+/// `0..=6` are the synthetic driver's surface; `7..=12` were added with
+/// the bundle-host mode for miniport-shaped drivers).
+pub const THUNK_COUNT: usize = 13;
 /// Thunk slot: `ExAllocatePool2(flags, size, tag) -> VA`.
 pub const SLOT_EX_ALLOCATE_POOL2: usize = 0;
 /// Thunk slot: `ExFreePool(ptr)`.
@@ -75,6 +77,41 @@ pub const SLOT_HAL_READ_BAR_U8: usize = 4;
 pub const SLOT_NDIS_SEND_FRAME: usize = 5;
 /// Thunk slot: `NdisReceiveFrame(ptr, cap) -> len` (whole-frame shim API).
 pub const SLOT_NDIS_RECEIVE_FRAME: usize = 6;
+/// Thunk slot: `NdisMRegisterMiniportDriver(obj, reg_path, traits)` —
+/// records the traits and synchronously calls back `initialize_ex`.
+pub const SLOT_NDIS_REGISTER_MINIPORT: usize = 7;
+/// Thunk slot: `NdisOidRequest(adapter, oid, out_ptr, out_cap) -> len|status`.
+pub const SLOT_NDIS_OID_REQUEST: usize = 8;
+/// Thunk slot: `NdisOidSet(adapter, oid, ptr, len) -> NTSTATUS`.
+pub const SLOT_NDIS_OID_SET: usize = 9;
+/// Thunk slot: `MmMapIoSpace(phys, len) -> VA` — returns the guest's
+/// real BAR window VA (physical argument ignored by the shim, v1).
+pub const SLOT_MM_MAP_IO_SPACE: usize = 10;
+/// Thunk slot: `KeStallExecutionProcessor(microseconds)`.
+pub const SLOT_KE_STALL_EXECUTION_PROCESSOR: usize = 11;
+/// Thunk slot: `RtlQueryRegistryValue(path, name, out_ptr, out_cap) -> NTSTATUS`
+/// (ASCIIZ shim strings; reads the guest private HIVE).
+pub const SLOT_RTL_QUERY_REGISTRY_VALUE: usize = 12;
+
+/// Bugcheck code the bundle test miniport raises on its happy path.
+pub const TEST_DRV_HAPPY_CODE: u32 = 0xE100_0010;
+/// Bugcheck code for any failed mid-driver check in the test miniport.
+pub const TEST_DRV_FAIL_CODE: u32 = 0xE100_0011;
+
+/// Miniport registration traits block (shim layout, read by the
+/// `NdisMRegisterMiniportDriver` thunk from guest memory). Function
+/// fields are guest VAs of `extern "system"` callbacks with the shim
+/// signatures documented on the thunk slots.
+#[repr(C)]
+pub struct MiniportTraits {
+    /// `sizeof(MiniportTraits)` as the driver built it (sanity field).
+    pub size: u32,
+    pub driver_context: usize,
+    /// `fn(adapter_handle: usize, driver_context: usize, registry_path: usize) -> i32`
+    pub initialize_ex: usize,
+    /// `fn(adapter_handle: usize) -> ()` (recorded; not invoked in v1).
+    pub halt: usize,
+}
 
 /// Bugcheck code the synthetic driver raises on the happy path.
 pub const HAPPY_BUGCHECK_CODE: u32 = 0xE100_0001;
@@ -121,23 +158,54 @@ const NTOS_SYMBOLS: [&str; 3] = ["ExAllocatePool2", "ExFreePool", "KeBugCheckEx"
 const HAL_SYMBOLS: [&str; 2] = ["HalWriteBarU8", "HalReadBarU8"];
 const NDIS_SYMBOLS: [&str; 2] = ["NdisSendFrame", "NdisReceiveFrame"];
 
-/// Resolve one `(dll, symbol)` import to its guest thunk slot, if the v1
-/// shim surface implements it. Case-insensitive DLL/symbol match like the
-/// real loader.
-fn slot_in_table(table: &[&str], base: usize, symbol: &str) -> Option<usize> {
-    table
-        .iter()
-        .position(|candidate| candidate.eq_ignore_ascii_case(symbol))
-        .map(|idx| base + idx)
+/// Shim DLL match by base name (extension-insensitive, case-insensitive):
+/// kernel images appear as `ntoskrnl.exe`/`ntoskrnl.dll`, miniport
+/// stacks as `ndis.sys`/`ndis.dll` depending on the linker that built
+/// the bundle; the shim resolves both spellings.
+fn dll_is(dll: &str, base: &str) -> bool {
+    let stem = dll.rsplit('.').next().unwrap_or(dll);
+    let stem = if dll.contains('.') {
+        &dll[..dll.len() - stem.len() - 1]
+    } else {
+        dll
+    };
+    stem.eq_ignore_ascii_case(base)
 }
 
+/// Resolve one `(dll, symbol)` import to its guest thunk slot, if the
+/// shim surface implements it. Case-insensitive like the real loader.
 pub fn thunk_slot_for(dll: &str, symbol: &str) -> Option<usize> {
-    if dll.eq_ignore_ascii_case(NTOS_DLL) {
-        slot_in_table(&NTOS_SYMBOLS, 0, symbol)
-    } else if dll.eq_ignore_ascii_case(HAL_DLL) {
-        slot_in_table(&HAL_SYMBOLS, 3, symbol)
-    } else if dll.eq_ignore_ascii_case(NDIS_DLL) {
-        slot_in_table(&NDIS_SYMBOLS, 5, symbol)
+    if dll_is(dll, "ntoskrnl") {
+        match symbol {
+            s if s.eq_ignore_ascii_case("ExAllocatePool2") => Some(SLOT_EX_ALLOCATE_POOL2),
+            s if s.eq_ignore_ascii_case("ExFreePool") => Some(SLOT_EX_FREE_POOL),
+            s if s.eq_ignore_ascii_case("KeBugCheckEx") => Some(SLOT_KE_BUGCHECK_EX),
+            s if s.eq_ignore_ascii_case("KeStallExecutionProcessor") => {
+                Some(SLOT_KE_STALL_EXECUTION_PROCESSOR)
+            }
+            s if s.eq_ignore_ascii_case("RtlQueryRegistryValue") => {
+                Some(SLOT_RTL_QUERY_REGISTRY_VALUE)
+            }
+            s if s.eq_ignore_ascii_case("MmMapIoSpace") => Some(SLOT_MM_MAP_IO_SPACE),
+            _ => None,
+        }
+    } else if dll_is(dll, "hal") {
+        match symbol {
+            s if s.eq_ignore_ascii_case("HalWriteBarU8") => Some(SLOT_HAL_WRITE_BAR_U8),
+            s if s.eq_ignore_ascii_case("HalReadBarU8") => Some(SLOT_HAL_READ_BAR_U8),
+            _ => None,
+        }
+    } else if dll_is(dll, "ndis") {
+        match symbol {
+            s if s.eq_ignore_ascii_case("NdisSendFrame") => Some(SLOT_NDIS_SEND_FRAME),
+            s if s.eq_ignore_ascii_case("NdisReceiveFrame") => Some(SLOT_NDIS_RECEIVE_FRAME),
+            s if s.eq_ignore_ascii_case("NdisMRegisterMiniportDriver") => {
+                Some(SLOT_NDIS_REGISTER_MINIPORT)
+            }
+            s if s.eq_ignore_ascii_case("NdisOidRequest") => Some(SLOT_NDIS_OID_REQUEST),
+            s if s.eq_ignore_ascii_case("NdisOidSet") => Some(SLOT_NDIS_OID_SET),
+            _ => None,
+        }
     } else {
         None
     }
@@ -645,7 +713,7 @@ mod tests {
     fn synthetic_bugcheck_pe_parses_with_expected_imports() {
         let pe = build_synthetic_pe(SyntheticScenario::Bugcheck);
         let imports = collect_imports(&pe);
-        let expected: [(&str, &str); THUNK_COUNT] = [
+        let expected: [(&str, &str); 7] = [
             ("ntoskrnl.exe", "ExAllocatePool2"),
             ("ntoskrnl.exe", "ExFreePool"),
             ("ntoskrnl.exe", "KeBugCheckEx"),
@@ -682,7 +750,7 @@ mod tests {
     fn synthetic_hardfault_pe_parses_and_differs() {
         let pe = build_synthetic_pe(SyntheticScenario::HardFault);
         let imports = collect_imports(&pe);
-        assert_eq!(imports.len(), THUNK_COUNT);
+        assert_eq!(imports.len(), 7);
         let parsed = PeImage::parse(&pe.bytes).expect("parse");
         let mut staging = vec![0u8; parsed.optional().size_of_image as usize];
         parsed.materialize_into(&mut staging).expect("materialize");
@@ -693,6 +761,36 @@ mod tests {
         assert_eq!(addr, 0x0000_DEAD_0000);
         let happy = build_synthetic_pe(SyntheticScenario::Bugcheck);
         assert_ne!(happy.bytes, pe.bytes);
+    }
+
+    #[test]
+    fn thunk_resolution_covers_v2_and_dll_spellings() {
+        assert_eq!(
+            thunk_slot_for("ndis.dll", "NdisMRegisterMiniportDriver"),
+            Some(SLOT_NDIS_REGISTER_MINIPORT)
+        );
+        assert_eq!(
+            thunk_slot_for("NDIS.SYS", "ndisoidrequest"),
+            Some(SLOT_NDIS_OID_REQUEST)
+        );
+        assert_eq!(
+            thunk_slot_for("ntoskrnl.dll", "KeStallExecutionProcessor"),
+            Some(SLOT_KE_STALL_EXECUTION_PROCESSOR)
+        );
+        assert_eq!(
+            thunk_slot_for("ntoskrnl.exe", "MmMapIoSpace"),
+            Some(SLOT_MM_MAP_IO_SPACE)
+        );
+        assert_eq!(
+            thunk_slot_for("hal.sys", "HalWriteBarU8"),
+            Some(SLOT_HAL_WRITE_BAR_U8)
+        );
+        assert_eq!(
+            thunk_slot_for("ntoskrnl.exe", "RtlQueryRegistryValue"),
+            Some(SLOT_RTL_QUERY_REGISTRY_VALUE)
+        );
+        assert_eq!(thunk_slot_for("ndis.sys", "NdisMSetAttributes"), None);
+        assert_eq!(core::mem::size_of::<MiniportTraits>(), 32);
     }
 
     #[test]

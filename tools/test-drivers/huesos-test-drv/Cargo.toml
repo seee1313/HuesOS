@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "huesos-test-drv"
+version = "0.1.0"
+edition = "2021"
+
+# Clean-room test fixture: compiled to a PE32+ `.sys` by the kernel
+# build.rs (rustc rlib for a generated windows-msvc target spec +
+# rust-lld link with the def/ import libraries), never linked as a
+# HuesOS ELF. Lives under tools/ (like win-drv-import.py) because it
+# is a guest test program, not OS surface.
+
+[lib]
+crate-type = ["lib"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

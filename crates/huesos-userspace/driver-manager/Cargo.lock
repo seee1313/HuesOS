@@ -45,6 +45,7 @@ dependencies = [
  "huesos-blobfs",
  "huesos-fat",
  "huesos-hive",
+ "huesos-win-sys",
  "libcanvas",
 ]
 
@@ -70,6 +71,14 @@ dependencies = [
 [[package]]
 name = "huesos-pe"
 version = "0.1.0"
+
+[[package]]
+name = "huesos-win-sys"
+version = "0.1.0"
+dependencies = [
+ "huesos-hive",
+ "huesos-pe",
+]
 
 [[package]]
 name = "libcanvas"

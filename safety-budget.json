@@ -9,13 +9,13 @@
   "_note_rebaseline_hive_win64_2026_12_26": "unsafe_blocks 1036->1040 for the Win64 registry redirection in advapi32: RegOpenKeyExA/W and RegQueryValueExA/W each gained exactly one unsafe block (guest C-string/UTF-16 reads and bounded writes under the Win32 pointer contract, SAFETY-commented, capacity-checked); all hive traversal itself is safe slice code. The new huesos-hive/hived/bootux-hive code adds zero unsafe blocks, zero unwrap/expect calls and zero panic macros (audit-verified). rust_files/rust_lines reflect the current audited tree.",
   "_note_rebaseline_pci_acpi_tests_2026_12_10": "expect_calls 100->111 after auditing the changes since the 2026-12-04 baseline: 9 calls are confined to #[cfg(test)] HMCF fallback fixtures in crates/huesos-userspace/uacpi-runtime/src/roots.rs, and 2 are confined to #[cfg(test)] MSI readback / MSI-X fallback assertions in crates/huesos-pci/src/driver_binding.rs. Production code adds zero expect calls. These calls were already present on main before this fix; re-audit when those test modules change. rust_files/rust_lines reflect the current audited tree.",
   "rust_files": 569,
-  "rust_lines": 328735,
+  "rust_lines": 330875,
   "totals": {
     "expect_calls": 123,
     "panic_macros": 20,
     "static_mut": 1,
     "todo_markers": 1,
-    "unsafe_blocks": 1039,
+    "unsafe_blocks": 1040,
     "unsafe_functions": 96,
     "unsafe_impls": 37,
     "unwrap_calls": 28
@@ -77,7 +77,7 @@
     "crates/huesos-userspace/acpi-manager/src/main.rs": 1,
     "crates/huesos-userspace/doom/src/main.rs": 9,
     "crates/huesos-userspace/driver-host-nvme/src/main.rs": 3,
-    "crates/huesos-userspace/driver-host-win64/src/main.rs": 4,
+    "crates/huesos-userspace/driver-host-win64/src/main.rs": 5,
     "crates/huesos-userspace/driver-host-xhci/src/main.rs": 3,
     "crates/huesos-userspace/driver-host-xhci/src/mmio.rs": 5,
     "crates/huesos-userspace/driver-manager/src/main.rs": 1,
@@ -126,5 +126,6 @@
     "crates/huesos-userspace/win64-runtime/win-apps/src/lib.rs": 4,
     "crates/huesos-userspace/win64-runtime/ws2_32/src/lib.rs": 21,
     "crates/huesos-userspace/wlan-service/src/main.rs": 12
-  }
+  },
+  "_note_rebaseline_win64_bundle_2026_12_30": "unsafe_blocks 1039->1040 for the win64 bundle host: exactly one added unsafe block in crates/huesos-userspace/driver-host-win64/src/main.rs \u2014 the NdisMRegisterMiniportDriver thunk trampoline that transmutes the driver-supplied MiniportTraits::initialize_ex VA (range-checked against the mapped guest image via guest_read before use) and calls it under the win64 ABI in the guest jail, without the state lock held so the callback can re-enter thunks. All other new thunks (OID query/set, MmMapIoSpace, KeStallExecutionProcessor, RtlQueryRegistryValue) are safe code over the range-checked guest_read/guest_write helpers. Zero added expect/unwrap/panic calls (audit-verified). rust_lines reflects the current audited tree."
 }

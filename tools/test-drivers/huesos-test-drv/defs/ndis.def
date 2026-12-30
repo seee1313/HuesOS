@@ -1,0 +1,7 @@
+LIBRARY "ndis.sys"
+EXPORTS
+NdisMRegisterMiniportDriver
+NdisOidRequest
+NdisOidSet
+NdisSendFrame
+NdisReceiveFrame

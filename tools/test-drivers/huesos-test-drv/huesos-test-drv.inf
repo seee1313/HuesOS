@@ -1,0 +1,44 @@
+; HuesOS clean-room test miniport INF (huesos-test-drv.sys).
+; Deliberately minimal but structurally real: the Phase 4 importer
+; (tools/win-drv-import.py) turns this + the compiled .sys into the
+; bundle booted by the driver-host-win64 bundle mode. The PCI bind
+; (8086:10D3) matches the QEMU e1000e the win64-smoke harness adds.
+; AddService uses the positional old-style form the importer parses;
+; the DebugLevel seed uses the full HKLM path form.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/30/2026,1.0.0.0
+CatalogFile=huesos-test-drv.cat
+
+[Manufacturer]
+%Provider%=Devices,NTamd64
+
+[Devices.NTamd64]
+%TestDrvDesc%=Install, PCI\VEN_8086&DEV_10D3
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+huesos-test-drv.sys = 1,,
+
+[Install]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+huesos-test-drv.sys
+
+[Install.Services]
+AddService=HuesosTestDrv,0x00000002,1,3,1,%12%\huesos-test-drv.sys,,ServiceAddReg
+
+[ServiceAddReg]
+HKLM,System\CurrentControlSet\Services\HuesosTestDrv,DebugLevel,0x00040000,3
+
+[Strings]
+Provider="HuesOS"
+TestDrvDesc="HuesOS Test Miniport (clean-room)"
+DiskName="HuesOS test driver disk"

@@ -1,0 +1,4 @@
+LIBRARY "hal.dll"
+EXPORTS
+HalWriteBarU8
+HalReadBarU8

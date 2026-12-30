@@ -128,6 +128,21 @@ fn main() {
     } else {
         None
     };
+    // Clean-room `.sys` bundle for the win64 bundle-mode scenario;
+    // built from in-tree source via the Phase 4 importer (see
+    // `build_win64_test_bundle`). Its presence in BOOTFS is the only
+    // trigger: driver-manager verifies + forwards it at boot.
+    let win64_test_bundle = if win64_smoke {
+        match manifest_dir.parent().and_then(|p| p.parent()) {
+            Some(repo_root) => Some(build_win64_test_bundle(repo_root)),
+            None => {
+                eprintln!("cannot derive repo root from {}", manifest_dir.display());
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let pci_hotplug_test = if boot_selftest {
         Some(build_userspace_program(
             &userspace_root,
@@ -423,6 +438,7 @@ fn main() {
             snd_driver_host: &snd_driver_host,
             eth_driver_host: &eth_driver_host,
             driver_host_win64: driver_host_win64.as_deref(),
+            win64_test_bundle: win64_test_bundle.as_deref(),
             hxfs_service: &hxfs_service,
             net_service: &net_service,
             wlan_service: &wlan_service,
@@ -902,6 +918,202 @@ fn cargo_userspace_command(dir: &Path) -> Command {
         .env_remove("RUSTC_WRAPPER")
         .env_remove("CLIPPY_ARGS");
     command
+}
+
+/// Run a command, capture stdout, exit(1) on any failure.
+fn run_capture(program: &str, args: &[&str]) -> String {
+    match Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            eprintln!(
+                "command {program} {args:?} failed with {}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("failed to run {program}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn checked(cmd: &mut Command, what: &str) {
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            eprintln!("{what} failed: {s}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("failed to run {what}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn find_named_file(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    None
+}
+
+/// Build the clean-room test miniport (`tools/test-drivers/huesos-test-drv`)
+/// into a Phase-4 importer bundle at `<OUT_DIR>/bundle` and return its
+/// directory. Pipeline (verified in the PE spike):
+///   1. print the stock `x86_64-pc-windows-msvc` target spec (verbatim);
+///   2. `cargo build -Z build-std` the fixture crate to a COFF rlib;
+///   3. `rust-lld /lib` builds import libraries from `defs/*.def`;
+///   4. `rust-lld /dll /subsystem:native /entry:DriverEntry` links the
+///      rlib at the host day-1 base (`DRIVER_BASE` = 0x4000000000);
+///   5. `tools/win-drv-import.py` bundles `.sys` + INF (SHA-pinned
+///      manifest) for BOOTFS staging.
+///
+/// Runs only under `HUESOS_WIN64_SMOKE=1`; any tool failure aborts the
+/// build loudly rather than silently skipping the bundle.
+fn build_win64_test_bundle(repo_root: &Path) -> PathBuf {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
+    let fixture = repo_root.join("tools/test-drivers/huesos-test-drv");
+    for rel in [
+        "src/lib.rs",
+        "Cargo.toml",
+        "huesos-test-drv.inf",
+        "defs/ntoskrnl.def",
+        "defs/hal.def",
+        "defs/ndis.def",
+    ] {
+        println!("cargo:rerun-if-changed={}", fixture.join(rel).display());
+    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo_root.join("tools/win-drv-import.py").display()
+    );
+
+    // (1) Stock spec, verbatim — only the link step differs from a real
+    // .sys build.
+    let spec = run_capture(
+        "rustc",
+        &[
+            "-Z",
+            "unstable-options",
+            "--print",
+            "target-spec-json",
+            "--target",
+            "x86_64-pc-windows-msvc",
+        ],
+    );
+    let spec_path = out_dir.join("x86_64-win64-sys.json");
+    if let Err(e) = fs::write(&spec_path, spec) {
+        eprintln!(
+            "failed to write windows target spec {}: {e}",
+            spec_path.display()
+        );
+        std::process::exit(1);
+    }
+    // rust-lld location from the host sysroot.
+    let version = run_capture("rustc", &["-vV"]);
+    let host = version
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .unwrap_or("x86_64-unknown-linux-gnu");
+    let sysroot = run_capture("rustc", &["--print", "sysroot"]);
+    let lld = Path::new(sysroot.trim())
+        .join("lib/rustlib")
+        .join(host)
+        .join("bin/rust-lld");
+    if !lld.exists() {
+        eprintln!(
+            "rust-lld not found at {} (need a rustc with llvm-tools)",
+            lld.display()
+        );
+        std::process::exit(1);
+    }
+
+    // (2) COFF rlib via build-std.
+    let target_dir = out_dir.join("test-drv-target");
+    let mut cargo = cargo_userspace_command(&fixture);
+    cargo
+        .args(["build", "--release", "--offline", "--target"])
+        .arg(&spec_path)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .args([
+            "-Z",
+            "build-std=core,compiler_builtins,alloc",
+            "-Z",
+            "build-std-features=compiler-builtins-mem",
+        ]);
+    checked(&mut cargo, "cargo build huesos-test-drv");
+    let rlib = match find_named_file(&target_dir, "libhuesos_test_drv.rlib") {
+        Some(p) => p,
+        None => {
+            eprintln!(
+                "huesos-test-drv rlib not found under {}",
+                target_dir.display()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // (3) Import libraries from the def files.
+    let mut libs: Vec<PathBuf> = Vec::new();
+    for def in ["ntoskrnl", "hal", "ndis"] {
+        let lib = out_dir.join(format!("{def}.lib"));
+        let def_path = fixture.join("defs").join(format!("{def}.def"));
+        let mut cmd = Command::new(&lld);
+        cmd.args(["-flavor", "link", "/lib", "/machine:x64"])
+            .arg(format!("/def:{}", def_path.display()))
+            .arg(format!("/out:{}", lib.display()));
+        checked(&mut cmd, "rust-lld import lib");
+        libs.push(lib);
+    }
+
+    // (4) Link the .sys at the host day-1 driver base.
+    let sys = out_dir.join("huesos-test-drv.sys");
+    let mut cmd = Command::new(&lld);
+    cmd.args([
+        "-flavor",
+        "link",
+        "/dll",
+        "/machine:x64",
+        "/subsystem:native",
+        "/entry:DriverEntry",
+        "/base:0x4000000000",
+        "/nodefaultlib",
+    ])
+    .arg(&rlib);
+    for lib in &libs {
+        cmd.arg(lib);
+    }
+    cmd.arg(format!("/out:{}", sys.display()));
+    checked(&mut cmd, "rust-lld link huesos-test-drv.sys");
+
+    // (5) Importer bundle (manifest SHA pinned here, re-verified by
+    // driver-manager at boot).
+    let bundle = out_dir.join("bundle");
+    let mut cmd = Command::new("python3");
+    cmd.arg(repo_root.join("tools/win-drv-import.py"))
+        .arg(&sys)
+        .arg(fixture.join("huesos-test-drv.inf"))
+        .arg("--out")
+        .arg(&bundle)
+        .arg("--force");
+    checked(&mut cmd, "win-drv-import.py");
+    bundle
 }
 
 fn build_userspace_dynamic_bins(userspace_root: &Path, dir_name: &str, profile: &str) -> PathBuf {
@@ -1387,6 +1599,7 @@ struct BootfsInputs<'a> {
     snd_driver_host: &'a Path,
     eth_driver_host: &'a Path,
     driver_host_win64: Option<&'a Path>,
+    win64_test_bundle: Option<&'a Path>,
     hxfs_service: &'a Path,
     net_service: &'a Path,
     wlan_service: &'a Path,
@@ -1868,6 +2081,28 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         files.push(BootFsFile {
             path: "/drivers/driver-host-win64.elf",
             data: read_build_input(driver_host_win64, "Win64 DriverHost ELF"),
+        });
+    }
+    if let Some(bundle) = inputs.win64_test_bundle {
+        // Phase-4 importer bundle for the clean-room test miniport
+        // (win64-smoke only): driver-manager discovers
+        // /drivers/bundles/*/manifest.json at BOOTFS install, verifies
+        // the SHA-256 pin, and forwards sys + generated HIVE to the
+        // win64 host.
+        files.push(BootFsFile {
+            path: "/drivers/bundles/huesostestdrv/manifest.json",
+            data: read_build_input(&bundle.join("manifest.json"), "test-drv manifest.json"),
+        });
+        files.push(BootFsFile {
+            path: "/drivers/bundles/huesostestdrv/huesos-test-drv.inf",
+            data: read_build_input(&bundle.join("huesos-test-drv.inf"), "test-drv inf"),
+        });
+        files.push(BootFsFile {
+            path: "/drivers/bundles/huesostestdrv/binaries/huesos-test-drv.sys",
+            data: read_build_input(
+                &bundle.join("binaries/huesos-test-drv.sys"),
+                "huesos-test-drv.sys",
+            ),
         });
     }
     if let Some(smoke_plugin_so) = inputs.smoke_plugin_so {
