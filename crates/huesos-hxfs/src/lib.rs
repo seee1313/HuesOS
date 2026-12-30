@@ -3716,6 +3716,110 @@ fn stage_e_16mib_file_uses_extent_tree_and_round_trips() {
     let _ = expected;
 }
 
+/// Regression: `publish_checkpoint` over a multi-leaf allocation /
+/// refcount / backref tree set on an ENCRYPTED volume must succeed.
+///
+/// The multi-block leaf builders slice full-leaf payloads
+/// (`*_LEAF_RECORDS * record_bytes`), and those constants used to be
+/// sized against the plain payload capacity (4056) instead of the
+/// encrypted-metadata plaintext capacity (4028): a full allocation
+/// leaf carried 4032 payload bytes, the AES-GCM metadata envelope
+/// rejected it, and the checkpoint failed with `BadBlock` — but only
+/// once a file pushed the volume past ~125 extents (the on-target
+/// Stage E probe writes 4096). The plain-volume Stage E test above
+/// cannot see this. 512 extents crosses the alloc (125), refcount
+/// (167) and backref (100) leaf thresholds alike.
+#[test]
+fn encrypted_checkpoint_with_many_extents_publishes() {
+    use crate::fixed_writer::FixedHxfsWriter;
+    use crate::reader::SliceBlockReader;
+    use crate::recovery::BlockStore;
+    use crate::writer::VecBlockStore;
+    use alloc::vec;
+
+    const CHUNKS: usize = 512;
+    let policies = [crate::synthetic_key::encryption_policy()];
+    let comps = [crate::synthetic_key::compression_policy()];
+    let boot_image = build_seeded_boot_image(true, crate::synthetic_key::COMPRESSION_POLICY_ID);
+    let mut store = RecordingStore::new(VecBlockStore::with_blocks(48 * 1024));
+    let boot_blocks = (boot_image.len() / BLOCK_SIZE) as u32;
+    if let Err(e) = store.write_blocks(0, boot_blocks, &boot_image) {
+        assert!(false, "boot write must succeed: {:?}", e);
+        return;
+    }
+    let Ok(mut writer) = FixedHxfsWriter::<RecordingStore, 62, 128, 4200>::mount_with_policies(
+        store,
+        &policies,
+        &comps,
+        Some(&crate::synthetic_key::VOLUME_KEY),
+    ) else {
+        assert!(false, "writer mount must succeed");
+        return;
+    };
+    let root = writer.root_directory();
+    let file = match writer.open_child_file(root, crate::synthetic_key::SEED_FILE_NAME) {
+        Ok(f) => f,
+        Err(e) => {
+            assert!(false, "open_child_file must succeed: {:?}", e);
+            return;
+        }
+    };
+    let mut index = 0usize;
+    while index < CHUNKS {
+        let mut chunk = [0u8; BLOCK_SIZE];
+        fill_compressible_chunk(&mut chunk, index);
+        if let Err(e) = writer.write_file_at(file, (index * BLOCK_SIZE) as u64, &chunk) {
+            assert!(false, "write_file_at {index} must succeed: {:?}", e);
+            return;
+        }
+        index += 1;
+    }
+    if let Err(e) = writer.publish_checkpoint() {
+        assert!(false, "publish_checkpoint must succeed: {:?}", e);
+        return;
+    }
+    let store = writer.into_store();
+    let image = store.inner.image().to_vec();
+    // Reader round-trip with the same key context.
+    let reader = SliceBlockReader::new(&image);
+    let Ok(mut fs) = Hxfs::mount_with_policies(
+        reader,
+        &policies,
+        &comps,
+        Some(&crate::synthetic_key::VOLUME_KEY),
+    ) else {
+        assert!(false, "remount must succeed");
+        return;
+    };
+    let file = match fs.open_path("/seed.bin") {
+        Ok(f) => f,
+        Err(e) => {
+            assert!(false, "open_path must succeed: {:?}", e);
+            return;
+        }
+    };
+    let mut buf = vec![0u8; CHUNKS * BLOCK_SIZE];
+    match fs.read_file(file, &mut buf) {
+        Ok(n) => assert_eq!(n, CHUNKS * BLOCK_SIZE, "read length must match"),
+        Err(e) => {
+            assert!(false, "read_file must succeed: {:?}", e);
+            return;
+        }
+    }
+    let mut pos = 0usize;
+    let mut chunk_index = 0usize;
+    while pos < buf.len() {
+        let mut want = [0u8; BLOCK_SIZE];
+        fill_compressible_chunk(&mut want, chunk_index);
+        if buf[pos..pos + BLOCK_SIZE] != want[..] {
+            assert!(false, "byte mismatch at block {chunk_index}");
+            return;
+        }
+        pos += BLOCK_SIZE;
+        chunk_index += 1;
+    }
+}
+
 /// Stage F: Hxblob immutable object store round-trip.
 ///
 /// `put_blob` stores bytes as an immutable file named by its

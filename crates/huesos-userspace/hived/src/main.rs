@@ -255,7 +255,7 @@ mod huesos {
     /// only on success/failure transitions the operator must see at boot;
     /// mutation-triggered persists log one line each (mutations are rare:
     /// SETs from services, never from the read hot path).
-    fn persist(hxfs: &Hxfs, server: &RegistryServer) {
+    fn persist(hxfs: &Hxfs, server: &RegistryServer) -> bool {
         let bytes = server.file().to_bytes();
         let _ = hxfs.unlink(TMP_PATH);
         let file = match hxfs.create_file(TMP_PATH) {
@@ -264,7 +264,7 @@ mod huesos {
                 libcanvas::debug::write_str("[hived] persist: create tmp failed: ");
                 libcanvas::debug::write_str(e.as_str());
                 libcanvas::debug::write_str("\n");
-                return;
+                return false;
             }
         };
         let mut off = 0usize;
@@ -273,7 +273,7 @@ mod huesos {
             match file.write_at(off as u64, &bytes[off..end]) {
                 Ok(0) | Err(_) => {
                     libcanvas::debug::write_str("[hived] persist: tmp write failed\n");
-                    return;
+                    return false;
                 }
                 Ok(n) => off += n,
             }
@@ -286,11 +286,13 @@ mod huesos {
                 libcanvas::debug::write_str("[hived] persisted services.hcr to HXFS (");
                 libcanvas::debug::write_str(alloc::format!("{}", bytes.len()).as_str());
                 libcanvas::debug::write_str(" bytes)\n");
+                true
             }
             Err(e) => {
                 libcanvas::debug::write_str("[hived] persist: rename failed: ");
                 libcanvas::debug::write_str(e.as_str());
                 libcanvas::debug::write_str("\n");
+                false
             }
         }
     }
@@ -314,8 +316,21 @@ mod huesos {
         let hxfs = Hxfs::from_channel(Channel::from_handle(handle));
         // hived owns the /etc/hives namespace on the volume (mirrors the
         // BOOTFS layout); create dirs best-effort (already-exists is fine).
-        let _ = hxfs.mkdir("/etc");
-        let _ = hxfs.mkdir("/etc/hives");
+        // A TimedOut here means the fresh channel never answered
+        // (lost first reply right after attach — see libcanvas
+        // NATIVE_REPLY_BUDGET_NS): abandon this channel so the retry
+        // tick re-attaches instead of trusting a dead session.
+        // Other errors (dir already exists) are fine.
+        let first = hxfs.mkdir("/etc");
+        if matches!(first, Err(libcanvas::ErrorCode::TimedOut)) {
+            return;
+        }
+        if matches!(
+            hxfs.mkdir("/etc/hives"),
+            Err(libcanvas::ErrorCode::TimedOut)
+        ) {
+            return;
+        }
         if !dirty {
             if let Some(bytes) = load_persisted(&hxfs) {
                 if let Ok(persisted) = RegistryServer::open(&bytes) {
@@ -332,8 +347,12 @@ mod huesos {
                 }
             }
         }
-        persist(&hxfs, server);
-        *hxfs_out = Some(hxfs);
+        // Only latch the channel when the seed copy actually landed;
+        // a failed persist retries adoption with a fresh attach on
+        // the next tick instead of pinning a broken session.
+        if persist(&hxfs, server) {
+            *hxfs_out = Some(hxfs);
+        }
     }
 
     #[unsafe(no_mangle)]
@@ -384,7 +403,7 @@ mod huesos {
                     if head_hash(&server) != before {
                         dirty = true;
                         if let Some(h) = &hxfs {
-                            persist(h, &server);
+                            let _ = persist(h, &server);
                         }
                     }
                     // Single bootstrap connection (conn 0): forward any
