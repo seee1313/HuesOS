@@ -7,6 +7,18 @@ static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
 static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
 static INVPCID_ENABLED: AtomicBool = AtomicBool::new(false);
 static XSAVE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// PKU (protection keys) enabled on_boot CPUs: CPUID.7.0:EDX.PKE plus
+/// OSXSAVE were present, so `enable_sse` set `XCR0.PKE` + `CR4.PKE`.
+/// When false, `rdpkru`/`wrpkru` are no-ops returning 0 and the kernel
+/// never installs PTE key bits (Phase 3b fallback).
+///
+/// Caveat (verified 2026-12-27): QEMU TCG `-cpu max` (QEMU 10.0)
+/// advertises PKU and readback shows CR4.PKE+XCR0.PKE correctly
+/// programmed, yet `RDPKRU` raises #UD — TCG PKU decode is absent in
+/// that build. The flag is CPUID-truthful for real hardware and KVM;
+/// the boot log prints the CR4/XCR0 readback so the distinction is
+/// visible. CI smoke keeps `-cpu qemu64` (no PKU bit → gate off).
+static PKE_ENABLED: AtomicBool = AtomicBool::new(false);
 static XSAVEOPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SIMD_SAVE_BYTES: AtomicUsize = AtomicUsize::new(512);
 static SIMD_XCR0: AtomicU64 = AtomicU64::new(0x3);
@@ -49,6 +61,73 @@ pub fn xsave_enabled() -> bool {
 /// True when `XSAVEOPT64` is supported alongside `XSAVE`.
 pub fn xsaveopt_enabled() -> bool {
     XSAVEOPT_ENABLED.load(Ordering::Acquire)
+}
+
+/// Debug readback: `(CR4, XCR0)` as currently programmed on this
+/// CPU (XCR0 = 0 when OSXSAVE is off). Boot-log diagnostics for the
+/// PKU enablement path.
+pub fn pke_debug_regs() -> (u64, u64) {
+    let cr4: u64;
+    let xcr0: u64;
+    // SAFETY: plain control-register reads; xgetbv is gated on the
+    // OSXSAVE CR4 bit the enablement path itself sets.
+    unsafe {
+        core::arch::asm!(
+            "mov {cr4}, cr4",
+            "xor ecx, ecx",
+            "xgetbv",
+            cr4 = out(reg) cr4,
+            out("eax") xcr0,
+            out("rdx") _,
+            options(nostack)
+        );
+    }
+    (cr4, xcr0)
+}
+
+/// True when PKU was enabled by `enable_sse` (see [`PKE_ENABLED`]).
+pub fn pke_enabled() -> bool {
+    PKE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Read the current `PKRU` register. Returns 0 when PKU is disabled
+/// (the instruction would `#UD`; the fallback contract keeps callers
+/// branch-free). `ECX` must be 0 for `RDPKRU`.
+pub fn read_pkru() -> u32 {
+    if !pke_enabled() {
+        return 0;
+    }
+    let value: u32;
+    // SAFETY: ECX=0 selects the PKRU register; with CR4.PKE set by
+    // enable_sse the instruction cannot fault on this CPU.
+    unsafe {
+        core::arch::asm!(
+            "rdpkru",
+            in("ecx") 0u32,
+            out("eax") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value
+}
+
+/// Write the current `PKRU` register (no-op when PKU is disabled).
+/// `ECX`/`EDX` must be 0 for `WRPKRU`.
+pub fn write_pkru(value: u32) {
+    if !pke_enabled() {
+        return;
+    }
+    // SAFETY: ECX=EDX=0 per the WRPKRU contract; CR4.PKE + XCR0.PKE
+    // were set by enable_sse whenever pke_enabled() holds.
+    unsafe {
+        core::arch::asm!(
+            "wrpkru",
+            in("eax") value,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 /// Active `XCR0` feature mask (`0x3` x87+SSE baseline when `FXSAVE64` is used).
@@ -94,6 +173,16 @@ pub fn detect_topology() -> huesos_sched::CpuTopology {
 pub fn enable_sse(enable_xsave: bool) {
     let max_basic = core::arch::x86_64::__cpuid(0).eax;
     let leaf1 = core::arch::x86_64::__cpuid(1);
+    // PKU prerequisites: CPUID.7.0:EDX.PKE (bit 4) for the feature
+    // and leaf1 ECX XSAVE (bit 26) for XCR0 access — the same XSAVE
+    // gate the layout path below uses. (OSPKE/EDX.3 is an *output*
+    // of OS enablement, not a boot gate; CPUID.1:ECX.OSXSAVE bit 27
+    // is likewise not required: enablement sets CR4.OSXSAVE itself,
+    // and QEMU TCG does not expose bit 27 even on `-cpu max` while
+    // supporting XSAVE/XSETBV/WRPKRU with the CR4 bit guest-set.)
+    let pke_hw = max_basic >= 7
+        && (core::arch::x86_64::__cpuid_count(7, 0).edx & (1 << 4)) != 0
+        && (leaf1.ecx & (1 << 26)) != 0;
     let has_xsave_hw = enable_xsave && max_basic >= 0xD && (leaf1.ecx & (1 << 26)) != 0;
     let xsave_layout = if has_xsave_hw {
         let d0 = core::arch::x86_64::__cpuid_count(0xD, 0);
@@ -157,6 +246,31 @@ pub fn enable_sse(enable_xsave: bool) {
             XSAVEOPT_ENABLED.store(false, Ordering::Release);
             XSAVE_ENABLED.store(false, Ordering::Release);
         }
+
+        // PKU enablement (Phase 3b): CR4.OSXSAVE (may already be set
+        // above) + XCR0.PKE (bit 9, read-modify-write preserving the
+        // SIMD mask chosen above) + CR4.PKE (bit 24). The XSAVE
+        // operand mask (SIMD_XCR0) deliberately excludes PKRU, so
+        // save areas never carry the PKRU component; per-task PKRU
+        // rides Context.pkru via rdpkru/wrpkru in context_switch.
+        let pke_on = pke_hw;
+        if pke_on {
+            core::arch::asm!(
+                "mov rax, cr4",
+                "or rax, {osxsaved_pke}",
+                "mov cr4, rax",
+                "xor ecx, ecx",
+                "xgetbv",
+                "or eax, {pkru_bit}",
+                "xsetbv",
+                osxsaved_pke = const (1u64 << 18) | (1u64 << 24),
+                pkru_bit = const 1u32 << 9,
+                out("rax") _,
+                out("rdx") _,
+                options(nostack)
+            );
+        }
+        PKE_ENABLED.store(pke_on, Ordering::Release);
     }
 }
 

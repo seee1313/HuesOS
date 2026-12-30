@@ -569,8 +569,13 @@ fn finalize_guest_transports(
                 println!("[driver-host-win64] guest: real MMIO len {mmio_len:#x} unusable");
                 libcanvas::process::exit(-49);
             }
-            let flags =
-                vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC;
+            // Device window is driver-domain (key 0): fixture code
+            // dereferences the mapped VA directly under driver PKRU.
+            let flags = vmar_flags::READ
+                | vmar_flags::WRITE
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER);
             match MappedWindow::map(mmio_handle, 0, MMIO_BAR_VA, map_len, flags) {
                 Ok(window) => {
                     grant.add_bar(BarGrant {
@@ -699,10 +704,34 @@ fn le_usize(bytes: &[u8]) -> usize {
     value
 }
 
+/// RAII PKRU widener for shim thunks (Phase 3b): driver code runs
+/// with shim/KPCR/HIVE domains denied (`driver_pkru()`), but a thunk
+/// is trusted host code that must touch those pages (info/HIVE
+/// reads, journal state), so entry drops rights to allow-all and
+/// every return path — including early returns — restores the
+/// caller's value via Drop. Without PKU both calls are no-ops.
+/// `KeBugCheckEx` deliberately skips the guard (it never returns).
+struct PkruAllowAll(u32);
+
+impl PkruAllowAll {
+    fn new() -> Self {
+        let saved = libcanvas::pkru::rdpkru();
+        libcanvas::pkru::wrpkru(0);
+        Self(saved)
+    }
+}
+
+impl Drop for PkruAllowAll {
+    fn drop(&mut self) {
+        libcanvas::pkru::wrpkru(self.0);
+    }
+}
+
 /// `ExAllocatePool2(flags, size, tag) -> PVOID`. The returned VA points into
 /// the mapped pool scratch window (`POOL_VA + PoolPtr offset`) so driver
 /// code can really dereference it; metadata lives in the win-sys pool.
 extern "win64" fn thunk_ex_allocate_pool2(flags: u64, size: usize, tag: u32) -> usize {
+    let _pkru_allow = PkruAllowAll::new();
     let mut guard = guest_state().lock();
     match guard.runtime.pool.ex_allocate_pool2(flags, size, tag) {
         Ok(ptr) => {
@@ -723,6 +752,7 @@ extern "win64" fn thunk_ex_allocate_pool2(flags: u64, size: usize, tag: u32) -> 
 /// `ExFreePool(ptr)`: validates against pool metadata, then zeroes the
 /// scratch bytes.
 extern "win64" fn thunk_ex_free_pool(ptr: usize) {
+    let _pkru_allow = PkruAllowAll::new();
     if (ptr as u64) < POOL_VA || (ptr as u64) >= POOL_VA + POOL_WINDOW_LEN {
         return;
     }
@@ -792,6 +822,7 @@ extern "win64" fn thunk_ke_bug_check_ex(code: u32, p1: u64, p2: u64, p3: u64, p4
 /// `HalWriteBarU8(bar_index, offset, value) -> NTSTATUS` through the hal
 /// shim policy into the loopback transport (journaled).
 extern "win64" fn thunk_hal_write_bar_u8(bar_index: usize, offset: usize, value: usize) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
     let mut guard = guest_state().lock();
     let GuestState { runtime, hal, .. } = &mut *guard;
     match runtime.hal_write_bar(bar_index as u8, offset as u64, 1, value as u32, hal) {
@@ -802,6 +833,7 @@ extern "win64" fn thunk_hal_write_bar_u8(bar_index: usize, offset: usize, value:
 
 /// `HalReadBarU8(bar_index, offset) -> u32` through the hal shim.
 extern "win64" fn thunk_hal_read_bar_u8(bar_index: usize, offset: usize) -> u32 {
+    let _pkru_allow = PkruAllowAll::new();
     let mut guard = guest_state().lock();
     let GuestState { runtime, hal, .. } = &mut *guard;
     runtime
@@ -813,6 +845,7 @@ extern "win64" fn thunk_hal_read_bar_u8(bar_index: usize, offset: usize) -> u32 
 /// guest memory, queues it in the shim TX ring, and pumps it through the
 /// bridge (loopback echo, or out the real uplink to net-service).
 extern "win64" fn thunk_ndis_send_frame(ptr: usize, len: usize) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
     let Some(frame) = guest_read(ptr, len) else {
         return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
     };
@@ -835,6 +868,7 @@ extern "win64" fn thunk_ndis_send_frame(ptr: usize, len: usize) -> i32 {
 /// needs a round trip through net-service, so poll briefly (bounded).
 /// Returns 0 when nothing arrives within the budget.
 extern "win64" fn thunk_ndis_receive_frame(ptr: usize, cap: usize) -> usize {
+    let _pkru_allow = PkruAllowAll::new();
     const RX_BUDGET_NS: u64 = 2_000_000_000;
     let deadline = system::monotonic_ns()
         .unwrap_or(0)
@@ -872,6 +906,7 @@ extern "win64" fn thunk_ndis_register_miniport(
     registry_path: usize,
     traits_ptr: usize,
 ) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
     let invalid = huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
     let Some(traits) = guest_read(traits_ptr, 32) else {
         return invalid;
@@ -895,11 +930,14 @@ extern "win64" fn thunk_ndis_register_miniport(
     // the MiniportInitializeEx contract the thunk table documents. The
     // callback runs in the guest jail and may re-enter thunks (which
     // take the now-unlocked state mutex).
-    unsafe {
+    // The InitializeEx callback is driver code: run it fenced
+    // (shim/KPCR/HIVE denied); it may re-enter thunks, whose
+    // PkruAllowAll guards widen and restore correctly when nested.
+    libcanvas::pkru::with_pkru(libcanvas::pkru::driver_pkru(), || unsafe {
         let callback: unsafe extern "win64" fn(usize, usize, usize) -> i32 =
             core::mem::transmute(init);
         callback(SINGLE_ADAPTER_HANDLE, context, registry_path)
-    }
+    })
 }
 
 /// `NdisOidRequest(adapter, oid, out, out_cap) -> byte count | NTSTATUS`:
@@ -911,6 +949,7 @@ extern "win64" fn thunk_ndis_oid_request(
     out_ptr: usize,
     out_cap: usize,
 ) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
     const MAX_OID_BUFFER: usize = 65_536;
     if out_cap == 0 {
         return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
@@ -931,6 +970,7 @@ extern "win64" fn thunk_ndis_oid_request(
 
 /// `NdisOidSet(adapter, oid, ptr, len) -> NTSTATUS`.
 extern "win64" fn thunk_ndis_oid_set(_adapter: usize, oid: u32, ptr: usize, len: usize) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
     let Some(data) = guest_read(ptr, len) else {
         return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
     };
@@ -946,6 +986,7 @@ extern "win64" fn thunk_ndis_oid_set(_adapter: usize, oid: u32, ptr: usize, len:
 /// the physical argument is advisory (one device per jail). Returns 0
 /// when no real window is attached (loopback) or `len` exceeds it.
 extern "win64" fn thunk_mm_map_io_space(_phys: u64, len: usize) -> usize {
+    let _pkru_allow = PkruAllowAll::new();
     let mapped = guest_state().lock().mmio_mapped_len;
     if len == 0 || mapped == 0 || len as u64 > mapped {
         return 0;
@@ -956,6 +997,7 @@ extern "win64" fn thunk_mm_map_io_space(_phys: u64, len: usize) -> usize {
 /// `KeStallExecutionProcessor(microseconds)`: bounded busy-wait (capped
 /// at 1 s so a bogus argument cannot wedge the guest forever).
 extern "win64" fn thunk_ke_stall_execution_processor(microseconds: u32) {
+    let _pkru_allow = PkruAllowAll::new();
     const MAX_STALL_US: u64 = 1_000_000;
     let budget_ns = u64::from(microseconds).min(MAX_STALL_US) * 1_000;
     let start = system::monotonic_ns().unwrap_or(0);
@@ -973,6 +1015,7 @@ extern "win64" fn thunk_rtl_query_registry_value(
     out_ptr: usize,
     out_cap: usize,
 ) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
     let invalid = huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
     let (Some(path), Some(name)) = (guest_read_cstr(path_ptr), guest_read_cstr(name_ptr)) else {
         return invalid;
@@ -1054,6 +1097,7 @@ fn wdf_write_handle(out_ptr: usize, handle: u64) -> i32 {
 /// journals the bind. This is the fixture-first minimal WDF surface:
 /// exactly the create-shaped calls the clean-room fixture makes.
 extern "win64" fn thunk_wdf_version_bind(bind_info_ptr: usize) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
     const BIND_INFO_LEN: usize = 48;
     // func_count@28 (u32), func_table_va@32 (u64) in the repr(C) layout.
     let Some(raw) = guest_read(bind_info_ptr, BIND_INFO_LEN) else {
@@ -1156,7 +1200,10 @@ fn guest_map_image(
             0,
             DRIVER_BASE,
             hdr_len,
-            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC,
+            vmar_flags::READ
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER),
         )?;
     }
     for sec in pe.sections() {
@@ -1171,11 +1218,22 @@ fn guest_map_image(
             continue;
         }
         let flags = if sec.is_executable() {
-            vmar_flags::READ | vmar_flags::EXECUTE | vmar_flags::USER | vmar_flags::SPECIFIC
+            vmar_flags::READ
+                | vmar_flags::EXECUTE
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER)
         } else if sec.is_writable() {
-            vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC
+            vmar_flags::READ
+                | vmar_flags::WRITE
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER)
         } else {
-            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC
+            vmar_flags::READ
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER)
         };
         map_page(
             self_vmar,
@@ -1208,7 +1266,10 @@ fn guest_map_bundle_image(self_vmar: &Vmar, backing: &Vmo) -> ParentResult<u32> 
             0,
             DRIVER_BASE,
             hdr_len,
-            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC,
+            vmar_flags::READ
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER),
         )?;
     }
     for sec in pe.sections() {
@@ -1223,11 +1284,22 @@ fn guest_map_bundle_image(self_vmar: &Vmar, backing: &Vmo) -> ParentResult<u32> 
             continue;
         }
         let flags = if sec.is_executable() {
-            vmar_flags::READ | vmar_flags::EXECUTE | vmar_flags::USER | vmar_flags::SPECIFIC
+            vmar_flags::READ
+                | vmar_flags::EXECUTE
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER)
         } else if sec.is_writable() {
-            vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC
+            vmar_flags::READ
+                | vmar_flags::WRITE
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER)
         } else {
-            vmar_flags::READ | vmar_flags::USER | vmar_flags::SPECIFIC
+            vmar_flags::READ
+                | vmar_flags::USER
+                | vmar_flags::SPECIFIC
+                | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_DRIVER)
         };
         map_page(
             self_vmar,
@@ -1373,14 +1445,25 @@ fn guest_main(boot: Channel) -> ! {
         );
     }
     finalize_guest_transports(mmio_handle, uplink_ch, mmio_base, mmio_len);
-    let shared_flags =
+    // Protection-key domains (Phase 3b): info/object pages are shim
+    // bookkeeping (key 1, fenced from driver code), the pool window
+    // is driver scratch (key 0). KPCR/HIVE stay runtime-internal in
+    // v1 (no backing pages are mapped for them), so their layout
+    // keys 2/3 are reserved, not yet installed anywhere.
+    let shared_base =
         vmar_flags::READ | vmar_flags::WRITE | vmar_flags::USER | vmar_flags::SPECIFIC;
-    for (vmo, addr, len) in [
-        (&info_vmo, INFO_VA, PAGE_SIZE),
-        (&pool_vmo, POOL_VA, POOL_WINDOW_LEN),
-        (&obj_vmo, OBJ_VA, PAGE_SIZE),
+    for (vmo, addr, len, key) in [
+        (&info_vmo, INFO_VA, PAGE_SIZE, libcanvas::pkru::DOMAIN_SHIM),
+        (
+            &pool_vmo,
+            POOL_VA,
+            POOL_WINDOW_LEN,
+            libcanvas::pkru::DOMAIN_DRIVER,
+        ),
+        (&obj_vmo, OBJ_VA, PAGE_SIZE, libcanvas::pkru::DOMAIN_SHIM),
     ] {
-        if let Err(e) = map_page(&self_vmar, vmo, 0, addr, len, shared_flags) {
+        let flags = shared_base | vmar_flags::protection_key(key);
+        if let Err(e) = map_page(&self_vmar, vmo, 0, addr, len, flags) {
             println!("[driver-host-win64] guest: shared map failed addr=0x{addr:x}: {e}");
             libcanvas::process::exit(-45);
         }
@@ -1442,9 +1525,17 @@ fn guest_main(boot: Channel) -> ! {
     if &command[..length] != b"go" {
         libcanvas::process::exit(-48);
     }
-    println!("[driver-host-win64] guest jumping to DriverEntry");
+    let (leaf1_ecx, leaf7_edx) = libcanvas::pkru::probe_debug();
+    println!(
+        "[driver-host-win64] guest jumping to DriverEntry (pkru supported={} driver_pkru=0x{:x} leaf1_ecx=0x{leaf1_ecx:x} leaf7_edx=0x{leaf7_edx:x})",
+        libcanvas::pkru::pke_supported(),
+        libcanvas::pkru::driver_pkru()
+    );
     let entry_va = DRIVER_BASE + u64::from(entry_rva);
-    let status = {
+    // DriverEntry is driver code: run fenced (shim/KPCR/HIVE denied)
+    // when PKU is live; thunks re-widen via PkruAllowAll. PKRU does
+    // not gate instruction fetch, so the key-0 RX text still runs.
+    let status = libcanvas::pkru::with_pkru(libcanvas::pkru::driver_pkru(), || {
         // SAFETY: the guest mapped the synthetic image RX at DRIVER_BASE
         // itself and the parent completed the IAT patch before sending
         // the backing VMO; entry follows the win64 ABI
@@ -1453,7 +1544,7 @@ fn guest_main(boot: Channel) -> ! {
             let entry: DriverEntryFn = core::mem::transmute(entry_va as usize);
             entry(OBJ_VA as usize, (OBJ_VA + 0x800) as usize)
         }
-    };
+    });
     {
         let guard = guest_state().lock();
         let _ = guard
