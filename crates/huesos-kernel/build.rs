@@ -50,9 +50,13 @@ fn main() {
     let boot_selftest = env::var_os("CARGO_FEATURE_BOOT_SELFTEST").is_some()
         || matches!(env::var("HUESOS_BOOT_SELFTEST").as_deref(), Ok("1"));
     // The win64 host smoke is heavy (parent + 2 guest processes, ~1 MiB
-    // SandboxRuntime each) and the debug generic boot job runs within a
-    // few MiB of OOM; gate it behind its dedicated CI job instead of
-    // every boot-selftest image (no host ELF in BOOTFS, no init feature).
+    // SandboxRuntime each); gate it behind its dedicated CI job instead
+    // of every boot-selftest image (no host ELF in BOOTFS, no init
+    // feature). (Historical note: the gate originally landed because the
+    // debug generic boot sat ~8 MiB from OOM — root cause was the
+    // unstripped dev kernel's DWARF packaged into the HBI, charged twice
+    // (Limine module + init HBI VMO copy); scripts/mkhbi.sh now strips a
+    // packaged kernel copy and debug/release PMM headroom is at parity.)
     let win64_smoke = boot_selftest && matches!(env::var("HUESOS_WIN64_SMOKE").as_deref(), Ok("1"));
     let lifecycle_wait_stress = env::var("HUESOS_LIFECYCLE_WAIT_STRESS")
         .ok()

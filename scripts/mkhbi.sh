@@ -7,11 +7,57 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
 PROFILE="${1:-debug}"
-KERNEL="target/x86_64-huesos/${PROFILE}/huesos-boot"
+KERNEL_SRC="target/x86_64-huesos/${PROFILE}/huesos-boot"
 OUTPUT_DIR="build"
 OUTPUT_HBI="${OUTPUT_DIR}/huesos.hbi"
+# Packaged kernel copy (stripped; see below). mkiso.sh boots this exact
+# file so the ISO kernel and the HBI kernel module stay byte-identical.
+KERNEL="${OUTPUT_DIR}/huesos-boot-${PROFILE}.packaged"
 
 mkdir -p "${OUTPUT_DIR}"
+
+if [[ ! -f "$KERNEL_SRC" ]]; then
+    echo "error: kernel not found at $KERNEL_SRC (run 'make build' first)" >&2
+    exit 1
+fi
+
+# Strip a copy of the kernel for packaging (the target binary keeps its
+# symbols for host-side debugging). A dev-profile kernel carries ~25 MiB
+# of DWARF/symtab that no loader maps, but the HBI module is loaded whole
+# into RAM by Limine and copied again into init's verified-HBI VMO — in a
+# 512 MiB debug boot that dead weight was the difference between a healthy
+# PMM plateau and spawn failures in the hsh pipeline (~2200 free frames).
+# The kernel loader and the PCR12 measurement only consume PT_LOAD
+# segments, so stripping changes neither boot nor measurement. Mirrors
+# strip_userspace_binary() in crates/huesos-kernel/build.rs (best-effort:
+# hosts without a strip tool package the unstripped copy with a warning).
+cp "$KERNEL_SRC" "$KERNEL"
+strip_packaged_kernel() {
+    local candidate="" libdir bin_dir name
+    if command -v llvm-strip >/dev/null 2>&1; then
+        candidate="$(command -v llvm-strip)"
+    elif command -v rustc >/dev/null 2>&1; then
+        libdir="$(rustc --print target-libdir 2>/dev/null || true)"
+        bin_dir="$(dirname "$libdir")/bin"
+        for name in llvm-strip llvm-strip.exe; do
+            if [[ -x "$bin_dir/$name" ]]; then
+                candidate="$bin_dir/$name"
+                break
+            fi
+        done
+    fi
+    if [[ -n "$candidate" ]] && "$candidate" "$KERNEL"; then
+        return 0
+    fi
+    if command -v strip >/dev/null 2>&1 && strip "$KERNEL"; then
+        return 0
+    fi
+    return 1
+}
+if ! strip_packaged_kernel; then
+    echo "[HBI] warning: no working strip tool; packaging unstripped kernel (debug boots carry extra DWARF in RAM)" >&2
+fi
+chmod +x "$KERNEL" 2>/dev/null || true
 
 # 1. Compile hbi-gen
 echo "[HBI] Building hbi-gen..."
