@@ -294,6 +294,18 @@ pub struct DriverManager {
     /// exactly once so the splash settles immediately instead of waiting out
     /// its 30-second timeout on a drive that will never mount this boot.
     storage_degraded_pending: bool,
+    /// `driver-manager:ready` upgrade already flushed to init. The
+    /// startup report is always `driver-manager:degraded` (no keyboard
+    /// source can be online before BOOTFS install launches the input
+    /// host), which settles init's driver-manager stage so the storage
+    /// stage — the very thing that brings the keyboard up — can run.
+    /// Once a keyboard source is actually online this latch flushes the
+    /// `ready` upgrade exactly once; init's routed-report handling
+    /// re-settles the stage to Done, so a healthy boot ends `ok`
+    /// instead of carrying a stale provisional `degraded` forever.
+    /// Headless boots (no input host) never flush it and stay honestly
+    /// degraded.
+    dm_ready_reported: bool,
     /// Highest storage-stage percentage already flushed to init.
     storage_progress_sent: u8,
     /// Highest storage-stage percentage already reported to init.
@@ -818,6 +830,7 @@ impl DriverManager {
             hxfs_generation: 0,
             hxfs_failed: false,
             storage_degraded_pending: false,
+            dm_ready_reported: false,
             hxfs_ready: false,
             storage_progress: 0,
             storage_progress_sent: 0,
@@ -1430,6 +1443,17 @@ impl DriverManager {
             #[cfg(feature = "hotplug-test")]
             self.poll_pci_hotplug_test();
             self.poll_quiesce(&init_bootstrap);
+            // Upgrade the provisional startup `driver-manager:degraded`
+            // report once a keyboard source is genuinely online (see
+            // `dm_ready_reported`). `poll_input_host` above runs first
+            // in the tick, so the flush happens the same iteration the
+            // registration lands — well inside init's storage-stage
+            // wait, whose routed-report branch re-settles the
+            // driver-manager stage to Done.
+            if !self.dm_ready_reported && self.keyboard_ready() {
+                let _ = init_bootstrap.write(b"driver-manager:ready");
+                self.dm_ready_reported = true;
+            }
             self.flush_storage_progress(&init_bootstrap);
             self.flush_installer_result(&init_bootstrap);
             self.wait_until_active(&init_bootstrap);

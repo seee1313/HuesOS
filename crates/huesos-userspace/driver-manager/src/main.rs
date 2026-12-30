@@ -58,6 +58,10 @@ pub extern "C" fn _start() -> ! {
     if manager.keyboard_ready() {
         let _ = bootstrap.write(b"driver-manager:ready");
     } else {
+        // Provisional: settles init's driver-manager stage so storage
+        // bring-up (which launches the input host) can run. The run
+        // loop upgrades this to `driver-manager:ready` once a keyboard
+        // source is online (supervisor `dm_ready_reported` latch).
         let _ = bootstrap.write(b"driver-manager:degraded");
     }
 
