@@ -15,6 +15,8 @@
 
 use alloc::collections::VecDeque;
 
+use crate::shadow_arena::ShadowArena;
+
 use huesos_pe::sys_abi::{
     BUS_INTERFACE_VERSION, PCI_COMMAND_BUS_MASTER, PCI_COMMAND_MEMORY_SPACE,
     PCI_COMMAND_REGISTER_OFFSET, PCI_CONFIGURATION_SPACE_SIZE, STATUS_ACCESS_DENIED,
@@ -212,6 +214,18 @@ pub enum ShadowOp {
     WdfBound {
         func_count: u32,
     },
+    /// portcls pin format committed (`PcRegisterSubdevice`, Phase 6).
+    /// Replay re-commits the format on the fresh pin.
+    AudioCommitFormat {
+        sample_rate_hz: u32,
+        channels: u8,
+        bits_per_sample: u8,
+    },
+    /// portcls volume/mute property set (Phase 6), percent×10.
+    AudioSetVolume {
+        volume_pct_x10: u32,
+        mute: bool,
+    },
 }
 
 /// A [`ShadowOp`] stamped with its journal sequence number and the lease
@@ -262,6 +276,25 @@ impl ShadowJournal {
             capacity,
             next_seq: 1,
             dropped_ops: 0,
+        }
+    }
+
+    /// Rebuild a journal from already-decoded entries (e.g. recovered
+    /// from the VMO arena after a guest died): sequence numbers are
+    /// preserved, `next_seq` resumes past the newest entry, and the
+    /// recorded eviction count carries over.
+    pub fn from_entries(entries: alloc::vec::Vec<JournaledOp>, dropped_ops: u64) -> Self {
+        let next_seq = entries
+            .iter()
+            .map(|e| e.seq.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        let capacity = entries.len().max(1);
+        Self {
+            ops: entries.into_iter().collect(),
+            capacity,
+            next_seq,
+            dropped_ops,
         }
     }
 
@@ -375,8 +408,17 @@ impl ShadowJournal {
     }
 }
 
+/// Where journal entries live: an in-memory FIFO (host tests and any
+/// in-process caller), or the zero-copy VMO arena the guest shim
+/// writes in place (the only backend that survives a guest `#PF`).
+#[derive(Debug)]
+enum ShadowBackend {
+    Memory(ShadowJournal),
+    Arena(ShadowArena<'static>),
+}
+
 /// Hal shim policy state for one sandbox.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct HalState {
     grant: Option<HalGrant>,
     revoked: bool,
@@ -384,7 +426,7 @@ pub struct HalState {
     memory_space: bool,
     allocated_vectors: u32,
     denied_ops: u64,
-    shadow: Option<ShadowJournal>,
+    shadow: Option<ShadowBackend>,
 }
 
 impl HalState {
@@ -405,7 +447,21 @@ impl HalState {
     /// [`HalState::take_shadow_journal`] first to preserve them across a
     /// crash/restart cycle.
     pub fn enable_shadow(&mut self, capacity: usize) {
-        self.shadow = Some(ShadowJournal::new(capacity));
+        self.shadow = Some(ShadowBackend::Memory(ShadowJournal::new(capacity)));
+    }
+
+    /// Live in the guest-mapped VMO arena instead: every recorded op is
+    /// written straight into `arena` (zero intermediate copy), so the
+    /// journal survives a hard guest fault for the parent to replay.
+    /// Returns `false` when the slice is too small for one slot.
+    pub fn enable_shadow_arena(&mut self, arena: &'static mut [u8]) -> bool {
+        match ShadowArena::new(arena) {
+            Some(arena) => {
+                self.shadow = Some(ShadowBackend::Arena(arena));
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn shadow_enabled(&self) -> bool {
@@ -416,20 +472,74 @@ impl HalState {
     /// journal is disabled).
     pub fn shadow_ops_len(&self) -> usize {
         match self.shadow.as_ref() {
-            Some(journal) => journal.len(),
+            Some(ShadowBackend::Memory(journal)) => journal.len(),
+            Some(ShadowBackend::Arena(arena)) => arena.committed_len(),
             None => 0,
         }
     }
 
+    /// `(total, bar_writes, net_ops)` over committed journal entries,
+    /// computed in place for either backend (no decode/copy needed).
+    pub fn shadow_stats(&self) -> (usize, usize, usize) {
+        match self.shadow.as_ref() {
+            Some(ShadowBackend::Memory(journal)) => {
+                let mut bar = 0usize;
+                let mut net = 0usize;
+                for entry in journal.iter() {
+                    match entry.op {
+                        ShadowOp::BarWrite { .. } => bar += 1,
+                        ShadowOp::NetSetMac { .. }
+                        | ShadowOp::NetSetMtu { .. }
+                        | ShadowOp::NetSetMulticast { .. }
+                        | ShadowOp::NetSetLink { .. }
+                        | ShadowOp::NetSetPacketFilter { .. }
+                        | ShadowOp::AudioCommitFormat { .. }
+                        | ShadowOp::AudioSetVolume { .. } => net += 1,
+                        _ => {}
+                    }
+                }
+                (journal.len(), bar, net)
+            }
+            Some(ShadowBackend::Arena(arena)) => arena.stats(),
+            None => (0, 0, 0),
+        }
+    }
+
+    /// Ops evicted since journal start (backend-dependent count).
+    pub fn shadow_dropped_ops(&self) -> u64 {
+        match self.shadow.as_ref() {
+            Some(ShadowBackend::Memory(journal)) => journal.dropped_ops(),
+            Some(ShadowBackend::Arena(arena)) => arena.dropped_ops(),
+            None => 0,
+        }
+    }
+
+    /// The in-memory journal, when the memory backend is active. The
+    /// arena backend has no `ShadowJournal` to lend — decode the VMO
+    /// instead (`decode_shadow_arena` / `take_shadow_journal`).
     pub fn shadow_journal(&self) -> Option<&ShadowJournal> {
-        self.shadow.as_ref()
+        match self.shadow.as_ref() {
+            Some(ShadowBackend::Memory(journal)) => Some(journal),
+            _ => None,
+        }
     }
 
     /// Detach the journal (e.g. the host extracts it right before killing
     /// a crashed host process). The journal remains fully replayable after
-    /// this `HalState` is torn down.
+    /// this `HalState` is torn down. For the arena backend this decodes
+    /// the committed entries into a plain [`ShadowJournal`].
     pub fn take_shadow_journal(&mut self) -> Option<ShadowJournal> {
-        self.shadow.take()
+        match self.shadow.take() {
+            Some(ShadowBackend::Memory(journal)) => Some(journal),
+            Some(ShadowBackend::Arena(arena)) => {
+                let dropped = arena.dropped_ops();
+                Some(ShadowJournal::from_entries(
+                    arena.snapshot_entries(),
+                    dropped,
+                ))
+            }
+            None => None,
+        }
     }
 
     /// Journal a class-stack config op (e.g. NDIS adapter state) into the
@@ -444,8 +554,14 @@ impl HalState {
             Some(g) => g.generation,
             None => return,
         };
-        if let Some(journal) = self.shadow.as_mut() {
-            journal.record(generation, op);
+        match self.shadow.as_mut() {
+            Some(ShadowBackend::Memory(journal)) => {
+                journal.record(generation, op);
+            }
+            Some(ShadowBackend::Arena(arena)) => {
+                arena.record(generation, op);
+            }
+            None => {}
         }
     }
 

@@ -24,9 +24,11 @@ extern crate alloc;
 pub mod hal;
 pub mod io;
 pub mod ndis;
+pub mod portcls;
 pub mod pool;
 pub mod registry;
 pub mod rtl;
+pub mod shadow_arena;
 pub mod sync_ke;
 
 #[cfg(test)]
@@ -43,7 +45,15 @@ pub use crate::hal::{
     BarGrant, BusInterfaceInfo, HalGrant, HalState, HalTransport, JournaledOp, PortGrant,
     ReplayReport, ShadowJournal, ShadowOp, SHADOW_JOURNAL_CAPACITY,
 };
+pub use crate::shadow_arena::{
+    decode_shadow_arena, shadow_arena_len, ShadowArena, ShadowArenaSnapshot,
+    SHADOW_ARENA_HEADER_BYTES, SHADOW_ARENA_MAGIC, SHADOW_ARENA_SLOT_BYTES, SHADOW_ARENA_VERSION,
+};
 use crate::io::IoState;
+pub use crate::portcls::{
+    AudioFrameSink, LoopbackPortCls, NullSink as PortClsNullSink, PortClsState, SubdeviceDesc,
+    WaveFormat as PortClsWaveFormat, KSSTATE_ACQUIRE, KSSTATE_PAUSE, KSSTATE_RUN, KSSTATE_STOP,
+};
 pub use crate::ndis::{
     FrameRing, NdisAdapterConfig, NdisState, NdisStats, NetStackBridge, PACKET_FILTER_BROADCAST,
     PACKET_FILTER_DIRECTED, PACKET_FILTER_MULTICAST, PACKET_FILTER_PROMISCUOUS,
@@ -1015,6 +1025,19 @@ impl SandboxRuntime {
     /// recovery replay; denied accesses never enter the log.
     pub fn hal_enable_shadow(&mut self, capacity: usize) {
         self.hal.enable_shadow(capacity);
+    }
+
+    /// Live the journal in a caller-owned arena instead (guest: the
+    /// VMO mapped at the journal VA, zero-copy). Returns `false` when
+    /// the slice is too small.
+    pub fn hal_enable_shadow_arena(&mut self, arena: &'static mut [u8]) -> bool {
+        self.hal.enable_shadow_arena(arena)
+    }
+
+    /// `(total, bar_writes, net_ops)` committed-entry counts for the
+    /// bugcheck report, computed in place on either backend.
+    pub fn hal_shadow_stats(&self) -> (usize, usize, usize) {
+        self.hal.shadow_stats()
     }
 
     /// Number of ops retained in the shadow journal (0 when disabled).
