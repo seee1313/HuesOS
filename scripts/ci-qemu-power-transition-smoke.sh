@@ -196,7 +196,17 @@ wait_serial_count("[hsh] interactive prompt ready", 2)
 time.sleep(0.5)
 
 # 3. Type `poweroff` in Boot #2 hsh and let QEMU exit naturally via ACPI S5.
-send_line("poweroff\n")
+try:
+    send_line("poweroff\n")
+except (ConnectionResetError, BrokenPipeError):
+    # The guest can complete the whole orderly poweroff (checkpoint,
+    # quiesce, S5) between the \n key-down and key-up events, exiting
+    # QEMU while keystrokes are still in flight. That natural exit is
+    # the success case; the shell side verifies the QEMU process
+    # really exited, and the serial gates still require every marker
+    # up to "[shutdown] all CPUs halted; entering ACPI S5 power-off",
+    # so a QEMU death for any other reason still fails the job.
+    pass
 wait_serial_count("[init] terminal requested orderly shutdown", 1)
 qmp.close()
 PY
