@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "huesos-test-wifi"
+version = "0.1.0"
+edition = "2021"
+
+# Clean-room KMDF-shaped Wi-Fi test fixture: compiled to a PE32+
+# `.sys` by the kernel build.rs (same recipe as huesos-test-drv),
+# imported into a bundle, and staged in BOOTFS when
+# HUESOS_WIN64_WIFI_SMOKE=1 selects it instead of the ethernet
+# fixture. Guest test program, not OS surface.
+
+[lib]
+crate-type = ["lib"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

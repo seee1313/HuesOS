@@ -117,33 +117,6 @@ if [[ "${HUESOS_NO_SND:-0}" != "1" ]] && qemu-system-x86_64 -device help 2>/dev/
     )
 fi
 
-set +e
-timeout "${timeout_seconds}s" qemu-system-x86_64 \
-    -machine q35 -cpu qemu64 -smp "$cpus" -m 512M \
-    -bios third_party/ovmf/OVMF.fd -cdrom build/huesos.iso \
-    "${nvme_args[@]}" \
-    "${win64_args[@]}" \
-    "${snd_args[@]}" \
-    -netdev user,id=n0 \
-    -device virtio-net-pci,netdev=n0,disable-legacy=off,disable-modern=on \
-    -display none -serial "file:$log" \
-    -no-reboot -no-shutdown
-status=$?
-set -e
-
-# A healthy OS intentionally keeps running, so timeout(1)'s 124 is expected.
-if [[ "$status" != 0 && "$status" != 124 ]]; then
-    echo "QEMU exited unexpectedly with status $status" >&2
-    annotate_verdict "QEMU exited unexpectedly with status $status"
-    tail -200 "$log" >&2 || true
-    exit 1
-fi
-if grep -q 'KERNEL PANIC' "$log"; then
-    echo "kernel panic detected" >&2
-    annotate_verdict "kernel panic detected"
-    tail -200 "$log" >&2
-    exit 1
-fi
 # Require stable markers for the full happy-path boot chain, from bootloader
 # through the terminal shell. These checks catch stalled service launches.
 # Ring-3 and kernel serial writes can interleave on SMP. Check ACPI validation
@@ -291,6 +264,68 @@ if [[ -n "${HUESOS_SMOKE_NVME:-}" ]]; then
     )
 fi
 
+
+boot_markers_complete() {
+    local marker
+    for marker in "${required[@]}"; do
+        grep -Fq "$marker" "$log" || return 1
+    done
+    return 0
+}
+
+# Run QEMU in the background and poll the serial log. A healthy boot used
+# to burn the entire budget even after every marker had printed (the guest
+# never shuts down), which left the tightest matrix cells (debug, smp=8, on
+# a loaded runner) no headroom for slow-boot variance: the marker they were
+# killed waiting for was often the very next line (netctl + ping). Stop the
+# guest as soon as the marker set is complete; the checks below still run
+# against the final log, so the verdict is unchanged.
+qemu-system-x86_64 \
+    -machine q35 -cpu qemu64 -smp "$cpus" -m 512M \
+    -bios third_party/ovmf/OVMF.fd -cdrom build/huesos.iso \
+    "${nvme_args[@]}" \
+    "${win64_args[@]}" \
+    "${snd_args[@]}" \
+    -netdev user,id=n0 \
+    -device virtio-net-pci,netdev=n0,disable-legacy=off,disable-modern=on \
+    -display none -serial "file:$log" \
+    -no-reboot -no-shutdown &
+qemu_pid=$!
+smoke_deadline=$((SECONDS + timeout_seconds))
+smoke_killed=0
+while kill -0 "$qemu_pid" 2>/dev/null; do
+    if boot_markers_complete; then
+        smoke_killed=1
+        break
+    fi
+    if (( SECONDS >= smoke_deadline )); then
+        smoke_killed=1
+        break
+    fi
+    sleep 1
+done
+if kill -0 "$qemu_pid" 2>/dev/null; then
+    kill "$qemu_pid" 2>/dev/null || true
+fi
+status=0
+wait "$qemu_pid" || status=$?
+
+# QEMU exiting on its own is never healthy here (-no-reboot -no-shutdown
+# and the guest has no shutdown path on the happy path). When the poll
+# loop stopped the guest (budget spent or markers complete), `status` is
+# our own SIGTERM and the marker checks below are the verdict.
+if [[ "$smoke_killed" != 1 && "$status" != 0 ]]; then
+    echo "QEMU exited unexpectedly with status $status" >&2
+    annotate_verdict "QEMU exited unexpectedly with status $status"
+    tail -200 "$log" >&2 || true
+    exit 1
+fi
+if grep -q 'KERNEL PANIC' "$log"; then
+    echo "kernel panic detected" >&2
+    annotate_verdict "kernel panic detected"
+    tail -200 "$log" >&2
+    exit 1
+fi
 for marker in "${required[@]}"; do
     if ! grep -Fq "$marker" "$log"; then
         echo "missing boot marker: $marker" >&2

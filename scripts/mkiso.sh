@@ -55,6 +55,12 @@ rm -rf "$ISO_DIR"
 mkdir -p "$ISO_DIR/boot/limine"
 mkdir -p "$ISO_DIR/EFI/BOOT"
 
+# Boot the same stripped copy mkhbi.sh embedded as the HBI kernel module
+# (byte-identical to the measured/signed module; see scripts/mkhbi.sh).
+PACKAGED_KERNEL="build/huesos-boot-${PROFILE}.packaged"
+if [[ -f "$PACKAGED_KERNEL" ]]; then
+    KERNEL="$PACKAGED_KERNEL"
+fi
 cp "$KERNEL" "$ISO_DIR/boot/huesos-boot"
 cp "build/huesos.hbi" "$ISO_DIR/boot/huesos.hbi"
 KERNEL_B2="$(b2sum "$ISO_DIR/boot/huesos-boot" | awk '{print $1}')"

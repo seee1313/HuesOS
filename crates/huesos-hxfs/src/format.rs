@@ -146,8 +146,14 @@ pub const BLOCK_TYPE_ALLOCATION_TREE_LEAF: u32 = 23;
 pub const ALLOC_TREE_ROOT_MAGIC: u32 = 0x414c_4c54; // "ALLT"
 /// Version of the allocation tree root payload.
 pub const ALLOC_TREE_ROOT_VERSION: u32 = 1;
-/// Number of allocation records a leaf block holds (`4056 / 32`).
-pub const ALLOC_LEAF_RECORDS: usize = 126;
+/// Number of allocation records a leaf block holds. Sized against
+/// the encrypted-metadata plaintext capacity (4028 = nonce+tag
+/// smaller than the plain 4056 payload): `4028 / 32` leaves the
+/// 16-byte count prefix of the single-block form inside capacity
+/// too (`16 + 125 * 32 = 4016`). A full leaf used to carry
+/// `126 * 32 = 4032` payload bytes, which the AES-GCM metadata
+/// envelope rejected on encrypted volumes.
+pub const ALLOC_LEAF_RECORDS: usize = 125;
 /// Maximum allocation records on a volume (one root + leaves).
 pub const ALLOC_TREE_MAX_RECORDS: usize = ALLOC_LEAF_RECORDS * ALLOC_LEAF_RECORDS;
 
@@ -161,8 +167,11 @@ pub const BLOCK_TYPE_REFCOUNT_TREE_LEAF: u32 = 25;
 pub const REFCOUNT_TREE_ROOT_MAGIC: u32 = 0x5245_4652; // "REFR"
 /// Version of the refcount tree root payload.
 pub const REFCOUNT_TREE_ROOT_VERSION: u32 = 1;
-/// Number of refcount records a leaf holds (`4056 / 24`).
-pub const REFCOUNT_LEAF_RECORDS: usize = 169;
+/// Number of refcount records a leaf holds (`4028 / 24`, the
+/// encrypted-metadata plaintext capacity; see
+/// [`ALLOC_LEAF_RECORDS`]). `16 + 167 * 24 = 4024` keeps the
+/// single-block prefix form in capacity as well.
+pub const REFCOUNT_LEAF_RECORDS: usize = 167;
 
 /// Metadata block type: backref tree ROOT (Stage E scaling).
 pub const BLOCK_TYPE_BACKREF_TREE_ROOT: u32 = 26;
@@ -174,8 +183,11 @@ pub const BLOCK_TYPE_BACKREF_TREE_LEAF: u32 = 27;
 pub const BACKREF_TREE_ROOT_MAGIC: u32 = 0x4241_434b; // "BACK"
 /// Version of the backref tree root payload.
 pub const BACKREF_TREE_ROOT_VERSION: u32 = 1;
-/// Number of backref records a leaf holds (`4056 / 40`).
-pub const BACKREF_LEAF_RECORDS: usize = 101;
+/// Number of backref records a leaf holds (`4028 / 40`, the
+/// encrypted-metadata plaintext capacity; see
+/// [`ALLOC_LEAF_RECORDS`]). `16 + 100 * 40 = 4016` keeps the
+/// single-block prefix form in capacity as well.
+pub const BACKREF_LEAF_RECORDS: usize = 100;
 
 /// Metadata block type: Hxblob index tree ROOT (Phase-2 packages).
 ///

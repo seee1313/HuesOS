@@ -222,7 +222,8 @@ const ALL_VMAR_FLAGS: u32 = vmar_flags::READ
     | vmar_flags::WRITE
     | vmar_flags::EXECUTE
     | vmar_flags::USER
-    | vmar_flags::SPECIFIC;
+    | vmar_flags::SPECIFIC
+    | vmar_flags::PROTECTION_KEY_MASK;
 
 /// Map a VMO into a process VMAR at a fixed userspace address.
 ///
@@ -652,6 +653,17 @@ fn page_flags_from_vmar_flags(flags: u32) -> Result<PageTableFlags, ErrorCode> {
     }
     if flags & vmar_flags::EXECUTE == 0 {
         pt_flags |= PageTableFlags::NO_EXECUTE;
+    }
+    // Phase 3b: protection-key domain into PTE bits 62:59. Installed
+    // only when the kernel enabled PKU; with CR4.PKE off those bits
+    // are reserved, so the fallback keeps every mapping at key 0.
+    // (VmarProtect recomputes flags through this fn too: a protect
+    // without a key field re-keys to 0 — jail mappings are not
+    // protected after creation, and re-keying deliberately mirrors
+    // the flag word the caller asked for.)
+    let key = u64::from(vmar_flags::protection_key_of(flags));
+    if key != 0 && huesos_arch::cpu::pke_enabled() {
+        pt_flags |= PageTableFlags::from_bits_truncate(key << 59);
     }
     Ok(pt_flags)
 }

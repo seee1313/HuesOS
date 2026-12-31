@@ -14,6 +14,13 @@
 #     hardware paths. Both finish with a graceful KeBugCheckEx; a second
 #     scenario dereferences an unmapped address (guest-only #PF).
 #
+# `HUESOS_WIFI_SMOKE=1` swaps the staged fixture bundle for the
+# KMDF-shaped Wi-Fi one (`huesos-test-wifi`, build.rs env): the dm
+# parent then proves the `WdfVersionBind` function-table bind +
+# OID_802_11 sequence ending in bugcheck 0xE2000010 (p1=0xab) with
+# journaled WDF/SSID class ops and no BAR/RX traffic. Bundle asserts
+# below switch on the mode; synthetic/init asserts are shared.
+#
 # The dm-spawned parent additionally runs the Phase-4 bundle scenario
 # FIRST over the real bridges: driver-manager verifies the staged
 # clean-room `huesos-test-drv.sys` bundle (SHA-256 pin + generated
@@ -42,6 +49,10 @@ mkdir -p "$artifact_dir"
 export ARTIFACT_DIR="$artifact_dir"
 
 export HUESOS_WIN64_SMOKE=1
+wifi_mode="${HUESOS_WIFI_SMOKE:-0}"
+if [ "$wifi_mode" = "1" ]; then
+    export HUESOS_WIN64_WIFI_SMOKE=1
+fi
 
 set +e
 bash "$(dirname "$0")/ci-qemu-smoke.sh" \
@@ -110,27 +121,39 @@ if ! grep -q 'bridged net-service <-> driver-host-win64' "$log"; then
     exit 1
 fi
 if ! grep -Eq 'WIN64BUGCHECK code=3774873601 .* rx_frames=1 mode=real' "$log" && \
-   ! grep -Eq 'WIN64BUGCHECK code=3774873616 .* rx_frames=1 mode=real' "$log"; then
+   ! grep -Eq 'WIN64BUGCHECK code=3774873616 .* rx_frames=1 mode=real' "$log" && \
+   ! grep -Eq 'WIN64BUGCHECK code=3791650832 .* mode=real' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: missing real-mode bugcheck report (mode=real)"
     dump_win64_lines
     exit 1
 fi
 
-# Bundle end to end: dm verified the staged clean-room miniport bundle
+# Bundle end to end: dm verified the staged clean-room fixture bundle
 # (SHA-256 pin) and forwarded sys + HIVE to the win64 host, whose guest
-# reached the bundle happy-path bugcheck with BAR + net-class journal
-# ops over the real bridges.
-if ! grep -q 'win64 bundle huesostestdrv verified' "$log"; then
+# reached the bundle happy-path bugcheck. Ethernet fixture: BAR + net
+# journal ops + ARP rx over the real bridges. Wi-Fi fixture: WDF bind
+# + desired-SSID journal ops, no BAR/RX by design.
+bundle_id="huesostestdrv"
+if [ "$wifi_mode" = "1" ]; then
+    bundle_id="huesostestwifi"
+fi
+if ! grep -q "win64 bundle $bundle_id verified" "$log"; then
     annotate error "ci-qemu-win64-host-smoke: driver-manager did not verify the test-driver bundle"
     dump_win64_lines
     exit 1
 fi
-if ! grep -q 'win64 bundle huesostestdrv forwarded' "$log"; then
+if ! grep -q "win64 bundle $bundle_id forwarded to driver-host-win64 for device 8086:10d3" "$log"; then
     annotate error "ci-qemu-win64-host-smoke: driver-manager did not forward the test-driver bundle"
     dump_win64_lines
     exit 1
 fi
-if ! grep -Eq 'WIN64BUGCHECK code=3774873616 journal_ops=[1-9][0-9]* bar_ops=[1-9][0-9]* net_ops=[1-9][0-9]* echoed=[0-9]+ rx_frames=1 mode=real' "$log"; then
+if [ "$wifi_mode" = "1" ]; then
+    if ! grep -Eq 'WIN64BUGCHECK code=3791650832 journal_ops=[1-9][0-9]* bar_ops=0 net_ops=[0-9]+ echoed=0 rx_frames=0 mode=real .* p1=0xab' "$log"; then
+        annotate error "ci-qemu-win64-host-smoke: missing wifi bundle happy-path bugcheck report"
+        dump_win64_lines
+        exit 1
+    fi
+elif ! grep -Eq 'WIN64BUGCHECK code=3774873616 journal_ops=[1-9][0-9]* bar_ops=[1-9][0-9]* net_ops=[1-9][0-9]* echoed=[0-9]+ rx_frames=1 mode=real' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: missing bundle happy-path bugcheck report"
     dump_win64_lines
     exit 1

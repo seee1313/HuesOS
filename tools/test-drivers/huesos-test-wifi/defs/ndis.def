@@ -1,0 +1,4 @@
+LIBRARY "ndis.sys"
+EXPORTS
+NdisOidRequest
+NdisOidSet

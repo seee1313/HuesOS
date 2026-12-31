@@ -3366,9 +3366,15 @@ impl<
         )?;
         let record_count = shape.record_count;
         let metadata_span = shape.total_blocks;
-        let target_start_lba = self
-            .take_free_blocks(metadata_span)
-            .unwrap_or(self.next_lba);
+        // The append fallback must clear EVERY block already handed
+        // out, not just `next_lba`: after a publish that placed its
+        // metadata in a low reclaimed run, `next_lba` was reset to
+        // that run's end, below live extents and pool ranges.
+        // `append_frontier` recomputes the safe frontier.
+        let target_start_lba = match self.take_free_blocks(metadata_span) {
+            Some(start) => start,
+            None => self.append_frontier(),
+        };
         let object_table_lba = target_start_lba
             .checked_add(u64::try_from(live_objects).map_err(|_| HxfsError::NoSpace)?)
             .and_then(|value| value.checked_add(object_leaf_blocks as u64))
@@ -3731,6 +3737,13 @@ impl<
             }
             slot += 1;
         }
+        // Plain assignment (not a high-water max): `next_lba` is
+        // the end of the journal this checkpoint just wrote, and
+        // the churn steady-state depends on appends folding back
+        // into reclaimed low runs. Safety does NOT rest on this
+        // value: every append path goes through `append_frontier`,
+        // which also clears live extents and pool/pending ranges
+        // that may sit above a rolled-back `next_lba`.
         self.next_lba = journal_end_lba;
         // The checkpoint that dropped the last reference to these
         // blocks is now durable, so they are safe to hand out again
@@ -5370,6 +5383,49 @@ impl<
     /// loud `Unsupported` failure, which made media files,
     /// archives and already-compressed data unwritable on
     /// encrypted volumes.
+    /// The first block the append frontier may hand out.
+    ///
+    /// `next_lba` alone is NOT a safe append frontier: at the end
+    /// of a publish whose metadata region landed in a low
+    /// reclaimed run, `next_lba` is rolled back to that run's
+    /// `journal_end_lba`, which can sit BELOW blocks already handed
+    /// out -- live data extents from earlier bump allocations,
+    /// ranges sitting in the free pool, and retired regions
+    /// quarantined in `pending_free`. A later append at the rolled
+    /// -back frontier overwrote a live file's data block with the
+    /// new metadata region (root directory block first, so the
+    /// victim file read back as directory entries -- surf's
+    /// downloaded page came back as `blobs`/`etc`/`var` entries and
+    /// the xHCI smoke timed out). The safe frontier is one past
+    /// the highest block any of those structures touches.
+    fn append_frontier(&self) -> u64 {
+        let mut frontier = self.next_lba;
+        for entry in self.extents.iter().flatten() {
+            if entry.extent.flags & EXTENT_FLAG_HOLE == 0 {
+                frontier = frontier.max(
+                    entry
+                        .extent
+                        .physical_block
+                        .saturating_add(u64::from(entry.extent.block_count)),
+                );
+            }
+        }
+        for range in self
+            .free_space
+            .iter()
+            .flatten()
+            .chain(self.pending_free.iter().flatten())
+        {
+            frontier = frontier.max(range.end_block());
+        }
+        for pinned in self.snapshot_refs.records().iter().flatten() {
+            if pinned.refcount > 0 && pinned.block_count > 0 {
+                frontier = frontier.max(pinned.start_block.saturating_add(pinned.block_count));
+            }
+        }
+        frontier
+    }
+
     /// Reserve `count` physical blocks for file data and report the
     /// generation to seal them under.
     ///
@@ -5393,8 +5449,8 @@ impl<
         if let Some(start) = self.take_free_blocks(count) {
             return Ok((start, self.block_generation(start)));
         }
-        let start = self.next_lba;
-        self.next_lba = self.next_lba.checked_add(count).ok_or(HxfsError::NoSpace)?;
+        let start = self.append_frontier();
+        self.next_lba = start.checked_add(count).ok_or(HxfsError::NoSpace)?;
         Ok((start, self.block_generation(start)))
     }
 
@@ -5674,13 +5730,24 @@ impl<
             }
             i += 1;
         }
-        // Merge adjacent runs.
+        // Merge adjacent AND overlapping runs. Overlaps arise when a
+        // retired metadata region is quarantined again by a later
+        // checkpoint whose retired span covers blocks an earlier
+        // promotion already returned to the pool (the punch-out in
+        // `free_retired_metadata` excludes live extents, so an
+        // overlapping duplicate can only cover blocks that are
+        // still free). Leaving both ranges in the pool would hand
+        // the same blocks out twice -- once as a data extent and
+        // once as the next metadata region.
         let mut index = 0usize;
         while index + 1 < write {
             let merged = match (self.free_space[index], self.free_space[index + 1]) {
-                (Some(a), Some(b)) if a.end_block() == b.start_block => Some(FreeRange {
+                (Some(a), Some(b)) if b.start_block <= a.end_block() => Some(FreeRange {
                     start_block: a.start_block,
-                    block_count: a.block_count.saturating_add(b.block_count),
+                    block_count: a
+                        .end_block()
+                        .max(b.end_block())
+                        .saturating_sub(a.start_block),
                 }),
                 _ => None,
             };

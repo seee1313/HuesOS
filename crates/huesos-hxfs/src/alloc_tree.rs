@@ -117,9 +117,37 @@ impl<const N: usize> AllocationBtree<N> {
             }
             index += 1;
         }
-        let slot = free.ok_or(AllocTreeError::Full)?;
+        let mut slot = free.ok_or(AllocTreeError::Full)?;
         self.records[slot] = Some(record);
-        self.sort();
+        // Bubble into start_block-sorted position (holes from
+        // free/release paths are tolerated the same way as in
+        // RefcountBtree::insert); a full exchange sort per insert
+        // made bulk allocation-tree builds cubic.
+        while slot > 0 {
+            match self.records[slot - 1] {
+                None => {
+                    self.records[slot - 1] = Some(record);
+                    self.records[slot] = None;
+                    slot -= 1;
+                }
+                Some(left) if left.start_block > record.start_block => {
+                    self.records[slot] = Some(left);
+                    self.records[slot - 1] = Some(record);
+                    slot -= 1;
+                }
+                _ => break,
+            }
+        }
+        while slot + 1 < self.records.len() {
+            match self.records[slot + 1] {
+                Some(right) if right.start_block < record.start_block => {
+                    self.records[slot] = Some(right);
+                    self.records[slot + 1] = Some(record);
+                    slot += 1;
+                }
+                _ => break,
+            }
+        }
         Ok(())
     }
 

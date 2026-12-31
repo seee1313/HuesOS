@@ -48,6 +48,12 @@ pub struct Context {
     /// Optional 64-byte-aligned kernel virtual address of this task's SIMD
     /// (`XSAVE64` / `FXSAVE64`) save area, or `0` for pure kernel/idle tasks.
     pub simd_addr: u64,
+    /// Per-thread x86 `PKRU` (protection-key rights, Phase 3b task
+    /// context). Saved/restored around the switch in the wrapper
+    /// below; the XSAVE operand mask excludes the PKRU component, so
+    /// this field is the single source of truth. 0 = all keys allowed
+    /// (every kernel task and every non-jail user thread).
+    pub pkru: u32,
 }
 
 impl Context {
@@ -61,6 +67,7 @@ impl Context {
             fs_base: 0,
             gs_base: 0,
             simd_addr: 0,
+            pkru: 0,
         }
     }
 
@@ -73,6 +80,7 @@ impl Context {
             fs_base: 0,
             gs_base: 0,
             simd_addr: 0,
+            pkru: 0,
         }
     }
 
@@ -118,6 +126,7 @@ impl Context {
             fs_base: 0,
             gs_base: 0,
             simd_addr: 0,
+            pkru: 0,
         }
     }
 }
@@ -218,6 +227,14 @@ pub unsafe fn context_switch(old: *mut Context, new: *const Context) {
     // SAFETY: the caller provides the context pointer and interrupt contracts;
     // the wrapper has additionally verified the lock-rank invariant.
     unsafe {
+        // PKRU (Phase 3b): snapshot the outgoing thread's rights
+        // before any XSAVE, restore the incoming thread's after
+        // XRSTOR (order matters only if the operand mask ever grows
+        // the PKRU component — today it excludes it, and this field
+        // wins deterministically). Both are gated no-ops without PKU.
+        if super::cpu::pke_enabled() {
+            (*old).pkru = super::cpu::read_pkru();
+        }
         let old_simd = (*old).simd_addr;
         if old_simd != 0 && (old_simd & 63) == 0 {
             if super::cpu::xsave_enabled() {
@@ -272,6 +289,9 @@ pub unsafe fn context_switch(old: *mut Context, new: *const Context) {
             }
         }
 
+        if super::cpu::pke_enabled() {
+            super::cpu::write_pkru((*new).pkru);
+        }
         let cpu_idx = if crate::cpu_local::has_cpu_locals() {
             crate::cpu_local::current_cpu_index()
         } else {

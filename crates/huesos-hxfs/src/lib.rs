@@ -3716,6 +3716,273 @@ fn stage_e_16mib_file_uses_extent_tree_and_round_trips() {
     let _ = expected;
 }
 
+/// Regression: `publish_checkpoint` over a multi-leaf allocation /
+/// refcount / backref tree set on an ENCRYPTED volume must succeed.
+///
+/// The multi-block leaf builders slice full-leaf payloads
+/// (`*_LEAF_RECORDS * record_bytes`), and those constants used to be
+/// sized against the plain payload capacity (4056) instead of the
+/// encrypted-metadata plaintext capacity (4028): a full allocation
+/// leaf carried 4032 payload bytes, the AES-GCM metadata envelope
+/// rejected it, and the checkpoint failed with `BadBlock` — but only
+/// once a file pushed the volume past ~125 extents (the on-target
+/// Stage E probe writes 4096). The plain-volume Stage E test above
+/// cannot see this. 512 extents crosses the alloc (125), refcount
+/// (167) and backref (100) leaf thresholds alike.
+// The helpers this test uses (RecordingStore, build_seeded_boot_image,
+// synthetic_key) are all `crypto-aes-gcm`-gated, so the test is too --
+// otherwise `cargo check --tests` in a no-crypto configuration fails.
+#[cfg(feature = "crypto-aes-gcm")]
+#[test]
+fn encrypted_checkpoint_with_many_extents_publishes() {
+    use crate::fixed_writer::FixedHxfsWriter;
+    use crate::reader::SliceBlockReader;
+    use crate::recovery::BlockStore;
+    use crate::writer::VecBlockStore;
+    use alloc::vec;
+
+    const CHUNKS: usize = 512;
+    let policies = [crate::synthetic_key::encryption_policy()];
+    let comps = [crate::synthetic_key::compression_policy()];
+    let boot_image = build_seeded_boot_image(true, crate::synthetic_key::COMPRESSION_POLICY_ID);
+    let mut store = RecordingStore::new(VecBlockStore::with_blocks(48 * 1024));
+    let boot_blocks = (boot_image.len() / BLOCK_SIZE) as u32;
+    if let Err(e) = store.write_blocks(0, boot_blocks, &boot_image) {
+        assert!(false, "boot write must succeed: {:?}", e);
+        return;
+    }
+    let Ok(mut writer) = FixedHxfsWriter::<RecordingStore, 62, 128, 4200>::mount_with_policies(
+        store,
+        &policies,
+        &comps,
+        Some(&crate::synthetic_key::VOLUME_KEY),
+    ) else {
+        assert!(false, "writer mount must succeed");
+        return;
+    };
+    let root = writer.root_directory();
+    let file = match writer.open_child_file(root, crate::synthetic_key::SEED_FILE_NAME) {
+        Ok(f) => f,
+        Err(e) => {
+            assert!(false, "open_child_file must succeed: {:?}", e);
+            return;
+        }
+    };
+    let mut index = 0usize;
+    while index < CHUNKS {
+        let mut chunk = [0u8; BLOCK_SIZE];
+        fill_compressible_chunk(&mut chunk, index);
+        if let Err(e) = writer.write_file_at(file, (index * BLOCK_SIZE) as u64, &chunk) {
+            assert!(false, "write_file_at {index} must succeed: {:?}", e);
+            return;
+        }
+        index += 1;
+    }
+    if let Err(e) = writer.publish_checkpoint() {
+        assert!(false, "publish_checkpoint must succeed: {:?}", e);
+        return;
+    }
+    let store = writer.into_store();
+    let image = store.inner.image().to_vec();
+    // Reader round-trip with the same key context.
+    let reader = SliceBlockReader::new(&image);
+    let Ok(mut fs) = Hxfs::mount_with_policies(
+        reader,
+        &policies,
+        &comps,
+        Some(&crate::synthetic_key::VOLUME_KEY),
+    ) else {
+        assert!(false, "remount must succeed");
+        return;
+    };
+    let file = match fs.open_path("/seed.bin") {
+        Ok(f) => f,
+        Err(e) => {
+            assert!(false, "open_path must succeed: {:?}", e);
+            return;
+        }
+    };
+    let mut buf = vec![0u8; CHUNKS * BLOCK_SIZE];
+    match fs.read_file(file, &mut buf) {
+        Ok(n) => assert_eq!(n, CHUNKS * BLOCK_SIZE, "read length must match"),
+        Err(e) => {
+            assert!(false, "read_file must succeed: {:?}", e);
+            return;
+        }
+    }
+    let mut pos = 0usize;
+    let mut chunk_index = 0usize;
+    while pos < buf.len() {
+        let mut want = [0u8; BLOCK_SIZE];
+        fill_compressible_chunk(&mut want, chunk_index);
+        if buf[pos..pos + BLOCK_SIZE] != want[..] {
+            assert!(false, "byte mismatch at block {chunk_index}");
+            return;
+        }
+        pos += BLOCK_SIZE;
+        chunk_index += 1;
+    }
+}
+
+/// Regression: repeated checkpoints must never overwrite a live
+/// data extent with metadata.
+///
+/// `next_lba` used to be reassigned to `journal_end_lba` at the end
+/// of every publish. When a checkpoint's metadata region was placed
+/// in a low reclaimed run, `journal_end_lba` landed BELOW blocks
+/// already handed out (live extents allocated by earlier bump
+/// allocations, and retired-region gaps sitting in the free pool).
+/// A later publish then used the rolled-back `next_lba` as its
+/// append frontier and wrote the new metadata region -- root
+/// directory block first -- over a live file's data block. On
+/// target this surfaced as surf's downloaded page reading back as
+/// HXFS directory bytes (`blobs`, `etc`, ... entries) and the
+/// xHCI smoke timing out. The sequence below mirrors a boot:
+/// hived persists, package blobs land, surf writes history and a
+/// download, then more files are created across further
+/// checkpoints. Every watched file is byte-checked after every
+/// publish.
+#[test]
+fn repeated_checkpoints_preserve_live_extents() {
+    use crate::fixed_writer::FixedHxfsWriter;
+    use crate::recovery::BlockStore;
+    use crate::writer::{HxfsWriter, VecBlockStore};
+    use alloc::vec;
+
+    macro_rules! must {
+        ($e:expr, $label:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => {
+                    assert!(false, "{} must succeed: {:?}", $label, e);
+                    return;
+                }
+            }
+        };
+    }
+    fn check_all(
+        fs: &mut FixedHxfsWriter<VecBlockStore, 62, 128, 4200>,
+        watched: &[(alloc::string::String, Vec<u8>)],
+        label: &str,
+    ) {
+        for (path, want) in watched {
+            let file = match fs.open_path(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    assert!(false, "{label}: open {path} must succeed: {e:?}");
+                    return;
+                }
+            };
+            let mut buf = vec![0u8; want.len()];
+            match fs.read_file_at(file, 0, &mut buf) {
+                Ok(n) => {
+                    assert_eq!(n, want.len(), "{label}: {path} length");
+                    assert_eq!(&buf, want, "{label}: {path} content");
+                }
+                Err(e) => {
+                    assert!(false, "{label}: read {path} must succeed: {e:?}");
+                    return;
+                }
+            }
+        }
+    }
+
+    // Seed a plain volume through the writer (the same shape the
+    // fixed_writer churn tests mount) so this test depends on no
+    // `crypto-aes-gcm`-gated helpers and runs in every feature
+    // configuration -- the frontier invariant is feature-independent.
+    let Ok(mut seed) = HxfsWriter::new([0x11u8; 16], [0x22u8; 16]) else {
+        assert!(false, "seed writer must initialize");
+        return;
+    };
+    if seed.create_file("/seed.txt", b"seed").is_err() || seed.commit().is_err() {
+        assert!(false, "seed commit must succeed");
+        return;
+    }
+    let mut store = VecBlockStore::with_blocks(48 * 1024);
+    let boot_blocks = (seed.image().len() / BLOCK_SIZE) as u32;
+    if let Err(e) = store.write_blocks(0, boot_blocks, seed.image()) {
+        assert!(false, "boot write must succeed: {:?}", e);
+        return;
+    }
+    let Ok(mut fs) = FixedHxfsWriter::<VecBlockStore, 62, 128, 4200>::mount(store) else {
+        assert!(false, "writer mount must succeed");
+        return;
+    };
+    let mut watched: Vec<(alloc::string::String, Vec<u8>)> = Vec::new();
+
+    // Hived boot sequence: tmp file, publish, rename, publish.
+    must!(fs.mkdir_path("/etc"), "mkdir /etc");
+    must!(fs.mkdir_path("/etc/hives"), "mkdir /etc/hives");
+    let f = must!(
+        fs.create_file_path("/etc/hives/services.hcr.tmp"),
+        "create tmp"
+    );
+    let hived_bytes = vec![7u8; 2204];
+    must!(fs.write_file_at_preserve(f, 0, &hived_bytes), "write tmp");
+    watched.push(("/etc/hives/services.hcr.tmp".into(), hived_bytes.clone()));
+    must!(fs.publish_checkpoint(), "publish hived 1");
+    check_all(&mut fs, &watched, "hived publish 1");
+    must!(
+        fs.rename_path("/etc/hives/services.hcr.tmp", "/etc/hives/services.hcr"),
+        "rename tmp"
+    );
+    watched[0].0 = "/etc/hives/services.hcr".into();
+    must!(fs.publish_checkpoint(), "publish hived 2");
+    check_all(&mut fs, &watched, "hived publish 2");
+
+    // Package-probe style blob puts (create the blobs/ dir + trees).
+    // `put_blob` is hxblob-gated; the publish pattern that matters
+    // for the frontier invariant is exercised either way.
+    #[cfg(feature = "hxblob")]
+    {
+        for i in 0..4u8 {
+            let payload = vec![i.wrapping_mul(31).wrapping_add(5); 1024 + 137 * i as usize];
+            must!(fs.put_blob(&payload), "put_blob");
+        }
+    }
+    must!(fs.publish_checkpoint(), "publish blobs");
+    check_all(&mut fs, &watched, "blob publish");
+
+    // Surf history writes.
+    for name in ["history.tsv", "bookmarks.tsv"] {
+        let data = vec![b'x'; 300];
+        let path = alloc::format!("/etc/{name}");
+        let f = must!(fs.create_file_path(&path), "create history");
+        must!(fs.write_file_at_preserve(f, 0, &data), "write history");
+        watched.push((path, data));
+        must!(fs.publish_checkpoint(), "publish history");
+        check_all(&mut fs, &watched, "history publish");
+    }
+
+    // Surf download + fsync.
+    must!(fs.mkdir_path("/var"), "mkdir /var");
+    must!(fs.mkdir_path("/var/downloads"), "mkdir downloads");
+    let html: &[u8] = b"<html><head><title>Target</title></head><body><p>SURF_USB_MOUSE_CLICK_OK</p></body></html>\n";
+    let f = must!(
+        fs.create_file_path("/var/downloads/mtarget.html"),
+        "create mtarget"
+    );
+    must!(fs.write_file_at_preserve(f, 0, html), "write mtarget");
+    watched.push(("/var/downloads/mtarget.html".into(), html.to_vec()));
+    check_all(&mut fs, &watched, "surf write");
+    must!(fs.publish_checkpoint(), "publish surf");
+    check_all(&mut fs, &watched, "surf publish");
+
+    // Later services keep writing across further checkpoints; the
+    // reclaimed-run placement this triggers is what used to roll
+    // `next_lba` back under live extents.
+    for i in 0..3u8 {
+        let data = vec![0xA0 + i; BLOCK_SIZE];
+        let path = alloc::format!("/etc/post{i}.bin");
+        let f = must!(fs.create_file_path(&path), "create post");
+        must!(fs.write_file_at_preserve(f, 0, &data), "write post");
+        watched.push((path, data));
+        must!(fs.publish_checkpoint(), "publish post");
+        check_all(&mut fs, &watched, "post publish");
+    }
+}
+
 /// Stage F: Hxblob immutable object store round-trip.
 ///
 /// `put_blob` stores bytes as an immutable file named by its

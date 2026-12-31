@@ -102,6 +102,20 @@ pub unsafe fn kmain(boot_info: BootInfo) -> ! {
     let protection = huesos_arch::cpu::memory_protection_status();
     if protection.smep && protection.smap {
         dbg("[security] BSP SMEP=on SMAP=on\n");
+        {
+            let (cr4, xcr0) = huesos_arch::cpu::pke_debug_regs();
+            dbg("[security] PKU ");
+            dbg(if huesos_arch::cpu::pke_enabled() {
+                "on"
+            } else {
+                "off"
+            });
+            dbg(" cr4=");
+            dbg_num(cr4);
+            dbg(" xcr0=");
+            dbg_num(xcr0);
+            dbg("\n");
+        }
     } else {
         dbg("[security] BSP degraded: SMEP/SMAP unavailable on this CPU\n");
     }

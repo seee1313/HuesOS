@@ -89,9 +89,41 @@ impl<const N: usize> RefcountBtree<N> {
             }
             index += 1;
         }
-        let slot = free.ok_or(RefTreeError::Full)?;
+        let mut slot = free.ok_or(RefTreeError::Full)?;
         self.records[slot] = Some(record);
-        self.sort();
+        // Restore sorted order by bubbling the new record into place
+        // instead of re-sorting the whole array. Occupied records are
+        // kept sorted by start_block; decrement/remove may leave
+        // holes, so bubble left past greater records and holes, then
+        // right past smaller records that sat behind the hole the
+        // record initially landed in. Insert stays linear instead of
+        // the previous full exchange sort per call, which made bulk
+        // tree builds (one insert per extent) cubic.
+        while slot > 0 {
+            match self.records[slot - 1] {
+                None => {
+                    self.records[slot - 1] = Some(record);
+                    self.records[slot] = None;
+                    slot -= 1;
+                }
+                Some(left) if left.start_block > record.start_block => {
+                    self.records[slot] = Some(left);
+                    self.records[slot - 1] = Some(record);
+                    slot -= 1;
+                }
+                _ => break,
+            }
+        }
+        while slot + 1 < self.records.len() {
+            match self.records[slot + 1] {
+                Some(right) if right.start_block < record.start_block => {
+                    self.records[slot] = Some(right);
+                    self.records[slot + 1] = Some(record);
+                    slot += 1;
+                }
+                _ => break,
+            }
+        }
         Ok(())
     }
 
@@ -192,10 +224,6 @@ impl<const N: usize> RefcountBtree<N> {
         }
         Err(RefTreeError::NotFound)
     }
-
-    fn sort(&mut self) {
-        sort_refcount_records(&mut self.records);
-    }
 }
 
 /// Owner kind stored in a backref record.
@@ -278,9 +306,43 @@ impl<const N: usize> BackrefBtree<N> {
             }
             index += 1;
         }
-        let slot = free.ok_or(RefTreeError::Full)?;
+        let mut slot = free.ok_or(RefTreeError::Full)?;
         self.records[slot] = Some(record);
-        self.sort();
+        // Bubble into sorted (start_block, owner) position; see
+        // RefcountBtree::insert for why this replaces a full sort.
+        while slot > 0 {
+            match self.records[slot - 1] {
+                None => {
+                    self.records[slot - 1] = Some(record);
+                    self.records[slot] = None;
+                    slot -= 1;
+                }
+                Some(left)
+                    if left.start_block > record.start_block
+                        || (left.start_block == record.start_block
+                            && left.owner_object_id > record.owner_object_id) =>
+                {
+                    self.records[slot] = Some(left);
+                    self.records[slot - 1] = Some(record);
+                    slot -= 1;
+                }
+                _ => break,
+            }
+        }
+        while slot + 1 < self.records.len() {
+            match self.records[slot + 1] {
+                Some(right)
+                    if right.start_block < record.start_block
+                        || (right.start_block == record.start_block
+                            && right.owner_object_id < record.owner_object_id) =>
+                {
+                    self.records[slot] = Some(right);
+                    self.records[slot + 1] = Some(record);
+                    slot += 1;
+                }
+                _ => break,
+            }
+        }
         Ok(())
     }
 
@@ -344,10 +406,6 @@ impl<const N: usize> BackrefBtree<N> {
         }
         Ok(())
     }
-
-    fn sort(&mut self) {
-        sort_backref_records(&mut self.records);
-    }
 }
 
 fn count_options<T: Copy, const N: usize>(records: &[Option<T>; N]) -> usize {
@@ -360,53 +418,6 @@ fn count_options<T: Copy, const N: usize>(records: &[Option<T>; N]) -> usize {
         index += 1;
     }
     count
-}
-
-fn sort_refcount_records<const N: usize>(records: &mut [Option<RefcountRecord>; N]) {
-    let mut i = 0usize;
-    while i < records.len() {
-        let mut j = i + 1;
-        while j < records.len() {
-            if should_swap_ref(records[i], records[j]) {
-                records.swap(i, j);
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-}
-
-fn sort_backref_records<const N: usize>(records: &mut [Option<BackrefRecord>; N]) {
-    let mut i = 0usize;
-    while i < records.len() {
-        let mut j = i + 1;
-        while j < records.len() {
-            if should_swap_backref(records[i], records[j]) {
-                records.swap(i, j);
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-}
-
-fn should_swap_ref(left: Option<RefcountRecord>, right: Option<RefcountRecord>) -> bool {
-    match (left, right) {
-        (None, Some(_)) => true,
-        (Some(a), Some(b)) => a.start_block > b.start_block,
-        _ => false,
-    }
-}
-
-fn should_swap_backref(left: Option<BackrefRecord>, right: Option<BackrefRecord>) -> bool {
-    match (left, right) {
-        (None, Some(_)) => true,
-        (Some(a), Some(b)) => {
-            a.start_block > b.start_block
-                || (a.start_block == b.start_block && a.owner_object_id > b.owner_object_id)
-        }
-        _ => false,
-    }
 }
 
 fn validate_range(start: u64, blocks: u64) -> Result<(), RefTreeError> {

@@ -289,14 +289,11 @@ pub extern "C" fn _start() -> ! {
         &mut logger,
     );
 
-    // HIVE daemon: spawned right after key-broker so the registry is
-    // live before any service asks it for configuration.
-    let hived = if services.hived {
-        launch_hived(&mut logger, &bootfs)
-    } else {
-        None
-    };
-
+    // DriverManager launches before hived (was: hived right after
+    // key-broker): hived receives a duplicate of the DM registry
+    // channel so it can lazily `open:hxfs` for HIVE persistence once
+    // hxfs-service appears. DM does not depend on hived at startup
+    // (it loads BOOTFS hives directly), so the reorder is safe.
     ui.begin(b"driver-manager", &mut logger);
     let driver_manager = if services.driver_manager {
         launch_service(&mut logger, "driver-manager", DRIVER_MANAGER_ELF)
@@ -306,6 +303,24 @@ pub extern "C" fn _start() -> ! {
     if driver_manager.is_none() {
         ui.end(b"driver-manager", StageState::Failed, &mut logger);
     }
+
+    // Registry channel pair (DM end + client/terminal end), created
+    // here rather than beside the terminal launch so hived can
+    // receive a duplicate of the *client* end for lazy `open:hxfs`
+    // adoption. The terminal still receives the original end via
+    // send_terminal_registry_channel below (shared-bus semantics are
+    // the pre-existing registry design: labelled replies, foreign
+    // handles dropped by non-owners, clients retry).
+    let registry_pair = create_driver_manager_registry_channel(&mut logger, &driver_manager);
+
+    // HIVE daemon: spawned after driver-manager so the registry
+    // channel handoff above is possible; its own readiness probe is
+    // unchanged (BOOTFS seed first, HXFS adoption is lazy).
+    let hived = if services.hived {
+        launch_hived(&mut logger, &bootfs, registry_pair.as_ref())
+    } else {
+        None
+    };
 
     if let Some(manager_channel) = key_broker
         .as_mut()
@@ -452,8 +467,6 @@ pub extern "C" fn _start() -> ! {
     // returned, the test suite has released the ports, so the mint
     // below cannot race it.
     launch_driver_host_ec(&mut logger, &driver_manager);
-
-    let registry_pair = create_driver_manager_registry_channel(&mut logger, &driver_manager);
 
     ui.begin(b"terminal", &mut logger);
     let terminal = if services.terminal {
@@ -1803,7 +1816,11 @@ fn launch_dynamic_service(
 /// generations can receive a one-shot grant endpoint.
 /// Spawn hived, wait for its readiness announcement, then probe the
 /// line protocol (`PING` -> `PONG hive/1`) before reporting success.
-fn launch_hived(logger: &mut InitLogger, bootfs: &Vmo) -> Option<(Process, Channel)> {
+fn launch_hived(
+    logger: &mut InitLogger,
+    bootfs: &Vmo,
+    registry_client_end: Option<&Channel>,
+) -> Option<(Process, Channel)> {
     let (process, bootstrap) = match libcanvas::process::spawn_elf("hived", HIVED_ELF) {
         Ok(pair) => pair,
         Err(error) => {
@@ -1833,6 +1850,34 @@ fn launch_hived(logger: &mut InitLogger, bootfs: &Vmo) -> Option<(Process, Chann
                 "[init] hived: BOOTFS VMO duplicate failed: {}",
                 error.as_str()
             );
+        }
+    }
+    // Hand hived a duplicate of the registry channel *client* end
+    // (label `registry-channel`; the pair's other end is DM's
+    // registry endpoint) for lazy `open:hxfs` adoption: hived retries
+    // until hxfs-service registers, then persists its hive to HXFS.
+    // Best-effort: failure leaves hived in-memory (previous
+    // behavior), never blocks readiness.
+    if let Some(registry) = registry_client_end {
+        match registry.duplicate() {
+            Ok(dup) => {
+                if let Err((error, _)) =
+                    bootstrap.write_handle(b"registry-channel", dup.into_handle())
+                {
+                    init_logln!(
+                        logger,
+                        "[init] hived: registry channel transfer failed: {}",
+                        error.as_str()
+                    );
+                }
+            }
+            Err(error) => {
+                init_logln!(
+                    logger,
+                    "[init] hived: registry channel duplicate failed: {}",
+                    error.as_str()
+                );
+            }
         }
     }
     let mut message = [0u8; 64];

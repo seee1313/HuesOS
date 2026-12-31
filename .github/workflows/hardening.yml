@@ -142,7 +142,7 @@ jobs:
           HUESOS_SMOKE_SKIP_BUILD: "1"
           CARGO_BUILD_JOBS: "1"
           ARTIFACT_DIR: ci-artifacts
-        run: bash scripts/ci-qemu-smoke.sh ${{ matrix.profile }} ${{ matrix.cpus }} 120
+        run: bash scripts/ci-qemu-smoke.sh ${{ matrix.profile }} ${{ matrix.cpus }} 240
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -341,6 +341,10 @@ jobs:
       - name: Win64 driver-host boot smoke
         env:
           CARGO_BUILD_JOBS: "1"
+        run: bash scripts/ci-qemu-win64-host-smoke.sh release 2 240
+      - name: QEMU win64-host Wi-Fi/WDF fixture smoke
+        env:
+          HUESOS_WIFI_SMOKE: "1"
         run: bash scripts/ci-qemu-win64-host-smoke.sh release 2 240
       - name: Upload serial log
         if: always()

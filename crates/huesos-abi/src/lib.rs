@@ -1682,6 +1682,22 @@ pub mod vmar_flags {
     /// Use the exact virtual address in `VmarMapArgs.addr`. The first VMAR
     /// implementation requires this flag for every mapping.
     pub const SPECIFIC: u32 = 1 << 4;
+    /// x86 protection-key domain carried in PTE bits 62:59 (Phase 3b
+    /// WRPKRU track): `PROTECTION_KEY_SHIFT..+4` holds the key index
+    /// (0 = driver/default domain). The kernel installs the key bits
+    /// only when PKU is enabled on the boot CPU; otherwise mappings
+    /// behave as key 0 (documented fallback, enforcement dormant).
+    pub const PROTECTION_KEY_SHIFT: u32 = 8;
+    /// Mask covering the protection-key field within [`super::vmar_flags`].
+    pub const PROTECTION_KEY_MASK: u32 = 0xF << PROTECTION_KEY_SHIFT;
+    /// Encode a protection-key index (0..=15) into a flags word.
+    pub const fn protection_key(key: u32) -> u32 {
+        (key & 0xF) << PROTECTION_KEY_SHIFT
+    }
+    /// Decode the protection-key index from a flags word.
+    pub const fn protection_key_of(flags: u32) -> u32 {
+        (flags & PROTECTION_KEY_MASK) >> PROTECTION_KEY_SHIFT
+    }
 }
 
 /// Framebuffer geometry and pixel format, as returned by

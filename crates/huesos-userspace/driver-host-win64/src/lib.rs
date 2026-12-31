@@ -62,7 +62,7 @@ pub const INFO_THUNKS_OFFSET: usize = 16;
 /// Number of shim thunk slots every guest must publish (v1 slots
 /// `0..=6` are the synthetic driver's surface; `7..=12` were added with
 /// the bundle-host mode for miniport-shaped drivers).
-pub const THUNK_COUNT: usize = 13;
+pub const THUNK_COUNT: usize = 14;
 /// Thunk slot: `ExAllocatePool2(flags, size, tag) -> VA`.
 pub const SLOT_EX_ALLOCATE_POOL2: usize = 0;
 /// Thunk slot: `ExFreePool(ptr)`.
@@ -93,10 +93,20 @@ pub const SLOT_KE_STALL_EXECUTION_PROCESSOR: usize = 11;
 /// (ASCIIZ shim strings; reads the guest private HIVE).
 pub const SLOT_RTL_QUERY_REGISTRY_VALUE: usize = 12;
 
+/// `WdfVersionBind(bind_info_ptr) -> NTSTATUS` (wdfldr.sys): fills the
+/// guest-supplied KMDF-shaped function table with jail-local stub
+/// entry points and journals the bind (ShadowProxy audit op).
+pub const SLOT_WDF_VERSION_BIND: usize = 13;
+
 /// Bugcheck code the bundle test miniport raises on its happy path.
 pub const TEST_DRV_HAPPY_CODE: u32 = 0xE100_0010;
 /// Bugcheck code for any failed mid-driver check in the test miniport.
 pub const TEST_DRV_FAIL_CODE: u32 = 0xE100_0011;
+
+/// Clean-room KMDF-shaped Wi-Fi fixture happy bugcheck
+/// (`0xE200_0010`, p1=0xAB) / fail (`0xE200_0011`, p1=stage).
+pub const WIFI_TEST_DRV_HAPPY_CODE: u32 = 0xE200_0010;
+pub const WIFI_TEST_DRV_FAIL_CODE: u32 = 0xE200_0011;
 
 /// Miniport registration traits block (shim layout, read by the
 /// `NdisMRegisterMiniportDriver` thunk from guest memory). Function
@@ -204,6 +214,11 @@ pub fn thunk_slot_for(dll: &str, symbol: &str) -> Option<usize> {
             }
             s if s.eq_ignore_ascii_case("NdisOidRequest") => Some(SLOT_NDIS_OID_REQUEST),
             s if s.eq_ignore_ascii_case("NdisOidSet") => Some(SLOT_NDIS_OID_SET),
+            _ => None,
+        }
+    } else if dll_is(dll, "wdfldr") {
+        match symbol {
+            s if s.eq_ignore_ascii_case("WdfVersionBind") => Some(SLOT_WDF_VERSION_BIND),
             _ => None,
         }
     } else {

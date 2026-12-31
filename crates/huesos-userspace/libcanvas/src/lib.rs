@@ -91,6 +91,7 @@ pub mod memory;
 pub mod pci_config;
 pub mod pci_hotplug;
 pub mod pci_mediation;
+pub mod pkru;
 pub mod port;
 pub mod process;
 mod raw;

@@ -1283,8 +1283,29 @@ fn write_native_request_ex(
     Ok(request_id)
 }
 
+/// Wall-clock budget for one native request/response round-trip.
+/// The service polls every client slot each loop iteration, so a
+/// reply is normally milliseconds away; the bound exists because a
+/// handler can block the single-threaded service loop for an
+/// unbounded time (observed: a checkpoint rebuilding thousands of
+/// tree records took minutes under emulation, and every other
+/// client's reply queued behind it), and an unbounded wait turned
+/// that into a permanent hang of the caller (hived stuck in its
+/// first mkdir, adoption never retried). 10 s is orders of
+/// magnitude above a healthy round-trip yet short enough for
+/// callers to abandon the channel and retry with a fresh attach
+/// once the service is responsive again.
+const NATIVE_REPLY_BUDGET_NS: u64 = 10_000_000_000;
+
+fn native_reply_deadline() -> u64 {
+    crate::system::monotonic_ns()
+        .unwrap_or(0)
+        .saturating_add(NATIVE_REPLY_BUDGET_NS)
+}
+
 fn read_native_handle(channel: &Channel, expected_kind: abi::HxfsHandleKind) -> Result<Channel> {
     let mut buf = [0u8; abi::HXFS_RESPONSE_BYTES];
+    let deadline = native_reply_deadline();
     loop {
         match channel.read_optional_handle(&mut buf) {
             Ok((n, Some(handle))) => {
@@ -1308,7 +1329,12 @@ fn read_native_handle(channel: &Channel, expected_kind: abi::HxfsHandleKind) -> 
                 }
                 return Err(ErrorCode::InvalidArgs);
             }
-            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => crate::process::yield_now(),
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                if crate::system::monotonic_ns().unwrap_or(0) >= deadline {
+                    return Err(ErrorCode::TimedOut);
+                }
+                crate::process::yield_now();
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1316,7 +1342,21 @@ fn read_native_handle(channel: &Channel, expected_kind: abi::HxfsHandleKind) -> 
 
 fn read_native_status(channel: &Channel) -> Result<abi::HxfsResponse> {
     let mut buf = [0u8; abi::HXFS_RESPONSE_BYTES];
-    let n = channel.read_into_blocking(&mut buf)?;
+    // Bounded like read_native_handle: an arbitrarily delayed reply
+    // must surface as TimedOut, not hang the caller forever.
+    let deadline = native_reply_deadline();
+    let n = loop {
+        match channel.read_into_timeout(&mut buf, 50) {
+            Ok(n) => break n,
+            Err(ErrorCode::TimedOut) | Err(ErrorCode::ShouldWait) => {
+                if crate::system::monotonic_ns().unwrap_or(0) >= deadline {
+                    return Err(ErrorCode::TimedOut);
+                }
+                crate::process::yield_now();
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let Some(response) = decode_response(&buf[..n]) else {
         return Err(ErrorCode::InvalidArgs);
     };
@@ -1328,15 +1368,16 @@ fn read_native_status(channel: &Channel) -> Result<abi::HxfsResponse> {
 
 fn read_native_payload_with_value(channel: &Channel, out: &mut [u8]) -> Result<(u64, usize)> {
     let mut message = [0u8; NATIVE_MESSAGE_BYTES];
-    let mut attempts = 4_000u32;
+    // Same reply budget as read_native_handle (the previous
+    // 4000 attempts x 1024-tick slices was effectively unbounded).
+    let deadline = native_reply_deadline();
     let n = loop {
-        match channel.read_into_timeout(&mut message, 1024) {
+        match channel.read_into_timeout(&mut message, 50) {
             Ok(n) => break n,
             Err(ErrorCode::TimedOut) | Err(ErrorCode::ShouldWait) => {
-                attempts = match attempts.checked_sub(1) {
-                    Some(remaining) => remaining,
-                    None => return Err(ErrorCode::TimedOut),
-                };
+                if crate::system::monotonic_ns().unwrap_or(0) >= deadline {
+                    return Err(ErrorCode::TimedOut);
+                }
                 crate::process::yield_now();
             }
             Err(error) => return Err(error),
