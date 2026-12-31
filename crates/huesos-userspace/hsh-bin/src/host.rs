@@ -656,34 +656,87 @@ impl HshHost {
         None
     }
 
+    /// One registry service handshake (`open:*` request `->`
+    /// `service:*` reply), shared by the `open_*_fresh` probes.
+    /// DriverManager services the registry once per supervision
+    /// tick, and a tick can run long while it spawns or polls other
+    /// hosts, so a slow reply must not poison later spawns: success
+    /// clears `retry_skip` (a late reply still proves the service
+    /// answered), a fast `err:*` refusal leaves the skip untouched
+    /// (re-probing is cheap — DriverManager answers immediately),
+    /// and only fully timed-out attempts arm the skip that keeps a
+    /// wedged DriverManager from costing every spawn the full
+    /// handshake budget.
+    fn handshake_service(
+        reg: &Channel,
+        req: &[u8],
+        want: &[u8],
+        err_prefix: &[u8],
+        retry_skip: &mut u8,
+    ) -> Option<Channel> {
+        let mut timed_out = false;
+        let mut refused = false;
+        for _attempt in 0..2 {
+            // Drop stale replies to earlier requests so the reads
+            // below spend their budget on *this* request's reply.
+            let mut buf = [0u8; 64];
+            for _ in 0..32 {
+                match reg.read_optional_handle(&mut buf) {
+                    Ok((_n, handle)) => drop(handle),
+                    Err(_) => break,
+                }
+            }
+            if reg.write(req).is_err() {
+                break;
+            }
+            for _ in 0..HANDSHAKE_READS {
+                match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
+                    Ok((n, Some(handle))) if &buf[..n] == want => {
+                        *retry_skip = 0;
+                        return Some(Channel::from_handle(handle));
+                    }
+                    Ok((n, None)) if buf[..n].starts_with(err_prefix) => {
+                        refused = true;
+                        break;
+                    }
+                    Ok((_n, Some(handle))) => drop(handle),
+                    Ok((_n, None)) => {}
+                    Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
+                        timed_out = true;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if refused {
+                break;
+            }
+        }
+        if timed_out && !refused {
+            *retry_skip = SERVICE_RETRY_SKIP;
+        }
+        None
+    }
+
     fn open_net_fresh(&mut self, read_only: bool) -> Option<Channel> {
         let req: &[u8] = if read_only {
             b"open:net:ro"
         } else {
             b"open:net"
         };
-        if self.net_retry_skip > 0 {
+        // Read-only spawns have no fallback channel to duplicate, so
+        // an armed skip would guarantee the child starts cap-less;
+        // always let them probe the registry.
+        if !read_only && self.net_retry_skip > 0 {
             self.net_retry_skip -= 1;
         } else if let Some(reg) = self.registry.as_ref() {
-            self.drain_registry();
-            if reg.write(req).is_ok() {
-                let mut buf = [0u8; 64];
-                for _ in 0..HANDSHAKE_READS {
-                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                        Ok((n, Some(handle))) if &buf[..n] == b"service:net:channel" => {
-                            return Some(Channel::from_handle(handle));
-                        }
-                        Ok((n, None)) if buf[..n].starts_with(b"err:net") => {
-                            break;
-                        }
-                        Ok((_n, Some(handle))) => drop(handle),
-                        Ok((_n, None)) => {}
-                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
-                            self.net_retry_skip = SERVICE_RETRY_SKIP;
-                        }
-                        Err(_) => break,
-                    }
-                }
+            if let Some(ch) = Self::handshake_service(
+                reg,
+                req,
+                b"service:net:channel",
+                b"err:net",
+                &mut self.net_retry_skip,
+            ) {
+                return Some(ch);
             }
         }
         if read_only {
@@ -699,28 +752,20 @@ impl HshHost {
         } else {
             b"open:wlan"
         };
-        if self.wlan_retry_skip > 0 {
+        // Read-only spawns have no fallback channel to duplicate, so
+        // an armed skip would guarantee the child starts cap-less;
+        // always let them probe the registry.
+        if !read_only && self.wlan_retry_skip > 0 {
             self.wlan_retry_skip -= 1;
         } else if let Some(reg) = self.registry.as_ref() {
-            self.drain_registry();
-            if reg.write(req).is_ok() {
-                let mut buf = [0u8; 64];
-                for _ in 0..HANDSHAKE_READS {
-                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                        Ok((n, Some(handle))) if &buf[..n] == b"service:wlan:channel" => {
-                            return Some(Channel::from_handle(handle));
-                        }
-                        Ok((n, None)) if buf[..n].starts_with(b"err:wlan") => {
-                            break;
-                        }
-                        Ok((_n, Some(handle))) => drop(handle),
-                        Ok((_n, None)) => {}
-                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
-                            self.wlan_retry_skip = SERVICE_RETRY_SKIP;
-                        }
-                        Err(_) => break,
-                    }
-                }
+            if let Some(ch) = Self::handshake_service(
+                reg,
+                req,
+                b"service:wlan:channel",
+                b"err:wlan",
+                &mut self.wlan_retry_skip,
+            ) {
+                return Some(ch);
             }
         }
         if read_only {
@@ -736,28 +781,20 @@ impl HshHost {
         } else {
             b"open:btl"
         };
-        if self.btl_retry_skip > 0 {
+        // Read-only spawns have no fallback channel to duplicate, so
+        // an armed skip would guarantee the child starts cap-less;
+        // always let them probe the registry.
+        if !read_only && self.btl_retry_skip > 0 {
             self.btl_retry_skip -= 1;
         } else if let Some(reg) = self.registry.as_ref() {
-            self.drain_registry();
-            if reg.write(req).is_ok() {
-                let mut buf = [0u8; 64];
-                for _ in 0..HANDSHAKE_READS {
-                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                        Ok((n, Some(handle))) if &buf[..n] == b"service:btl:channel" => {
-                            return Some(Channel::from_handle(handle));
-                        }
-                        Ok((n, None)) if buf[..n].starts_with(b"err:btl") => {
-                            break;
-                        }
-                        Ok((_n, Some(handle))) => drop(handle),
-                        Ok((_n, None)) => {}
-                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
-                            self.btl_retry_skip = SERVICE_RETRY_SKIP;
-                        }
-                        Err(_) => break,
-                    }
-                }
+            if let Some(ch) = Self::handshake_service(
+                reg,
+                req,
+                b"service:btl:channel",
+                b"err:btl",
+                &mut self.btl_retry_skip,
+            ) {
+                return Some(ch);
             }
         }
         if read_only {
@@ -773,28 +810,20 @@ impl HshHost {
         } else {
             b"open:audio"
         };
-        if self.audio_retry_skip > 0 {
+        // Read-only spawns have no fallback channel to duplicate, so
+        // an armed skip would guarantee the child starts cap-less;
+        // always let them probe the registry.
+        if !read_only && self.audio_retry_skip > 0 {
             self.audio_retry_skip -= 1;
         } else if let Some(reg) = self.registry.as_ref() {
-            self.drain_registry();
-            if reg.write(req).is_ok() {
-                let mut buf = [0u8; 64];
-                for _ in 0..HANDSHAKE_READS {
-                    match reg.read_optional_handle_timeout(&mut buf, HANDSHAKE_WAIT_TICKS) {
-                        Ok((n, Some(handle))) if &buf[..n] == b"service:audio:channel" => {
-                            return Some(Channel::from_handle(handle));
-                        }
-                        Ok((n, None)) if buf[..n].starts_with(b"err:audio") => {
-                            break;
-                        }
-                        Ok((_n, Some(handle))) => drop(handle),
-                        Ok((_n, None)) => {}
-                        Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
-                            self.audio_retry_skip = SERVICE_RETRY_SKIP;
-                        }
-                        Err(_) => break,
-                    }
-                }
+            if let Some(ch) = Self::handshake_service(
+                reg,
+                req,
+                b"service:audio:channel",
+                b"err:audio",
+                &mut self.audio_retry_skip,
+            ) {
+                return Some(ch);
             }
         }
         if read_only {
