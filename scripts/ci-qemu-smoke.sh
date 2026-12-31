@@ -330,6 +330,10 @@ for marker in "${required[@]}"; do
     if ! grep -Fq "$marker" "$log"; then
         echo "missing boot marker: $marker" >&2
         annotate_verdict "missing boot marker: $marker"
+        # FAILED lines pinpoint the failing leg even when it scrolled
+        # out of the tail window (serial-log artifacts are not always
+        # downloadable; the job log is the reliable channel).
+        grep -n "FAILED" "$log" | tail -30 >&2 || true
         tail -200 "$log" >&2
         exit 1
     fi

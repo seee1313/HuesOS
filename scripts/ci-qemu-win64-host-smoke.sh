@@ -55,6 +55,9 @@ if [ "$wifi_mode" = "1" ]; then
 fi
 
 set +e
+# `tee` opens its target before the smoke creates `build/` itself;
+# without this it fails once and the whole run goes uncaptured.
+mkdir -p build
 bash "$(dirname "$0")/ci-qemu-smoke.sh" \
     "$profile" "$cpus" "$timeout_seconds" 2>&1 | tee build/win64-host-output.txt
 smoke_status=${PIPESTATUS[0]}
@@ -77,7 +80,7 @@ dump_win64_lines() {
         echo "markers: pass=$(grep -c 'WIN64_HOST_PASS' "$log" || true)"
         echo "markers: init_ok=$(grep -c 'win64 driver-host smoke OK' "$log" || true)"
         echo "markers: init_failed=$(grep -c 'win64 driver-host smoke FAILED' "$log" || true)"
-        grep -E 'driver-host-win64|WIN64|win64 driver-host|obs win64|bridged net-service' "$log" | tail -12
+        grep -E 'driver-host-win64|WIN64|win64 driver-host|obs win64|bridged net-service|bridged audio-service|@caps diag|enforcement' "$log" | tail -25
     } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
 }
 
