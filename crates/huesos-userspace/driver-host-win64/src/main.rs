@@ -451,12 +451,15 @@ impl RingBacking for MappedRingStore {
         if end > DEFAULT_RING_VMO_BYTES as usize {
             return false;
         }
-        // SAFETY: base..base+len lie inside the guest-mapped ring VMO
-        // (mapped RW in the shim domain before the sink is bound).
-        unsafe {
-            core::ptr::copy_nonoverlapping((self.base + off) as *const u8, dst.as_mut_ptr(), dst.len());
+        // Bounds re-checked against the guest regions inside
+        // `guest_slice_mut`; the slice is used transiently per call.
+        match guest_slice_mut(self.base + off, dst.len()) {
+            Some(bytes) => {
+                dst.copy_from_slice(bytes);
+                true
+            }
+            None => false,
         }
-        true
     }
     fn write_at(&mut self, offset: u64, src: &[u8]) -> bool {
         let off = offset as usize;
@@ -466,12 +469,13 @@ impl RingBacking for MappedRingStore {
         if end > DEFAULT_RING_VMO_BYTES as usize {
             return false;
         }
-        // SAFETY: as above; the ring is shim-domain RW, driver code
-        // holds no mapping of it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), (self.base + off) as *mut u8, src.len());
+        match guest_slice_mut(self.base + off, src.len()) {
+            Some(bytes) => {
+                bytes.copy_from_slice(src);
+                true
+            }
+            None => false,
         }
-        true
     }
 }
 
@@ -717,15 +721,29 @@ fn guest_read(ptr: usize, len: usize) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
-fn guest_write(ptr: usize, data: &[u8]) -> bool {
-    if !guest_range_ok(ptr, data.len()) {
-        return false;
+/// Mutable slice over a range-checked guest region. The slice
+/// aliases the pages the parent mapped RW into this VMAR at fixed
+/// VAs; callers must keep uses transient and never hold two slices
+/// over overlapping ranges at once. The one long-lived exception is
+/// the journal arena slice, whose region is touched only through
+/// the hal arena backend under the guest-state lock.
+fn guest_slice_mut(ptr: usize, len: usize) -> Option<&'static mut [u8]> {
+    if !guest_range_ok(ptr, len) {
+        return None;
     }
-    // SAFETY: range checked as in `guest_read`; writes stay inside the
-    // driver/shim pages mapped for exactly this purpose.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, data.len()) };
-    bytes.copy_from_slice(data);
-    true
+    // SAFETY: range checked against the guest regions (driver/shim)
+    // mapped RW for exactly this purpose.
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
+}
+
+fn guest_write(ptr: usize, data: &[u8]) -> bool {
+    match guest_slice_mut(ptr, data.len()) {
+        Some(bytes) => {
+            bytes.copy_from_slice(data);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Read a NUL-terminated string out of guest memory. Byte-wise through
@@ -1233,14 +1251,14 @@ extern "win64" fn thunk_pc_register_subdevice(desc_ptr: usize) -> i32 {
     let Some(raw) = guest_read(desc_ptr, 24) else {
         return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
     };
-    let size = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let size = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if size < 24 {
         return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
     }
     let desc = SubdeviceDesc {
-        pin_id: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        pin_id: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
         format: PortClsWaveFormat {
-            sample_rate_hz: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            sample_rate_hz: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
             channels: raw[12],
             bits_per_sample: raw[13],
             valid_bits: raw[14],
@@ -1645,15 +1663,21 @@ fn guest_main(boot: Channel) -> ! {
     // the parent (zero-copy; no guest-private VecDeque anywhere).
     {
         let arena_len = shadow_arena_len(SHADOW_JOURNAL_CAPACITY);
-        // SAFETY: JOURNAL_VMO_LEN bytes were just mapped RW at
-        // JOURNAL_VA above; the slice never escapes the shim domain
-        // and is only touched under the guest-state lock.
-        let arena: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(JOURNAL_VA as *mut u8, arena_len) };
-        let mut guard = guest_state().lock();
-        if !guard.runtime.hal_enable_shadow_arena(arena) {
-            println!("[driver-host-win64] guest: journal arena init failed");
-            libcanvas::process::exit(-53);
+        // JOURNAL_VMO_LEN bytes were just mapped RW at JOURNAL_VA;
+        // the slice never escapes the shim domain and is only
+        // touched under the guest-state lock (see `guest_slice_mut`).
+        match guest_slice_mut(JOURNAL_VA as usize, arena_len) {
+            Some(arena) => {
+                let mut guard = guest_state().lock();
+                if !guard.runtime.hal_enable_shadow_arena(arena) {
+                    println!("[driver-host-win64] guest: journal arena init failed");
+                    libcanvas::process::exit(-53);
+                }
+            }
+            None => {
+                println!("[driver-host-win64] guest: journal arena out of range");
+                libcanvas::process::exit(-53);
+            }
         }
     }
     // Phase 6 audio ring: map the HARB VMO (shim domain — driver

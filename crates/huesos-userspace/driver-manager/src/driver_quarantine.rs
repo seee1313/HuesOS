@@ -248,7 +248,10 @@ mod tests {
         let (tripped, until) = store.record_crash(key, 5, 3_000, policy());
         assert!(tripped);
         assert_eq!(until, 603_000);
-        let record = store.get(key).expect("record");
+        let Some(record) = store.get(key) else {
+            assert!(false, "record present");
+            return;
+        };
         assert_eq!(record.quarantine_until_boot, 7); // boots 5,6,7
         assert!(record.is_parked(5, 4_000));
         assert!(!record.is_parked(5, 603_000));
@@ -265,11 +268,17 @@ mod tests {
         let text = store.serialize();
         let parsed = DriverQuarantineStore::parse(&text, 4);
         assert_eq!(parsed.len(), 2);
-        let a = parsed.get("a@dev").expect("a");
+        let Some(a) = parsed.get("a@dev") else {
+            assert!(false, "record a present");
+            return;
+        };
         assert_eq!(a.total_crashes, 3);
         assert_eq!(a.quarantine_until_boot, 6);
         assert_eq!(a.recent_crashes(4, 999).len(), 3);
-        let b = parsed.get("b@dev").expect("b");
+        let Some(b) = parsed.get("b@dev") else {
+            assert!(false, "record b present");
+            return;
+        };
         assert_eq!(b.total_crashes, 1);
     }
 
@@ -286,7 +295,10 @@ mod tests {
         assert!(later.get("a@dev").is_none());
         // Boot 6 is still inside the park.
         let during = DriverQuarantineStore::parse(&text, 6);
-        let record = during.get("a@dev").expect("still parked");
+        let Some(record) = during.get("a@dev") else {
+            assert!(false, "still parked at boot 6");
+            return;
+        };
         assert_eq!(record.quarantine_until_boot, 6);
     }
 
@@ -307,7 +319,10 @@ mod tests {
             store.record_crash("a@dev", 4, ms, policy());
         }
         store.record_success("a@dev");
-        let record = store.get("a@dev").expect("record");
+        let Some(record) = store.get("a@dev") else {
+            assert!(false, "record present after success");
+            return;
+        };
         assert!(record.crashes.is_empty());
         assert_eq!(record.total_crashes, 3);
         assert!(record.is_parked(4, 400));
@@ -322,6 +337,6 @@ mod tests {
         store.record_crash("a@dev", 5, 100, policy());
         let (tripped, _) = store.record_crash("a@dev", 5, 200, policy());
         assert!(tripped);
-        assert_eq!(store.get("a@dev").expect("record").total_crashes, 3);
+        assert_eq!(store.get("a@dev").map(|r| r.total_crashes), Some(3));
     }
 }

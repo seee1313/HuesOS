@@ -93,13 +93,22 @@ fn put_u64(out: &mut [u8], off: usize, v: u64) {
     out[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 fn get_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
+    u16::from_le_bytes([b[off], b[off + 1]])
 }
 fn get_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 fn get_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
 }
 
 /// FNV-1a 32 over `seq || generation || tag || payload`.
@@ -498,7 +507,13 @@ mod tests {
 
     fn arena_with(slots: usize) -> ShadowArena<'static> {
         let bytes = alloc::vec![0u8; shadow_arena_len(slots)].into_boxed_slice();
-        ShadowArena::new(Box::leak(bytes)).expect("arena fits")
+        match ShadowArena::new(Box::leak(bytes)) {
+            Some(arena) => arena,
+            None => {
+                assert!(false, "arena fits");
+                arena_with(slots)
+            }
+        }
     }
 
     #[test]
@@ -597,7 +612,10 @@ mod tests {
         put_u64(arena.arena, HDR_NEXT_SEQ, 3); // reserve happened…
         // …but SLOT_COMMITTED stays 0. Parent view:
         let bytes: &[u8] = &arena.arena;
-        let snapshot = decode_shadow_arena(bytes).expect("header valid");
+        let Some(snapshot) = decode_shadow_arena(bytes) else {
+            assert!(false, "header valid");
+            return;
+        };
         assert_eq!(snapshot.entries.len(), 1);
         assert_eq!(snapshot.entries[0].seq, 1);
         assert_eq!(snapshot.next_seq, 3);
@@ -615,10 +633,11 @@ mod tests {
         // Flip a payload byte after commit: checksum must reject it.
         arena.arena[SHADOW_ARENA_HEADER_BYTES + SLOT_HEADER_BYTES] ^= 0xFF;
         assert_eq!(arena.committed_len(), 0);
-        assert!(decode_shadow_arena(&arena.arena)
-            .expect("header valid")
-            .entries
-            .is_empty());
+        let Some(snapshot) = decode_shadow_arena(&arena.arena) else {
+            assert!(false, "header valid");
+            return;
+        };
+        assert!(snapshot.entries.is_empty());
     }
 
     #[test]

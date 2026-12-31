@@ -300,11 +300,13 @@ mod tests {
 
     fn registered() -> LoopbackPortCls {
         let mut pc = PortClsState::new(NullSink::default());
-        pc.register_subdevice(SubdeviceDesc {
-            pin_id: 0,
-            format: fmt48000(),
-        })
-        .expect("register");
+        assert_eq!(
+            pc.register_subdevice(SubdeviceDesc {
+                pin_id: 0,
+                format: fmt48000(),
+            }),
+            Ok(())
+        );
         pc
     }
 
@@ -330,10 +332,10 @@ mod tests {
         let mut pc = registered();
         // RUN from STOP is illegal (must pass PAUSE).
         assert_eq!(pc.set_state(KSSTATE_RUN), Err(STATUS_PORTCLS_INVALID_STATE));
-        pc.set_state(KSSTATE_PAUSE).expect("pause");
-        pc.set_state(KSSTATE_RUN).expect("run");
+        assert_eq!(pc.set_state(KSSTATE_PAUSE), Ok(()));
+        assert_eq!(pc.set_state(KSSTATE_RUN), Ok(()));
         assert_eq!(pc.state(), KSSTATE_RUN);
-        pc.set_state(KSSTATE_STOP).expect("stop");
+        assert_eq!(pc.set_state(KSSTATE_STOP), Ok(()));
         assert_eq!(pc.sink().flushes, 1);
     }
 
@@ -345,10 +347,9 @@ mod tests {
             pc.write_pcm(&samples),
             Err(STATUS_PORTCLS_INVALID_STATE)
         );
-        pc.set_state(KSSTATE_PAUSE).unwrap();
-        pc.set_state(KSSTATE_RUN).unwrap();
-        let consumed = pc.write_pcm(&samples).expect("stream");
-        assert_eq!(consumed, 2);
+        assert_eq!(pc.set_state(KSSTATE_PAUSE), Ok(()));
+        assert_eq!(pc.set_state(KSSTATE_RUN), Ok(()));
+        assert_eq!(pc.write_pcm(&samples), Ok(2));
         assert_eq!(pc.frames_pushed(), 2);
         assert_eq!(pc.frames_dropped(), 0);
         assert_eq!(pc.sink().frames, 2);
@@ -357,20 +358,21 @@ mod tests {
     #[test]
     fn mono_upmix_duplicates_channels() {
         let mut pc = PortClsState::new(NullSink::default());
-        pc.register_subdevice(SubdeviceDesc {
-            pin_id: 1,
-            format: WaveFormat {
-                sample_rate_hz: 44_100,
-                channels: 1,
-                bits_per_sample: 16,
-                valid_bits: 16,
-            },
-        })
-        .unwrap();
-        pc.set_state(KSSTATE_PAUSE).unwrap();
-        pc.set_state(KSSTATE_RUN).unwrap();
-        let consumed = pc.write_pcm(&[7i16, 8, 9]).unwrap();
-        assert_eq!(consumed, 3);
+        assert_eq!(
+            pc.register_subdevice(SubdeviceDesc {
+                pin_id: 1,
+                format: WaveFormat {
+                    sample_rate_hz: 44_100,
+                    channels: 1,
+                    bits_per_sample: 16,
+                    valid_bits: 16,
+                },
+            }),
+            Ok(())
+        );
+        assert_eq!(pc.set_state(KSSTATE_PAUSE), Ok(()));
+        assert_eq!(pc.set_state(KSSTATE_RUN), Ok(()));
+        assert_eq!(pc.write_pcm(&[7i16, 8, 9]), Ok(3));
         assert_eq!(pc.sink().frames, 3);
     }
 
@@ -393,7 +395,7 @@ mod tests {
     fn volume_bounds_and_support_bits() {
         let mut pc = registered();
         assert_eq!(pc.set_volume(1001, false), Err(STATUS_INVALID_PARAMETER));
-        pc.set_volume(800, true).unwrap();
+        assert_eq!(pc.set_volume(800, true), Ok(()));
         assert_eq!(pc.volume_pct_x10(), 800);
         assert!(pc.mute());
         assert_eq!(pc.property_support(), 0b1111);
@@ -402,8 +404,8 @@ mod tests {
     #[test]
     fn register_while_running_rejected() {
         let mut pc = registered();
-        pc.set_state(KSSTATE_PAUSE).unwrap();
-        pc.set_state(KSSTATE_RUN).unwrap();
+        assert_eq!(pc.set_state(KSSTATE_PAUSE), Ok(()));
+        assert_eq!(pc.set_state(KSSTATE_RUN), Ok(()));
         assert_eq!(
             pc.register_subdevice(SubdeviceDesc {
                 pin_id: 0,
