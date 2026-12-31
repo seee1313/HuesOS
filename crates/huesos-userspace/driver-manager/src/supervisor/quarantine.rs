@@ -107,8 +107,7 @@ impl DriverManager {
                     crate::driver_quarantine::DriverQuarantineStore::parse(&text, boot);
             }
             None => {
-                self.driver_quarantine =
-                    crate::driver_quarantine::DriverQuarantineStore::new();
+                self.driver_quarantine = crate::driver_quarantine::DriverQuarantineStore::new();
             }
         }
         let policy = RestartPolicy::default();
@@ -152,9 +151,9 @@ impl DriverManager {
     pub fn on_driver_crash_persistent(&mut self, key: &str, now_ms: u64) -> RestartDecision {
         let policy = RestartPolicy::default();
         let decision = self.driver_tracker_mut(key).record_crash(now_ms);
-        let (tripped, store_until) = self
-            .driver_quarantine
-            .record_crash(key, self.boot_counter, now_ms, policy);
+        let (tripped, store_until) =
+            self.driver_quarantine
+                .record_crash(key, self.boot_counter, now_ms, policy);
         if tripped {
             // Converge the in-memory deadline with the persistent one
             // (cross-boot seeding can make the trackers disagree).
@@ -199,11 +198,7 @@ impl DriverManager {
     /// park still in budget for this boot).
     #[allow(dead_code)] // consumed by the win64-smoke path
     pub fn driver_quarantined_now(&self, key: &str, now_ms: u64) -> bool {
-        if let Some((_, tracker)) = self
-            .driver_crash_trackers
-            .iter()
-            .find(|(k, _)| k == key)
-        {
+        if let Some((_, tracker)) = self.driver_crash_trackers.iter().find(|(k, _)| k == key) {
             if tracker.is_quarantined(now_ms) {
                 return true;
             }

@@ -41,18 +41,21 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 
+use huesos_abi::audio::{check_header, write_header, AudioOp, AudioStatus};
 use huesos_abi::{fault_exit, vmar_flags, vmo_create_flags};
+use huesos_audio::ring::{
+    init_ring, ring_push_stereo_i16, RingBacking, DEFAULT_RING_FRAMES, DEFAULT_RING_VMO_BYTES,
+};
 use huesos_driver_host_win64::{
-    build_synthetic_pe, thunk_slot_for, SyntheticScenario, DRIVER_BASE, GUEST_INFO_MAGIC,
-    AUDIO_RING_VA, HAPPY_BUGCHECK_CODE, INFO_READY_OFFSET, INFO_THUNKS_OFFSET, INFO_VA,
-    JOURNAL_VA, OBJ_VA, POOL_VA,
-    POOL_WINDOW_LEN, SHIM_BASE, SLOT_EX_ALLOCATE_POOL2, SLOT_EX_FREE_POOL, SLOT_HAL_READ_BAR_U8,
-    SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX, SLOT_KE_STALL_EXECUTION_PROCESSOR,
-    SLOT_MM_MAP_IO_SPACE, SLOT_NDIS_OID_REQUEST, SLOT_NDIS_OID_SET, SLOT_NDIS_RECEIVE_FRAME,
-    SLOT_NDIS_REGISTER_MINIPORT, SLOT_NDIS_SEND_FRAME, SLOT_PC_REGISTER_SUBDEVICE,
-    SLOT_PC_SET_STATE, SLOT_PC_SET_VOLUME, SLOT_PC_WRITE_FRAMES, SLOT_RTL_QUERY_REGISTRY_VALUE,
-    SLOT_WDF_VERSION_BIND, SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE, THUNK_COUNT,
-    WIFI_TEST_DRV_HAPPY_CODE,
+    build_synthetic_pe, thunk_slot_for, SyntheticScenario, AUDIO_RING_VA, DRIVER_BASE,
+    GUEST_INFO_MAGIC, HAPPY_BUGCHECK_CODE, INFO_READY_OFFSET, INFO_THUNKS_OFFSET, INFO_VA,
+    JOURNAL_VA, OBJ_VA, POOL_VA, POOL_WINDOW_LEN, SHIM_BASE, SLOT_EX_ALLOCATE_POOL2,
+    SLOT_EX_FREE_POOL, SLOT_HAL_READ_BAR_U8, SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX,
+    SLOT_KE_STALL_EXECUTION_PROCESSOR, SLOT_MM_MAP_IO_SPACE, SLOT_NDIS_OID_REQUEST,
+    SLOT_NDIS_OID_SET, SLOT_NDIS_RECEIVE_FRAME, SLOT_NDIS_REGISTER_MINIPORT, SLOT_NDIS_SEND_FRAME,
+    SLOT_PC_REGISTER_SUBDEVICE, SLOT_PC_SET_STATE, SLOT_PC_SET_VOLUME, SLOT_PC_WRITE_FRAMES,
+    SLOT_RTL_QUERY_REGISTRY_VALUE, SLOT_WDF_VERSION_BIND, SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE,
+    THUNK_COUNT, WIFI_TEST_DRV_HAPPY_CODE,
 };
 use huesos_pe::sys_abi::{
     SandboxMemoryLayout, HUESOS_SYS_ABI_VERSION, HUESOS_SYS_MAGIC, KEY_ALL_ACCESS, PKRU_KEY_DRIVER,
@@ -64,10 +67,6 @@ use huesos_pe::{
     IMAGE_DIRECTORY_ENTRY_IMPORT,
 };
 use huesos_win_sys::pool::PoolPtr;
-use huesos_abi::audio::{check_header, write_header, AudioOp, AudioStatus};
-use huesos_audio::ring::{
-    init_ring, ring_push_stereo_i16, RingBacking, DEFAULT_RING_FRAMES, DEFAULT_RING_VMO_BYTES,
-};
 use huesos_win_sys::{
     decode_shadow_arena, shadow_arena_len, AudioFrameSink, BarGrant, HalGrant, HalTransport,
     NetStackBridge, PortClsNullSink, PortClsState, PortClsWaveFormat, SandboxRuntime, ShadowOp,
@@ -1267,11 +1266,14 @@ extern "win64" fn thunk_pc_register_subdevice(desc_ptr: usize) -> i32 {
     let mut guard = guest_state().lock();
     match guard.portcls.register_subdevice(desc) {
         Ok(()) => {
-            guard.runtime.hal.record_class_op(ShadowOp::AudioCommitFormat {
-                sample_rate_hz: desc.format.sample_rate_hz,
-                channels: desc.format.channels,
-                bits_per_sample: desc.format.bits_per_sample,
-            });
+            guard
+                .runtime
+                .hal
+                .record_class_op(ShadowOp::AudioCommitFormat {
+                    sample_rate_hz: desc.format.sample_rate_hz,
+                    channels: desc.format.channels,
+                    bits_per_sample: desc.format.bits_per_sample,
+                });
             huesos_pe::sys_abi::STATUS_SUCCESS
         }
         Err(status) => status,
@@ -1342,8 +1344,7 @@ fn thunk_table() -> [u64; THUNK_COUNT] {
     table[SLOT_RTL_QUERY_REGISTRY_VALUE] =
         thunk_rtl_query_registry_value as *const () as usize as u64;
     table[SLOT_WDF_VERSION_BIND] = thunk_wdf_version_bind as *const () as usize as u64;
-    table[SLOT_PC_REGISTER_SUBDEVICE] =
-        thunk_pc_register_subdevice as *const () as usize as u64;
+    table[SLOT_PC_REGISTER_SUBDEVICE] = thunk_pc_register_subdevice as *const () as usize as u64;
     table[SLOT_PC_SET_STATE] = thunk_pc_set_state as *const () as usize as u64;
     table[SLOT_PC_WRITE_FRAMES] = thunk_pc_write_frames as *const () as usize as u64;
     table[SLOT_PC_SET_VOLUME] = thunk_pc_set_volume as *const () as usize as u64;
@@ -1522,8 +1523,7 @@ fn guest_main(boot: Channel) -> ! {
     // our own root VMAR plus the shared VMOs, then the scenario; we map
     // everything into our own address space, publish the thunk table,
     // and only then report ready.
-    let (self_vmar, info_vmo, pool_vmo, obj_vmo, journal_vmo, hive_vmo, scenario, mode_bridges) =
-        {
+    let (self_vmar, info_vmo, pool_vmo, obj_vmo, journal_vmo, hive_vmo, scenario, mode_bridges) = {
         // Bridge-mode line first: loopback (init smoke), real
         // (dm-spawned parent forwards the MMIO window + uplink handles
         // right after `self-vmar`, before the shared pages), or bundle
@@ -1683,8 +1683,7 @@ fn guest_main(boot: Channel) -> ! {
     // Phase 6 audio ring: map the HARB VMO (shim domain — driver
     // code never sees it) and bind it as the portcls sink.
     if let Some(ring_vmo) = &ring_vmo {
-        let flags =
-            shared_base | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_SHIM);
+        let flags = shared_base | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_SHIM);
         if let Err(e) = map_page(
             &self_vmar,
             ring_vmo,
@@ -1693,13 +1692,17 @@ fn guest_main(boot: Channel) -> ! {
             DEFAULT_RING_VMO_BYTES,
             flags,
         ) {
-            println!("[driver-host-win64] guest: audio ring map failed addr=0x{AUDIO_RING_VA:x}: {e}");
+            println!(
+                "[driver-host-win64] guest: audio ring map failed addr=0x{AUDIO_RING_VA:x}: {e}"
+            );
             libcanvas::process::exit(-54);
         }
         let mut guard = guest_state().lock();
-        guard.portcls.replace_sink(GuestAudioSink::Ring(MappedRingStore {
-            base: AUDIO_RING_VA as usize,
-        }));
+        guard
+            .portcls
+            .replace_sink(GuestAudioSink::Ring(MappedRingStore {
+                base: AUDIO_RING_VA as usize,
+            }));
     }
     drop(ring_vmo);
     // Publish the thunk table into the shared info page at INFO_VA.

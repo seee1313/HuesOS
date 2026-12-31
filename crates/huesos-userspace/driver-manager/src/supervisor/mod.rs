@@ -4903,9 +4903,7 @@ impl DriverManager {
     }
 
     fn reply_query_usb_vmo_on(&self, registry: &Channel) {
-        if let Some(usb_vmo) =
-            self.escrow_vmo("usb-inventory", self.usb_inventory_generation)
-        {
+        if let Some(usb_vmo) = self.escrow_vmo("usb-inventory", self.usb_inventory_generation) {
             if let Ok(dup) =
                 usb_vmo.duplicate(huesos_abi::rights::READ | huesos_abi::rights::TRANSFER)
             {
@@ -4926,9 +4924,7 @@ impl DriverManager {
             out,
             "slot\tport\tparent\tspeed\tvid_pid\tclass\tdriver\tblocks\tiommu"
         );
-        if let Some(usb_vmo) =
-            self.escrow_vmo("usb-inventory", self.usb_inventory_generation)
-        {
+        if let Some(usb_vmo) = self.escrow_vmo("usb-inventory", self.usb_inventory_generation) {
             let mut raw = [0u8; usb::MAX_BYTES];
             if let Ok(n) = usb_vmo.read(0, &mut raw) {
                 if let Ok(hdr) = usb::validate_and_decode_header(&raw[..n]) {
@@ -5948,11 +5944,7 @@ impl DriverManager {
                     // Zero-alloc retention: ONE inventory VMO in
                     // escrow (badged by inventory generation); every
                     // query duplicates it instead of re-creating.
-                    self.escrow_put_vmo(
-                        "usb-inventory",
-                        self.usb_inventory_generation,
-                        vmo,
-                    );
+                    self.escrow_put_vmo("usb-inventory", self.usb_inventory_generation, vmo);
                 }
             }
         }

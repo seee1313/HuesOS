@@ -406,7 +406,7 @@ impl DriverManager {
         );
         self.win64_host = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_net_and_win64();
-                    self.maybe_bridge_win64_and_audio();
+        self.maybe_bridge_win64_and_audio();
     }
     #[cfg(feature = "win64-smoke")]
     pub(super) fn maybe_bridge_net_and_win64(&mut self) {
@@ -443,8 +443,7 @@ impl DriverManager {
         if self.win64_audio_bridged || !self.win64_ready {
             return;
         }
-        let (Some(audio), Some(win64)) =
-            (self.audio_service.as_ref(), self.win64_host.as_ref())
+        let (Some(audio), Some(win64)) = (self.audio_service.as_ref(), self.win64_host.as_ref())
         else {
             return;
         };

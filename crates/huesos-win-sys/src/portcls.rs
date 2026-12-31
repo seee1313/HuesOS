@@ -343,10 +343,7 @@ mod tests {
     fn streaming_requires_run_and_counts_frames() {
         let mut pc = registered();
         let samples = [100i16, -100, 200, -200];
-        assert_eq!(
-            pc.write_pcm(&samples),
-            Err(STATUS_PORTCLS_INVALID_STATE)
-        );
+        assert_eq!(pc.write_pcm(&samples), Err(STATUS_PORTCLS_INVALID_STATE));
         assert_eq!(pc.set_state(KSSTATE_PAUSE), Ok(()));
         assert_eq!(pc.set_state(KSSTATE_RUN), Ok(()));
         assert_eq!(pc.write_pcm(&samples), Ok(2));
@@ -383,10 +380,7 @@ mod tests {
             pc.set_state(KSSTATE_PAUSE),
             Err(STATUS_PORTCLS_NO_SUBDEVICE)
         );
-        assert_eq!(
-            pc.write_pcm(&[1, 2]),
-            Err(STATUS_PORTCLS_NO_SUBDEVICE)
-        );
+        assert_eq!(pc.write_pcm(&[1, 2]), Err(STATUS_PORTCLS_NO_SUBDEVICE));
         assert_eq!(pc.set_volume(500, false), Err(STATUS_PORTCLS_NO_SUBDEVICE));
         assert_eq!(pc.property_support(), 0);
     }
@@ -413,9 +407,6 @@ mod tests {
             }),
             Err(STATUS_PORTCLS_INVALID_STATE)
         );
-        assert_eq!(
-            pc.unregister_subdevice(),
-            Err(STATUS_PORTCLS_INVALID_STATE)
-        );
+        assert_eq!(pc.unregister_subdevice(), Err(STATUS_PORTCLS_INVALID_STATE));
     }
 }

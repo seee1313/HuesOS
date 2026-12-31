@@ -24,8 +24,8 @@ extern crate alloc;
 pub mod hal;
 pub mod io;
 pub mod ndis;
-pub mod portcls;
 pub mod pool;
+pub mod portcls;
 pub mod registry;
 pub mod rtl;
 pub mod shadow_arena;
@@ -45,22 +45,22 @@ pub use crate::hal::{
     BarGrant, BusInterfaceInfo, HalGrant, HalState, HalTransport, JournaledOp, PortGrant,
     ReplayReport, ShadowJournal, ShadowOp, SHADOW_JOURNAL_CAPACITY,
 };
-pub use crate::shadow_arena::{
-    decode_shadow_arena, shadow_arena_len, ShadowArena, ShadowArenaSnapshot,
-    SHADOW_ARENA_HEADER_BYTES, SHADOW_ARENA_MAGIC, SHADOW_ARENA_SLOT_BYTES, SHADOW_ARENA_VERSION,
-};
 use crate::io::IoState;
-pub use crate::portcls::{
-    AudioFrameSink, LoopbackPortCls, NullSink as PortClsNullSink, PortClsState, SubdeviceDesc,
-    WaveFormat as PortClsWaveFormat, KSSTATE_ACQUIRE, KSSTATE_PAUSE, KSSTATE_RUN, KSSTATE_STOP,
-};
 pub use crate::ndis::{
     FrameRing, NdisAdapterConfig, NdisState, NdisStats, NetStackBridge, PACKET_FILTER_BROADCAST,
     PACKET_FILTER_DIRECTED, PACKET_FILTER_MULTICAST, PACKET_FILTER_PROMISCUOUS,
 };
 use crate::pool::{LookasideTable, TaggedPool, DEFAULT_POOL_CAPACITY};
+pub use crate::portcls::{
+    AudioFrameSink, LoopbackPortCls, NullSink as PortClsNullSink, PortClsState, SubdeviceDesc,
+    WaveFormat as PortClsWaveFormat, KSSTATE_ACQUIRE, KSSTATE_PAUSE, KSSTATE_RUN, KSSTATE_STOP,
+};
 pub use crate::registry::{DriverHiveSpec, KeyInfo, PrivateHive, SeedValue};
 use crate::rtl::OsVersionInfoW;
+pub use crate::shadow_arena::{
+    decode_shadow_arena, shadow_arena_len, ShadowArena, ShadowArenaSnapshot,
+    SHADOW_ARENA_HEADER_BYTES, SHADOW_ARENA_MAGIC, SHADOW_ARENA_SLOT_BYTES, SHADOW_ARENA_VERSION,
+};
 use crate::sync_ke::KeState;
 
 /// Origin module for an export resolved by `MmGetSystemRoutineAddress`.

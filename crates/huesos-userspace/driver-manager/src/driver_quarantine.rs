@@ -68,9 +68,7 @@ impl DriverQuarantineRecord {
 
     /// Whether the record parks selection at `boot`/`now_ms`.
     pub fn is_parked(&self, boot: u32, now_ms: u64) -> bool {
-        self.quarantine_until_boot >= boot
-            && boot != 0
-            && self.quarantine_until_ms > now_ms
+        self.quarantine_until_boot >= boot && boot != 0 && self.quarantine_until_ms > now_ms
     }
 }
 
@@ -193,7 +191,8 @@ impl DriverQuarantineStore {
         if let Some(pos) = self.records.iter().position(|r| r.key == key) {
             return &mut self.records[pos];
         }
-        self.records.push(DriverQuarantineRecord::new(String::from(key)));
+        self.records
+            .push(DriverQuarantineRecord::new(String::from(key)));
         let last = self.records.len() - 1;
         &mut self.records[last]
     }

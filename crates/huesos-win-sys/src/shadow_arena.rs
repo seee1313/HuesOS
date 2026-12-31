@@ -145,7 +145,11 @@ fn encode_payload(op: &ShadowOp, out: &mut [u8]) {
             put_u64(out, 8, offset);
             put_u32(out, 16, value);
         }
-        ShadowOp::ConfigWrite { offset, size, value } => {
+        ShadowOp::ConfigWrite {
+            offset,
+            size,
+            value,
+        } => {
             put_u16(out, 0, offset);
             out[2] = size;
             put_u32(out, 4, value);
@@ -558,10 +562,7 @@ mod tests {
             },
             ShadowOp::NetSetLink { up: true },
             ShadowOp::NetSetPacketFilter { filter: 0xF },
-            ShadowOp::WifiSetSsid {
-                ssid_len: 4,
-                ssid,
-            },
+            ShadowOp::WifiSetSsid { ssid_len: 4, ssid },
             ShadowOp::WdfBound { func_count: 42 },
             ShadowOp::AudioCommitFormat {
                 sample_rate_hz: 48_000,
@@ -605,12 +606,13 @@ mod tests {
         );
         // Hand-simulate the torn second record.
         let torn_seq = 2u64;
-        let slot_base = SHADOW_ARENA_HEADER_BYTES + (torn_seq as usize - 1) * SHADOW_ARENA_SLOT_BYTES;
+        let slot_base =
+            SHADOW_ARENA_HEADER_BYTES + (torn_seq as usize - 1) * SHADOW_ARENA_SLOT_BYTES;
         arena.arena[slot_base + SLOT_SEQ..slot_base + SLOT_SEQ + 8]
             .copy_from_slice(&torn_seq.to_le_bytes());
         arena.arena[slot_base + SLOT_TAG] = TAG_BAR_WRITE;
         put_u64(arena.arena, HDR_NEXT_SEQ, 3); // reserve happened…
-        // …but SLOT_COMMITTED stays 0. Parent view:
+                                               // …but SLOT_COMMITTED stays 0. Parent view:
         let bytes: &[u8] = &arena.arena;
         let Some(snapshot) = decode_shadow_arena(bytes) else {
             assert!(false, "header valid");
@@ -644,10 +646,7 @@ mod tests {
     fn ring_wrap_evicts_oldest_and_counts_drops() {
         let mut arena = arena_with(4);
         for i in 0..6u32 {
-            arena.record(
-                1,
-                ShadowOp::NetSetPacketFilter { filter: i },
-            );
+            arena.record(1, ShadowOp::NetSetPacketFilter { filter: i });
         }
         let entries = arena.snapshot_entries();
         assert_eq!(entries.len(), 4);
