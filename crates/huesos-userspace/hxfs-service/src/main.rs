@@ -2966,15 +2966,25 @@ fn run_boot_self_check(fs: &mut MountedHxfs) {
     // get_blob (and the SHA-256 hashing) in the production service.
     {
         let payload = b"Hxblob on-target object store round-trip 0123456789\n".repeat(8);
-        match fs.put_blob(&payload) {
-            Ok(hash) => match fs.get_blob(&hash) {
+        // Content-addressed: on a reused soak image the blob is
+        // already stored (AlreadyExists) — verify by hash instead
+        // of failing the probe.
+        let hash = match fs.put_blob(&payload) {
+            Ok(hash) => Some(hash),
+            Err(HxfsError::AlreadyExists) => Some(fs.content_hash(&payload)),
+            Err(error) => {
+                println!("[hxfs] stage-f-blob: put failed ({:?})", error);
+                None
+            }
+        };
+        if let Some(hash) = hash {
+            match fs.get_blob(&hash) {
                 Ok(got) if got == payload => {
                     println!("[hxfs] stage-f-blob-ok");
                 }
                 Ok(_) => println!("[hxfs] stage-f-blob: mismatch"),
                 Err(error) => println!("[hxfs] stage-f-blob: get failed ({:?})", error),
-            },
-            Err(error) => println!("[hxfs] stage-f-blob: put failed ({:?})", error),
+            }
         }
     }
     // Phase-2 packages: a package-sized blob round-trips through
@@ -2990,8 +3000,18 @@ fn run_boot_self_check(fs: &mut MountedHxfs) {
             payload[i] = (i as u8).wrapping_mul(7).wrapping_add(3);
             i += 1;
         }
-        match fs.put_blob(&payload) {
-            Ok(hash) => match fs.get_blob(&hash) {
+        // Same content-addressed reuse handling as the small-blob
+        // probe above.
+        let hash = match fs.put_blob(&payload) {
+            Ok(hash) => Some(hash),
+            Err(HxfsError::AlreadyExists) => Some(fs.content_hash(&payload)),
+            Err(error) => {
+                println!("[hxfs] stage-f-blob-big: put failed ({:?})", error);
+                None
+            }
+        };
+        if let Some(hash) = hash {
+            match fs.get_blob(&hash) {
                 Ok(full) => {
                     let mut match_ok = full.len() == payload.len();
                     if match_ok {
@@ -3011,8 +3031,7 @@ fn run_boot_self_check(fs: &mut MountedHxfs) {
                     }
                 }
                 Err(error) => println!("[hxfs] stage-f-blob-big: get failed ({:?})", error),
-            },
-            Err(error) => println!("[hxfs] stage-f-blob-big: put failed ({:?})", error),
+            }
         }
     }
     // Phase-2 packages (step 3): WAD content delivery from the
@@ -3165,7 +3184,15 @@ fn run_reliability_checks(fs: &mut MountedHxfs) {
         return;
     }
     let root = fs.root_directory();
-    match fs.create_file_child(root, "probe-quota.bin") {
+    // Reused soak images already contain probe-quota.bin: reopen
+    // and overwrite it (see the Stage E probe for the same
+    // idempotence pattern) instead of failing on AlreadyExists.
+    // The existing extents are already counted in `base`, so the
+    // one-block headroom logic is unchanged.
+    match fs
+        .create_file_child(root, "probe-quota.bin")
+        .or_else(|_| fs.open_child_file(root, "probe-quota.bin"))
+    {
         Ok(file) => {
             let mut chunk = [0u8; 4096];
             let line: &[u8] = b"HuesOS quota probe 0123456789\n";
@@ -3175,8 +3202,13 @@ fn run_reliability_checks(fs: &mut MountedHxfs) {
                 chunk[pos..pos + n].copy_from_slice(&line[..n]);
                 pos += n;
             }
-            let first = fs.write_file_at(file, 0, &chunk);
-            let second = fs.write_file_at(file, 4096, &chunk);
+            // Append at the current EOF: on a reused soak image the
+            // file already owns extents counted in `base`, so an
+            // in-place overwrite would not consume the one-block
+            // headroom and the second write would wrongly pass.
+            // Fresh file: size == 0, identical to the original probe.
+            let first = fs.write_file_at(file, file.size, &chunk);
+            let second = fs.write_file_at(file, file.size + BLOCK_SIZE_U64, &chunk);
             if first.is_ok()
                 && matches!(
                     second,
@@ -3242,7 +3274,10 @@ fn write_roundtrip_check(fs: &mut MountedHxfs) {
             compressible[pos..pos + n].copy_from_slice(&LINE[..n]);
             pos += n;
         }
-        match fs.create_file_child(root, "probe-compress.bin") {
+        match fs
+            .create_file_child(root, "probe-compress.bin")
+            .or_else(|_| fs.open_child_file(root, "probe-compress.bin"))
+        {
             Ok(file) => {
                 if let Err(error) = fs.write_file_at(file, 0, &compressible) {
                     println!("[hxfs] write-roundtrip: write failed ({:?})", error);
@@ -3270,7 +3305,10 @@ fn write_roundtrip_check(fs: &mut MountedHxfs) {
             random[pos..pos + n].copy_from_slice(&bytes[..n]);
             pos += n;
         }
-        match fs.create_file_child(root, "probe-random.bin") {
+        match fs
+            .create_file_child(root, "probe-random.bin")
+            .or_else(|_| fs.open_child_file(root, "probe-random.bin"))
+        {
             Ok(file) => {
                 if let Err(error) = fs.write_file_at(file, 0, &random) {
                     println!("[hxfs] multi-slot-write: write failed ({:?})", error);
@@ -3354,7 +3392,16 @@ fn write_roundtrip_check(fs: &mut MountedHxfs) {
     {
         const BIG_CHUNKS: usize = 4096;
         const BIG_FILE: &str = "probe-big.bin";
-        match fs.create_file_child(root, BIG_FILE) {
+        // Idempotent across soak reruns on a reused volume image:
+        // a leftover probe-big.bin from a previous boot is reopened
+        // and overwritten in place with the identical pattern (the
+        // read-back below reopens by name either way), so a second
+        // boot on the same image passes instead of dying here on
+        // AlreadyExists.
+        match fs
+            .create_file_child(root, BIG_FILE)
+            .or_else(|_| fs.open_child_file(root, BIG_FILE))
+        {
             Ok(file) => {
                 let mut chunk = [0u8; 4096];
                 let line: &[u8] = b"HuesOS 16MiB Stage E probe 0123456789\n";
