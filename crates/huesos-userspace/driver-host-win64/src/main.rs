@@ -41,16 +41,21 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 
+use huesos_abi::audio::{check_header, write_header, AudioOp, AudioStatus};
 use huesos_abi::{fault_exit, vmar_flags, vmo_create_flags};
+use huesos_audio::ring::{
+    init_ring, ring_push_stereo_i16, RingBacking, DEFAULT_RING_FRAMES, DEFAULT_RING_VMO_BYTES,
+};
 use huesos_driver_host_win64::{
-    build_synthetic_pe, thunk_slot_for, SyntheticScenario, DRIVER_BASE, GUEST_INFO_MAGIC,
-    HAPPY_BUGCHECK_CODE, INFO_READY_OFFSET, INFO_THUNKS_OFFSET, INFO_VA, OBJ_VA, POOL_VA,
-    POOL_WINDOW_LEN, SHIM_BASE, SLOT_EX_ALLOCATE_POOL2, SLOT_EX_FREE_POOL, SLOT_HAL_READ_BAR_U8,
-    SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX, SLOT_KE_STALL_EXECUTION_PROCESSOR,
-    SLOT_MM_MAP_IO_SPACE, SLOT_NDIS_OID_REQUEST, SLOT_NDIS_OID_SET, SLOT_NDIS_RECEIVE_FRAME,
-    SLOT_NDIS_REGISTER_MINIPORT, SLOT_NDIS_SEND_FRAME, SLOT_RTL_QUERY_REGISTRY_VALUE,
-    SLOT_WDF_VERSION_BIND, SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE, THUNK_COUNT,
-    WIFI_TEST_DRV_HAPPY_CODE,
+    build_synthetic_pe, thunk_slot_for, SyntheticScenario, AUDIO_RING_VA, DRIVER_BASE,
+    GUEST_INFO_MAGIC, HAPPY_BUGCHECK_CODE, INFO_READY_OFFSET, INFO_THUNKS_OFFSET, INFO_VA,
+    JOURNAL_VA, OBJ_VA, POOL_VA, POOL_WINDOW_LEN, SHIM_BASE, SLOT_EX_ALLOCATE_POOL2,
+    SLOT_EX_FREE_POOL, SLOT_HAL_READ_BAR_U8, SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX,
+    SLOT_KE_STALL_EXECUTION_PROCESSOR, SLOT_MM_MAP_IO_SPACE, SLOT_NDIS_OID_REQUEST,
+    SLOT_NDIS_OID_SET, SLOT_NDIS_RECEIVE_FRAME, SLOT_NDIS_REGISTER_MINIPORT, SLOT_NDIS_SEND_FRAME,
+    SLOT_PC_REGISTER_SUBDEVICE, SLOT_PC_SET_STATE, SLOT_PC_SET_VOLUME, SLOT_PC_WRITE_FRAMES,
+    SLOT_RTL_QUERY_REGISTRY_VALUE, SLOT_WDF_VERSION_BIND, SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE,
+    THUNK_COUNT, WIFI_TEST_DRV_HAPPY_CODE,
 };
 use huesos_pe::sys_abi::{
     SandboxMemoryLayout, HUESOS_SYS_ABI_VERSION, HUESOS_SYS_MAGIC, KEY_ALL_ACCESS, PKRU_KEY_DRIVER,
@@ -63,8 +68,9 @@ use huesos_pe::{
 };
 use huesos_win_sys::pool::PoolPtr;
 use huesos_win_sys::{
-    BarGrant, HalGrant, HalTransport, NetStackBridge, SandboxRuntime, ShadowOp,
-    SHADOW_JOURNAL_CAPACITY,
+    decode_shadow_arena, shadow_arena_len, AudioFrameSink, BarGrant, HalGrant, HalTransport,
+    NetStackBridge, PortClsNullSink, PortClsState, PortClsWaveFormat, SandboxRuntime, ShadowOp,
+    SubdeviceDesc, SHADOW_ARENA_MAGIC, SHADOW_JOURNAL_CAPACITY,
 };
 use libcanvas::process::Vmar;
 use libcanvas::resource::MappedWindow;
@@ -74,6 +80,10 @@ use libcanvas::{channel::Channel, println, system, ErrorCode, Vmo};
 static HEAP: libcanvas::heap::ScudoHeap = libcanvas::heap::ScudoHeap::new();
 
 const PAGE_SIZE: u64 = 4096;
+/// Page-rounded VMO length for the zero-copy journal arena
+/// (`shadow_arena_len(1024)` = 266240 B, mapped as 66 pages).
+const JOURNAL_VMO_LEN: u64 =
+    (shadow_arena_len(SHADOW_JOURNAL_CAPACITY) as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
 const SELF_ELF_PATH: &str = "/drivers/driver-host-win64.elf";
 const KPCR_REGION_LEN: u64 = SYS_PAGE_SIZE;
 const PRIVATE_HIVE_REGION_LEN: u64 = 0x1_0000;
@@ -424,6 +434,73 @@ impl NetStackBridge for BridgeKind {
     }
 }
 
+/// `RingBacking` over the guest-mapped HARB ring VMO: the portcls
+/// sink reads/writes the shared ring in place (zero-copy, like the
+/// journal arena). Bounds-checked against the ring VMO length.
+struct MappedRingStore {
+    base: usize,
+}
+
+impl RingBacking for MappedRingStore {
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> bool {
+        let off = offset as usize;
+        let Some(end) = off.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > DEFAULT_RING_VMO_BYTES as usize {
+            return false;
+        }
+        // Bounds re-checked against the guest regions inside
+        // `guest_slice_mut`; the slice is used transiently per call.
+        match guest_slice_mut(self.base + off, dst.len()) {
+            Some(bytes) => {
+                dst.copy_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+    fn write_at(&mut self, offset: u64, src: &[u8]) -> bool {
+        let off = offset as usize;
+        let Some(end) = off.checked_add(src.len()) else {
+            return false;
+        };
+        if end > DEFAULT_RING_VMO_BYTES as usize {
+            return false;
+        }
+        match guest_slice_mut(self.base + off, src.len()) {
+            Some(bytes) => {
+                bytes.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Guest portcls frame sink: counting null sink until the ring VMO
+/// is mapped, then the shared HARB ring (audio-service data plane).
+enum GuestAudioSink {
+    Null(PortClsNullSink),
+    Ring(MappedRingStore),
+}
+
+impl AudioFrameSink for GuestAudioSink {
+    fn push_stereo(&mut self, samples: &[i16]) -> usize {
+        match self {
+            GuestAudioSink::Null(null) => null.push_stereo(samples),
+            GuestAudioSink::Ring(store) => ring_push_stereo_i16(store, samples),
+        }
+    }
+    fn flush(&mut self) {
+        if let GuestAudioSink::Null(null) = self {
+            null.flush();
+        }
+        // The HARB ring drains via the mixer; a pin STOP needs no
+        // ring-side action (unplayed frames age out / EOS on close).
+    }
+}
+
 struct GuestState {
     runtime: Box<SandboxRuntime>,
     hal: HalKind,
@@ -438,6 +515,9 @@ struct GuestState {
     /// Mapped length of the real BAR window (0 in loopback mode);
     /// backs the `MmMapIoSpace` thunk's range answer.
     mmio_mapped_len: u64,
+    /// portcls audio pin (Phase 6): format/state/volume journaled,
+    /// PCM streamed into the HARB ring sink.
+    portcls: PortClsState<GuestAudioSink>,
 }
 
 /// The single adapter handle the v1 shim hands to miniport callbacks.
@@ -492,11 +572,13 @@ fn guest_layout() -> SandboxMemoryLayout {
 }
 
 fn init_guest_state(boot: Channel) {
-    let mut runtime = match SandboxRuntime::new(guest_layout(), 0) {
+    let runtime = match SandboxRuntime::new(guest_layout(), 0) {
         Ok(runtime) => runtime,
         Err(_) => libcanvas::process::exit(-42),
     };
-    runtime.hal_enable_shadow(SHADOW_JOURNAL_CAPACITY);
+    // The journal goes live later, in guest_main, directly on the
+    // mapped VMO arena (zero-copy); enabling the in-memory backend
+    // here would make that arena a secondary copy.
     // Transports start as loopback placeholders and the HAL grant is
     // attached later by `finalize_guest_transports` once the parent's
     // mode line says which bridges this guest runs over (the shim
@@ -511,6 +593,7 @@ fn init_guest_state(boot: Channel) {
             miniport_ctx: 0,
             miniport_halt: 0,
             mmio_mapped_len: 0,
+            portcls: PortClsState::new(GuestAudioSink::Null(PortClsNullSink::default())),
         })
     });
 }
@@ -637,15 +720,29 @@ fn guest_read(ptr: usize, len: usize) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
-fn guest_write(ptr: usize, data: &[u8]) -> bool {
-    if !guest_range_ok(ptr, data.len()) {
-        return false;
+/// Mutable slice over a range-checked guest region. The slice
+/// aliases the pages the parent mapped RW into this VMAR at fixed
+/// VAs; callers must keep uses transient and never hold two slices
+/// over overlapping ranges at once. The one long-lived exception is
+/// the journal arena slice, whose region is touched only through
+/// the hal arena backend under the guest-state lock.
+fn guest_slice_mut(ptr: usize, len: usize) -> Option<&'static mut [u8]> {
+    if !guest_range_ok(ptr, len) {
+        return None;
     }
-    // SAFETY: range checked as in `guest_read`; writes stay inside the
-    // driver/shim pages mapped for exactly this purpose.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, data.len()) };
-    bytes.copy_from_slice(data);
-    true
+    // SAFETY: range checked against the guest regions (driver/shim)
+    // mapped RW for exactly this purpose.
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
+}
+
+fn guest_write(ptr: usize, data: &[u8]) -> bool {
+    match guest_slice_mut(ptr, data.len()) {
+        Some(bytes) => {
+            bytes.copy_from_slice(data);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Read a NUL-terminated string out of guest memory. Byte-wise through
@@ -778,27 +875,12 @@ extern "win64" fn thunk_ke_bug_check_ex(code: u32, p1: u64, p2: u64, p3: u64, p4
     let message = {
         let mut guard = guest_state().lock();
         let report = guard.runtime.ke_bug_check_ex(code, p1, p2, p3, p4);
-        let (journal_ops, bar_ops, net_ops) = match guard.runtime.hal_take_shadow_journal() {
-            Some(journal) => {
-                let mut bar = 0usize;
-                let mut net = 0usize;
-                for entry in journal.iter() {
-                    match entry.op {
-                        ShadowOp::BarWrite { .. } => bar += 1,
-                        ShadowOp::NetSetMac { .. }
-                        | ShadowOp::NetSetMtu { .. }
-                        | ShadowOp::NetSetMulticast { .. }
-                        | ShadowOp::NetSetLink { .. }
-                        | ShadowOp::NetSetPacketFilter { .. } => net += 1,
-                        _ => {}
-                    }
-                }
-                (journal.len(), bar, net)
-            }
-            None => (guard.runtime.hal_shadow_len(), 0, 0),
-        };
+        // Counts come straight from the arena (in-place scan): the
+        // journal is never copied out of the VMO, and the parent
+        // re-derives the same numbers from the VMO after we exit.
+        let (journal_ops, bar_ops, net_ops) = guard.runtime.hal_shadow_stats();
         alloc::format!(
-            "WIN64BUGCHECK code={} journal_ops={} bar_ops={} net_ops={} echoed={} rx_frames={} mode={} pending_tx={} leaked_pool={} p1={:#x} p2={:#x}",
+            "WIN64BUGCHECK code={} journal_ops={} bar_ops={} net_ops={} echoed={} rx_frames={} mode={} pending_tx={} leaked_pool={} p1={:#x} p2={:#x} audio_frames={} audio_state={}",
             report.code,
             journal_ops,
             bar_ops,
@@ -810,6 +892,8 @@ extern "win64" fn thunk_ke_bug_check_ex(code: u32, p1: u64, p2: u64, p3: u64, p4
             report.leaked_pool_allocs,
             report.params[0],
             report.params[1],
+            guard.portcls.frames_pushed(),
+            guard.portcls.state(),
         )
     };
     {
@@ -1158,6 +1242,90 @@ extern "win64" fn thunk_wdf_version_bind(bind_info_ptr: usize) -> i32 {
     0
 }
 
+/// `PcRegisterSubdevice(desc_ptr) -> NTSTATUS` (portcls.sys, Phase 6):
+/// reads the 24-byte shim descriptor from guest memory, commits the
+/// pin format, and journals it for ShadowProxy replay.
+extern "win64" fn thunk_pc_register_subdevice(desc_ptr: usize) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
+    let Some(raw) = guest_read(desc_ptr, 24) else {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    };
+    let size = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if size < 24 {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    }
+    let desc = SubdeviceDesc {
+        pin_id: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        format: PortClsWaveFormat {
+            sample_rate_hz: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            channels: raw[12],
+            bits_per_sample: raw[13],
+            valid_bits: raw[14],
+        },
+    };
+    let mut guard = guest_state().lock();
+    match guard.portcls.register_subdevice(desc) {
+        Ok(()) => {
+            guard
+                .runtime
+                .hal
+                .record_class_op(ShadowOp::AudioCommitFormat {
+                    sample_rate_hz: desc.format.sample_rate_hz,
+                    channels: desc.format.channels,
+                    bits_per_sample: desc.format.bits_per_sample,
+                });
+            huesos_pe::sys_abi::STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
+/// `PcPinSetState(state) -> NTSTATUS` (portcls.sys KS pin machine).
+extern "win64" fn thunk_pc_set_state(state: u32) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
+    let mut guard = guest_state().lock();
+    match guard.portcls.set_state(state) {
+        Ok(()) => huesos_pe::sys_abi::STATUS_SUCCESS,
+        Err(status) => status,
+    }
+}
+
+/// `PcWriteFrames(ptr, frames) -> frames_consumed | NTSTATUS`
+/// (portcls.sys): interleaved s16 stereo PCM from guest memory into
+/// the HARB ring (or the counting null sink in loopback).
+extern "win64" fn thunk_pc_write_frames(ptr: usize, frames: usize) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
+    let byte_len = frames.saturating_mul(4);
+    let Some(raw) = guest_read(ptr, byte_len) else {
+        return huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
+    };
+    let mut samples = alloc::vec![0i16; frames * 2];
+    for (i, pair) in raw.chunks_exact(2).enumerate() {
+        samples[i] = i16::from_le_bytes([pair[0], pair[1]]);
+    }
+    let mut guard = guest_state().lock();
+    match guard.portcls.write_pcm(&samples) {
+        Ok(consumed) => consumed as i32,
+        Err(status) => status,
+    }
+}
+
+/// `PcSetVolume(pct_x10, mute) -> NTSTATUS` (portcls.sys), journaled.
+extern "win64" fn thunk_pc_set_volume(pct_x10: u32, mute: u32) -> i32 {
+    let _pkru_allow = PkruAllowAll::new();
+    let mut guard = guest_state().lock();
+    match guard.portcls.set_volume(pct_x10, mute != 0) {
+        Ok(()) => {
+            guard.runtime.hal.record_class_op(ShadowOp::AudioSetVolume {
+                volume_pct_x10: pct_x10,
+                mute: mute != 0,
+            });
+            huesos_pe::sys_abi::STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
 fn thunk_table() -> [u64; THUNK_COUNT] {
     let mut table = [0u64; THUNK_COUNT];
     table[SLOT_EX_ALLOCATE_POOL2] = thunk_ex_allocate_pool2 as *const () as usize as u64;
@@ -1176,6 +1344,10 @@ fn thunk_table() -> [u64; THUNK_COUNT] {
     table[SLOT_RTL_QUERY_REGISTRY_VALUE] =
         thunk_rtl_query_registry_value as *const () as usize as u64;
     table[SLOT_WDF_VERSION_BIND] = thunk_wdf_version_bind as *const () as usize as u64;
+    table[SLOT_PC_REGISTER_SUBDEVICE] = thunk_pc_register_subdevice as *const () as usize as u64;
+    table[SLOT_PC_SET_STATE] = thunk_pc_set_state as *const () as usize as u64;
+    table[SLOT_PC_WRITE_FRAMES] = thunk_pc_write_frames as *const () as usize as u64;
+    table[SLOT_PC_SET_VOLUME] = thunk_pc_set_volume as *const () as usize as u64;
     table
 }
 
@@ -1351,7 +1523,7 @@ fn guest_main(boot: Channel) -> ! {
     // our own root VMAR plus the shared VMOs, then the scenario; we map
     // everything into our own address space, publish the thunk table,
     // and only then report ready.
-    let (self_vmar, info_vmo, pool_vmo, obj_vmo, hive_vmo, scenario, mode_bridges) = {
+    let (self_vmar, info_vmo, pool_vmo, obj_vmo, journal_vmo, hive_vmo, scenario, mode_bridges) = {
         // Bridge-mode line first: loopback (init smoke), real
         // (dm-spawned parent forwards the MMIO window + uplink handles
         // right after `self-vmar`, before the shared pages), or bundle
@@ -1379,18 +1551,24 @@ fn guest_main(boot: Channel) -> ! {
             GuestMode::Real(mmio_base, mmio_len) | GuestMode::Bundle(mmio_base, mmio_len) => {
                 let mmio_handle = guest_recv_handle(b"mmio-vmo", -49);
                 let uplink_handle = guest_recv_handle(b"uplink-net", -49);
+                // Phase 6: the parent always supplies an audio ring
+                // VMO in real modes (audio-service stream ring when
+                // bridged, parent loopback ring otherwise).
+                let ring_vmo = Vmo::from_handle(guest_recv_handle(b"audio-ring", -49));
                 (
                     Some(mmio_handle),
                     Some(Channel::from_handle(uplink_handle)),
                     mmio_base,
                     mmio_len,
+                    Some(ring_vmo),
                 )
             }
-            GuestMode::Loopback => (None, None, 0, 0),
+            GuestMode::Loopback => (None, None, 0, 0, None),
         };
         let info_vmo = Vmo::from_handle(guest_recv_handle(b"info-vmo", -41));
         let pool_vmo = Vmo::from_handle(guest_recv_handle(b"pool-vmo", -42));
         let obj_vmo = Vmo::from_handle(guest_recv_handle(b"obj-vmo", -43));
+        let journal_vmo = Vmo::from_handle(guest_recv_handle(b"journal-vmo", -43));
         let hive_vmo = if bundle {
             Some(Vmo::from_handle(guest_recv_handle(b"hive-vmo", -44)))
         } else {
@@ -1418,12 +1596,13 @@ fn guest_main(boot: Channel) -> ! {
             info_vmo,
             pool_vmo,
             obj_vmo,
+            journal_vmo,
             hive_vmo,
             scenario,
             mode_bridges,
         )
     };
-    let (mmio_handle, uplink_ch, mmio_base, mmio_len) = mode_bridges;
+    let (mmio_handle, uplink_ch, mmio_base, mmio_len, ring_vmo) = mode_bridges;
     // Bundle mode: attach the parent-forwarded private HIVE (HCR bytes
     // driver-manager generated from the verified bundle) so the
     // driver's registry seed queries resolve inside the jail.
@@ -1461,6 +1640,12 @@ fn guest_main(boot: Channel) -> ! {
             libcanvas::pkru::DOMAIN_DRIVER,
         ),
         (&obj_vmo, OBJ_VA, PAGE_SIZE, libcanvas::pkru::DOMAIN_SHIM),
+        (
+            &journal_vmo,
+            JOURNAL_VA,
+            JOURNAL_VMO_LEN,
+            libcanvas::pkru::DOMAIN_SHIM,
+        ),
     ] {
         let flags = shared_base | vmar_flags::protection_key(key);
         if let Err(e) = map_page(&self_vmar, vmo, 0, addr, len, flags) {
@@ -1471,6 +1656,55 @@ fn guest_main(boot: Channel) -> ! {
     drop(info_vmo);
     drop(pool_vmo);
     drop(obj_vmo);
+    drop(journal_vmo);
+    // The journal now lives in the mapped arena: every shim-recorded
+    // op writes its commit slot directly in the shared VMO, so a hard
+    // fault in the driver still leaves committed entries readable by
+    // the parent (zero-copy; no guest-private VecDeque anywhere).
+    {
+        let arena_len = shadow_arena_len(SHADOW_JOURNAL_CAPACITY);
+        // JOURNAL_VMO_LEN bytes were just mapped RW at JOURNAL_VA;
+        // the slice never escapes the shim domain and is only
+        // touched under the guest-state lock (see `guest_slice_mut`).
+        match guest_slice_mut(JOURNAL_VA as usize, arena_len) {
+            Some(arena) => {
+                let mut guard = guest_state().lock();
+                if !guard.runtime.hal_enable_shadow_arena(arena) {
+                    println!("[driver-host-win64] guest: journal arena init failed");
+                    libcanvas::process::exit(-53);
+                }
+            }
+            None => {
+                println!("[driver-host-win64] guest: journal arena out of range");
+                libcanvas::process::exit(-53);
+            }
+        }
+    }
+    // Phase 6 audio ring: map the HARB VMO (shim domain — driver
+    // code never sees it) and bind it as the portcls sink.
+    if let Some(ring_vmo) = &ring_vmo {
+        let flags = shared_base | vmar_flags::protection_key(libcanvas::pkru::DOMAIN_SHIM);
+        if let Err(e) = map_page(
+            &self_vmar,
+            ring_vmo,
+            0,
+            AUDIO_RING_VA,
+            DEFAULT_RING_VMO_BYTES,
+            flags,
+        ) {
+            println!(
+                "[driver-host-win64] guest: audio ring map failed addr=0x{AUDIO_RING_VA:x}: {e}"
+            );
+            libcanvas::process::exit(-54);
+        }
+        let mut guard = guest_state().lock();
+        guard
+            .portcls
+            .replace_sink(GuestAudioSink::Ring(MappedRingStore {
+                base: AUDIO_RING_VA as usize,
+            }));
+    }
+    drop(ring_vmo);
     // Publish the thunk table into the shared info page at INFO_VA.
     // Ready flag goes last.
     let mut table_bytes = [0u8; THUNK_COUNT * 8];
@@ -1746,6 +1980,9 @@ struct ScenarioBridges {
     mmio: Option<(libcanvas::Handle, u64, u64)>,
     uplink: Option<Channel>,
     bundle: Option<BundlePayload>,
+    /// audio-service client channel (Phase 6), when driver-manager
+    /// bridged it; consumed by the first real scenario.
+    audio: Option<Channel>,
 }
 
 /// Which driver image a scenario run loads into the guest.
@@ -1753,6 +1990,32 @@ enum RunKind {
     Synthetic(SyntheticScenario),
     /// Arbitrary PE from the driver-manager-forwarded bundle.
     Bundle,
+}
+
+/// Recover `(journal_ops, bar_ops, net_ops, dropped)` from the shared
+/// arena VMO after the guest exited — the hard-fault path (and, as a
+/// cross-check, the graceful one). Returns `None` when the arena
+/// header does not validate.
+fn journal_counts_from_vmo(vmo: &Vmo) -> Option<(usize, usize, usize, u64)> {
+    let mut bytes = alloc::vec![0u8; JOURNAL_VMO_LEN as usize];
+    if vmo.read(0, &mut bytes).ok()? != bytes.len() {
+        return None;
+    }
+    let snapshot = decode_shadow_arena(&bytes)?;
+    let mut bar = 0usize;
+    let mut net = 0usize;
+    for entry in &snapshot.entries {
+        match entry.op {
+            ShadowOp::BarWrite { .. } => bar += 1,
+            ShadowOp::NetSetMac { .. }
+            | ShadowOp::NetSetMtu { .. }
+            | ShadowOp::NetSetMulticast { .. }
+            | ShadowOp::NetSetLink { .. }
+            | ShadowOp::NetSetPacketFilter { .. } => net += 1,
+            _ => {}
+        }
+    }
+    Some((snapshot.entries.len(), bar, net, snapshot.dropped_ops))
 }
 
 fn run_scenario(
@@ -1805,6 +2068,10 @@ fn run_scenario(
         Ok(vmo) => vmo,
         Err(e) => return fail(e, &process),
     };
+    let journal_vmo = match create_vmo(JOURNAL_VMO_LEN, 0) {
+        Ok(vmo) => vmo,
+        Err(e) => return fail(e, &process),
+    };
     // Self-mapping handshake: we cannot map into a started guest's VMAR
     // (kernel launch-window rule), so hand the guest its own root VMAR
     // plus duplicates of the shared VMOs and let it map them itself.
@@ -1836,6 +2103,24 @@ fn run_scenario(
     if !synthetic && !use_real {
         return fail("bundle scenario needs real bridges", &process);
     }
+    // Phase 6 audio ring for real modes: audio-service stream ring
+    // when bridged (OpenStream over the client channel), else a
+    // parent-owned loopback ring — the guest maps either at
+    // AUDIO_RING_VA and the portcls sink writes HARB frames in place.
+    let ring_vmo: Option<Vmo> = if use_real {
+        match bridges.audio.take().as_ref().and_then(open_audio_ring) {
+            Some(vmo) => {
+                println!("[driver-host-win64] {name}: audio ring from audio-service stream");
+                Some(vmo)
+            }
+            None => loopback_audio_ring(),
+        }
+    } else {
+        None
+    };
+    if use_real && ring_vmo.is_none() {
+        return fail("audio ring unavailable", &process);
+    }
     let (mmio_handle, mmio_base, mmio_len, uplink_ch) = if use_real {
         match (bridges.mmio.take(), bridges.uplink.take()) {
             (Some((handle, base, len)), Some(channel)) => (Some(handle), base, len, Some(channel)),
@@ -1863,11 +2148,29 @@ fn run_scenario(
     if let (Some(handle), Some(channel)) = (mmio_handle, uplink_ch) {
         send(b"mmio-vmo", handle, &process)?;
         send(b"uplink-net", channel.into_handle(), &process)?;
+        if let Some(ring) = &ring_vmo {
+            let dup = match ring.duplicate(shared_rights) {
+                Ok(vmo) => vmo,
+                // Duplication may only preserve/reduce rights: a
+                // bridged stream ring granted without every right the
+                // guest mapping needs (e.g. MAP) cannot be amplified.
+                // Fall back to a parent loopback ring (full rights)
+                // instead of failing the whole scenario.
+                Err(_) => {
+                    match loopback_audio_ring().and_then(|vmo| vmo.duplicate(shared_rights).ok()) {
+                        Some(vmo) => vmo,
+                        None => return fail("audio ring duplicate", &process),
+                    }
+                }
+            };
+            send(b"audio-ring", dup.into_handle(), &process)?;
+        }
     }
     for (label, source) in [
         (b"info-vmo".as_slice(), &info_vmo),
         (b"pool-vmo".as_slice(), &pool_vmo),
         (b"obj-vmo".as_slice(), &obj_vmo),
+        (b"journal-vmo".as_slice(), &journal_vmo),
     ] {
         let dup = match source.duplicate(shared_rights) {
             Ok(vmo) => vmo,
@@ -1922,6 +2225,20 @@ fn run_scenario(
         );
     }
 
+    // The guest must have initialized the journal arena header before
+    // reporting ready (it enables the arena backend during mapping).
+    {
+        let mut jmagic = [0u8; 4];
+        if journal_vmo
+            .read(0, &mut jmagic)
+            .map_err(|_| "journal magic read")?
+            != 4
+            || u32::from_le_bytes(jmagic) != SHADOW_ARENA_MAGIC
+        {
+            return fail("bad journal arena magic", &process);
+        }
+    }
+
     let backing = if synthetic {
         let scenario = match name {
             "hardfault" => SyntheticScenario::HardFault,
@@ -1958,15 +2275,33 @@ fn run_scenario(
     };
     drop(guest_boot);
 
+    // The guest is dead (graceful bugcheck or hard fault alike): the
+    // committed journal prefix is recoverable from the shared arena.
+    let recovered = journal_counts_from_vmo(&journal_vmo);
+    if let Some((ops, _, _, dropped)) = recovered {
+        println!(
+            "[driver-host-win64] {name}: journal recovered from arena ops={ops} dropped={dropped}"
+        );
+    }
+
     if !synthetic {
         let Some(msg) = report.as_deref().filter(|m| m.starts_with("WIN64BUGCHECK")) else {
             println!("[driver-host-win64] {name}: no bugcheck report (exit {exit_code})");
             return Err("missing bundle bugcheck report");
         };
         let code = parse_kv(msg, "code").unwrap_or(-1);
-        let journal_ops = parse_kv(msg, "journal_ops").unwrap_or(-1);
-        let bar_ops = parse_kv(msg, "bar_ops").unwrap_or(-1);
-        let net_ops = parse_kv(msg, "net_ops").unwrap_or(-1);
+        // Arena-recovered counts are authoritative (they are what a
+        // hard fault would leave us); the guest's message is the
+        // fallback when the arena header failed to validate.
+        let journal_ops = recovered
+            .map(|(n, _, _, _)| n as i64)
+            .unwrap_or_else(|| parse_kv(msg, "journal_ops").unwrap_or(-1));
+        let bar_ops = recovered
+            .map(|(_, b, _, _)| b as i64)
+            .unwrap_or_else(|| parse_kv(msg, "bar_ops").unwrap_or(-1));
+        let net_ops = recovered
+            .map(|(_, _, n, _)| n as i64)
+            .unwrap_or_else(|| parse_kv(msg, "net_ops").unwrap_or(-1));
         let rx_frames = parse_kv(msg, "rx_frames").unwrap_or(-1);
         println!("[driver-host-win64] {name}: {msg} guest_exit={exit_code}");
         // Wi-Fi/WDF fixture happy path: WDF bind + desired-SSID set
@@ -2002,8 +2337,12 @@ fn run_scenario(
                 return Err("missing bugcheck report");
             };
             let code = parse_kv(msg, "code").unwrap_or(-1);
-            let journal_ops = parse_kv(msg, "journal_ops").unwrap_or(-1);
-            let bar_ops = parse_kv(msg, "bar_ops").unwrap_or(-1);
+            let journal_ops = recovered
+                .map(|(n, _, _, _)| n as i64)
+                .unwrap_or_else(|| parse_kv(msg, "journal_ops").unwrap_or(-1));
+            let bar_ops = recovered
+                .map(|(_, b, _, _)| b as i64)
+                .unwrap_or_else(|| parse_kv(msg, "bar_ops").unwrap_or(-1));
             let rx_frames = parse_kv(msg, "rx_frames").unwrap_or(-1);
             let mode_ok = if use_real {
                 msg.contains("mode=real")
@@ -2023,12 +2362,21 @@ fn run_scenario(
             Ok(())
         }
         _ => {
+            // Zero-copy arena payoff: the entry the synthetic driver
+            // committed BEFORE dereferencing the dead VA is recovered
+            // from the shared VMO even though the guest never ran
+            // again. A missing entry means the reserve/commit or the
+            // parent decode regressed.
+            let recovered_ops = recovered.map(|(n, _, _, _)| n).unwrap_or(0);
             println!(
-                "[driver-host-win64] {name}: guest contained, exit={exit_code} (expected {})",
+                "[driver-host-win64] {name}: guest contained, exit={exit_code} (expected {}) journal_ops_recovered={recovered_ops}",
                 fault_exit::PAGE_FAULT
             );
             if exit_code != fault_exit::PAGE_FAULT {
                 return Err("hard fault was not contained as #PF");
+            }
+            if recovered_ops < 1 {
+                return Err("no journal entry recovered from arena after #PF");
             }
             Ok(())
         }
@@ -2150,6 +2498,76 @@ fn wait_for_uplink(boot: &Channel) -> Option<Channel> {
     None
 }
 
+/// Bounded wait for driver-manager's audio-service client bridge
+/// (`audio-client:win64`, Phase 6). Absence is not fatal — the
+/// scenarios fall back to a parent-owned loopback ring.
+fn wait_for_audio_client(boot: &Channel) -> Option<Channel> {
+    let mut label = [0u8; 64];
+    for _ in 0..200 {
+        match boot.read_optional_handle_timeout(&mut label, 100) {
+            Ok((n, Some(handle))) if &label[..n] == b"audio-client:win64" => {
+                return Some(Channel::from_handle(handle));
+            }
+            Ok((_, Some(handle))) => drop(handle),
+            Ok(_) => {}
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Parent-side `RingBacking` over a VMO handle (loopback ring setup).
+struct ParentRingStore {
+    vmo: Vmo,
+}
+
+impl RingBacking for ParentRingStore {
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> bool {
+        self.vmo.read(offset, dst) == Ok(dst.len())
+    }
+    fn write_at(&mut self, offset: u64, src: &[u8]) -> bool {
+        self.vmo.write(offset, src) == Ok(src.len())
+    }
+}
+
+/// Fresh parent-owned HARB ring (48 kHz stereo) for unbridged runs.
+fn loopback_audio_ring() -> Option<Vmo> {
+    let vmo = Vmo::create(DEFAULT_RING_VMO_BYTES).ok()?;
+    let mut store = ParentRingStore { vmo };
+    if init_ring(&mut store, 48_000, DEFAULT_RING_FRAMES) {
+        Some(store.vmo)
+    } else {
+        None
+    }
+}
+
+/// Open a 48 kHz stereo stream on the audio-service client channel
+/// and return the shared ring VMO (Phase 6 data plane).
+fn open_audio_ring(ch: &Channel) -> Option<Vmo> {
+    let mut req = [0u8; 16];
+    write_header(&mut req, AudioOp::OpenStream, AudioStatus::Ok);
+    req[8..12].copy_from_slice(&48_000u32.to_le_bytes());
+    req[12] = 2; // channels
+    ch.write(&req[..13]).ok()?;
+    let mut rep = [0u8; 32];
+    for _ in 0..50 {
+        match ch.read_optional_handle_timeout(&mut rep, 100) {
+            Ok((n, Some(handle))) => {
+                if check_header(&rep[..n], AudioOp::OpenStream) == Ok(AudioStatus::Ok) {
+                    return Some(Vmo::from_handle(handle));
+                }
+                drop(handle);
+                return None;
+            }
+            Ok(_) => {}
+            Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Announce the peer identity to net-service's win64 stack: MAC
 /// `02:00:00:00:00:02`, static `10.0.5.2/24` (the synthetic probe's ARP
 /// target), gateway `10.0.5.15` (the guest adapter's own address).
@@ -2211,6 +2629,7 @@ fn parent_main(boot: Channel, pending_bootfs: Option<libcanvas::Handle>) -> ! {
         mmio: None,
         uplink: None,
         bundle: boot_bundle,
+        audio: None,
     };
     if let Some((mmio_handle, mmio_base, mmio_len)) = mmio_grant {
         let _ = boot.write(DM_READY);
@@ -2222,6 +2641,12 @@ fn parent_main(boot: Channel, pending_bootfs: Option<libcanvas::Handle>) -> ! {
                 );
                 bridges.mmio = Some((mmio_handle, mmio_base, mmio_len));
                 bridges.uplink = Some(uplink_ch);
+                // Phase 6: bounded wait for the audio-service client
+                // bridge (non-fatal: loopback ring when absent).
+                bridges.audio = wait_for_audio_client(&boot);
+                if bridges.audio.is_some() {
+                    println!("[driver-host-win64] audio-service client bridged");
+                }
             }
             None => {
                 println!("[driver-host-win64] no uplink bridge from driver-manager (timeout)");

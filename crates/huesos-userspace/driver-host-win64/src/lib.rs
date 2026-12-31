@@ -47,6 +47,10 @@ pub const PRIVATE_HIVE_BASE: u64 = 0x0040_0300_0000;
 pub const INFO_VA: u64 = SHIM_BASE + 0x1_0000;
 /// Driver-object / registry-path scratch page VA.
 pub const OBJ_VA: u64 = SHIM_BASE + 0x2_0000;
+/// Zero-copy ShadowProxy journal arena VA (guest-mapped VMO, shim
+/// PKRU domain): the journal's only home in the guest, so committed
+/// entries survive a hard `#PF` for the parent to replay.
+pub const JOURNAL_VA: u64 = SHIM_BASE + 0x3_0000;
 /// Pool scratch window VA: `PoolPtr` offsets map to `POOL_VA + offset`.
 pub const POOL_VA: u64 = DRIVER_BASE + 0x8_0000;
 /// Length of the pool scratch window mapped in the guest.
@@ -61,8 +65,9 @@ pub const INFO_THUNKS_OFFSET: usize = 16;
 
 /// Number of shim thunk slots every guest must publish (v1 slots
 /// `0..=6` are the synthetic driver's surface; `7..=12` were added with
-/// the bundle-host mode for miniport-shaped drivers).
-pub const THUNK_COUNT: usize = 14;
+/// the bundle-host mode for miniport-shaped drivers; `14..=17` are
+/// the Phase 6 portcls audio surface).
+pub const THUNK_COUNT: usize = 18;
 /// Thunk slot: `ExAllocatePool2(flags, size, tag) -> VA`.
 pub const SLOT_EX_ALLOCATE_POOL2: usize = 0;
 /// Thunk slot: `ExFreePool(ptr)`.
@@ -97,6 +102,37 @@ pub const SLOT_RTL_QUERY_REGISTRY_VALUE: usize = 12;
 /// guest-supplied KMDF-shaped function table with jail-local stub
 /// entry points and journals the bind (ShadowProxy audit op).
 pub const SLOT_WDF_VERSION_BIND: usize = 13;
+/// `PcRegisterSubdevice(desc_ptr) -> NTSTATUS` (portcls.sys, Phase 6):
+/// commits the pin format from a [`PcSubdeviceDesc`] in guest memory.
+pub const SLOT_PC_REGISTER_SUBDEVICE: usize = 14;
+/// `PcPinSetState(state) -> NTSTATUS` (portcls.sys): KS pin state
+/// transition (STOP=0, PAUSE=1, RUN=2, ACQUIRE=3).
+pub const SLOT_PC_SET_STATE: usize = 15;
+/// `PcWriteFrames(ptr, frames) -> frames_consumed | NTSTATUS`
+/// (portcls.sys): streams interleaved s16 PCM frames into the
+/// audio-service HARB ring the guest maps at [`AUDIO_RING_VA`].
+pub const SLOT_PC_WRITE_FRAMES: usize = 16;
+/// `PcSetVolume(pct_x10, mute) -> NTSTATUS` (portcls.sys).
+pub const SLOT_PC_SET_VOLUME: usize = 17;
+
+/// Guest-mapped audio ring VA (HARB VMO shared with audio-service;
+/// loopback-parent-created in tests without the bridge).
+pub const AUDIO_RING_VA: u64 = SHIM_BASE + 0x40_0000;
+
+/// Shim-layout subdevice descriptor for `PcRegisterSubdevice`,
+/// read by the thunk from guest memory (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PcSubdeviceDesc {
+    /// `sizeof(PcSubdeviceDesc)` as built by the driver (sanity field).
+    pub size: u32,
+    pub pin_id: u32,
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    pub bits_per_sample: u8,
+    pub valid_bits: u8,
+    pub reserved: [u8; 5],
+}
 
 /// Bugcheck code the bundle test miniport raises on its happy path.
 pub const TEST_DRV_HAPPY_CODE: u32 = 0xE100_0010;
@@ -141,6 +177,9 @@ pub const SYNTHETIC_BAR_OFFSET: usize = 0x5400;
 pub const SYNTHETIC_FRAME_LEN: usize = 42;
 /// Receive buffer capacity in the synthetic driver's `.data`.
 pub const SYNTHETIC_RX_CAPACITY: usize = 256;
+/// RVA of the `PcSubdeviceDesc` in the synthetic driver's `.data`
+/// (RX buffer occupies the first 256 B; desc lives right after).
+pub const PC_DESC_RVA: u32 = DATA_RVA + 0x100;
 
 /// Which synthetic driver image to emit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,10 +202,17 @@ pub struct SyntheticPe {
 const NTOS_DLL: &str = "ntoskrnl.exe";
 const HAL_DLL: &str = "hal.dll";
 const NDIS_DLL: &str = "ndis.sys";
+const PORTCLS_DLL: &str = "portcls.sys";
 
 const NTOS_SYMBOLS: [&str; 3] = ["ExAllocatePool2", "ExFreePool", "KeBugCheckEx"];
 const HAL_SYMBOLS: [&str; 2] = ["HalWriteBarU8", "HalReadBarU8"];
 const NDIS_SYMBOLS: [&str; 2] = ["NdisSendFrame", "NdisReceiveFrame"];
+const PORTCLS_SYMBOLS: [&str; 4] = [
+    "PcRegisterSubdevice",
+    "PcPinSetState",
+    "PcWriteFrames",
+    "PcSetVolume",
+];
 
 /// Shim DLL match by base name (extension-insensitive, case-insensitive):
 /// kernel images appear as `ntoskrnl.exe`/`ntoskrnl.dll`, miniport
@@ -216,6 +262,14 @@ pub fn thunk_slot_for(dll: &str, symbol: &str) -> Option<usize> {
             s if s.eq_ignore_ascii_case("NdisOidSet") => Some(SLOT_NDIS_OID_SET),
             _ => None,
         }
+    } else if dll_is(dll, "portcls") {
+        match symbol {
+            s if s.eq_ignore_ascii_case("PcRegisterSubdevice") => Some(SLOT_PC_REGISTER_SUBDEVICE),
+            s if s.eq_ignore_ascii_case("PcPinSetState") => Some(SLOT_PC_SET_STATE),
+            s if s.eq_ignore_ascii_case("PcWriteFrames") => Some(SLOT_PC_WRITE_FRAMES),
+            s if s.eq_ignore_ascii_case("PcSetVolume") => Some(SLOT_PC_SET_VOLUME),
+            _ => None,
+        }
     } else if dll_is(dll, "wdfldr") {
         match symbol {
             s if s.eq_ignore_ascii_case("WdfVersionBind") => Some(SLOT_WDF_VERSION_BIND),
@@ -249,6 +303,10 @@ struct IatSlots {
     hal_read: u32,
     ndis_send: u32,
     ndis_receive: u32,
+    pc_register: u32,
+    pc_set_state: u32,
+    pc_write: u32,
+    pc_volume: u32,
 }
 
 /// Build the `.rdata` section: import descriptors, ILT/IAT arrays, DLL and
@@ -266,18 +324,20 @@ fn build_rdata() -> RdataLayout {
     let mut data = vec![0u8; RDATA_RAW];
     let rva_of = |off: usize| RDATA_RVA + off as u32;
 
-    // Layout: 4 descriptors (80 B), then per-DLL ILT+IAT, then strings.
+    // Layout: 5 descriptors (4 DLLs + zero terminator, 100 B), then
+    // per-DLL ILT+IAT, then strings.
     let desc_off = 0usize;
-    let mut cursor = desc_off + 4 * 20;
+    let mut cursor = desc_off + 5 * 20;
     // Global thunk-slot index of each DLL's first symbol (matches
-    // `thunk_slot_for`): ntoskrnl = 0, hal = 3, ndis = 5.
-    let slot_bases = [0usize, 3, 5];
+    // `thunk_slot_for`): ntoskrnl = 0, hal = 3, ndis = 5, portcls = 14.
+    let slot_bases = [0usize, 3, 5, 14];
     let mut slot_rvas = [0u32; THUNK_COUNT];
-    let mut dll_meta: [(usize, usize, usize); 3] = [(0, 0, 0); 3]; // (ilt, iat, name)
-    let tables: [(&str, &[&str]); 3] = [
+    let mut dll_meta: [(usize, usize, usize); 4] = [(0, 0, 0); 4]; // (ilt, iat, name)
+    let tables: [(&str, &[&str]); 4] = [
         (NTOS_DLL, &NTOS_SYMBOLS),
         (HAL_DLL, &HAL_SYMBOLS),
         (NDIS_DLL, &NDIS_SYMBOLS),
+        (PORTCLS_DLL, &PORTCLS_SYMBOLS),
     ];
     for (idx, (dll, symbols)) in tables.iter().enumerate() {
         let ilt_off = cursor;
@@ -305,6 +365,10 @@ fn build_rdata() -> RdataLayout {
         hal_read: slot_rvas[SLOT_HAL_READ_BAR_U8],
         ndis_send: slot_rvas[SLOT_NDIS_SEND_FRAME],
         ndis_receive: slot_rvas[SLOT_NDIS_RECEIVE_FRAME],
+        pc_register: slot_rvas[SLOT_PC_REGISTER_SUBDEVICE],
+        pc_set_state: slot_rvas[SLOT_PC_SET_STATE],
+        pc_write: slot_rvas[SLOT_PC_WRITE_FRAMES],
+        pc_volume: slot_rvas[SLOT_PC_SET_VOLUME],
     };
     // Hint/name strings + ILT/IAT contents.
     for (idx, (_dll, symbols)) in tables.iter().enumerate() {
@@ -355,7 +419,7 @@ fn build_rdata() -> RdataLayout {
         put_u32(&mut data, base + 12, rva_of(name_off));
         put_u32(&mut data, base + 16, rva_of(iat_off));
     }
-    let import_dir = (RDATA_RVA, 4 * 20);
+    let import_dir = (RDATA_RVA, 5 * 20);
     let iat_dir = (slots.alloc, 3 * 8);
     RdataLayout {
         bytes: data,
@@ -498,7 +562,14 @@ fn emit_text(scenario: SyntheticScenario, slots: &IatSlots, frame_rva: u32) -> V
     match scenario {
         SyntheticScenario::HardFault => {
             buf.emit(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
-                                                 // mov rax, [0x0000_DEAD_0000] — unmapped, hard #PF in the guest.
+                                                 // HalWriteBarU8(0, SYNTHETIC_BAR_OFFSET, 0xAB):
+                                                 // one committed journal entry BEFORE the fault,
+                                                 // proving the parent recovers it from the arena.
+            buf.emit(&[0x31, 0xC9]); // xor ecx, ecx
+            mov_edx(&mut buf, SYNTHETIC_BAR_OFFSET as u32);
+            mov_r8d(&mut buf, u32::from(SYNTHETIC_MARKER));
+            buf.call_iat(slots.hal_write);
+            // mov rax, [0x0000_DEAD_0000] — unmapped, hard #PF in the guest.
             buf.emit(&[0xA1]);
             buf.emit(&0x0000_DEAD_0000u64.to_le_bytes());
             buf.emit(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28 (unreached)
@@ -545,6 +616,31 @@ fn emit_text(scenario: SyntheticScenario, slots: &IatSlots, frame_rva: u32) -> V
             buf.call_iat(slots.ndis_receive);
             buf.emit(&[0x3D]); // cmp eax, SYNTHETIC_FRAME_LEN (42)
             buf.emit(&(SYNTHETIC_FRAME_LEN as u32).to_le_bytes());
+            buf.jump_if(0x85, LABEL_FAIL);
+            // portcls (Phase 6): register subdevice, PAUSE->RUN,
+            // stream 4 frames from the ARP frame buffer, volume 80%.
+            buf.lea_rcx(PC_DESC_RVA);
+            buf.call_iat(slots.pc_register);
+            buf.emit(&[0x85, 0xC0]); // test eax, eax
+            buf.jump_if(0x85, LABEL_FAIL);
+            mov_ecx(&mut buf, 1); // KSSTATE_PAUSE
+            buf.call_iat(slots.pc_set_state);
+            buf.emit(&[0x85, 0xC0]);
+            buf.jump_if(0x85, LABEL_FAIL);
+            mov_ecx(&mut buf, 2); // KSSTATE_RUN
+            buf.call_iat(slots.pc_set_state);
+            buf.emit(&[0x85, 0xC0]);
+            buf.jump_if(0x85, LABEL_FAIL);
+            buf.lea_rcx(frame_rva);
+            mov_edx(&mut buf, 4); // 4 stereo frames of PCM
+            buf.call_iat(slots.pc_write);
+            buf.emit(&[0x3D]); // cmp eax, 4 (all frames consumed)
+            buf.emit(&4u32.to_le_bytes());
+            buf.jump_if(0x85, LABEL_FAIL);
+            mov_ecx(&mut buf, 800); // 80.0% volume, mute=0
+            buf.emit(&[0x31, 0xD2]); // xor edx, edx
+            buf.call_iat(slots.pc_volume);
+            buf.emit(&[0x85, 0xC0]);
             buf.jump_if(0x85, LABEL_FAIL);
             // ExFreePool(pool_ptr)
             buf.emit(&[0x48, 0x89, 0xD9]); // mov rcx, rbx
@@ -677,7 +773,17 @@ pub fn build_synthetic_pe(scenario: SyntheticScenario) -> SyntheticPe {
     // Section payloads.
     file[FILE_TEXT_OFF..FILE_TEXT_OFF + text.len()].copy_from_slice(&text);
     file[FILE_RDATA_OFF..FILE_RDATA_OFF + RDATA_RAW].copy_from_slice(&rdata);
-    // `.data` stays zeroed (receive buffer).
+    // `.data` stays zeroed (receive buffer) except the portcls
+    // subdevice descriptor at PC_DESC_RVA (48 kHz stereo s16).
+    {
+        let base = FILE_DATA_OFF + 0x100;
+        put_u32(&mut file, base, 24); // size
+        put_u32(&mut file, base + 4, 0); // pin_id
+        put_u32(&mut file, base + 8, 48_000); // sample_rate_hz
+        file[base + 12] = 2; // channels
+        file[base + 13] = 16; // bits_per_sample
+        file[base + 14] = 16; // valid_bits
+    }
     SyntheticPe {
         bytes: file,
         entry_rva: TEXT_RVA,

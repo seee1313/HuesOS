@@ -16,6 +16,7 @@ libcanvas = { path = "../libcanvas" }
 huesos-abi = { path = "../../huesos-abi" }
 huesos-pe = { path = "../../huesos-pe" }
 huesos-win-sys = { path = "../../huesos-win-sys" }
+huesos-audio = { path = "../../huesos-audio" }
 spin = { version = "0.9", default-features = false, features = ["mutex", "once"] }
 
 [dev-dependencies]

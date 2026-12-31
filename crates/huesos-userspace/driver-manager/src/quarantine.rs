@@ -180,6 +180,26 @@ impl CrashTracker {
         self.crash_times_ms.clear();
     }
 
+    /// Seed the in-boot crash window from persistent history (boot
+    /// reload): cross-boot crashes are mapped to `now_ms` by the
+    /// caller, so threshold accounting continues seamlessly.
+    pub fn seed_crash_window(&mut self, times_ms: &[u64]) {
+        self.crash_times_ms.extend_from_slice(times_ms);
+    }
+
+    /// Seed an active quarantine deadline from persistent state
+    /// (re-armed park after a reboot; see `driver_quarantine`).
+    pub fn seed_quarantine_until(&mut self, until_ms: u64) {
+        if until_ms > 0 {
+            self.quarantine_until_ms = until_ms;
+        }
+    }
+
+    /// Crash timestamps currently in the window (oldest first).
+    pub fn crash_times_ms(&self) -> &[u64] {
+        &self.crash_times_ms
+    }
+
     /// Manual/admin reset: clear quarantine and crash history.
     pub fn reset(&mut self) {
         self.crash_times_ms.clear();

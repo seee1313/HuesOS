@@ -34,6 +34,10 @@ name = "huesos-abi"
 version = "0.1.0"
 
 [[package]]
+name = "huesos-audio"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-blobfs"
 version = "0.1.0"
 
@@ -42,6 +46,7 @@ name = "huesos-driver-host-win64"
 version = "0.1.0"
 dependencies = [
  "huesos-abi",
+ "huesos-audio",
  "huesos-pe",
  "huesos-win-sys",
  "libcanvas",

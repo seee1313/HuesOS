@@ -55,6 +55,9 @@ if [ "$wifi_mode" = "1" ]; then
 fi
 
 set +e
+# `tee` opens its target before the smoke creates `build/` itself;
+# without this it fails once and the whole run goes uncaptured.
+mkdir -p build
 bash "$(dirname "$0")/ci-qemu-smoke.sh" \
     "$profile" "$cpus" "$timeout_seconds" 2>&1 | tee build/win64-host-output.txt
 smoke_status=${PIPESTATUS[0]}
@@ -77,7 +80,7 @@ dump_win64_lines() {
         echo "markers: pass=$(grep -c 'WIN64_HOST_PASS' "$log" || true)"
         echo "markers: init_ok=$(grep -c 'win64 driver-host smoke OK' "$log" || true)"
         echo "markers: init_failed=$(grep -c 'win64 driver-host smoke FAILED' "$log" || true)"
-        grep -E 'driver-host-win64|WIN64|win64 driver-host|obs win64|bridged net-service' "$log" | tail -12
+        grep -E 'driver-host-win64|WIN64|win64 driver-host|obs win64|bridged net-service|bridged audio-service|@caps diag|enforcement' "$log" | tail -25
     } | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
 }
 
@@ -103,6 +106,15 @@ fi
 # net-service's ARP reply over the real uplink (mode=real).
 if ! grep -Eq 'WIN64BUGCHECK code=3774873601 journal_ops=[1-9][0-9]* bar_ops=[1-9][0-9]* net_ops=[0-9]+ echoed=[0-9]+ rx_frames=1 mode=(loopback|real)' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: missing/incorrect bugcheck journal report (profile=$profile smp=$cpus)"
+    dump_win64_lines
+    exit 1
+fi
+
+# Phase 6 portcls: the synthetic driver registers a subdevice,
+# walks PAUSE->RUN, streams 4 PCM frames and sets volume before the
+# happy bugcheck; the report carries the counters.
+if ! grep -Eq 'WIN64BUGCHECK code=3774873601 .* audio_frames=4 audio_state=2' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: missing portcls audio report (audio_frames=4 audio_state=2)"
     dump_win64_lines
     exit 1
 fi
@@ -162,6 +174,15 @@ fi
 # Hard fault containment: the unmapped dereference kills only the guest.
 if ! grep -q 'hardfault: guest contained' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: missing hard-fault containment line (profile=$profile smp=$cpus)"
+    dump_win64_lines
+    exit 1
+fi
+
+# Zero-copy arena: the hard-fault guest committed one BAR write
+# before dereferencing the dead VA; the parent recovered it from the
+# shared journal VMO even though the guest never ran again.
+if ! grep -Eq 'hardfault: guest contained.*journal_ops_recovered=[1-9][0-9]*' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: no journal entry recovered from arena after #PF"
     dump_win64_lines
     exit 1
 fi

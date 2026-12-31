@@ -1611,15 +1611,38 @@ impl InteractiveShell {
             "@caps(btl=ro,audio=ro) btctl status ; @caps(btl=ro,audio=ro) audioctl status",
             &mut self.host,
         );
-        if ro_btl_admin.is_ok_and(|r| r.status != 0)
-            && ro_btl_rw.is_ok_and(|r| r.status != 0)
-            && ro_audio_admin.is_ok_and(|r| r.status != 0)
-            && ro_audio_rw.is_ok_and(|r| r.status != 0)
-            && ro_status_ok.is_ok_and(|r| r.status == 0)
+        // Borrowed checks: on failure, dump each subcheck's status and
+        // a snippet of the child's output so the CI job log shows
+        // exactly which leg of the enforcement matrix broke (the
+        // serial-log artifact is not always downloadable).
+        let caps_diag = |label: &str, res: &Result<huesos_hsh::EvalResult, String>| match res {
+            Ok(r) => alloc::format!(
+                "[hsh] @caps diag {label}: status={} out={:.200}",
+                r.status,
+                r.render_text().replace('\n', "\\n")
+            ),
+            Err(e) => alloc::format!("[hsh] @caps diag {label}: err={e}"),
+        };
+        if ro_btl_admin.as_ref().is_ok_and(|r| r.status != 0)
+            && ro_btl_rw.as_ref().is_ok_and(|r| r.status != 0)
+            && ro_audio_admin.as_ref().is_ok_and(|r| r.status != 0)
+            && ro_audio_rw.as_ref().is_ok_and(|r| r.status != 0)
+            && ro_status_ok.as_ref().is_ok_and(|r| r.status == 0)
         {
             println!("[hsh] @caps(btl=ro,audio=ro) enforcement OK");
         } else {
             println!("[hsh] @caps(btl=ro,audio=ro) enforcement FAILED");
+            println!("{}", caps_diag("btl scan (admin denied)", &ro_btl_admin));
+            println!("{}", caps_diag("btl sdp (rw denied)", &ro_btl_rw));
+            println!(
+                "{}",
+                caps_diag("audio volume (admin denied)", &ro_audio_admin)
+            );
+            println!("{}", caps_diag("audio aplay (rw denied)", &ro_audio_rw));
+            println!(
+                "{}",
+                caps_diag("btl+audio status (ro allowed)", &ro_status_ok)
+            );
         }
 
         // 10c-surf: End-to-end `/bin/surf.elf` HTML + table + form + Cyrillic layout smoke.

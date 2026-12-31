@@ -24,6 +24,7 @@ use libcanvas::{hbi_boot, println, storage_boot, Channel, ErrorCode, Handle, Pro
 /// Prefer this over spawn_elf_from_vmo until VMO-backed launch is fully solid.
 static INPUT_HOST_ELF: &[u8] = include_bytes!(env!("HUESOS_INPUT_DRIVER_HOST_PATH"));
 
+mod escrow;
 mod quarantine;
 mod win64;
 
@@ -232,6 +233,7 @@ pub struct DriverManager {
     win64_ready: bool,
     #[allow(dead_code)]
     net_win64_bridged: bool,
+    win64_audio_bridged: bool,
     #[allow(dead_code)]
     win64_lease_ro: Option<Handle>,
     #[allow(dead_code)]
@@ -259,7 +261,14 @@ pub struct DriverManager {
     wlan_relaunches: u8,
     btl_relaunches: u8,
     audio_relaunches: u8,
-    usb_inventory_vmo: Option<Vmo>,
+    snd_relaunches: u8,
+    eth_relaunches: u8,
+    /// Generation-Badged Escrow retained handles/VMOs for re-bind
+    /// across restarts (see `supervisor/escrow.rs`).
+    escrow: Vec<escrow::EscrowEntry>,
+    escrow_vmos: Vec<escrow::EscrowVmoEntry>,
+    // usb inventory VMO lives in escrow_vmos ("usb-inventory"),
+    // badged by usb_inventory_generation below.
     usb_inventory_generation: u64,
     active_keyboard_tx: Option<Channel>,
     ps2_kbd_rx: Option<Channel>,
@@ -567,6 +576,19 @@ pub struct DriverManager {
     /// hxfs-service generation reports ready (including the live post-install
     /// restart, which must re-prove health).
     esp_confirm_done: bool,
+    /// Persistent per-driver quarantine mirror (ESP `/driver-quarantine`);
+    /// loaded once the ESP boot-marker pass yields a boot counter.
+    driver_quarantine: crate::driver_quarantine::DriverQuarantineStore,
+    /// In-memory per-driver breakers keyed `driver_id@device_key`
+    /// (the ESP store is the cross-boot mirror of these trackers).
+    driver_crash_trackers: Vec<(String, CrashTracker)>,
+    /// This boot's ESP attempt counter (0 when the ESP pass has not
+    /// run or failed); the cross-boot clock for quarantine records.
+    boot_counter: u32,
+    /// Quarantine key (`driver_id@device_key`) of the win64 bundle
+    /// the current host generation is running, for crash attribution.
+    #[cfg(feature = "win64-smoke")]
+    win64_current_key: Option<String>,
     installer: Option<ManagedHost>,
     installer_started: bool,
     installer_done: bool,
@@ -790,6 +812,7 @@ impl DriverManager {
             win64_failed: false,
             win64_ready: false,
             net_win64_bridged: false,
+            win64_audio_bridged: false,
             win64_lease_ro: None,
             win64_lease_rw: None,
             #[cfg(feature = "win64-smoke")]
@@ -810,7 +833,11 @@ impl DriverManager {
             wlan_relaunches: 0,
             btl_relaunches: 0,
             audio_relaunches: 0,
-            usb_inventory_vmo: None,
+            snd_relaunches: 0,
+            eth_relaunches: 0,
+            escrow: Vec::new(),
+            escrow_vmos: Vec::new(),
+            // usb_inventory_vmo: escrow_vmos (see field note)
             usb_inventory_generation: 0,
             active_keyboard_tx: None,
             ps2_kbd_rx: None,
@@ -939,6 +966,11 @@ impl DriverManager {
             esp_attempt_record: None,
             storage_health_ticks: 0,
             esp_confirm_done: false,
+            driver_quarantine: crate::driver_quarantine::DriverQuarantineStore::new(),
+            driver_crash_trackers: Vec::new(),
+            boot_counter: 0,
+            #[cfg(feature = "win64-smoke")]
+            win64_current_key: None,
             installer: None,
             installer_started: false,
             installer_done: false,
@@ -2057,6 +2089,9 @@ impl DriverManager {
                 );
                 self.esp_attempt_record = Some(state.attempt_record);
                 self.esp_block = Some(dev);
+                // Cross-boot quarantine state rides the same ESP
+                // device + boot counter (see driver_quarantine).
+                self.load_driver_quarantine();
             }
             Err(error) => {
                 println!("[driver-manager] ESP boot markers inactive: {error:?}");
@@ -2256,6 +2291,12 @@ impl DriverManager {
     }
 
     fn try_start_snd_host(&mut self) {
+        // Relaunch re-bind: the RO lease was handed to the previous
+        // generation; restore a badged duplicate from escrow.
+        if self.snd_lease_ro.is_none() {
+            self.snd_lease_ro =
+                self.escrow_take("driver-host-snd", pci_manager::DEVICE_LEASE_SND_RO_LABEL);
+        }
         if self.snd_host.is_some()
             || self.snd_failed
             || !self.bootfs_loaded
@@ -2289,6 +2330,11 @@ impl DriverManager {
         };
         self.snd_generation = self.snd_generation.saturating_add(1);
         if let Some(ro_lease) = self.snd_lease_ro.take() {
+            self.escrow_deposit(
+                "driver-host-snd",
+                pci_manager::DEVICE_LEASE_SND_RO_LABEL,
+                &ro_lease,
+            );
             let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_SND_RO_LABEL, ro_lease);
         }
         self.forward_pending_resources("driver-host-snd", &bootstrap, &process);
@@ -2301,6 +2347,11 @@ impl DriverManager {
     }
 
     fn try_start_eth_host(&mut self) {
+        // Relaunch re-bind: restore the RO lease duplicate from escrow.
+        if self.eth_lease_ro.is_none() {
+            self.eth_lease_ro =
+                self.escrow_take("driver-host-eth", pci_manager::DEVICE_LEASE_ETH_RO_LABEL);
+        }
         if self.eth_host.is_some()
             || self.eth_failed
             || !self.bootfs_loaded
@@ -2334,6 +2385,11 @@ impl DriverManager {
         };
         self.eth_generation = self.eth_generation.saturating_add(1);
         if let Some(ro_lease) = self.eth_lease_ro.take() {
+            self.escrow_deposit(
+                "driver-host-eth",
+                pci_manager::DEVICE_LEASE_ETH_RO_LABEL,
+                &ro_lease,
+            );
             let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_ETH_RO_LABEL, ro_lease);
         }
         self.forward_pending_resources("driver-host-eth", &bootstrap, &process);
@@ -2391,6 +2447,8 @@ impl DriverManager {
         self.maybe_bridge_btl_and_wlan_coex();
         self.maybe_attach_btl_hxfs();
         self.maybe_bridge_audio_and_btl();
+        #[cfg(feature = "win64-smoke")]
+        self.maybe_bridge_win64_and_audio();
     }
 
     fn try_start_audio_service(&mut self) {
@@ -2434,6 +2492,8 @@ impl DriverManager {
         self.audio_service = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_snd_and_audio();
         self.maybe_bridge_audio_and_btl();
+        #[cfg(feature = "win64-smoke")]
+        self.maybe_bridge_win64_and_audio();
     }
 
     fn maybe_bridge_xhci_and_btl(&mut self) {
@@ -3394,6 +3454,10 @@ impl DriverManager {
                 };
                 let entry = &bucket.entries[entry_idx];
                 let label = &entry.label[..entry.label_len];
+                // Escrow: retain a badged duplicate BEFORE ownership
+                // moves to the child, so the next generation can be
+                // re-bound from escrow when the bucket is spent.
+                self.escrow_deposit(driver, label, &handle);
                 if label.windows(5).any(|w| w == b":dma:") {
                     self.bind_dma_handle_to_driver_lease(driver, &handle);
                 }
@@ -3422,10 +3486,34 @@ impl DriverManager {
                 }
             }
         } else {
-            println!(
-                "[driver-manager] no pending resources for {} (manifest declared none, or already forwarded)",
-                driver
-            );
+            // Relaunch path: the bucket was consumed by an earlier
+            // generation. Re-bind from escrow — duplicates of the
+            // retained handles, zero re-minting (the "Zero-Alloc"
+            // half of the escrow contract).
+            let replay = self.escrow_replay(driver);
+            if replay.is_empty() {
+                println!(
+                    "[driver-manager] no pending resources for {} (manifest declared none, or already forwarded)",
+                    driver
+                );
+            } else {
+                let mut resent = 0usize;
+                for (label, handle) in replay {
+                    if label.windows(5).any(|w| w == b":dma:") {
+                        self.bind_dma_handle_to_driver_lease(driver, &handle);
+                    }
+                    // `handle` is already an owned escrow duplicate:
+                    // ownership moves to the child, the retained
+                    // original stays with the supervisor.
+                    if let Ok(()) = child_bootstrap.write_handle(&label, handle) {
+                        resent += 1;
+                    }
+                }
+                println!(
+                    "[driver-manager] re-bound {resent} escrowed resource(s) to {} generation",
+                    driver
+                );
+            }
         }
 
         // Sentinel: tell the child that manifest resource delivery
@@ -4814,7 +4902,7 @@ impl DriverManager {
     }
 
     fn reply_query_usb_vmo_on(&self, registry: &Channel) {
-        if let Some(usb_vmo) = self.usb_inventory_vmo.as_ref() {
+        if let Some(usb_vmo) = self.escrow_vmo("usb-inventory", self.usb_inventory_generation) {
             if let Ok(dup) =
                 usb_vmo.duplicate(huesos_abi::rights::READ | huesos_abi::rights::TRANSFER)
             {
@@ -4835,7 +4923,7 @@ impl DriverManager {
             out,
             "slot\tport\tparent\tspeed\tvid_pid\tclass\tdriver\tblocks\tiommu"
         );
-        if let Some(usb_vmo) = self.usb_inventory_vmo.as_ref() {
+        if let Some(usb_vmo) = self.escrow_vmo("usb-inventory", self.usb_inventory_generation) {
             let mut raw = [0u8; usb::MAX_BYTES];
             if let Ok(n) = usb_vmo.read(0, &mut raw) {
                 if let Ok(hdr) = usb::validate_and_decode_header(&raw[..n]) {
@@ -5852,7 +5940,10 @@ impl DriverManager {
         if let Ok(total_len) = usb::encode(&merged_hdr, &merged_devs[..merged_count], &mut raw) {
             if let Ok(vmo) = Vmo::create(total_len as u64) {
                 if vmo.write(0, &raw[..total_len]).is_ok() {
-                    self.usb_inventory_vmo = Some(vmo);
+                    // Zero-alloc retention: ONE inventory VMO in
+                    // escrow (badged by inventory generation); every
+                    // query duplicates it instead of re-creating.
+                    self.escrow_put_vmo("usb-inventory", self.usb_inventory_generation, vmo);
                 }
             }
         }
@@ -6172,6 +6263,14 @@ impl DriverManager {
                     self.net_relaunches = self.net_relaunches.saturating_add(1);
                     self.net_failed = self.net_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.net_ready = false;
+                    // Escrow re-bind: dead peer endpoints must be
+                    // re-created for the next generation.
+                    self.net_wlan_bridged = false;
+                    self.net_eth_bridged = false;
+                    #[cfg(feature = "win64-smoke")]
+                    {
+                        self.net_win64_bridged = false;
+                    }
                     return;
                 }
             }
@@ -6210,6 +6309,9 @@ impl DriverManager {
                     self.wlan_relaunches = self.wlan_relaunches.saturating_add(1);
                     self.wlan_failed = self.wlan_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.wlan_ready = false;
+                    self.net_wlan_bridged = false;
+                    self.btl_wlan_coex_bridged = false;
+                    self.wlan_hxfs_attached = false;
                     return;
                 }
             }
@@ -6259,8 +6361,13 @@ impl DriverManager {
                     );
                     self.registry.mark_failed("audio:snd");
                     self.revoke_driver_lease("driver-host-snd");
-                    self.snd_failed = true;
+                    // Relaunch budget (net/wlan pattern) instead of a
+                    // terminal latch: the RO lease + resources are
+                    // re-bound from escrow on the next spawn.
+                    self.snd_relaunches = self.snd_relaunches.saturating_add(1);
+                    self.snd_failed = self.snd_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.snd_ready = false;
+                    self.snd_audio_bridged = false;
                     return;
                 }
             }
@@ -6308,7 +6415,8 @@ impl DriverManager {
                     );
                     self.registry.mark_failed("net:eth0");
                     self.revoke_driver_lease("driver-host-eth");
-                    self.eth_failed = true;
+                    self.eth_relaunches = self.eth_relaunches.saturating_add(1);
+                    self.eth_failed = self.eth_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.eth_ready = false;
                     self.net_eth_bridged = false;
                     return;
@@ -6339,6 +6447,8 @@ impl DriverManager {
                     self.maybe_bridge_btl_and_wlan_coex();
                     self.maybe_attach_btl_hxfs();
                     self.maybe_bridge_audio_and_btl();
+                    #[cfg(feature = "win64-smoke")]
+                    self.maybe_bridge_win64_and_audio();
                     self.try_start_audio_service();
                     return;
                 }
@@ -6355,6 +6465,12 @@ impl DriverManager {
                     self.btl_relaunches = self.btl_relaunches.saturating_add(1);
                     self.btl_failed = self.btl_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.btl_ready = false;
+                    self.btl_wlan_coex_bridged = false;
+                    self.btl_hxfs_attached = false;
+                    self.audio_btl_bridged = false;
+                    for slot in &mut self.xhci_slots {
+                        slot.btl_bridged = false;
+                    }
                     return;
                 }
             }
@@ -6381,6 +6497,8 @@ impl DriverManager {
                     self.audio_service = Some(host);
                     self.maybe_bridge_snd_and_audio();
                     self.maybe_bridge_audio_and_btl();
+                    #[cfg(feature = "win64-smoke")]
+                    self.maybe_bridge_win64_and_audio();
                     return;
                 }
                 Ok(_) => {}
@@ -6396,6 +6514,9 @@ impl DriverManager {
                     self.audio_relaunches = self.audio_relaunches.saturating_add(1);
                     self.audio_failed = self.audio_relaunches > SERVICE_RELAUNCH_LIMIT;
                     self.audio_ready = false;
+                    self.snd_audio_bridged = false;
+                    self.audio_btl_bridged = false;
+                    self.win64_audio_bridged = false;
                     return;
                 }
             }
