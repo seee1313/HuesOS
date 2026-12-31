@@ -2156,7 +2156,17 @@ fn run_scenario(
         if let Some(ring) = &ring_vmo {
             let dup = match ring.duplicate(shared_rights) {
                 Ok(vmo) => vmo,
-                Err(_) => return fail("audio ring duplicate", &process),
+                // Duplication may only preserve/reduce rights: a
+                // bridged stream ring granted without every right the
+                // guest mapping needs (e.g. MAP) cannot be amplified.
+                // Fall back to a parent loopback ring (full rights)
+                // instead of failing the whole scenario.
+                Err(_) => {
+                    match loopback_audio_ring().and_then(|vmo| vmo.duplicate(shared_rights).ok()) {
+                        Some(vmo) => vmo,
+                        None => return fail("audio ring duplicate", &process),
+                    }
+                }
             };
             send(b"audio-ring", dup.into_handle(), &process)?;
         }

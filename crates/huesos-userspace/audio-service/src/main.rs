@@ -1364,10 +1364,17 @@ impl AudioRuntime {
                 }
                 let _ = store.write_at(6, &[channels]);
 
-                let Ok(client_vmo) = store
-                    .vmo
-                    .duplicate(rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER)
-                else {
+                // MAP included: the win64 guest maps the ring into its
+                // VMAR (in-place HARB pushes), and HandleDuplicate may
+                // only preserve or reduce rights — a handle granted
+                // without MAP could never be re-duplicated for mapping.
+                let Ok(client_vmo) = store.vmo.duplicate(
+                    rights::READ
+                        | rights::WRITE
+                        | rights::MAP
+                        | rights::DUPLICATE
+                        | rights::TRANSFER,
+                ) else {
                     audio::write_header(rep, op, AudioStatus::NoFreeStreams);
                     return (8, None);
                 };
