@@ -3820,6 +3820,155 @@ fn encrypted_checkpoint_with_many_extents_publishes() {
     }
 }
 
+/// Regression: repeated checkpoints must never overwrite a live
+/// data extent with metadata.
+///
+/// `next_lba` used to be reassigned to `journal_end_lba` at the end
+/// of every publish. When a checkpoint's metadata region was placed
+/// in a low reclaimed run, `journal_end_lba` landed BELOW blocks
+/// already handed out (live extents allocated by earlier bump
+/// allocations, and retired-region gaps sitting in the free pool).
+/// A later publish then used the rolled-back `next_lba` as its
+/// append frontier and wrote the new metadata region -- root
+/// directory block first -- over a live file's data block. On
+/// target this surfaced as surf's downloaded page reading back as
+/// HXFS directory bytes (`blobs`, `etc`, ... entries) and the
+/// xHCI smoke timing out. The sequence below mirrors a boot:
+/// hived persists, package blobs land, surf writes history and a
+/// download, then more files are created across further
+/// checkpoints. Every watched file is byte-checked after every
+/// publish.
+#[test]
+fn repeated_checkpoints_preserve_live_extents() {
+    use crate::fixed_writer::FixedHxfsWriter;
+    use crate::recovery::BlockStore;
+    use crate::writer::VecBlockStore;
+    use alloc::vec;
+
+    macro_rules! must {
+        ($e:expr, $label:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => {
+                    assert!(false, "{} must succeed: {:?}", $label, e);
+                    return;
+                }
+            }
+        };
+    }
+    fn check_all(
+        fs: &mut FixedHxfsWriter<RecordingStore, 62, 128, 4200>,
+        watched: &[(alloc::string::String, Vec<u8>)],
+        label: &str,
+    ) {
+        for (path, want) in watched {
+            let file = match fs.open_path(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    assert!(false, "{label}: open {path} must succeed: {e:?}");
+                    return;
+                }
+            };
+            let mut buf = vec![0u8; want.len()];
+            match fs.read_file_at(file, 0, &mut buf) {
+                Ok(n) => {
+                    assert_eq!(n, want.len(), "{label}: {path} length");
+                    assert_eq!(&buf, want, "{label}: {path} content");
+                }
+                Err(e) => {
+                    assert!(false, "{label}: read {path} must succeed: {e:?}");
+                    return;
+                }
+            }
+        }
+    }
+
+    let comps = [crate::synthetic_key::compression_policy()];
+    let boot_image = build_seeded_boot_image(false, crate::synthetic_key::COMPRESSION_POLICY_ID);
+    let mut store = RecordingStore::new(VecBlockStore::with_blocks(48 * 1024));
+    let boot_blocks = (boot_image.len() / BLOCK_SIZE) as u32;
+    if let Err(e) = store.write_blocks(0, boot_blocks, &boot_image) {
+        assert!(false, "boot write must succeed: {:?}", e);
+        return;
+    }
+    let Ok(mut fs) = FixedHxfsWriter::<RecordingStore, 62, 128, 4200>::mount_with_policies(
+        store,
+        &[],
+        &comps,
+        None,
+    ) else {
+        assert!(false, "writer mount must succeed");
+        return;
+    };
+    let mut watched: Vec<(alloc::string::String, Vec<u8>)> = Vec::new();
+
+    // Hived boot sequence: tmp file, publish, rename, publish.
+    must!(fs.mkdir_path("/etc"), "mkdir /etc");
+    must!(fs.mkdir_path("/etc/hives"), "mkdir /etc/hives");
+    let f = must!(
+        fs.create_file_path("/etc/hives/services.hcr.tmp"),
+        "create tmp"
+    );
+    let hived_bytes = vec![7u8; 2204];
+    must!(fs.write_file_at_preserve(f, 0, &hived_bytes), "write tmp");
+    watched.push(("/etc/hives/services.hcr.tmp".into(), hived_bytes.clone()));
+    must!(fs.publish_checkpoint(), "publish hived 1");
+    check_all(&mut fs, &watched, "hived publish 1");
+    must!(
+        fs.rename_path("/etc/hives/services.hcr.tmp", "/etc/hives/services.hcr"),
+        "rename tmp"
+    );
+    watched[0].0 = "/etc/hives/services.hcr".into();
+    must!(fs.publish_checkpoint(), "publish hived 2");
+    check_all(&mut fs, &watched, "hived publish 2");
+
+    // Package-probe style blob puts (create the blobs/ dir + trees).
+    for i in 0..4u8 {
+        let payload = vec![i.wrapping_mul(31).wrapping_add(5); 1024 + 137 * i as usize];
+        must!(fs.put_blob(&payload), "put_blob");
+    }
+    must!(fs.publish_checkpoint(), "publish blobs");
+    check_all(&mut fs, &watched, "blob publish");
+
+    // Surf history writes.
+    for name in ["history.tsv", "bookmarks.tsv"] {
+        let data = vec![b'x'; 300];
+        let path = alloc::format!("/etc/{name}");
+        let f = must!(fs.create_file_path(&path), "create history");
+        must!(fs.write_file_at_preserve(f, 0, &data), "write history");
+        watched.push((path, data));
+        must!(fs.publish_checkpoint(), "publish history");
+        check_all(&mut fs, &watched, "history publish");
+    }
+
+    // Surf download + fsync.
+    must!(fs.mkdir_path("/var"), "mkdir /var");
+    must!(fs.mkdir_path("/var/downloads"), "mkdir downloads");
+    let html: &[u8] = b"<html><head><title>Target</title></head><body><p>SURF_USB_MOUSE_CLICK_OK</p></body></html>\n";
+    let f = must!(
+        fs.create_file_path("/var/downloads/mtarget.html"),
+        "create mtarget"
+    );
+    must!(fs.write_file_at_preserve(f, 0, html), "write mtarget");
+    watched.push(("/var/downloads/mtarget.html".into(), html.to_vec()));
+    check_all(&mut fs, &watched, "surf write");
+    must!(fs.publish_checkpoint(), "publish surf");
+    check_all(&mut fs, &watched, "surf publish");
+
+    // Later services keep writing across further checkpoints; the
+    // reclaimed-run placement this triggers is what used to roll
+    // `next_lba` back under live extents.
+    for i in 0..3u8 {
+        let data = vec![0xA0 + i; BLOCK_SIZE];
+        let path = alloc::format!("/etc/post{i}.bin");
+        let f = must!(fs.create_file_path(&path), "create post");
+        must!(fs.write_file_at_preserve(f, 0, &data), "write post");
+        watched.push((path, data));
+        must!(fs.publish_checkpoint(), "publish post");
+        check_all(&mut fs, &watched, "post publish");
+    }
+}
+
 /// Stage F: Hxblob immutable object store round-trip.
 ///
 /// `put_blob` stores bytes as an immutable file named by its
