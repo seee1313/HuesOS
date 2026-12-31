@@ -68,15 +68,29 @@ pub fn xsaveopt_enabled() -> bool {
 /// PKU enablement path.
 pub fn pke_debug_regs() -> (u64, u64) {
     let cr4: u64;
-    let xcr0: u64;
-    // SAFETY: plain control-register reads; xgetbv is gated on the
-    // OSXSAVE CR4 bit the enablement path itself sets.
+    // SAFETY: plain control-register read. XGETBV itself is NOT
+    // unconditional: it raises #UD whenever CR4.OSXSAVE is clear,
+    // and `enable_sse` only sets that bit on the XSAVE-present
+    // layout path. On a CPU with SMEP/SMAP but no XSAVE (e.g. QEMU
+    // `-cpu qemu64,+smep,+smap`) this debug read runs -- from the
+    // BSP security print, before the fault handler can recover --
+    // with OSXSAVE clear and used to kill the boot with a fatal
+    // #UD. Report xcr0=0 there instead.
     unsafe {
         core::arch::asm!(
             "mov {cr4}, cr4",
+            cr4 = out(reg) cr4,
+            options(nostack)
+        );
+    }
+    if cr4 & (1 << 18) == 0 {
+        return (cr4, 0);
+    }
+    let xcr0: u64;
+    unsafe {
+        core::arch::asm!(
             "xor ecx, ecx",
             "xgetbv",
-            cr4 = out(reg) cr4,
             out("eax") xcr0,
             out("rdx") _,
             options(nostack)
