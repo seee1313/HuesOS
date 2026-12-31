@@ -4,7 +4,13 @@
 //! volume is exposed over handle protocols. There is no attempt to optimize for
 //! rotational or generic block devices.
 
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+
 use crate::protocol;
+use hues_async::backend::UserBackend;
+use hues_async::{Executor, TaskId};
 use libcanvas::{println, Channel, ErrorCode, Port};
 
 use huesos_abi::block::{
@@ -21,6 +27,11 @@ use huesos_abi::{rights, PORT_PACKET_BLOCK_COMPLETION};
 const MAX_VOLUME_CLIENTS: usize = 4;
 const MAX_BLOCK_RANGE_PROXIES: usize = 4;
 const BACKEND_INFO_REQUEST_ID: u64 = u64::MAX - 1;
+/// Deadline for the asynchronous system-volume Info exchange, in
+/// 100 Hz scheduler ticks (5 s). The synchronous predecessor could
+/// park the supervisor loop for ~31 s of retry sleeps; the async
+/// attach reports failure at this deadline instead.
+const ATTACH_TIMEOUT_TICKS: u64 = 500;
 
 /// DriverManager-owned VolumeManager.
 pub struct VolumeManagerService {
@@ -29,6 +40,19 @@ pub struct VolumeManagerService {
     backend_model: [u8; ASYNC_INFO_MODEL_BYTES],
     clients: [Option<VolumeClient>; MAX_VOLUME_CLIENTS],
     proxies: [Option<BlockRangeProxy>; MAX_BLOCK_RANGE_PROXIES],
+    /// Drives the one-shot system-volume attach task. Inline (no
+    /// heap) like `driver-host-xhci`; `DriverManager` is placed in
+    /// `main` before `run()` and never moved afterwards, so the
+    /// executor's slot addresses stay stable once a task spawns.
+    executor: Executor<2, 2048, UserBackend>,
+    /// In-flight async attach, if any. The task owns the backend
+    /// pair; this tracks its done channel, its wait items, and the
+    /// deadline after which the supervisor stops waiting on it.
+    attach: Option<AttachPending>,
+    /// Registry channels queued behind the in-flight attach; each
+    /// gets its system-volume reply (or `unavailable`) from
+    /// `poll_attach` when the Info exchange lands.
+    pending_system: [Option<Channel>; MAX_VOLUME_CLIENTS],
 }
 
 struct VolumeClient {
@@ -51,15 +75,34 @@ struct BackendAttachment {
     completion: Port,
 }
 
+/// Bookkeeping for the in-flight async attach task. The raw backend
+/// handles are captured at spawn time so `push_wait_items` can wake
+/// the supervisor loop on completions while the task owns the
+/// backend objects themselves.
+struct AttachPending {
+    task: TaskId,
+    done_rx: Channel,
+    backend_completion_raw: huesos_abi::HandleValue,
+    backend_channel_raw: huesos_abi::HandleValue,
+    deadline_ticks: u64,
+}
+
 impl VolumeManagerService {
     /// Empty service.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             system: None,
             backend_serial: [0u8; ASYNC_INFO_SERIAL_BYTES],
             backend_model: [0u8; ASYNC_INFO_MODEL_BYTES],
             clients: [const { None }; MAX_VOLUME_CLIENTS],
             proxies: [const { None }; MAX_BLOCK_RANGE_PROXIES],
+            executor: Executor::new_with(UserBackend::new(
+                park_yield,
+                wake_noop,
+                monotonic_ticks_now,
+            )),
+            attach: None,
+            pending_system: [const { None }; MAX_VOLUME_CLIENTS],
         }
     }
 
@@ -79,10 +122,35 @@ impl VolumeManagerService {
             let _ = registry.write(protocol::VOLUME_SYSTEM_UNAVAILABLE.as_bytes());
             return;
         };
-        if self.ensure_system_volume(nvme_bootstrap).is_err() {
+        if self.system.is_some() {
+            self.reply_system_open(registry);
+            return;
+        }
+        // The Info attach runs as a hues_async task; queue this
+        // requester and let poll_attach reply once it lands (or
+        // fail it if the exchange errors or times out).
+        if self.kick_system_attach(nvme_bootstrap).is_err() {
             let _ = registry.write(protocol::VOLUME_SYSTEM_UNAVAILABLE.as_bytes());
             return;
         }
+        let Some(slot) = self.pending_system.iter_mut().find(|slot| slot.is_none()) else {
+            let _ = registry.write(protocol::VOLUME_SYSTEM_UNAVAILABLE.as_bytes());
+            println!("[driver-manager] volume pending table full");
+            return;
+        };
+        match registry.duplicate() {
+            Ok(dup) => *slot = Some(dup),
+            Err(_) => {
+                let _ = registry.write(protocol::VOLUME_SYSTEM_UNAVAILABLE.as_bytes());
+            }
+        }
+    }
+
+    /// Hand `registry` a freshly paired system-volume client
+    /// channel (its VolumeManager client slot is filled on success).
+    /// Used for immediate opens and for requesters queued behind
+    /// the async attach.
+    fn reply_system_open(&mut self, registry: &Channel) {
         let Some(slot) = self.clients.iter_mut().find(|slot| slot.is_none()) else {
             let _ = registry.write(protocol::VOLUME_SYSTEM_UNAVAILABLE.as_bytes());
             println!("[driver-manager] volume client table full");
@@ -153,15 +221,21 @@ impl VolumeManagerService {
         if !nvme_online {
             return Err(ErrorCode::ShouldWait);
         }
-        self.ensure_system_volume(nvme_bootstrap)?;
-        let Some(info) = self.system else {
-            return Err(ErrorCode::InvalidArgs);
-        };
-        self.create_range_channel(nvme_bootstrap, 0, info.block_count, true)
+        match self.system {
+            Some(info) => self.create_range_channel(nvme_bootstrap, 0, info.block_count, true),
+            None => {
+                // Async attach still running (or just kicked): the
+                // caller retries on a later tick instead of the
+                // supervisor loop blocking on the Info exchange.
+                self.kick_system_attach(nvme_bootstrap)?;
+                Err(ErrorCode::ShouldWait)
+            }
+        }
     }
 
     /// Poll volume clients and block-range proxies.
     pub fn poll(&mut self, nvme_bootstrap: Option<&Channel>, nvme_online: bool) {
+        self.poll_attach();
         let mut index = 0usize;
         while index < self.clients.len() {
             self.poll_volume_client(index, nvme_bootstrap, nvme_online);
@@ -190,28 +264,48 @@ impl VolumeManagerService {
                 libcanvas::Signals::READABLE,
             );
         }
+        if let Some(pending) = self.attach.as_ref() {
+            // Wake the supervisor loop when the attach task can
+            // progress (completion, info payload, or its outcome
+            // landing on the done channel).
+            push(pending.done_rx.handle().raw(), ch_sig);
+            push(pending.backend_completion_raw, libcanvas::Signals::READABLE);
+            push(pending.backend_channel_raw, ch_sig);
+        }
     }
 
-    fn ensure_system_volume(&mut self, nvme_bootstrap: &Channel) -> Result<(), ErrorCode> {
-        if self.system.is_some() {
+    /// Start the asynchronous system-volume attach unless it is
+    /// already running or done. The Info exchange itself runs as a
+    /// `hues_async` task (`attach_info_future`); completion is
+    /// reported over a done channel drained by `poll_attach`, so
+    /// no supervisor tick ever blocks on the NVMe host.
+    fn kick_system_attach(&mut self, nvme_bootstrap: &Channel) -> Result<(), ErrorCode> {
+        if self.system.is_some() || self.attach.is_some() {
             return Ok(());
         }
         let backend = attach_backend(nvme_bootstrap)?;
-        let request = AsyncBlockRequest {
-            op: AsyncBlockOp::Info,
-            request_id: BACKEND_INFO_REQUEST_ID,
-            namespace_id: 1,
-            lba: 0,
-            block_count: 0,
-            buffer_id: 0,
-        };
-        backend.channel.write(&request.encode())?;
-        wait_completion(&backend.completion, BACKEND_INFO_REQUEST_ID)?;
-        let mut bytes = [0u8; ASYNC_INFO_RESPONSE_BYTES];
-        read_exact_channel(&backend.channel, &mut bytes)?;
-        let Some(info) = AsyncBlockInfo::decode(&bytes) else {
-            return Err(ErrorCode::InvalidArgs);
-        };
+        let (done_tx, done_rx) = Channel::pair()?;
+        let deadline_ticks = monotonic_ticks_now().saturating_add(ATTACH_TIMEOUT_TICKS);
+        let backend_completion_raw = backend.completion.raw_handle();
+        let backend_channel_raw = backend.channel.handle().raw();
+        let task = self
+            .executor
+            .spawn(attach_info_future(backend, done_tx, deadline_ticks))
+            .map_err(|_| ErrorCode::Internal)?;
+        self.attach = Some(AttachPending {
+            task,
+            done_rx,
+            backend_completion_raw,
+            backend_channel_raw,
+            deadline_ticks,
+        });
+        Ok(())
+    }
+
+    /// Install the attached system volume from a decoded Info
+    /// payload and reply to every requester queued behind the
+    /// attach.
+    fn install_system_volume(&mut self, info: AsyncBlockInfo) {
         self.backend_serial = info.serial;
         self.backend_model = info.model;
         self.system = Some(VolumeInfo {
@@ -230,7 +324,70 @@ impl VolumeManagerService {
             "[driver-manager] VolumeManager system volume: raw NVMe namespace blocks={} block_size={}",
             info.block_count, info.block_size
         );
-        Ok(())
+        let mut queued: [Option<Channel>; MAX_VOLUME_CLIENTS] =
+            [const { None }; MAX_VOLUME_CLIENTS];
+        for (dst, src) in queued.iter_mut().zip(self.pending_system.iter_mut()) {
+            *dst = src.take();
+        }
+        for registry in queued.iter().flatten() {
+            self.reply_system_open(registry);
+        }
+    }
+
+    /// Fail every requester queued behind a dead attach; the next
+    /// open request kicks a fresh attach.
+    fn fail_system_attach(&mut self) {
+        for slot in self.pending_system.iter_mut() {
+            if let Some(registry) = slot.take() {
+                let _ = registry.write(protocol::VOLUME_SYSTEM_UNAVAILABLE.as_bytes());
+            }
+        }
+    }
+
+    /// Drive the async attach one step: wake its task, run the
+    /// executor, and drain the outcome it reports over the done
+    /// channel (`attach:err` or the raw Info payload). Also reaps
+    /// the attach at its deadline so requesters never hang longer
+    /// than `ATTACH_TIMEOUT_TICKS` behind a wedged NVMe host; the
+    /// orphaned task times out on the same clock and drops its
+    /// backend handles.
+    fn poll_attach(&mut self) {
+        let Some(pending) = self.attach.take() else {
+            return;
+        };
+        self.executor.wake(pending.task);
+        self.executor.poll();
+        let expired = monotonic_ticks_now() >= pending.deadline_ticks;
+        let mut outcome: Option<Result<[u8; ASYNC_INFO_RESPONSE_BYTES], ()>> = None;
+        let mut buf = [0u8; ASYNC_INFO_RESPONSE_BYTES];
+        loop {
+            match pending.done_rx.read_optional_handle(&mut buf) {
+                Ok((n, None)) if n == ASYNC_INFO_RESPONSE_BYTES => {
+                    outcome = Some(Ok(buf));
+                    break;
+                }
+                Ok((n, None)) if buf[..n].starts_with(b"attach:err") => {
+                    outcome = Some(Err(()));
+                    break;
+                }
+                Ok((_n, handle)) => drop(handle),
+                Err(_) => break,
+            }
+        }
+        match outcome {
+            Some(Ok(bytes)) => match AsyncBlockInfo::decode(&bytes) {
+                Some(info) => self.install_system_volume(info),
+                None => self.fail_system_attach(),
+            },
+            Some(Err(())) => self.fail_system_attach(),
+            None if expired => {
+                println!("[driver-manager] system volume attach timed out");
+                self.fail_system_attach();
+            }
+            None => {
+                self.attach = Some(pending);
+            }
+        }
     }
 
     fn poll_volume_client(
@@ -558,55 +715,115 @@ fn attach_backend(nvme_bootstrap: &Channel) -> Result<BackendAttachment, ErrorCo
     })
 }
 
-fn wait_completion(port: &Port, request_id: u64) -> Result<(), ErrorCode> {
-    let mut attempts = 0u32;
-    while attempts < 200_000 {
-        match port.read() {
+/// `hues_async::UserBackend` park hook: yield the CPU; the
+/// supervisor loop's own waitset does the real parking.
+fn park_yield() {
+    libcanvas::process::yield_now();
+}
+
+/// Single-threaded wake is a bit-set inside the executor, so the
+/// backend wake hook is a no-op (same pattern as driver-host-xhci).
+fn wake_noop(_slot: u32) {}
+
+fn monotonic_ticks_now() -> u64 {
+    libcanvas::system::monotonic_ticks().unwrap_or(0)
+}
+
+/// Await point that parks *without* self-waking: the attach future
+/// makes progress only when `poll_attach` wakes its task on a
+/// later supervisor tick. (`hues_async::yield_now` wakes itself,
+/// which would spin inside a single `Executor::poll`.)
+struct TickYield {
+    yielded: bool,
+}
+
+impl Future for TickYield {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            Poll::Pending
+        }
+    }
+}
+
+/// One asynchronous system-volume Info exchange, driven by the
+/// VolumeManager's `hues_async` executor. Reports exactly one
+/// outcome over `done`: the raw `ASYNC_INFO_RESPONSE_BYTES` Info
+/// payload on success, `attach:err` on any failure or deadline.
+/// Never blocks: every wait parks on `TickYield` and re-checks
+/// its inputs when `poll_attach` wakes the task next tick.
+async fn attach_info_future(backend: BackendAttachment, done: Channel, deadline_ticks: u64) {
+    let request = AsyncBlockRequest {
+        op: AsyncBlockOp::Info,
+        request_id: BACKEND_INFO_REQUEST_ID,
+        namespace_id: 1,
+        lba: 0,
+        block_count: 0,
+        buffer_id: 0,
+    };
+    if backend.channel.write(&request.encode()).is_err() {
+        let _ = done.write(b"attach:err");
+        return;
+    }
+    // Phase 1: await the Info completion packet.
+    'completion: loop {
+        if monotonic_ticks_now() >= deadline_ticks {
+            let _ = done.write(b"attach:err");
+            return;
+        }
+        match backend.completion.read() {
             Ok(packet) if packet.packet_type == PORT_PACKET_BLOCK_COMPLETION => {
                 let Some((id, status, _bytes, _nvme)) = decode_completion_data(packet.data) else {
-                    return Err(ErrorCode::InvalidArgs);
+                    let _ = done.write(b"attach:err");
+                    return;
                 };
-                if id == request_id {
-                    return match status {
-                        AsyncBlockStatus::Ok => Ok(()),
-                        AsyncBlockStatus::InvalidArgs => Err(ErrorCode::InvalidArgs),
-                        AsyncBlockStatus::IoError => Err(ErrorCode::Internal),
-                        AsyncBlockStatus::Timeout => Err(ErrorCode::TimedOut),
-                        AsyncBlockStatus::NoResources => Err(ErrorCode::NoMemory),
-                    };
+                if id != BACKEND_INFO_REQUEST_ID {
+                    continue; // stale completion; keep waiting
                 }
+                if status != AsyncBlockStatus::Ok {
+                    let _ = done.write(b"attach:err");
+                    return;
+                }
+                break 'completion;
             }
             Ok(_) => {}
             Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
-                if attempts >= 256 && (attempts & 63) == 0 {
-                    libcanvas::system::sleep_ms(10);
-                } else {
-                    libcanvas::process::yield_now();
-                }
+                TickYield { yielded: false }.await;
             }
-            Err(error) => return Err(error),
+            Err(_) => {
+                let _ = done.write(b"attach:err");
+                return;
+            }
         }
-        attempts = attempts.saturating_add(1);
     }
-    Err(ErrorCode::TimedOut)
-}
-
-fn read_exact_channel(channel: &Channel, out: &mut [u8]) -> Result<(), ErrorCode> {
-    let mut attempts = 0u32;
-    while attempts < 200_000 {
-        match channel.read_into(out) {
-            Ok(n) if n == out.len() => return Ok(()),
-            Ok(_) => return Err(ErrorCode::InvalidArgs),
+    // Phase 2: read the Info response payload (a single channel
+    // message, exactly as the synchronous path read it).
+    let mut bytes = [0u8; ASYNC_INFO_RESPONSE_BYTES];
+    loop {
+        if monotonic_ticks_now() >= deadline_ticks {
+            let _ = done.write(b"attach:err");
+            return;
+        }
+        match backend.channel.read_into(&mut bytes) {
+            Ok(n) if n == bytes.len() => {
+                let _ = done.write(&bytes);
+                return;
+            }
+            Ok(_) => {
+                let _ = done.write(b"attach:err");
+                return;
+            }
             Err(ErrorCode::ShouldWait) | Err(ErrorCode::TimedOut) => {
-                if attempts >= 256 && (attempts & 63) == 0 {
-                    libcanvas::system::sleep_ms(10);
-                } else {
-                    libcanvas::process::yield_now();
-                }
+                TickYield { yielded: false }.await;
             }
-            Err(error) => return Err(error),
+            Err(_) => {
+                let _ = done.write(b"attach:err");
+                return;
+            }
         }
-        attempts = attempts.saturating_add(1);
     }
-    Err(ErrorCode::TimedOut)
 }
