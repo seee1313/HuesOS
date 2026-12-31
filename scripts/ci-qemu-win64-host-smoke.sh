@@ -107,6 +107,15 @@ if ! grep -Eq 'WIN64BUGCHECK code=3774873601 journal_ops=[1-9][0-9]* bar_ops=[1-
     exit 1
 fi
 
+# Phase 6 portcls: the synthetic driver registers a subdevice,
+# walks PAUSE->RUN, streams 4 PCM frames and sets volume before the
+# happy bugcheck; the report carries the counters.
+if ! grep -Eq 'WIN64BUGCHECK code=3774873601 .* audio_frames=4 audio_state=2' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: missing portcls audio report (audio_frames=4 audio_state=2)"
+    dump_win64_lines
+    exit 1
+fi
+
 # Real bridges end to end: pci-manager handed the e1000e to
 # driver-host-win64, dm bridged net-service <-> win64 parent, and the
 # dm-spawned guest completed its BAR + ARP round-trip in mode=real.
@@ -162,6 +171,15 @@ fi
 # Hard fault containment: the unmapped dereference kills only the guest.
 if ! grep -q 'hardfault: guest contained' "$log"; then
     annotate error "ci-qemu-win64-host-smoke: missing hard-fault containment line (profile=$profile smp=$cpus)"
+    dump_win64_lines
+    exit 1
+fi
+
+# Zero-copy arena: the hard-fault guest committed one BAR write
+# before dereferencing the dead VA; the parent recovered it from the
+# shared journal VMO even though the guest never ran again.
+if ! grep -Eq 'hardfault: guest contained.*journal_ops_recovered=[1-9][0-9]*' "$log"; then
+    annotate error "ci-qemu-win64-host-smoke: no journal entry recovered from arena after #PF"
     dump_win64_lines
     exit 1
 fi
