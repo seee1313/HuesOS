@@ -171,24 +171,51 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     crate::serial::emergency_write("[idt] BREAKPOINT\n");
 }
 
-extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
+/// Consult the kernel-mode recovery hooks (#PF extable first, then
+/// the PKU execution probe) and, on a hit, redirect the faulting
+/// frame to the fixup RIP. Returns true when the handler should
+/// simply return (execution resumes at the fixup). Ring-3 faults
+/// never consult the hooks.
+fn try_recover(frame: &mut InterruptStackFrame, info: FaultInfo) -> bool {
+    let fixup = super::fault::try_kernel_recover(info)
+        .or_else(|| super::fault::try_pku_probe_recover(info));
+    if let Some(fixup_rip) = fixup {
+        // SAFETY: we only rewrite the saved RIP; every other frame
+        // field is preserved, and the fixup address came from a
+        // static, table-owned kernel symbol (extable entry or the
+        // PKU probe landing pad), never from user-controlled data.
+        unsafe {
+            frame.as_mut().update(|f| {
+                f.instruction_pointer = x86_64::VirtAddr::new(fixup_rip);
+            });
+        }
+        true
+    } else {
+        false
+    }
+}
+
+extern "x86-interrupt" fn invalid_opcode_handler(mut frame: InterruptStackFrame) {
     let _gs = SwapGsGuard::new(&frame);
     super::cpu::clear_user_access();
-    dispatch(fault_info(FaultKind::InvalidOpcode, &frame, 0, 0));
+    let info = fault_info(FaultKind::InvalidOpcode, &frame, 0, 0);
+    if !info.from_userspace() && try_recover(&mut frame, info) {
+        return;
+    }
+    dispatch(info);
 }
 
 extern "x86-interrupt" fn general_protection_fault_handler(
-    frame: InterruptStackFrame,
+    mut frame: InterruptStackFrame,
     error_code: u64,
 ) {
     let _gs = SwapGsGuard::new(&frame);
     super::cpu::clear_user_access();
-    dispatch(fault_info(
-        FaultKind::GeneralProtection,
-        &frame,
-        error_code,
-        0,
-    ));
+    let info = fault_info(FaultKind::GeneralProtection, &frame, error_code, 0);
+    if !info.from_userspace() && try_recover(&mut frame, info) {
+        return;
+    }
+    dispatch(info);
 }
 
 extern "x86-interrupt" fn page_fault_handler(
@@ -208,22 +235,8 @@ extern "x86-interrupt" fn page_fault_handler(
     // For user-mode #PF the historical `dispatch` path stands unchanged:
     // ring-3 exceptions always route through the process-termination
     // policy, never through the extable.
-    if !info.from_userspace() {
-        if let Some(fixup_rip) = super::fault::try_kernel_recover(info) {
-            // Redirect resumption to the fixup landing pad. On iretq the
-            // CPU will pick up the new RIP and the copy helper returns
-            // its `Err` immediately, with no further copy attempted.
-            // SAFETY: we only rewrite the saved RIP; every other frame
-            // field is preserved, and the fixup address itself came
-            // from a static, table-owned kernel symbol registered via
-            // set_kernel_recover_hook (never from user-controlled data).
-            unsafe {
-                frame.as_mut().update(|f| {
-                    f.instruction_pointer = x86_64::VirtAddr::new(fixup_rip);
-                });
-            }
-            return;
-        }
+    if !info.from_userspace() && try_recover(&mut frame, info) {
+        return;
     }
 
     dispatch(info);

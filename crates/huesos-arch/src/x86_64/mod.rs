@@ -32,6 +32,11 @@ pub unsafe fn init_early() {
     cpu::enable_sse(true);
     gdt::init();
     idt::init();
+    // Prove RDPKRU/WRPKRU execute before anything may use PKU.
+    // Emulators that advertise PKU in CPUID only (e.g. QEMU TCG
+    // `-cpu max`) fault on the instructions here and are demoted
+    // to the non-PKU path instead of panicking at first use.
+    cpu::probe_pku_execution();
 
     // Set up per-CPU locals for the BSP. Use CPUID's initial APIC ID as the
     // early value; SMP bring-up overwrites it with the LAPIC MMIO ID once the

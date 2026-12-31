@@ -15,7 +15,7 @@
     "panic_macros": 20,
     "static_mut": 1,
     "todo_markers": 1,
-    "unsafe_blocks": 1046,
+    "unsafe_blocks": 1048,
     "unsafe_functions": 96,
     "unsafe_impls": 37,
     "unwrap_calls": 28
@@ -28,7 +28,7 @@
     "crates/huesos-arch/src/sync.rs": 17,
     "crates/huesos-arch/src/x86_64/ap_boot.rs": 3,
     "crates/huesos-arch/src/x86_64/context_switch.rs": 10,
-    "crates/huesos-arch/src/x86_64/cpu.rs": 12,
+    "crates/huesos-arch/src/x86_64/cpu.rs": 14,
     "crates/huesos-arch/src/x86_64/cpu_local.rs": 19,
     "crates/huesos-arch/src/x86_64/fault.rs": 3,
     "crates/huesos-arch/src/x86_64/gdt.rs": 5,
@@ -129,5 +129,6 @@
     "crates/huesos-userspace/libcanvas/src/pkru.rs": 2
   },
   "_note_rebaseline_win64_bundle_2026_12_30": "unsafe_blocks 1039->1040 for the win64 bundle host: exactly one added unsafe block in crates/huesos-userspace/driver-host-win64/src/main.rs \u2014 the NdisMRegisterMiniportDriver thunk trampoline that transmutes the driver-supplied MiniportTraits::initialize_ex VA (range-checked against the mapped guest image via guest_read before use) and calls it under the win64 ABI in the guest jail, without the state lock held so the callback can re-enter thunks. All other new thunks (OID query/set, MmMapIoSpace, KeStallExecutionProcessor, RtlQueryRegistryValue) are safe code over the range-checked guest_read/guest_write helpers. Zero added expect/unwrap/panic calls (audit-verified). rust_lines reflects the current audited tree.",
-  "_note_rebaseline_pkru_2026_12_27": "unsafe_blocks 1040->1045 for the Phase 3b WRPKRU kernel path: huesos-arch cpu.rs +3 (read_pkru/write_pkru gated on the CPUID PKU enablement flag, and the pke_debug_regs boot-log readback; the CR4.PKE/XCR0.PKE enablement asm extends the existing enable_sse unsafe block, and context_switch calls the safe wrappers) and libcanvas pkru.rs +2 (rdpkru/wrpkru user wrappers behind the same CPUID gate, ECX/EDX=0 per contract). No new expect/unwrap/panic calls. TCG caveat documented at PKE_ENABLED."
+  "_note_rebaseline_pkru_2026_12_27": "unsafe_blocks 1040->1045 for the Phase 3b WRPKRU kernel path: huesos-arch cpu.rs +3 (read_pkru/write_pkru gated on the CPUID PKU enablement flag, and the pke_debug_regs boot-log readback; the CR4.PKE/XCR0.PKE enablement asm extends the existing enable_sse unsafe block, and context_switch calls the safe wrappers) and libcanvas pkru.rs +2 (rdpkru/wrpkru user wrappers behind the same CPUID gate, ECX/EDX=0 per contract). No new expect/unwrap/panic calls. TCG caveat documented at PKE_ENABLED.",
+  "_note_rebaseline_pku_execution_probe_2026_12_27": "unsafe_blocks 1046->1048 for the PKU execution probe: huesos-arch cpu.rs +2 (probe_pku_execution round-trip asm with a #UD/#GP recovery landing pad, plus the CR4.PKE-clearing asm on probe failure; the idt.rs fault-recovery refactor is surface-neutral). RDPKRU/WRPKRU now execute only after a live probe, so CPUID-only PKU emulators (QEMU TCG -cpu max) demote cleanly instead of panicking in context_switch."
 }

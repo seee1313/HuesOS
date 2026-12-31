@@ -19,6 +19,22 @@ static XSAVE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// the boot log prints the CR4/XCR0 readback so the distinction is
 /// visible. CI smoke keeps `-cpu qemu64` (no PKU bit → gate off).
 static PKE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// PKU candidate: BSP `enable_sse` found CPUID PKU and programmed
+/// CR4.PKE/XCR0.PKE, but RDPKRU/WRPKRU execution is not yet proven
+/// (some emulators advertise PKU in CPUID yet `#UD` on the
+/// instructions). `probe_pku_execution` promotes the candidate to
+/// `PKE_ENABLED` only after a live round-trip succeeds.
+static PKE_CANDIDATE: AtomicBool = AtomicBool::new(false);
+/// PKU execution-probe recovery window: while the probe sequence
+/// runs, a ring-0 #UD/#GP with RIP inside [PKU_PROBE_RIP0,
+/// PKU_PROBE_END) redirects to PKU_PROBE_LAND, which reports
+/// failure instead of panicking the boot. The three addresses are
+/// published by the probe asm itself (in-asm stores) before the
+/// first faultable instruction executes.
+static PKU_PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PKU_PROBE_RIP0: AtomicU64 = AtomicU64::new(0);
+static PKU_PROBE_END: AtomicU64 = AtomicU64::new(0);
+static PKU_PROBE_LAND: AtomicU64 = AtomicU64::new(0);
 static XSAVEOPT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SIMD_SAVE_BYTES: AtomicUsize = AtomicUsize::new(512);
 static SIMD_XCR0: AtomicU64 = AtomicU64::new(0x3);
@@ -92,6 +108,7 @@ pub fn pke_debug_regs() -> (u64, u64) {
             "xor ecx, ecx",
             "xgetbv",
             out("eax") xcr0,
+            out("rcx") _,
             out("rdx") _,
             options(nostack)
         );
@@ -141,6 +158,119 @@ pub fn write_pkru(value: u32) {
             in("edx") 0u32,
             options(nomem, nostack, preserves_flags)
         );
+    }
+}
+
+/// Recoverable landing for a fault inside the PKU execution probe.
+/// Returns the landing-pad RIP when `rip` is inside the armed probe
+/// window; execution resuming there makes the probe report failure.
+/// Pure atomic reads — safe to consult from the #UD/#GP handlers.
+pub fn pku_probe_recover(rip: u64) -> Option<u64> {
+    if !PKU_PROBE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let start = PKU_PROBE_RIP0.load(Ordering::Acquire);
+    let end = PKU_PROBE_END.load(Ordering::Acquire);
+    if rip >= start && rip < end {
+        let land = PKU_PROBE_LAND.load(Ordering::Acquire);
+        if land != 0 {
+            return Some(land);
+        }
+    }
+    None
+}
+
+/// Prove that RDPKRU/WRPKRU actually execute on this CPU and, only
+/// then, promote the PKU candidate to `PKE_ENABLED`.
+///
+/// CPUID advertising PKU is not sufficient evidence: QEMU TCG
+/// (`-cpu max`, verified on 10.0.13 and the downloadable 11.1.4)
+/// programs CR4.PKE/XCR0.PKE happily but raises #UD on RDPKRU. The
+/// probe runs one round-trip — read PKRU, write a test pattern,
+/// read back, restore — inside a recovery window armed for the
+/// #UD/#GP handlers ([`pku_probe_recover`]): any fault lands on the
+/// in-template failure pad, CR4.PKE is cleared on this CPU, and
+/// PKU stays disabled, so context switching never touches the
+/// instructions. On hardware/KVM the round-trip succeeds and PKU
+/// journaling proceeds unchanged. Must run on the BSP after the
+/// IDT is loaded and before AP bring-up (see `init_early`).
+// `saved`/`status` are written and consumed entirely inside the asm
+// template; the compiler sees only dead assignments at the Rust level.
+#[allow(unused_assignments, unused_variables)]
+pub fn probe_pku_execution() -> bool {
+    if PKE_ENABLED.load(Ordering::Acquire) {
+        return true;
+    }
+    if !PKE_CANDIDATE.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut status: u64 = 0;
+    let mut saved: u64 = 0;
+    PKU_PROBE_ACTIVE.store(true, Ordering::Release);
+    // SAFETY: ECX=EDX=0 per the RDPKRU/WRPKRU contract, with CR4.PKE
+    // and XCR0.PKE already programmed by enable_sse. The only fault
+    // left is an emulator that decodes PKU in CPUID but not in
+    // execution; the recovery window (addresses published by the
+    // first three stores, before the first RDPKRU) routes that #UD
+    // to the in-template landing pad, which sets status=0 and exits
+    // the block. A successful probe restores the original PKRU
+    // before returning, so no caller-visible state changes.
+    unsafe {
+        core::arch::asm!(
+            "lea rax, [rip + 2f]",
+            "mov [{p0}], rax",
+            "lea rax, [rip + 5f]",
+            "mov [{pe}], rax",
+            "lea rax, [rip + 3f]",
+            "mov [{pl}], rax",
+            "2:",
+            "rdpkru",
+            "mov {saved}, rax",
+            "mov eax, 3",
+            "wrpkru",
+            "rdpkru",
+            "cmp eax, 3",
+            "je 4f",
+            "3:",
+            "mov {status}, 0",
+            "jmp 5f",
+            "4:",
+            "mov eax, {saved:e}",
+            "wrpkru",
+            "mov {status}, 1",
+            "5:",
+            p0 = in(reg) PKU_PROBE_RIP0.as_ptr() as u64,
+            pe = in(reg) PKU_PROBE_END.as_ptr() as u64,
+            pl = in(reg) PKU_PROBE_LAND.as_ptr() as u64,
+            status = out(reg) status,
+            saved = out(reg) saved,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            out("rax") _,
+            options(nomem, nostack)
+        );
+    }
+    PKU_PROBE_ACTIVE.store(false, Ordering::Release);
+    if status == 1 {
+        PKE_ENABLED.store(true, Ordering::Release);
+        true
+    } else {
+        PKE_CANDIDATE.store(false, Ordering::Release);
+        // SAFETY: clearing CR4.PKE makes any stale PKRU value inert
+        // on this CPU; APs never set the bit because PKE_ENABLED
+        // stayed false. Same CR4 read-modify-write shape as the
+        // enable paths above.
+        unsafe {
+            core::arch::asm!(
+                "mov rax, cr4",
+                "and rax, {mask}",
+                "mov cr4, rax",
+                mask = const !(1u64 << 24),
+                out("rax") _,
+                options(nostack, preserves_flags)
+            );
+        }
+        false
     }
 }
 
@@ -267,7 +397,13 @@ pub fn enable_sse(enable_xsave: bool) {
         // operand mask (SIMD_XCR0) deliberately excludes PKRU, so
         // save areas never carry the PKRU component; per-task PKRU
         // rides Context.pkru via rdpkru/wrpkru in context_switch.
-        let pke_on = pke_hw;
+        // BSP (enable_xsave) arms the candidate and programs the
+        // bits; APs program CR4.PKE/XCR0.PKE only once the BSP
+        // execution probe promoted the candidate (PKE_ENABLED), so
+        // no AP ever executes RDPKRU on an emulator whose PKU is
+        // CPUID-only. The probe runs in init_early before SMP
+        // bring-up, so the final value is settled by then.
+        let pke_on = pke_hw && (enable_xsave || PKE_ENABLED.load(Ordering::Acquire));
         if pke_on {
             core::arch::asm!(
                 "mov rax, cr4",
@@ -280,11 +416,14 @@ pub fn enable_sse(enable_xsave: bool) {
                 osxsaved_pke = const (1u64 << 18) | (1u64 << 24),
                 pkru_bit = const 1u32 << 9,
                 out("rax") _,
+                out("rcx") _,
                 out("rdx") _,
                 options(nostack)
             );
         }
-        PKE_ENABLED.store(pke_on, Ordering::Release);
+        if enable_xsave {
+            PKE_CANDIDATE.store(pke_on, Ordering::Release);
+        }
     }
 }
 

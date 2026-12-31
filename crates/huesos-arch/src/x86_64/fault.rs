@@ -115,6 +115,19 @@ pub fn try_kernel_recover(info: FaultInfo) -> Option<u64> {
     hook(info)
 }
 
+/// Consult the PKU execution-probe recovery window (see
+/// `cpu::probe_pku_execution`). Returns the probe landing-pad RIP
+/// when a ring-0 fault's RIP is inside the armed probe sequence, so
+/// the #UD/#GP handlers can resume there and let the probe report
+/// failure instead of panicking. Pure reads; `None` preserves the
+/// historical fatal path exactly.
+pub fn try_pku_probe_recover(info: FaultInfo) -> Option<u64> {
+    if info.from_userspace() {
+        return None;
+    }
+    super::cpu::pku_probe_recover(info.instruction_pointer)
+}
+
 /// Hand a ring-3 exception to the kernel process manager.
 pub fn user_fault(info: FaultInfo) -> ! {
     let handler = USER_HANDLER.load(Ordering::Acquire);
