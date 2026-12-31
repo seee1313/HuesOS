@@ -3505,9 +3505,8 @@ impl DriverManager {
                     // `handle` is already an owned escrow duplicate:
                     // ownership moves to the child, the retained
                     // original stays with the supervisor.
-                    match child_bootstrap.write_handle(&label, handle) {
-                        Ok(()) => resent += 1,
-                        Err(_) => {}
+                    if let Ok(()) = child_bootstrap.write_handle(&label, handle) {
+                        resent += 1;
                     }
                 }
                 println!(

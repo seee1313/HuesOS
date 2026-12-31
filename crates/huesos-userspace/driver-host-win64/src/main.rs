@@ -2108,12 +2108,7 @@ fn run_scenario(
     // parent-owned loopback ring — the guest maps either at
     // AUDIO_RING_VA and the portcls sink writes HARB frames in place.
     let ring_vmo: Option<Vmo> = if use_real {
-        match bridges
-            .audio
-            .take()
-            .as_ref()
-            .and_then(|ch| open_audio_ring(ch))
-        {
+        match bridges.audio.take().as_ref().and_then(open_audio_ring) {
             Some(vmo) => {
                 println!("[driver-host-win64] {name}: audio ring from audio-service stream");
                 Some(vmo)
