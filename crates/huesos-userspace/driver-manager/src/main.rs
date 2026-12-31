@@ -22,6 +22,7 @@ mod bootfs;
 mod bundle_loader;
 mod devfs_service;
 mod driver_index;
+mod driver_quarantine;
 mod esp_state;
 mod fs_service;
 mod hive_manifest;

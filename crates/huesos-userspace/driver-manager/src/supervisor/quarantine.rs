@@ -64,6 +64,155 @@ impl DriverManager {
         }
     }
 
+    // ---- Persistent per-driver quarantine (ESP `/driver-quarantine`) ----
+
+    fn driver_tracker_mut(&mut self, key: &str) -> &mut CrashTracker {
+        if let Some(pos) = self
+            .driver_crash_trackers
+            .iter()
+            .position(|(k, _)| k == key)
+        {
+            return &mut self.driver_crash_trackers[pos].1;
+        }
+        self.driver_crash_trackers.push((
+            String::from(key),
+            CrashTracker::new(RestartPolicy::default()),
+        ));
+        let last = self.driver_crash_trackers.len() - 1;
+        &mut self.driver_crash_trackers[last].1
+    }
+
+    /// Load the persistent quarantine store from the ESP (called once
+    /// the boot-marker pass has produced a boot counter) and seed the
+    /// per-driver trackers: cross-boot crash strikes are mapped into
+    /// this boot's monotonic domain, and a still-parked record
+    /// re-arms one `quarantine_ms` park for this boot.
+    pub(super) fn load_driver_quarantine(&mut self) {
+        let boot = self
+            .esp_attempt_record
+            .as_deref()
+            .and_then(|r| r.split_whitespace().nth(1))
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        self.boot_counter = boot;
+        let Some(dev) = self.esp_block.as_ref() else {
+            println!("[driver-manager] driver quarantine: ESP unavailable; in-memory only");
+            return;
+        };
+        let now_ms = self.quarantine_now_ms();
+        match esp_state::read_small_file(dev, "/driver-quarantine", 16 * 1024) {
+            Some(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                self.driver_quarantine =
+                    crate::driver_quarantine::DriverQuarantineStore::parse(&text, boot);
+            }
+            None => {
+                self.driver_quarantine =
+                    crate::driver_quarantine::DriverQuarantineStore::new();
+            }
+        }
+        let policy = RestartPolicy::default();
+        let mut seeded = 0usize;
+        for record in self.driver_quarantine.records().to_vec() {
+            let tracker = self.driver_tracker_mut(&record.key);
+            tracker.seed_crash_window(&record.recent_crashes(boot, now_ms));
+            if record.quarantine_until_boot >= boot && boot != 0 {
+                // Re-arm one park period for this boot; the boot
+                // budget in the record bounds how many boots re-arm.
+                tracker.seed_quarantine_until(now_ms.saturating_add(policy.quarantine_ms));
+            }
+            seeded += 1;
+        }
+        if seeded > 0 {
+            println!(
+                "[driver-manager] driver quarantine: loaded {seeded} record(s) at boot {boot}"
+            );
+        }
+    }
+
+    /// Mirror the store to the ESP. Best-effort: a failed write logs
+    /// loudly but never wedges the supervisor loop (the in-memory
+    /// breaker still applies for this boot).
+    fn persist_driver_quarantine(&mut self) {
+        let Some(dev) = self.esp_block.as_ref() else {
+            return;
+        };
+        let text = self.driver_quarantine.serialize();
+        if let Err(error) = esp_state::write_small_file(dev, "/driver-quarantine", text.as_bytes())
+        {
+            println!("[driver-manager] driver quarantine persist failed: {error:?}");
+        }
+    }
+
+    /// Record a crash attributed to one driver (`driver_id@device_key`):
+    /// feeds both the in-memory breaker and the persistent store, then
+    /// mirrors the store to the ESP. The host-level breaker remains
+    /// the backstop for the host process itself.
+    #[allow(dead_code)] // consumed by the win64-smoke path
+    pub fn on_driver_crash_persistent(&mut self, key: &str, now_ms: u64) -> RestartDecision {
+        let policy = RestartPolicy::default();
+        let decision = self.driver_tracker_mut(key).record_crash(now_ms);
+        let (tripped, store_until) = self
+            .driver_quarantine
+            .record_crash(key, self.boot_counter, now_ms, policy);
+        if tripped {
+            // Converge the in-memory deadline with the persistent one
+            // (cross-boot seeding can make the trackers disagree).
+            let tracker = self.driver_tracker_mut(key);
+            if store_until > tracker.quarantine_until_ms() {
+                tracker.seed_quarantine_until(store_until);
+            }
+            println!(
+                "[driver-manager] driver {key} quarantined persistently until {store_until}ms \
+                 (boot {} budget {} boot(s))",
+                self.boot_counter,
+                crate::driver_quarantine::QUARANTINE_BOOTS
+            );
+            self.persist_driver_quarantine();
+            return RestartDecision::Quarantine {
+                until_ms: store_until,
+            };
+        }
+        match decision {
+            RestartDecision::Quarantine { until_ms } => RestartDecision::Quarantine { until_ms },
+            restart => restart,
+        }
+    }
+
+    /// A driver generation proved healthy: forgive its in-boot crash
+    /// window in both the tracker and the persistent store.
+    #[allow(dead_code)] // consumed by the win64-smoke path
+    pub fn on_driver_healthy_persistent(&mut self, key: &str) {
+        if let Some(pos) = self
+            .driver_crash_trackers
+            .iter()
+            .position(|(k, _)| k == key)
+        {
+            self.driver_crash_trackers[pos].1.record_success();
+        }
+        self.driver_quarantine.record_success(key);
+        self.persist_driver_quarantine();
+    }
+
+    /// Selection predicate for bundle choice: true when this driver
+    /// must be skipped right now (in-memory breaker or a persistent
+    /// park still in budget for this boot).
+    #[allow(dead_code)] // consumed by the win64-smoke path
+    pub fn driver_quarantined_now(&self, key: &str, now_ms: u64) -> bool {
+        if let Some((_, tracker)) = self
+            .driver_crash_trackers
+            .iter()
+            .find(|(k, _)| k == key)
+        {
+            if tracker.is_quarantined(now_ms) {
+                return true;
+            }
+        }
+        self.driver_quarantine
+            .get(key)
+            .is_some_and(|r| r.is_parked(self.boot_counter, now_ms))
+    }
+
     /// Quarantine-aware availability, consumed by the host spawn
     /// gates (`try_start_win64_host`, `start_nvme_host`,
     /// `start_input_host`): a quarantined host parks until its

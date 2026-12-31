@@ -392,3 +392,22 @@ pub fn write_confirm(dev: &EspDevice, record: &str) -> Result<(), DriverError> {
     let fat = mount(dev)?;
     write_small_verified(&fat, PATH_CONFIRM, record.as_bytes())
 }
+
+/// Read a small ESP file written by a previous boot; `None` when absent,
+/// oversized, or unreadable (callers treat all three as "no record").
+pub fn read_small_file(dev: &EspDevice, path: &str, limit: u64) -> Option<Vec<u8>> {
+    let fat = mount(dev).ok()?;
+    let bytes = read_limited(&fat, path, limit);
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+/// Replace a small ESP file with `data`, verified by read-back (the
+/// same write path the boot markers use).
+pub fn write_small_file(dev: &EspDevice, path: &str, data: &[u8]) -> Result<(), DriverError> {
+    let fat = mount(dev)?;
+    write_small_verified(&fat, path, data)
+}

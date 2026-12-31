@@ -215,6 +215,14 @@ impl DriverManager {
     }
     #[cfg(feature = "win64-smoke")]
     pub(super) fn try_start_win64_host(&mut self) {
+        // Relaunch re-bind: the RO lease went to the previous host
+        // generation; restore its escrowed duplicate (badged).
+        if self.win64_lease_ro.is_none() {
+            self.win64_lease_ro = self.escrow_take(
+                "driver-host-win64",
+                pci_manager::DEVICE_LEASE_WIN64_RO_LABEL,
+            );
+        }
         if self.win64_host.is_some()
             || self.win64_failed
             || self.win64_done
@@ -266,6 +274,11 @@ impl DriverManager {
             let _ = bootstrap.write_handle(b"bootfs-vmo", dup.into_handle());
         }
         if let Some(ro_lease) = self.win64_lease_ro.take() {
+            self.escrow_deposit(
+                "driver-host-win64",
+                pci_manager::DEVICE_LEASE_WIN64_RO_LABEL,
+                &ro_lease,
+            );
             let _ = bootstrap.write_handle(pci_manager::DEVICE_LEASE_WIN64_RO_LABEL, ro_lease);
         }
         // Verified bundle whose PCI bind matches the handed-off
@@ -277,18 +290,55 @@ impl DriverManager {
         // transfer-complete sentinel. The bundle stays queued: a
         // crash/quarantine relaunch re-attaches it (bounded by the
         // circuit breaker above).
-        let chosen = self
+        // Per-driver quarantine (persistent): a crash-looping bundle
+        // is skipped at selection so the next candidate (or a
+        // bindless fallback) gets the device instead of re-running
+        // the same `.sys` into the same fault. The host-level breaker
+        // above remains the backstop for the host process itself.
+        let device_key = self.win64_device.map_or_else(
+            || String::from("any"),
+            |(v, d)| alloc::format!("{v:04x}:{d:04x}"),
+        );
+        let now_ms = self.quarantine_now_ms();
+        let mut candidates: Vec<usize> = self
             .win64_bundles
             .iter()
-            .position(|b| match self.win64_device {
+            .enumerate()
+            .filter(|(_, b)| match self.win64_device {
                 Some(vd) => b.pci_binds.contains(&vd),
                 None => b.pci_binds.is_empty(),
             })
-            .or_else(|| {
-                self.win64_bundles
-                    .iter()
-                    .position(|b| b.pci_binds.is_empty())
-            });
+            .map(|(i, _)| i)
+            .collect();
+        let bindless: Vec<usize> = self
+            .win64_bundles
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.pci_binds.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        for idx in bindless {
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
+        }
+        let mut chosen: Option<usize> = None;
+        for idx in candidates {
+            let key = alloc::format!("{}@{device_key}", self.win64_bundles[idx].driver_id);
+            if self.driver_quarantined_now(&key, now_ms) {
+                println!(
+                    "[driver-manager] win64 bundle {} quarantined; skipping for device {device_key}",
+                    self.win64_bundles[idx].driver_id
+                );
+                continue;
+            }
+            self.win64_current_key = Some(key);
+            chosen = Some(idx);
+            break;
+        }
+        if chosen.is_none() {
+            self.win64_current_key = None;
+        }
         if let Some(idx) = chosen {
             let bundle = &self.win64_bundles[idx];
             let mut attached = true;
@@ -356,6 +406,7 @@ impl DriverManager {
         );
         self.win64_host = Some(ManagedHost { process, bootstrap });
         self.maybe_bridge_net_and_win64();
+                    self.maybe_bridge_win64_and_audio();
     }
     #[cfg(feature = "win64-smoke")]
     pub(super) fn maybe_bridge_net_and_win64(&mut self) {
@@ -381,6 +432,39 @@ impl DriverManager {
             println!("[driver-manager] bridged net-service <-> driver-host-win64 L2 uplink");
         }
     }
+    /// Phase 6 bridge: hand driver-host-win64 an audio-service
+    /// client channel (`audio-client:rw` into audio-service,
+    /// `audio-client:win64` into the win64 host) so the guest's
+    /// portcls pin can OpenStream and push HARB frames into the
+    /// mixer ring. One-shot per win64 generation (latch reset on
+    /// either peer's death; escrow re-bind covers the relaunch).
+    #[cfg(feature = "win64-smoke")]
+    pub(super) fn maybe_bridge_win64_and_audio(&mut self) {
+        if self.win64_audio_bridged || !self.win64_ready {
+            return;
+        }
+        let (Some(audio), Some(win64)) =
+            (self.audio_service.as_ref(), self.win64_host.as_ref())
+        else {
+            return;
+        };
+        let Ok((audio_end, host_end)) = Channel::pair() else {
+            return;
+        };
+        if audio
+            .bootstrap
+            .write_handle(b"audio-client:rw", audio_end.into_handle())
+            .is_ok()
+            && win64
+                .bootstrap
+                .write_handle(b"audio-client:win64", host_end.into_handle())
+                .is_ok()
+        {
+            self.win64_audio_bridged = true;
+            println!("[driver-manager] bridged audio-service <-> driver-host-win64 client");
+        }
+    }
+
     #[cfg(feature = "win64-smoke")]
     pub(super) fn poll_win64_host(&mut self) {
         let Some(host) = self.win64_host.take() else {
@@ -400,8 +484,12 @@ impl DriverManager {
                     self.win64_ready = true;
                     self.win64_failed = false;
                     self.on_driver_host_healthy("driver-host-win64");
+                    if let Some(key) = self.win64_current_key.clone() {
+                        self.on_driver_healthy_persistent(&key);
+                    }
                     self.win64_host = Some(host);
                     self.maybe_bridge_net_and_win64();
+                    self.maybe_bridge_win64_and_audio();
                     return;
                 }
                 Ok(n) if &buf[..n] == protocol::WIN64_HOST_DEGRADED.as_bytes() => {
@@ -442,10 +530,18 @@ impl DriverManager {
                         }
                         _ => {
                             let _ = self.on_driver_host_crash("driver-host-win64");
+                            // Attribute the crash to the bundle that
+                            // was running: persistent per-driver
+                            // quarantine decides the next selection.
+                            if let Some(key) = self.win64_current_key.clone() {
+                                let now_ms = self.quarantine_now_ms();
+                                let _ = self.on_driver_crash_persistent(&key, now_ms);
+                            }
                         }
                     }
                     self.win64_ready = false;
                     self.net_win64_bridged = false;
+                    self.win64_audio_bridged = false;
                     return;
                 }
             }
