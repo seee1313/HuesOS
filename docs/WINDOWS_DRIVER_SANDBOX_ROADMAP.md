@@ -240,6 +240,8 @@ Order matters: **prove the sandbox and HIVE contract with clean-room code before
   - **6a. `KMDOD` vertical slice:** `KMDDOD_INITIALIZATION_DATA` + `DxgkInitializeDisplayOnlyDriver` (`DxgkCbAcquirePostDisplayOwnership` from UEFI GOP, `DxgkDdiPresentDisplayOnly`, `DxgkDdiEscape`) verified with a clean-room display-only test `.sys`.
   - **6b. Full WDDM miniport (`amdkmdag.sys` target):** extend `DeviceLease` for large/Resizable BAR + APU carveout/GART + VBIOS/GOP handoff; implement minimal `DxgkInitialize` + `DxgkCb*` + `VidPn` display-only first, then command submission/fences + optional `D3DKMT*` bridge in `win64-runtime` for Vulkan UMDs (e.g. `amdvlk64.dll`).
 
+- **Naming/scope lock (2026-12-31):** the dxgkrnl analogue is codenamed **HueKrnl** (from *hues* — shades, not "bones"). Scope is the full analogue (6b-class) designed first as a dual-use graphics-kernel core — future native HuesOS display drivers target it directly, Windows `.sys` miniports reach it through a DXGK shim layer written afterwards. Locked shape: the framebuffer VMO is mapped into the guest (ownership returns its VA/pitch, miniport copies dirty rects itself) and the core initiates `PresentDisplayOnly` after `StartDevice` (NDIS `InitializeEx` pattern). Design is project-lead owned; implementation starts only after the design lands.
+
 *(Note: existing [ROADMAP.md](ROADMAP.md) §7 tracks — `Hive Security v2` and `TPM Track D.2` — remain parked and cleanly plug into Phase 4 manifest signing and driver-HIVE encryption.)*
 
 ---
