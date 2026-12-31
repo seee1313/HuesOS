@@ -3729,6 +3729,10 @@ fn stage_e_16mib_file_uses_extent_tree_and_round_trips() {
 /// Stage E probe writes 4096). The plain-volume Stage E test above
 /// cannot see this. 512 extents crosses the alloc (125), refcount
 /// (167) and backref (100) leaf thresholds alike.
+// The helpers this test uses (RecordingStore, build_seeded_boot_image,
+// synthetic_key) are all `crypto-aes-gcm`-gated, so the test is too --
+// otherwise `cargo check --tests` in a no-crypto configuration fails.
+#[cfg(feature = "crypto-aes-gcm")]
 #[test]
 fn encrypted_checkpoint_with_many_extents_publishes() {
     use crate::fixed_writer::FixedHxfsWriter;
@@ -3842,7 +3846,7 @@ fn encrypted_checkpoint_with_many_extents_publishes() {
 fn repeated_checkpoints_preserve_live_extents() {
     use crate::fixed_writer::FixedHxfsWriter;
     use crate::recovery::BlockStore;
-    use crate::writer::VecBlockStore;
+    use crate::writer::{HxfsWriter, VecBlockStore};
     use alloc::vec;
 
     macro_rules! must {
@@ -3857,7 +3861,7 @@ fn repeated_checkpoints_preserve_live_extents() {
         };
     }
     fn check_all(
-        fs: &mut FixedHxfsWriter<RecordingStore, 62, 128, 4200>,
+        fs: &mut FixedHxfsWriter<VecBlockStore, 62, 128, 4200>,
         watched: &[(alloc::string::String, Vec<u8>)],
         label: &str,
     ) {
@@ -3883,20 +3887,25 @@ fn repeated_checkpoints_preserve_live_extents() {
         }
     }
 
-    let comps = [crate::synthetic_key::compression_policy()];
-    let boot_image = build_seeded_boot_image(false, crate::synthetic_key::COMPRESSION_POLICY_ID);
-    let mut store = RecordingStore::new(VecBlockStore::with_blocks(48 * 1024));
-    let boot_blocks = (boot_image.len() / BLOCK_SIZE) as u32;
-    if let Err(e) = store.write_blocks(0, boot_blocks, &boot_image) {
+    // Seed a plain volume through the writer (the same shape the
+    // fixed_writer churn tests mount) so this test depends on no
+    // `crypto-aes-gcm`-gated helpers and runs in every feature
+    // configuration -- the frontier invariant is feature-independent.
+    let Ok(mut seed) = HxfsWriter::new([0x11u8; 16], [0x22u8; 16]) else {
+        assert!(false, "seed writer must initialize");
+        return;
+    };
+    if seed.create_file("/seed.txt", b"seed").is_err() || seed.commit().is_err() {
+        assert!(false, "seed commit must succeed");
+        return;
+    }
+    let mut store = VecBlockStore::with_blocks(48 * 1024);
+    let boot_blocks = (seed.image().len() / BLOCK_SIZE) as u32;
+    if let Err(e) = store.write_blocks(0, boot_blocks, seed.image()) {
         assert!(false, "boot write must succeed: {:?}", e);
         return;
     }
-    let Ok(mut fs) = FixedHxfsWriter::<RecordingStore, 62, 128, 4200>::mount_with_policies(
-        store,
-        &[],
-        &comps,
-        None,
-    ) else {
+    let Ok(mut fs) = FixedHxfsWriter::<VecBlockStore, 62, 128, 4200>::mount(store) else {
         assert!(false, "writer mount must succeed");
         return;
     };
@@ -3923,9 +3932,14 @@ fn repeated_checkpoints_preserve_live_extents() {
     check_all(&mut fs, &watched, "hived publish 2");
 
     // Package-probe style blob puts (create the blobs/ dir + trees).
-    for i in 0..4u8 {
-        let payload = vec![i.wrapping_mul(31).wrapping_add(5); 1024 + 137 * i as usize];
-        must!(fs.put_blob(&payload), "put_blob");
+    // `put_blob` is hxblob-gated; the publish pattern that matters
+    // for the frontier invariant is exercised either way.
+    #[cfg(feature = "hxblob")]
+    {
+        for i in 0..4u8 {
+            let payload = vec![i.wrapping_mul(31).wrapping_add(5); 1024 + 137 * i as usize];
+            must!(fs.put_blob(&payload), "put_blob");
+        }
     }
     must!(fs.publish_checkpoint(), "publish blobs");
     check_all(&mut fs, &watched, "blob publish");
