@@ -58,6 +58,7 @@ members = [
     "crates/huesos-klog",
     "crates/huesos-hexagon",
     "crates/huesos-hive",
+    "crates/huesos-gfx-proto",
 ]
 resolver = "2"
 exclude = ["tools", "hsh", "hive"]

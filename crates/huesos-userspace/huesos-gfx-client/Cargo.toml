@@ -1,0 +1,33 @@
+[package]
+name = "huesos-gfx-client"
+version = "0.1.0"
+edition = "2021"
+
+# `huegfx.dll` — the zero-heap ICD transport for the HDDM/HueKrnl stack.
+# Linked into Vulkan UMDs (RADV / amdvlk64.dll) and the native
+# compositor. It connects to `huekrnl.exe` as an HGFX client, negotiates
+# the protocol, and exposes the ICD-facing API (AllocVmo / MapGpu /
+# Submit / Present). Zero heap, zero syscalls in the data plane.
+
+[lib]
+name = "huesos_gfx_client"
+path = "src/lib.rs"
+
+[features]
+default = []
+boot-selftest = []
+
+[dependencies]
+libcanvas = { path = "../libcanvas" }
+huesos-abi = { path = "../../huesos-abi" }
+huesos-gfx-proto = { path = "../../huesos-gfx-proto" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

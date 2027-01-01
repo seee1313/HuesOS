@@ -364,6 +364,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "huesos-gfx-proto"
+version = "0.1.0"
+dependencies = [
+ "huesos-abi",
+]
+
+[[package]]
 name = "huesos-gpt"
 version = "0.1.0"
 

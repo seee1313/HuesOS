@@ -440,12 +440,17 @@ The native stack is the critical path; the `.sys` adapter is an add-on.
 
 1. **Native protocol + memory + display:** `huesos-gfx-proto`, `huekrnl.exe`
    skeleton, virtio-gpu native driver, `huegfx.dll`, `hexagon` present.
-   *Gate:* a triangle/surface presented via a hardware plane in QEMU, terminal
-   still the boot console.
+   *Status:* code landed — `huesos-gfx-proto` (codec + ADR decision cores,
+   host-tested), `huekrnl.exe` (HGFX server), `driver-host-gpu` (VirtIO-GPU
+   KMD), `huesos-gfx-client` (`huegfx.dll`). *Gate (not yet run):* a
+   triangle/surface presented via a hardware plane in QEMU, terminal still
+   the boot console.
 2. **Scheduling + fences + recovery:** per-context queues, deadline field,
    fence import/export, TDR stage 1/2, journal replay.
-   *Gate:* compositor keeps rendering while a client hangs; recovery with no
-   compositor restart.
+   *Status:* decision cores landed in `huesos-gfx-proto` (`sched.rs`,
+   `fence.rs`, `tdr.rs`, host-tested); wired into `huekrnl.exe`. *Gate (not
+   yet run):* compositor keeps rendering while a client hangs; recovery
+   with no compositor restart.
 3. **6a KMDOD `.sys`:** clean-room display-only miniport.
 4. **6b full WDDM:** `amdkmdag.sys` display-only, then submission, then
    `D3DKMT*`/RADV.

@@ -52,4 +52,16 @@ hive services {
         key "/elf" = "/services/shutdown-broker.elf";
         key "/critical" = true;
     }
+
+    // HDDM / HueKrnl graphics-kernel service (Phase 6b, docs/HUEKRNL.md).
+    // Top-level display/memory/scheduling authority; spawned by init.
+    // Serves the native HGFX protocol to ICDs (via huegfx.dll) and the
+    // KMD (driver-host-gpu). Takes over the GOP framebuffer master from
+    // the terminal at boot. Non-critical so a GPU failure does not
+    // wedge the boot console (which retains the GOP fallback).
+    hive huekrnl {
+        key "/elf" = "/services/huekrnl.elf";
+        key "/critical" = false;
+        key "/provides" = "gpu:hddm";
+    }
 }

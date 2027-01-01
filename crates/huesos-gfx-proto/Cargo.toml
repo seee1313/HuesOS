@@ -1,0 +1,21 @@
+[package]
+name = "huesos-gfx-proto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# ADR-005: the native HGFX wire protocol for the HDDM/HueKrnl graphics
+# kernel. Pure functions of bytes — wire structs, opcodes, validation
+# (ADR-001 cache / ADR-002 PDB / ADR-004 scheduling / ADR-006 budget),
+# and the codec. Host-testable: `cargo test -p huesos-gfx-proto` must
+# pass without hardware or QEMU. No syscalls, no heap in the hot path.
+
+[dependencies]
+huesos-abi = { path = "../huesos-abi" }
+
+[profile.release]
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
