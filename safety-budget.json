@@ -80,7 +80,7 @@
     "crates/huesos-userspace/acpi-manager/src/main.rs": 1,
     "crates/huesos-userspace/doom/src/main.rs": 9,
     "crates/huesos-userspace/driver-host-nvme/src/main.rs": 3,
-    "crates/huesos-userspace/driver-host-win64/src/main.rs": 5,
+    "crates/huesos-userspace/driver-host-win64/src/main.rs": 10,
     "crates/huesos-userspace/driver-host-xhci/src/main.rs": 3,
     "crates/huesos-userspace/driver-host-xhci/src/mmio.rs": 5,
     "crates/huesos-userspace/driver-manager/src/main.rs": 1,
