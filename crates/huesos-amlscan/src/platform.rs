@@ -29,9 +29,9 @@
 //! * `I2cSerialBus` (`0x8E`) is parsed with the ACPI-defined layout and the
 //!   7-bit address range is enforced;
 //! * `Interrupt` (`0x89`) yields an optional IRQ; polling works without it.
-* `GpioInt` (`0x8C`) yields an optional `GpioIrq` (controller name hash,
-  pin, trigger, polarity). It is reported, not yet driven: there is no
-  GPIO/pinctrl stack, so the driver still polls.
+//! * `GpioInt` (`0x8C`) yields an optional `GpioIrq` (controller name hash,
+//!   pin, trigger, polarity). It is reported, not yet driven: there is no
+//!   GPIO/pinctrl stack, so the driver still polls.
 //!
 //! The scanner never allocates, never dereferences firmware pointers and
 //! returns `None` for anything it does not fully understand — a missing
