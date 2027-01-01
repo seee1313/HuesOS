@@ -226,6 +226,26 @@ pub enum ShadowOp {
         volume_pct_x10: u32,
         mute: bool,
     },
+    /// DXGK display config committed (Phase 6 GPU, KMDOD 6a/6b).
+    /// Replay re-applies the config on the fresh display device.
+    DisplayCommitConfig {
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        config_stamp: u64,
+        plane_count: u8,
+    },
+    /// DXGK present accepted through the present queue (Phase 6 GPU).
+    /// Audit-only: replay re-runs the lifecycle, not the flip itself.
+    DisplayPresent {
+        surface_id: u64,
+        config_stamp: u64,
+    },
+    /// DXGK post-display ownership acquired from GOP (Phase 6 GPU).
+    /// Replay re-grants the GOP framebuffer on the fresh device.
+    DisplayAcquireOwnership {
+        surface_id: u64,
+    },
 }
 
 /// A [`ShadowOp`] stamped with its journal sequence number and the lease
@@ -494,7 +514,10 @@ impl HalState {
                         | ShadowOp::NetSetLink { .. }
                         | ShadowOp::NetSetPacketFilter { .. }
                         | ShadowOp::AudioCommitFormat { .. }
-                        | ShadowOp::AudioSetVolume { .. } => net += 1,
+                        | ShadowOp::AudioSetVolume { .. }
+                        | ShadowOp::DisplayCommitConfig { .. }
+                        | ShadowOp::DisplayPresent { .. }
+                        | ShadowOp::DisplayAcquireOwnership { .. } => net += 1,
                         _ => {}
                     }
                 }

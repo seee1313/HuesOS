@@ -1,0 +1,7 @@
+LIBRARY "dxgkrnl.sys"
+EXPORTS
+DxgkInitializeDisplayOnlyDriver
+DxgkCbAcquirePostDisplayOwnership
+DxgkDdiPresentDisplayOnly
+DxgkDdiEscape
+DxgkDdiApplyConfig

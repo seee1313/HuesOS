@@ -1,0 +1,45 @@
+; HuesOS clean-room KMDOD display-only test INF (huesos-test-dxgk.sys).
+; Deliberately minimal but structurally real: the Phase 4 importer
+; (tools/win-drv-import.py) turns this + the compiled .sys into the
+; bundle booted by the driver-host-win64 bundle mode. The Display
+; class bind is a software device (no PCI bind — the DXGK display
+; miniport is a virtual class driver). AddService uses the positional
+; old-style form the importer parses; the DebugLevel seed uses the
+; full HKLM path form.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/30/2026,1.0.0.0
+CatalogFile=huesos-test-dxgk.cat
+
+[Manufacturer]
+%Provider%=Devices,NTamd64
+
+[Devices.NTamd64]
+%DxgkTestDesc%=Install, ROOT\DXGKTEST
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+huesos-test-dxgk.sys = 1,,
+
+[Install]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+huesos-test-dxgk.sys
+
+[Install.Services]
+AddService=HuesosTestDxgk,0x00000002,1,3,1,%12%\huesos-test-dxgk.sys,,ServiceAddReg
+
+[ServiceAddReg]
+HKLM,System\CurrentControlSet\Services\HuesosTestDxgk,DebugLevel,0x00040000,3
+
+[Strings]
+Provider="HuesOS"
+DxgkTestDesc="HuesOS DXGK Display-Only Test (clean-room)"
+DiskName="HuesOS test driver disk"

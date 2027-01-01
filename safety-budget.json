@@ -18,7 +18,7 @@
     "panic_macros": 20,
     "static_mut": 1,
     "todo_markers": 1,
-    "unsafe_blocks": 1046,
+    "unsafe_blocks": 1051,
     "unsafe_functions": 96,
     "unsafe_impls": 37,
     "unwrap_calls": 68
@@ -130,5 +130,6 @@
     "crates/huesos-userspace/win64-runtime/ws2_32/src/lib.rs": 21,
     "crates/huesos-userspace/wlan-service/src/main.rs": 12,
     "crates/huesos-userspace/libcanvas/src/pkru.rs": 2
-  }
+  },
+  "_note_rebaseline_dxgk_phase6a_2027_01_01": "_note_rebaseline_dxgk_phase6a_2027_01_01: DXGK display-only shim (Phase 6a GPU / HUEKRNL 6a): unsafe_blocks 1046->1051. The 5 added unsafe blocks are in crates/huesos-userspace/driver-host-win64/src/main.rs (now 10 total) — the DxgkInitializeDisplayOnlyDriver thunk's callback transmutes (AddDevice + StartDevice, range-checked against the mapped guest image via guest_read before use, called under the win64 ABI in the guest jail without the state lock held so callbacks can re-enter thunks), the DxgkDdiPresentDisplayOnly callback transmute (same pattern), the DxgkDdiEscape callback transmute, and the two surface/config descriptor raw-pointer casts in ring_present_surface + the unsafe slice cast. The huesos-win-sys/src/dxgk.rs shim state machine is safe Rust (no unsafe blocks). The clean-room test driver (tools/test-drivers/huesos-test-dxgk) is #![no_std] guest fixture code with static-mut buffers (counted in static_mut already) and no unsafe blocks beyond core::ptr intrinsics. Zero added expect/unwrap/panic calls in production code (11 new DXGK unit tests in huesos-win-sys/src/dxgk.rs are #[cfg(test)]). rust_files/rust_lines reflect the current audited tree."
 }

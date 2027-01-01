@@ -21,6 +21,7 @@
 
 extern crate alloc;
 
+pub mod dxgk;
 pub mod hal;
 pub mod io;
 pub mod ndis;
@@ -41,6 +42,12 @@ use huesos_pe::sys_abi::{
 };
 use huesos_pe::{PeBackend, PeError, PeImage};
 
+pub use crate::dxgk::{
+    DeviceState, DisplayConfig, DisplaySink, DxgkState, KmdodInitData, LoopbackDxgk,
+    NullSink as DxgkNullSink, PresentSurface, KMDOD_INIT_DATA_SIZE,
+    DXGKDDI_INTERFACE_VERSION, DXGK_ESCAPE_QUERY_ADAPTER_INFO, DXGK_ESCAPE_QUERY_DRIVER_INFO,
+    STATUS_DXGK_DEVICE_HUNG, STATUS_DXGK_INVALID_STATE, STATUS_DXGK_NO_OWNERSHIP,
+};
 pub use crate::hal::{
     BarGrant, BusInterfaceInfo, HalGrant, HalState, HalTransport, JournaledOp, PortGrant,
     ReplayReport, ShadowJournal, ShadowOp, SHADOW_JOURNAL_CAPACITY,
@@ -70,6 +77,7 @@ pub enum ExportModule {
     Hal,
     Wdfldr,
     Ndis,
+    Dxgk,
 }
 
 /// Kind of kernel export entry.
@@ -739,6 +747,52 @@ pub const PHASE1_KERNEL_EXPORTS: &[KernelExportEntry] = &[
         kind: ExportKind::Stub,
         slot_id: 405,
     },
+    // DXGK.SYS (Phase 6 GPU display class-stack shim surface; state
+    // machine lives in crate::dxgk, slot dispatch lands with
+    // driver-host-win64). The clean-room test miniport imports these
+    // through dxgkrnl.sys and the shim drives the device lifecycle.
+    KernelExportEntry {
+        name: "DxgkInitializeDisplayOnlyDriver",
+        module: ExportModule::Dxgk,
+        kind: ExportKind::Stub,
+        slot_id: 500,
+    },
+    KernelExportEntry {
+        name: "DxgkCbAcquirePostDisplayOwnership",
+        module: ExportModule::Dxgk,
+        kind: ExportKind::Stub,
+        slot_id: 501,
+    },
+    KernelExportEntry {
+        name: "DxgkCbPresentDisplayOnly",
+        module: ExportModule::Dxgk,
+        kind: ExportKind::Stub,
+        slot_id: 502,
+    },
+    KernelExportEntry {
+        name: "DxgkDdiPresentDisplayOnly",
+        module: ExportModule::Dxgk,
+        kind: ExportKind::Stub,
+        slot_id: 503,
+    },
+    KernelExportEntry {
+        name: "DxgkDdiEscape",
+        module: ExportModule::Dxgk,
+        kind: ExportKind::Stub,
+        slot_id: 504,
+    },
+    KernelExportEntry {
+        name: "DxgkDdiCheckConfig",
+        module: ExportModule::Dxgk,
+        kind: ExportKind::Stub,
+        slot_id: 505,
+    },
+    KernelExportEntry {
+        name: "DxgkDdiApplyConfig",
+        module: ExportModule::Dxgk,
+        kind: ExportKind::Stub,
+        slot_id: 506,
+    },
 ];
 
 /// Termination reason recorded when a sandbox exits or faults cleanly.
@@ -808,6 +862,10 @@ pub struct SandboxRuntime {
     /// `ndis.sys` miniport adapter state (Phase 5). Defaults to a synthetic
     /// 1 Gbps Ethernet adapter until the host attaches real config.
     pub ndis: NdisState,
+    /// `dxgkrnl.sys` display miniport shim state (Phase 6 GPU). Defaults
+    /// to a loopback display-only device until the host attaches the
+    /// present-queue bridge.
+    pub dxgk: LoopbackDxgk,
     pub state: SandboxState,
     pub os_version: OsVersionInfoW,
     /// Set once Phase 3 attaches a kernel `DeviceLease` backing `hal.sys`.
@@ -838,6 +896,7 @@ impl SandboxRuntime {
             private_hive: None,
             hal: HalState::new(),
             ndis: NdisState::default(),
+            dxgk: LoopbackDxgk::new(DxgkNullSink::default()),
             state: SandboxState::Ready,
             os_version: OsVersionInfoW::WIN10_22H2,
             has_device_lease: false,
