@@ -49,13 +49,13 @@ use huesos_audio::ring::{
 use huesos_driver_host_win64::{
     build_synthetic_pe, thunk_slot_for, SyntheticScenario, AUDIO_RING_VA, DRIVER_BASE,
     GUEST_INFO_MAGIC, HAPPY_BUGCHECK_CODE, INFO_READY_OFFSET, INFO_THUNKS_OFFSET, INFO_VA,
-    JOURNAL_VA, OBJ_VA, POOL_VA, POOL_WINDOW_LEN, SHIM_BASE, SLOT_EX_ALLOCATE_POOL2,
+    JOURNAL_VA, OBJ_VA, POOL_VA, POOL_WINDOW_LEN, SHIM_BASE,
+    SLOT_DXGK_ACQUIRE_POST_DISPLAY_OWNERSHIP, SLOT_DXGK_APPLY_CONFIG, SLOT_DXGK_ESCAPE,
+    SLOT_DXGK_INITIALIZE_DISPLAY_ONLY, SLOT_DXGK_PRESENT_DISPLAY_ONLY, SLOT_EX_ALLOCATE_POOL2,
     SLOT_EX_FREE_POOL, SLOT_HAL_READ_BAR_U8, SLOT_HAL_WRITE_BAR_U8, SLOT_KE_BUGCHECK_EX,
     SLOT_KE_STALL_EXECUTION_PROCESSOR, SLOT_MM_MAP_IO_SPACE, SLOT_NDIS_OID_REQUEST,
     SLOT_NDIS_OID_SET, SLOT_NDIS_RECEIVE_FRAME, SLOT_NDIS_REGISTER_MINIPORT, SLOT_NDIS_SEND_FRAME,
     SLOT_PC_REGISTER_SUBDEVICE, SLOT_PC_SET_STATE, SLOT_PC_SET_VOLUME, SLOT_PC_WRITE_FRAMES,
-    SLOT_DXGK_ACQUIRE_POST_DISPLAY_OWNERSHIP, SLOT_DXGK_APPLY_CONFIG, SLOT_DXGK_ESCAPE,
-    SLOT_DXGK_INITIALIZE_DISPLAY_ONLY, SLOT_DXGK_PRESENT_DISPLAY_ONLY,
     SLOT_RTL_QUERY_REGISTRY_VALUE, SLOT_WDF_VERSION_BIND, SYNTHETIC_ENTRY_RVA, TEST_DRV_HAPPY_CODE,
     THUNK_COUNT, WIFI_TEST_DRV_HAPPY_CODE,
 };
@@ -512,10 +512,7 @@ enum GuestDisplaySink {
 }
 
 impl huesos_win_sys::DisplaySink for GuestDisplaySink {
-    fn present(
-        &mut self,
-        surface: &huesos_win_sys::PresentSurface,
-    ) -> Result<(), i32> {
+    fn present(&mut self, surface: &huesos_win_sys::PresentSurface) -> Result<(), i32> {
         match self {
             GuestDisplaySink::Null(null) => null.present(surface),
             GuestDisplaySink::Ring(store) => ring_present_surface(store, surface),
@@ -1513,10 +1510,7 @@ extern "win64" fn thunk_dxgk_acquire_post_display_ownership(
 /// (dxgkrnl.sys): the shim invokes the miniport's present callback (the
 /// MMIO flip) first, then accepts + journals the present through the
 /// display sink. The callback runs fenced and may re-enter thunks.
-extern "win64" fn thunk_dxgk_present_display_only(
-    _device: usize,
-    surface_ptr: usize,
-) -> i32 {
+extern "win64" fn thunk_dxgk_present_display_only(_device: usize, surface_ptr: usize) -> i32 {
     use huesos_driver_host_win64::PresentSurfaceHost;
     let invalid = huesos_pe::sys_abi::STATUS_INVALID_PARAMETER;
     let Some(raw) = guest_read(surface_ptr, core::mem::size_of::<PresentSurfaceHost>()) else {
@@ -1556,8 +1550,7 @@ extern "win64" fn thunk_dxgk_present_display_only(
         return huesos_pe::sys_abi::STATUS_NOT_SUPPORTED;
     }
     libcanvas::pkru::with_pkru(libcanvas::pkru::driver_pkru(), || unsafe {
-        let cb: unsafe extern "win64" fn(usize, usize) -> i32 =
-            core::mem::transmute(present_va);
+        let cb: unsafe extern "win64" fn(usize, usize) -> i32 = core::mem::transmute(present_va);
         cb(SINGLE_DISPLAY_DEVICE, surface_ptr)
     })
 }
@@ -1608,13 +1601,16 @@ extern "win64" fn thunk_dxgk_apply_config(_device: usize, config_ptr: usize) -> 
     let mut guard = guest_state().lock();
     match guard.dxgk.apply_config(&config) {
         Ok(_prior) => {
-            guard.runtime.hal.record_class_op(ShadowOp::DisplayCommitConfig {
-                width: config.width,
-                height: config.height,
-                refresh_hz: config.refresh_hz,
-                config_stamp: config.config_stamp,
-                plane_count: config.plane_count,
-            });
+            guard
+                .runtime
+                .hal
+                .record_class_op(ShadowOp::DisplayCommitConfig {
+                    width: config.width,
+                    height: config.height,
+                    refresh_hz: config.refresh_hz,
+                    config_stamp: config.config_stamp,
+                    plane_count: config.plane_count,
+                });
             huesos_pe::sys_abi::STATUS_SUCCESS
         }
         Err(status) => status,
