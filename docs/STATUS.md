@@ -1,6 +1,6 @@
 # HuesOS status and evidence map
 
-Status reviewed against `main` at `cb4a7bf` (2027-01-01; through PR #377),
+Status reviewed against `main` at `93a892c` (2027-01-01; through PR #378),
 including the standalone `hive/` subtree extraction, the `ntdll` /
 `huesos_pe::srwlock` deadlock fix, the Windows `.sys` sandbox branch
 (PR #372: zero-copy arena journal, ESP-persistent per-driver quarantine,

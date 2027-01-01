@@ -1,9 +1,10 @@
 # HxFS v8 and Hues Compression (`HxC`) v1
 
-Status: **active** (`FORMAT_VERSION = 8`, `TYPE_SYSTEM_VERSION = 8`;
-`FEATURE_INCOMPAT_V8_HXC_SEEK_DIR` and `FEATURE_RO_COMPAT_CHECKSUM_TREE` enabled
-on new and migrated images. Prior `v7` and `v6` volumes mount read-only and
-migrate explicitly via `tools/hxfs-migrate --commit`).
+Status: **landed; the current format is HxFS v9 (`FORMAT_VERSION = 9`), which
+carries every feature described here** (`FEATURE_INCOMPAT_V8_HXC_SEEK_DIR` and
+`FEATURE_RO_COMPAT_CHECKSUM_TREE`). Prior `v8`, `v7`, and `v6` volumes mount
+read-only and migrate explicitly via `tools/hxfs-migrate --commit`. See
+[../HXFS_DESIGN.md](../HXFS_DESIGN.md) §40.
 
 Supersedes the forward compression roadmap of
 [ADR_ZSTD_BACKEND.md](ADR_ZSTD_BACKEND.md). `COMPRESSION_ZSTD = 2` remains
@@ -98,8 +99,9 @@ Measured by `huesos_hxfs::compression::tests::hxc_roundtrips_and_beats_lz4_on_st
 
 ## 4. HxFS v8 target architecture (staged constants in `format.rs`)
 
-Current on-disk `FORMAT_VERSION` stays `7`. The following additive constants
-are reserved in `crates/huesos-hxfs/src/format.rs`:
+Historical: at v8 design time the on-disk `FORMAT_VERSION` was `7`. The current
+value is `9` (see [../HXFS_DESIGN.md](../HXFS_DESIGN.md) §40). The following
+additive constants were reserved in `crates/huesos-hxfs/src/format.rs`:
 
 - `V8_TARGET_FORMAT_VERSION = 8`
 - `FEATURE_INCOMPAT_V8_HXC_SEEK_DIR = 1 << 9`
