@@ -154,16 +154,10 @@ pub fn find_i2c_hid(aml: &[u8]) -> Option<I2cHidDevice> {
 
 /// Find the first well-formed `GpioInt` (`0x8C`) descriptor in `bytes`.
 fn find_gpio_int(bytes: &[u8]) -> Option<GpioIrq> {
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == 0x8C {
-            if let Some(gpio) = parse_gpio_int(&bytes[idx..]) {
-                return Some(gpio);
-            }
-        }
-        idx += 1;
-    }
-    None
+    (0..bytes.len()).find_map(|idx| match bytes[idx] {
+        0x8C => parse_gpio_int(&bytes[idx..]),
+        _ => None,
+    })
 }
 
 /// Parse one `GpioInt` descriptor laid out as ACPI `aml_resource_gpio`.
@@ -432,7 +426,14 @@ mod tests {
         assert_eq!(device.irq, Some(300));
     }
 
-    fn push_gpio_int(out: &mut [u8], at: usize, pin: u16, edge: bool, polarity: u16, source: &[u8]) {
+    fn push_gpio_int(
+        out: &mut [u8],
+        at: usize,
+        pin: u16,
+        edge: bool,
+        polarity: u16,
+        source: &[u8],
+    ) {
         let pin_table = 23usize;
         let source_offset = pin_table + 2;
         let total = source_offset + source.len() + 1;
