@@ -1,13 +1,17 @@
 # Hxfs — HuesOS File System design (Stage G)
 
-Status: **design baseline, accepted and implemented**. This file documents the
-object/volume-store model that the `huesos-hxfs` crate implements (see
-[HXFS_V6.md](HXFS_V6.md) for the on-disk format versioning and
-[PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md) /
-[STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md) for the current
-production boundary — mutable HxFS exists, but storage remains
-not production-ready / not format-frozen). Keep this file as the design
-record; do not treat its Stage-G scope section as a current feature list.
+Status: **design record, implemented. The current as-built format is HxFS v9
+(`FORMAT_VERSION = 9`); see §40 for the authoritative v9 reference.** This file
+documents the object/volume-store model that the `huesos-hxfs` crate implements.
+Sections 0–38 are the stage-by-stage design record: where they mention `v1`,
+`v6`, `v7`, or `v8` or list "still deferred" items, they are historical. §39
+and §40 state what is closed now. Related documents:
+[HXFS_V6.md](HXFS_V6.md) (v6 history and legacy read-only rules),
+[design/HXFS_V8_HXC.md](design/HXFS_V8_HXC.md) (v8 and `HxC` wire design),
+[STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md) and
+[PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md) for the production boundary.
+Storage is **not production-ready and not format-frozen**. Do not treat the
+Stage-G scope section as a current feature list.
 
 Hxfs is the primary mutable user filesystem for HuesOS. It is designed for the
 HuesOS storage model:
@@ -153,7 +157,7 @@ Superblock/root-store identity fields:
 
 ```text
 format_guid:     u128   // identifies Hxfs, replaces ASCII magic
-format_version:  u32    // linear version, v1 for Stage G prototype
+format_version:  u32    // linear version; as-built current value is 9 (see §40)
 type_system_ver: u32    // on-disk type registry version
 instance_uuid:   u128   // this filesystem instance
 sequence_number: u64    // monotonic publish/checkpoint generation
@@ -220,6 +224,12 @@ are redundant entry points to the same published filesystem generations.
 ---
 
 ## 7. Root store, superblock rings, and checkpoint choice
+
+> **As-built note (v9):** the superblock lives at LBA 0 and carries
+> `checkpoint_lba`, `backup_checkpoint_lba`, and the journal range. Recovery
+> replays a `Recovering` root store and publishes the final clean superblock
+> back to LBA 0 (`recovery.rs`). The mirrored end-of-device ring below is the
+> design intent; the implemented redundancy is the backup checkpoint LBA.
 
 ### 7.1 Rings
 
@@ -576,7 +586,7 @@ generation, and optional backref tree.
 
 ## 16. Snapshots roadmap
 
-Snapshots are in design/roadmap only for Stage G, not code.
+Snapshots are implemented (as-built, see §40); the policy below is the Stage-G design record.
 
 Policy:
 
@@ -587,8 +597,9 @@ visibility:           management API only
 writable snapshots:   no
 ```
 
-Snapshot deletion is allowed by future design, but v1 avoids refcount-tree
-implementation until snapshots/reflinks are implemented.
+Snapshot deletion is implemented: it reclaims through the persistent refcount
+and backref trees (§40). Reflinks and writable snapshots are not part of the
+format.
 
 ---
 
@@ -739,6 +750,8 @@ required in v1.
 
 ## 23. Stage G read-only prototype scope
 
+> Historical: this is the Stage-G prototype scope, kept for the record. The current format is described in §40.
+
 The implementation crate will be:
 
 ```text
@@ -816,6 +829,9 @@ No write path, snapshots, encryption execution, Hxblob implementation, or mmap
 coherency should be added in Stage G code without another design review.
 
 ---
+
+> **Reading note (v9):** §31–38 are the stage-by-stage design record. Their
+> "still deferred" lists are historical; §39–40 state what is closed now.
 
 ## 31. Stage J production write-service contract
 
@@ -1244,7 +1260,7 @@ tools/hxfs-install-layout.py
 tools/hxfs_image.py
 ```
 
-These are dependency-free Python tools for creating a minimal HxFS v6 image,
+These are dependency-free Python tools for creating HxFS images (v9 by default, with an explicit legacy-v6 fixture mode),
 inspecting root/checkpoint metadata, and printing an install layout plan.
 
 Stage W adds report-only fsck/scrub foundations:
@@ -1311,11 +1327,12 @@ and in `docs/design/HXFS_V8_HXC.md`.
 
 ---
 
-## 39. HxFS v8 roadmap, `HxC` (replaces Zstd), and tech-debt reconciliation
+## 39. HxFS v8 design record, `HxC` (replaces Zstd), and tech-debt reconciliation
 
-`HxFS v8` is staged on top of the active v7 format without breaking existing v7
-images or requiring implicit on-mount upgrades (`FORMAT_VERSION` remains `7`
-until the owner-approved cutover).
+`HxFS v8` was the cutover after v7. v7 images are never upgraded implicitly;
+mutation requires `tools/hxfs-migrate --commit`. `HxFS v9` (`FORMAT_VERSION = 9`,
+§40) is the current linear format and carries every v8 feature. The text below
+is the v8 design record.
 
 ### Compression: `HxC` v1 (`COMPRESSION_HXC = 3`)
 
@@ -1361,7 +1378,124 @@ closed (see `docs/STORAGE_PRODUCTION_GATE.md` and `docs/design/HXFS_V8_HXC.md`):
 - native BlobView service ops and DriverManager package resolution from Hxblob;
 - optional TPM/bootloader KeyProvider profile (`VERIFIED_BOOT_TPM.md`).
 
-Remaining open gates: multi-level tree rebalancing beyond root-leaf,
-cross-volume quota ABI, v8 on-disk cutover (`FORMAT_VERSION = 8` + `hxfs-migrate`
-`v7 -> v8`), multi-vendor real-hardware NVMe lab proof, and owner-approved
-format freeze.
+Remaining open gates (as of v9): live cross-volume quota enforcement wiring,
+multi-vendor real-hardware NVMe lab proof, and owner-approved format freeze. The items that
+were open at v8 time are closed: multi-level B+-tree rebalancing (`BTIN`,
+`btree.rs`) and the v8 cutover, which was followed by v9.
+
+---
+
+## 40. As-built reference: HxFS v9 (`FORMAT_VERSION = 9`)
+
+Status: **implemented and current** for new images (`tools/mkhxfs.py`, installer,
+`hxfs-service` create path). Storage remains **not production-ready and not
+format-frozen** (`make storage-gate`).
+
+### 40.1 Version matrix
+
+| Format | Type system | Mount | Notes |
+|---|---|---|---|
+| v9 | 9 | read-write | `BTIN` multi-level trees; BLAKE3-256 default content hash; `HxC` v1 codec |
+| v8 | 8 | read-only; migrate with `hxfs-migrate --commit` | `SEK1` seek tables, `HXPD` dirents, `HXCS` checksum tree |
+| v7 | 7 | read-only; migrate | 96-byte refcounted Hxblob index records |
+| v6 | 6 | read-only; migrate | 92-byte Hxblob index records, no refcount field |
+
+A reader rejects an unknown future format version or an unknown incompatible
+feature bit rather than guessing. The GPT partition type stays `GUID_HXFS_V7`.
+It names the partition family, not the format version.
+
+### 40.2 Identity
+
+- `FORMAT_GUID` is a 16-byte type identity (`Hxfs-HuesOS-v1` followed by
+  `0x00 0x01`), not an ASCII magic checked on mount.
+- `FORMAT_VERSION = 9`, `TYPE_SYSTEM_VERSION = 9`.
+- Block size 4 KiB. Block-type identifiers are defined in `format.rs`.
+
+### 40.3 Feature bits (superblock)
+
+Incompatible (`FEATURE_INCOMPAT_*`):
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | `V2_ROOT_STORE` | v2 root-store state and feature flags |
+| 1 | `MUTABLE_JOURNAL` | journal replay may be needed before mount |
+| 2 | `V3_STORAGE_TREES` | persistent storage policy tree roots |
+| 3 | `QUOTA_ENFORCEMENT` | allocator charges enforce persistent quota |
+| 4 | `V4_POLICY_AND_BLOB_TREES` | encryption/compression/Hxblob roots |
+| 5 | `HXBLOB_INDEX` | Hxblob write-once index records |
+| 6 | `V5_VOLUME_TOPOLOGY` | virtual-volume / GPT topology roots |
+| 7 | `V6_ENCRYPTED_METADATA` | encrypted metadata blocks |
+| 8 | `V6_POLICY_TABLES_AND_GENERATION` | full 64-bit extent generation |
+| 9 | `V8_HXC_SEEK_DIR` | multi-block `SEK1`, prefix directory leaves |
+| 10 | `V9_MULTILEVEL_BTREE` | `BTIN` internal nodes for multi-level trees |
+
+Read-only-compatible: bit 0 `RO_COMPAT_CHECKSUM_TREE` (optional plaintext
+data-checksum side tree, `HXCS`). Compatible features: none (`0`).
+
+### 40.4 Multi-level trees (new in v9)
+
+- `BLOCK_TYPE_BTREE_INTERNAL = 34`: payload `"BTIN"` + version 1 + `tree_kind`
+  (1 object, 2 extent, 3 quota, 4 allocation, 5 refcount, 6 backref) + `level`
+  + `key_count` + keys + child LBAs. One internal node holds at most
+  `BTREE_INTERNAL_MAX_KEYS = 250` separators.
+- Root and leaf block types for the object tree (35/36) and quota tree (37/38).
+  Directories and quota spill into `BTIN` when they overflow a single block
+  (`fixed_writer/tests.rs`: directory-overflow and quota-spill remount tests).
+- The writer bounds depth at `MAX_BTIN_DEPTH = 4`. The generic B+-tree
+  (`btree.rs`) provides split, borrow, merge, root shrink, and invariant
+  verification with a fixed node pool and no recursion.
+
+### 40.5 Hxblob
+
+- Default content hash: **BLAKE3-256** (`FixedHxfsWriter::content_hash`,
+  `hxblob_fast_hash::blake3_hash`). Some in-tree comments still say SHA-256;
+  they are stale.
+- Index record: 96 bytes (v7 and later), 42 records per leaf, two-level
+  capacity `HXBLOB_TREE_MAX_RECORDS = 42 × 42 = 1764` blobs per volume.
+  Legacy v6 used 92-byte records, 44 per leaf.
+
+### 40.6 Compression and encryption
+
+- Compression policy ids: `0` none, `1` LZ4, `2` Zstd (reserved, disabled:
+  `engine_available = false`), `3` `HxC` v1. See `docs/design/HXFS_V8_HXC.md`.
+- Encrypted extents use AES-256-GCM with a 12-byte nonce:
+  `nonce(12) || ciphertext || tag(16)`. Per-volume subkeys come from HKDF-SHA256.
+  Keys come from a `KeyProvider` and are never persisted in the image. Extent
+  nonces are bound to the full 64-bit generation.
+
+### 40.7 Snapshots, quota, integrity
+
+- Named per-volume snapshots: create, list, and delete in `FixedHxfsWriter`.
+  Deletion reclaims extents through persistent refcount and backref trees.
+- Persistent quota tree, enforced before object creation, block allocation, and
+  checkpoint publication. The cross-volume quota frame protocol and dispatcher
+  live in `huesos-hxfs-proto` (host-tested); see §40.9 for the live-wiring status.
+- `fsck` and `scrub` are report-only. Repair classes are defined in
+  `docs/design/HXFS_REPAIR_POLICY.md`.
+- Not in the format: reflinks, writable snapshots, ZNS-specific layout.
+
+### 40.8 Tooling
+
+- `tools/mkhxfs.py` creates v9 images (legacy-v6 fixture mode for tests).
+- `tools/hxfs-migrate`: dry run by default; `--commit` performs a journaled
+  migration of v6/v7/v8 to v9; `--check-v8-readiness` reports readiness.
+- `tools/hxfs-inspect.py`, `hxfs-fsck.py`, `hxfs-scrub.py`,
+  `test-hxfs-images.py`, and `make storage-gate` (metadata gate; `--enforce-production`
+  fails by design until the blockers in §40.9 close).
+
+### 40.9 Production boundary
+
+```text
+FORMAT_VERSION:            9
+legacy read-only:          v6, v7, v8
+storage production-ready:  false
+v9 format freeze:          not approved
+open blockers:             real-hardware NVMe stability proof (read/write,
+                           reboot persistence, soak, scrub + fsck clean),
+                           owner-approved format freeze,
+                           multi-vendor NVMe lab proof
+cross-volume quota:        frame codec + dispatch (`huesos-hxfs-proto`) is
+                           host-tested; live multi-volume enforcement wiring
+                           is not verified by this document
+```
+

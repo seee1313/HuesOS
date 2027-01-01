@@ -1,6 +1,6 @@
 # HuesOS Technical Production Roadmap
 
-**Snapshot baseline:** `main` at `cb4a7bf` (2027-01-01; through PR #377).
+**Snapshot baseline:** `main` at `93a892c` (2027-01-01; through PR #378).
 
 Authoritative implementation and evidence boundaries live in [STATUS.md](STATUS.md).
 Subsystem gate details live in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
