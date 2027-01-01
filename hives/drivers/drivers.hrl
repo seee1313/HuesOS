@@ -43,4 +43,17 @@ hive drivers {
         key "/critical" = false;
         key "/heartbeat" = false;
     }
+
+    // Native VirtIO-GPU (1af4:1050) DriverHost (Phase 6b, docs/HUEKRNL.md).
+    // The KMD in the HDDM triple: owns the DeviceLease, programs the GPU
+    // page table (PDB) under it (ADR-002), and serves the KMD side of
+    // HGFX to huekrnl.exe. Non-critical; huekrnl falls back to GOP
+    // scanout if no GPU driver binds.
+    hive driver-host-gpu {
+        key "/elf" = "/drivers/driver-host-gpu.elf";
+        key "/kind" = "driver-host";
+        key "/provides" = "gpu:virtio-gpu";
+        key "/critical" = false;
+        key "/heartbeat" = false;
+    }
 }

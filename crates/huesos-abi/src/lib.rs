@@ -52,6 +52,12 @@ pub mod btl;
 /// Multi-sink `audio-service` (`/dev/audio`) & `VirtIO-Sound` (`driver-host-snd`) wire protocol.
 pub mod audio;
 
+/// HDDM / HueKrnl graphics-kernel wire protocol: native HGFX control-plane
+/// messages, GPU object handles, cache/budget/scheduling vocabulary, and
+/// the display-config snapshot. See `docs/HUEKRNL.md` (ADR-005); codec and
+/// validation live in `huesos-gfx-proto`.
+pub mod gfx;
+
 /// Immutable ACPI table-archive decoding and physical-address index.
 ///
 /// Used by both the kernel archive builder and the Ring-3 `acpi-manager` to

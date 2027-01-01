@@ -1,0 +1,27 @@
+[package]
+name = "huesos-huekrnl"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "huesos-huekrnl"
+path = "src/main.rs"
+
+[features]
+default = []
+boot-selftest = []
+
+[dependencies]
+libcanvas = { path = "../libcanvas" }
+huesos-abi = { path = "../../huesos-abi" }
+huesos-gfx-proto = { path = "../../huesos-gfx-proto" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

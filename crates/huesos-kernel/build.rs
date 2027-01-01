@@ -121,6 +121,17 @@ fn main() {
         &[],
         &[],
     );
+    // Phase 6b (docs/HUEKRNL.md): the native VirtIO-GPU DriverHost — the
+    // KMD in the HDDM triple. Owns the DeviceLease, programs the GPU
+    // page table, and serves the KMD side of HGFX to huekrnl.exe.
+    let gpu_driver_host = build_userspace_program(
+        &userspace_root,
+        "driver-host-gpu",
+        "huesos-driver-host-gpu",
+        profile,
+        &[],
+        &[],
+    );
     let driver_host_win64 = if win64_smoke {
         Some(build_userspace_program(
             &userspace_root,
@@ -225,6 +236,17 @@ fn main() {
         &userspace_root,
         "audio-service",
         "huesos-audio-service",
+        profile,
+        &[],
+        &[],
+    );
+    // Phase 6b (docs/HUEKRNL.md): the HDDM / HueKrnl graphics-kernel
+    // service. Top-level display/memory/scheduling authority; spawned by
+    // init via the services.hcr registry. Serves the native HGFX protocol.
+    let huekrnl_service = build_userspace_program(
+        &userspace_root,
+        "huekrnl",
+        "huesos-huekrnl",
         profile,
         &[],
         &[],
@@ -466,6 +488,7 @@ fn main() {
             xhci_driver_host: &xhci_driver_host,
             snd_driver_host: &snd_driver_host,
             eth_driver_host: &eth_driver_host,
+            gpu_driver_host: &gpu_driver_host,
             driver_host_win64: driver_host_win64.as_deref(),
             win64_test_bundle: win64_test_bundle.as_deref(),
             win64_wifi_smoke,
@@ -474,6 +497,7 @@ fn main() {
             wlan_service: &wlan_service,
             btl_service: &btl_service,
             audio_service: &audio_service,
+            huekrnl_service: &huekrnl_service,
             acpi_manager: &acpi_manager,
             pci_manager: &pci_manager,
             shutdown_broker: &shutdown_broker,
@@ -1642,6 +1666,7 @@ struct BootfsInputs<'a> {
     xhci_driver_host: &'a Path,
     snd_driver_host: &'a Path,
     eth_driver_host: &'a Path,
+    gpu_driver_host: &'a Path,
     driver_host_win64: Option<&'a Path>,
     win64_test_bundle: Option<&'a Path>,
     /// Which fixture the staged bundle is (staging paths differ).
@@ -1651,6 +1676,7 @@ struct BootfsInputs<'a> {
     wlan_service: &'a Path,
     btl_service: &'a Path,
     audio_service: &'a Path,
+    huekrnl_service: &'a Path,
     acpi_manager: &'a Path,
     pci_manager: &'a Path,
     shutdown_broker: &'a Path,
@@ -1737,6 +1763,11 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
             data: read_build_input(inputs.eth_driver_host, "PCIe GbE DriverHost ELF"),
         },
         BootFsFile {
+            // Phase 6b: native VirtIO-GPU DriverHost (KMD).
+            path: "/drivers/driver-host-gpu.elf",
+            data: read_build_input(inputs.gpu_driver_host, "VirtIO-GPU DriverHost ELF"),
+        },
+        BootFsFile {
             path: "/services/hxfs.elf",
             data: read_build_input(inputs.hxfs_service, "Hxfs service ELF"),
         },
@@ -1755,6 +1786,11 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         BootFsFile {
             path: "/services/audio.elf",
             data: read_build_input(inputs.audio_service, "audio-service ELF"),
+        },
+        BootFsFile {
+            // Phase 6b: HDDM / HueKrnl graphics-kernel service.
+            path: "/services/huekrnl.elf",
+            data: read_build_input(inputs.huekrnl_service, "huekrnl service ELF"),
         },
         BootFsFile {
             path: "/services/acpi-manager.elf",
