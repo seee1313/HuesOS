@@ -118,7 +118,7 @@ self-hosted installer `/bin/install.elf`):
 - **Storage & partitioning:**
   - `fdisk` (`/bin/fdisk.elf`, backed by `huesos-gpt`) — CLI (`list`, `inspect`,
     `verify`, `gpt-init`, `add`, `del`, `resize`) plus full-screen truecolor
-    `cfdisk` TUI studio; recognizes bare `HxFS v7` superfloppy volumes and
+    `cfdisk` TUI studio; recognizes bare HxFS superfloppy volumes (the TUI label still reads `HxFS v7`) and
     refuses destructive GPT initialization without `--force`;
   - `lsblk`, `mkfs`, `fsck`, `hxfs` (snapshots, scrub, volume inspection).
 - **System, scheduler & hardware observability:**

@@ -4,7 +4,7 @@
 //! content-addressed objects with a `hash -> ObjectId` index. This module is a
 //! fixed-capacity, no-heap policy model for Stage I.
 
-/// Content hash bytes. SHA-256 for v1 compatibility with current BlobFS work.
+/// Content hash bytes: BLAKE3-256, the HxFS v9 default (see `hxblob_fast_hash`).
 pub type BlobHash = [u8; 32];
 
 /// One Hxblob index entry.

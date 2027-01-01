@@ -29,6 +29,9 @@
 //! * `I2cSerialBus` (`0x8E`) is parsed with the ACPI-defined layout and the
 //!   7-bit address range is enforced;
 //! * `Interrupt` (`0x89`) yields an optional IRQ; polling works without it.
+//! * `GpioInt` (`0x8C`) yields an optional `GpioIrq` (controller name hash,
+//!   pin, trigger, polarity). It is reported, not yet driven: there is no
+//!   GPIO/pinctrl stack, so the driver still polls.
 //!
 //! The scanner never allocates, never dereferences firmware pointers and
 //! returns `None` for anything it does not fully understand — a missing
@@ -73,6 +76,25 @@ pub struct I2cController {
     pub mmio_len: u32,
 }
 
+/// One GPIO-routed interrupt from a `GpioInt` (`0x8C`) descriptor.
+///
+/// The touchpad's data-ready line is often a GPIO pin rather than a `0x89`
+/// GSI. This struct records that line so the platform lease can say it
+/// exists. Nothing drives it yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpioIrq {
+    /// Stable FNV-1a fingerprint of the resource-source (controller) name.
+    pub controller_code: u32,
+    /// First pin number in the descriptor's pin table.
+    pub pin: u16,
+    /// Number of pins in the pin table.
+    pub pin_count: u16,
+    /// `true` for edge-triggered, `false` for level-triggered.
+    pub edge: bool,
+    /// Descriptor polarity: 0 = active high, 1 = active low, 2 = both.
+    pub polarity: u8,
+}
+
 /// One HID-over-I2C device from `_CRS`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct I2cHidDevice {
@@ -80,6 +102,8 @@ pub struct I2cHidDevice {
     pub slave_address: u8,
     /// First `Interrupt` descriptor vector, when the firmware provides one.
     pub irq: Option<u16>,
+    /// First `GpioInt` descriptor, when the firmware provides one.
+    pub gpio_irq: Option<GpioIrq>,
     /// Stable 32-bit fingerprint of the matched `_HID`/`_CID` string.
     ///
     /// It is the high word of the platform `DeviceLease` token; the low word
@@ -118,6 +142,7 @@ pub fn find_i2c_hid(aml: &[u8]) -> Option<I2cHidDevice> {
                 return Some(I2cHidDevice {
                     slave_address,
                     irq,
+                    gpio_irq: find_gpio_int(window),
                     hid_code: fnv1a(hid),
                 });
             }
@@ -125,6 +150,63 @@ pub fn find_i2c_hid(aml: &[u8]) -> Option<I2cHidDevice> {
         }
     }
     None
+}
+
+/// Find the first well-formed `GpioInt` (`0x8C`) descriptor in `bytes`.
+fn find_gpio_int(bytes: &[u8]) -> Option<GpioIrq> {
+    (0..bytes.len()).find_map(|idx| match bytes[idx] {
+        0x8C => parse_gpio_int(&bytes[idx..]),
+        _ => None,
+    })
+}
+
+/// Parse one `GpioInt` descriptor laid out as ACPI `aml_resource_gpio`.
+///
+/// Offsets are from the descriptor start: revision `3`, connection type `4`
+/// (`0` = interrupt), interrupt flags `7..9` (bit 0 edge, bits 1..3
+/// polarity), pin table offset `14..16`, resource source offset `17..19`.
+/// The pin table is 16-bit pin numbers that end where the resource source
+/// name begins. The name is NUL-terminated.
+fn parse_gpio_int(bytes: &[u8]) -> Option<GpioIrq> {
+    const HEADER_BYTES: usize = 3;
+    const FIXED_END: usize = 23;
+    let len = usize::from(u16::from_le_bytes([*bytes.get(1)?, *bytes.get(2)?]));
+    let total = len.checked_add(HEADER_BYTES)?;
+    if !(FIXED_END..=256).contains(&total) || total > bytes.len() {
+        return None;
+    }
+    let d = &bytes[..total];
+    if d[3] != 1 || d[4] != 0 {
+        return None;
+    }
+    let int_flags = u16::from_le_bytes([d[7], d[8]]);
+    let polarity = ((int_flags >> 1) & 0x3) as u8;
+    if polarity > 2 {
+        return None;
+    }
+    let pin_table = usize::from(u16::from_le_bytes([d[14], d[15]]));
+    let source = usize::from(u16::from_le_bytes([d[17], d[18]]));
+    if pin_table < FIXED_END || source <= pin_table || source >= total {
+        return None;
+    }
+    let span = source - pin_table;
+    if span & 1 != 0 {
+        return None;
+    }
+    let pin_count = u16::try_from(span / 2).ok()?;
+    let pin = u16::from_le_bytes([d[pin_table], d[pin_table + 1]]);
+    let name = &d[source..];
+    let name_len = name.iter().position(|&b| b == 0)?;
+    if name_len == 0 {
+        return None;
+    }
+    Some(GpioIrq {
+        controller_code: fnv1a(&name[..name_len]),
+        pin,
+        pin_count,
+        edge: (int_flags & 1) == 1,
+        polarity,
+    })
 }
 
 /// FNV-1a over the HID string: stable across boots, no allocation.
@@ -342,6 +424,65 @@ mod tests {
             unreachable!()
         };
         assert_eq!(device.irq, Some(300));
+    }
+
+    fn push_gpio_int(
+        out: &mut [u8],
+        at: usize,
+        pin: u16,
+        edge: bool,
+        polarity: u16,
+        source: &[u8],
+    ) {
+        let pin_table = 23usize;
+        let source_offset = pin_table + 2;
+        let total = source_offset + source.len() + 1;
+        out[at] = 0x8C;
+        out[at + 1..at + 3].copy_from_slice(&((total - 3) as u16).to_le_bytes());
+        out[at + 3] = 1; // revision
+        out[at + 4] = 0; // interrupt connection
+        let int_flags = u16::from(edge) | (polarity << 1);
+        out[at + 7..at + 9].copy_from_slice(&int_flags.to_le_bytes());
+        out[at + 14..at + 16].copy_from_slice(&(pin_table as u16).to_le_bytes());
+        out[at + 17..at + 19].copy_from_slice(&(source_offset as u16).to_le_bytes());
+        out[at + pin_table..at + pin_table + 2].copy_from_slice(&pin.to_le_bytes());
+        out[at + source_offset..at + source_offset + source.len()].copy_from_slice(source);
+    }
+
+    #[test]
+    fn finds_hid_device_gpio_irq() {
+        let mut aml = [0u8; 256];
+        aml[8..15].copy_from_slice(b"PNP0C50");
+        push_i2c_serial(&mut aml, 32, 0x2C);
+        push_gpio_int(&mut aml, 64, 0x0017, true, 1, b"\\_SB.GPI0");
+        let Some(device) = find_i2c_hid(&aml) else {
+            unreachable!()
+        };
+        assert_eq!(device.irq, None);
+        assert_eq!(
+            device.gpio_irq,
+            Some(GpioIrq {
+                controller_code: fnv1a(b"\\_SB.GPI0"),
+                pin: 0x17,
+                pin_count: 1,
+                edge: true,
+                polarity: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_gpio_int() {
+        let mut aml = [0u8; 128];
+        push_gpio_int(&mut aml, 0, 0x17, true, 1, b"\\_SB.GPI0");
+        assert!(find_gpio_int(&aml).is_some());
+        aml[14] = 10; // pin table inside the fixed header
+        assert_eq!(find_gpio_int(&aml), None);
+
+        let mut aml = [0u8; 128];
+        push_gpio_int(&mut aml, 0, 0x17, true, 1, b"\\_SB.GPI0");
+        aml[4] = 1; // GpioIo, not an interrupt
+        assert_eq!(find_gpio_int(&aml), None);
     }
 
     #[test]

@@ -119,7 +119,8 @@ Open items on this machine:
 - The I2C(-HID) touchpad path is implemented (ACPI discovery, leased
   DesignWare MMIO window, zero-heap report-descriptor compiler, precision mode
   and an integer 1-Euro pointer pipeline) and is queued for the tester's next
-  boot; USB HID remains the fallback. See
+  boot; USB HID remains the fallback. The ACPI `GpioInt` interrupt line is
+  parsed from `_CRS` but not yet driven, so the touchpad polls. See
   [`TOUCHPAD_I2C.md`](TOUCHPAD_I2C.md).
 - Native AMD Ryzen HD Audio speaker driver remains open.
 

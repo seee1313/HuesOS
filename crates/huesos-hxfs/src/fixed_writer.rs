@@ -1219,7 +1219,7 @@ impl<
 
     /// Stage F: store `data` as an immutable Hxblob object.
     ///
-    /// The content hash (SHA-256) is the object's identity: a
+    /// The content hash (BLAKE3-256) is the object's identity: a
     /// duplicate hash is rejected with `AlreadyExists`. The bytes
     /// are stored as a normal file object named by the hex hash
     /// (write-once by convention), and the index record is kept in
@@ -1252,7 +1252,7 @@ impl<
     }
 
     /// Content-address `data` into the Hxblob store and return its
-    /// SHA-256 hash.
+    /// BLAKE3-256 hash.
     ///
     /// The payload is written to `blobs/b{hash[0] % 8}/<hex-hash>` and
     /// registered in the on-volume Hxblob index. Storing an object that

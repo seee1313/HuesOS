@@ -51,7 +51,7 @@ machine.
 - ✅ **Userspace NVMe & mutable `HxFS v9`**: Ring-3 `driver-host-nvme` +
   `hxfs-service` with multi-level `BTIN` B+-tree internal nodes, BLAKE3-256
   default Hxblob hashing, the zero-heap `HxC` v1 codec (`COMPRESSION_HXC = 3`),
-  CoW checkpoints, 64-bit AES-GCM extent nonces, LZ4 compression, random-offset
+  CoW checkpoints, AES-GCM extent encryption (96-bit nonces), LZ4 compression, random-offset
   RMW writes & `truncate`, symlinks (`O_NOFOLLOW`), POSIX modes (`chmod`),
   `StatFs`, persistent named snapshots, journal replay, power-fail recovery,
   online `scrub`/`fsck`, and explicit `v6`/`v7`/`v8 → v9` migration
