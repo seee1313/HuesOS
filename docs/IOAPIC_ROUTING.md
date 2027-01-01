@@ -92,9 +92,13 @@ interrupt from an `Irq` Resource, so a numeric value is never ambiguously
 interpreted as a legacy IRQ, GSI, or MSI vector. `InterruptAcknowledge` (syscall
 67) implements the level-route ACK; `Syscall::COUNT` is 68. The current raw-GSI
 convenience path uses MADT override flags for ISA aliases and PCI INTx
-active-low/level defaults for other GSIs. It must only be used for PCI INTx when
-no more specific electrical-routing data is available; ACPI `_PRT`/link-device
-resolution is not implemented yet.
+active-low/level defaults for other GSIs. For PCI INTx with ACPI routing data,
+`uacpi-runtime` collects `_PRT` entries and `_STA` link state into the `HPCI` v2
+root table (`PrtSourceKind::DirectGsi` / `PciLinkDevice` / `UnresolvedLink`),
+`pci-manager` attaches the matching `PrtRouteInfo` to the device binding, and
+`huesos-pci::plan_interrupt` uses its resolved GSI/triggering/polarity instead
+of the defaults. Unresolved link devices still fail closed to the conservative
+PCI INTx default.
 
 Affinity changes mask the input, wait a bounded time for level Remote IRR to
 clear, write/verify the new destination while masked, and restore its prior
@@ -119,8 +123,9 @@ installed, only the current CPU is accepted.
 - Route drop/release after the probe, conflicting routes, and online/offline
   affinity rejection are not yet exercised in an integration test. Level ACK and
   re-enable on an asserted device are now covered by the kernel-side probe.
-- Supply PCI `_PRT`/link-device electrical data instead of relying on the
-  documented PCI INTx default for non-ISA GSIs.
+- Exercise the `HPCI` v2 `_PRT`/link-device path (`PrtRouteInfo` GSI,
+  triggering, polarity and `_STA` gating) in an end-to-end QEMU routing test;
+  unresolved link devices still fall back to the documented PCI INTx default.
 - Add interrupt remapping or logical destination support before routing to
   physical APIC IDs above 255; those requests currently fail closed.
 - Keep the PIC fallback until the new route paths have been verified across

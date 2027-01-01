@@ -36,10 +36,11 @@ errors must not panic.
   bring-up already delivers
 - Cross-architecture portability beyond x86_64
 
-## Where the project stands (updated through PR #300; `HxFS v7`)
+## Where the project stands (historical stage log through PR #300; `HxFS v7` era)
 
-(Historical stage log — the current implementation/evidence snapshot is
-[STATUS.md](STATUS.md).)
+(Historical stage log of the `HxFS v7` cuts — the current implementation is
+`HxFS v9` (`FORMAT_VERSION = 9`, see [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)),
+and the current implementation/evidence snapshot is [STATUS.md](STATUS.md).)
 
 All software-side mandatory tracks in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
 have landed on `main` (including `HxFS v7` CoW checkpoints, 64-bit generation-bound
@@ -61,13 +62,13 @@ remain deliberately unset until physical NVMe stability is proven:
 
 | Flag | Value | Why |
 |------|-------|-----|
-| `v7 production freeze` | not approved | freezing an on-disk format is irreversible; it follows verified stability on real NVMe hardware rather than QEMU alone |
-| `storage production-ready` | false | awaiting real-hardware NVMe `HxFS v7` stability proof (read/write, reboot persistence, soak, `scrub` + `fsck` clean) |
+| `v9 production freeze` | not approved | freezing an on-disk format is irreversible; it follows verified stability on real NVMe hardware rather than QEMU alone |
+| `storage production-ready` | false | awaiting real-hardware NVMe `HxFS v9` stability proof (read/write, reboot persistence, soak, `scrub` + `fsck` clean) |
 
 External third-party consultant review is **not** required to close the storage
 gate, and physical TPM 2.0 PCR / UEFI Secure Boot hardware sealing is scoped as
 an optional **Encrypted-Volume Hardware Profile** rather than a blocker for
-plain/LZ4 `HxFS v7` deployments. See [ROADMAP.md](ROADMAP.md) for the active
+plain/LZ4 `HxFS v9` deployments. See [ROADMAP.md](ROADMAP.md) for the active
 technical production blockers across the rest of the OS.
 
 ## Stage index

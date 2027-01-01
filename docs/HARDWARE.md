@@ -80,9 +80,9 @@ project testers, not repeated long-soak certifications.
     working S3 sleep/resume (`ACPI: PM: Preparing to enter system sleep state S3`
     / `Waking up from system sleep state S3`).
 
-Observed HuesOS-relevant coverage from reports up through PR #322 (`7c713c1`)
-(EC/battery work from PRs #327–#331 is implemented and QEMU-gated; its
-bare-metal confirmation runs are pending):
+Observed HuesOS-relevant bare-metal coverage from reports up through PR #322
+(`7c713c1`), plus the later EC/battery work from PRs #327–#331 (implemented and
+QEMU-gated; its bare-metal confirmation runs are pending):
 
 - Boots on bare metal to `hsh`; USB mouse and network work, and BT headphones
   connect.

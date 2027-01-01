@@ -90,7 +90,7 @@ Following the microkernel policy-crate split enforced by
   (2) `amd-iommu,intremap=off`, and (3) no-IOMMU `Trusted` fallback — proving
   authorized `edu` DMA read/write success, hardware blocking on out-of-bounds
   canary DMA, synchronous post-`revoke()` DMA blocking + fault capture, and full
-  Ring-3 NVMe + `HxFS v7` + `virtio-net-pci,iommu_platform=on` bring-up under
+  Ring-3 NVMe + `HxFS v9` + `virtio-net-pci,iommu_platform=on` bring-up under
   `mode=Isolated` on both Intel VT-d and AMD-Vi.
 
 ## Lease MMIO gate (2026-12-25)

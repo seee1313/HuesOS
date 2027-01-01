@@ -1300,9 +1300,9 @@ make storage-gate
 Current status remains:
 
 ```text
-HxFS v7 active format: implemented (v6 read-only legacy)
-HxFS v8 + HxC v1 codec: staged (crates/huesos-hxc wired as COMPRESSION_HXC=3)
-v7/v8 production freeze: not approved
+HxFS v9 active format: implemented (v6/v7/v8 read-only legacy, hxfs-migrate --commit)
+HxFS v8 + HxC v1 codec: landed in v9 (crates/huesos-hxc wired as COMPRESSION_HXC=3)
+v7/v8/v9 production freeze: not approved
 storage production-ready: false
 ```
 

@@ -4,7 +4,7 @@
 Rust, inspired by Google Zircon (Fuchsia). It boots exclusively via UEFI
 (Limine base revision 3) and runs isolated Ring-3 services, drivers, dynamic
 ELF64 and native Win64 PE32+ executables, an interactive shell (`hsh`), storage
-(`HxFS v7` over NVMe and `FAT16/FAT32` over USB 3.x `xHCI`), networking
+(`HxFS v9` over NVMe and `FAT16/FAT32` over USB 3.x `xHCI`), networking
 (`TCP/IPv4`, `802.11 WPA2-CCMP`, `TLS 1.3`, and the `surf` TrueColor web
 browser), and Bluetooth Classic + PCIe audio (`RTL8821CE` `btrtl` `A2DP` +
 `VirtIO-Sound`) strictly over capability-checked IPC and hardware IOMMU DMA
@@ -48,12 +48,14 @@ machine.
   + `DmaPoolGrant` handoff, and zero-bus-traffic `HPIN` v1 inventory (`pci -v`,
   `pci --iommu`). Zero PCI enumeration remains in the kernel
   (`tools/check-kernel-no-pci.py`).
-- ✅ **Userspace NVMe & mutable `HxFS v7`**: Ring-3 `driver-host-nvme` +
-  `hxfs-service` with CoW checkpoints, 64-bit AES-GCM extent nonces, LZ4
-  compression, Hxblob, random-offset RMW writes & `truncate`, symlinks
-  (`O_NOFOLLOW`), POSIX modes (`chmod`), `StatFs`, persistent named snapshots,
-  journal replay, power-fail recovery, online `scrub`/`fsck`, and explicit
-  `v6 → v7` migration (`tools/hxfs-migrate`).
+- ✅ **Userspace NVMe & mutable `HxFS v9`**: Ring-3 `driver-host-nvme` +
+  `hxfs-service` with multi-level `BTIN` B+-tree internal nodes, BLAKE3-256
+  default Hxblob hashing, the zero-heap `HxC` v1 codec (`COMPRESSION_HXC = 3`),
+  CoW checkpoints, 64-bit AES-GCM extent nonces, LZ4 compression, random-offset
+  RMW writes & `truncate`, symlinks (`O_NOFOLLOW`), POSIX modes (`chmod`),
+  `StatFs`, persistent named snapshots, journal replay, power-fail recovery,
+  online `scrub`/`fsck`, and explicit `v6`/`v7`/`v8 → v9` migration
+  (`tools/hxfs-migrate --commit`).
 - ✅ **Zero-Heap Ring-3 USB 3.x (`xHCI`), HID Report Mice & FAT32 `/mnt/usb0`**:
   `#![forbid(unsafe_code)]` `huesos-usb` (xHCI 1.x rings/contexts, periodic
   `Max ESIT Payload`, USB 2.0/3.x Hub, HID Boot Keyboard, multi-interface HID
@@ -131,12 +133,13 @@ checklist:
   qualified on the Infinix YL51A5 ([docs/SHUTDOWN.md](docs/SHUTDOWN.md)), but
   neither the installer nor the power transitions have been qualified on
   additional bare-metal platforms yet.
-- **Storage & PCI production gates remain `false`:** `HxFS v7` format freeze
+- **Storage & PCI production gates remain `false`:** `HxFS v9` format freeze
   awaits proven stability on physical NVMe hardware (read/write, reboot
   persistence, soak, and clean `scrub`/`fsck`; external third-party review is
   not required — see [docs/STORAGE_PRODUCTION_GATE.md](docs/STORAGE_PRODUCTION_GATE.md)).
-  PCI/IOMMU production readiness awaits interrupt remapping (`Stage N.3`), QMP
-  hotplug soak (`Stage O.2`), and bare-metal qualification (`Stage O.3` in
+  PCI/IOMMU production readiness awaits AMD-Vi interrupt remapping (`Stage N.3`
+  remainder; Intel VT-d IRTE is implemented), QMP hotplug soak (`Stage O.2`),
+  and bare-metal qualification (`Stage O.3` in
   [docs/PCI_PRODUCTION_ROADMAP.md](docs/PCI_PRODUCTION_ROADMAP.md)). Bare-metal
   first boots on machines holding another OS should use `STORAGE_OFF=1` first.
 - **Physical audio & NIC coverage:** PCIe audio currently drives `VirtIO-Sound`
