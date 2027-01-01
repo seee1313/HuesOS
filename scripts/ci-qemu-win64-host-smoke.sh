@@ -53,6 +53,10 @@ wifi_mode="${HUESOS_WIFI_SMOKE:-0}"
 if [ "$wifi_mode" = "1" ]; then
     export HUESOS_WIN64_WIFI_SMOKE=1
 fi
+dxgk_mode="${HUESOS_DXGK_SMOKE:-0}"
+if [ "$dxgk_mode" = "1" ]; then
+    export HUESOS_WIN64_DXGK_SMOKE=1
+fi
 
 set +e
 # `tee` opens its target before the smoke creates `build/` itself;
@@ -148,6 +152,8 @@ fi
 bundle_id="huesostestdrv"
 if [ "$wifi_mode" = "1" ]; then
     bundle_id="huesostestwifi"
+elif [ "$dxgk_mode" = "1" ]; then
+    bundle_id="huesostestdxgk"
 fi
 if ! grep -q "win64 bundle $bundle_id verified" "$log"; then
     annotate error "ci-qemu-win64-host-smoke: driver-manager did not verify the test-driver bundle"
@@ -162,6 +168,15 @@ fi
 if [ "$wifi_mode" = "1" ]; then
     if ! grep -Eq 'WIN64BUGCHECK code=3791650832 journal_ops=[1-9][0-9]* bar_ops=0 net_ops=[0-9]+ echoed=0 rx_frames=0 mode=real .* p1=0xab' "$log"; then
         annotate error "ci-qemu-win64-host-smoke: missing wifi bundle happy-path bugcheck report"
+        dump_win64_lines
+        exit 1
+    fi
+elif [ "$dxgk_mode" = "1" ]; then
+    # DXGK display-only fixture: happy-path bugcheck 0xE3000010 =
+    # 3791651856, p1=0xcd, display class ops (config + present + escape)
+    # journaled, BAR marker round-trip, no net/RX by design.
+    if ! grep -Eq 'WIN64BUGCHECK code=3791651856 journal_ops=[1-9][0-9]* bar_ops=[1-9][0-9]* net_ops=0 echoed=0 rx_frames=0 mode=real .* p1=0xcd' "$log"; then
+        annotate error "ci-qemu-win64-host-smoke: missing dxgk bundle happy-path bugcheck report"
         dump_win64_lines
         exit 1
     fi

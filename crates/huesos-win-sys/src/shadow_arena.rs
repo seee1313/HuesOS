@@ -77,6 +77,9 @@ const TAG_WIFI_SET_SSID: u8 = 9;
 const TAG_WDF_BOUND: u8 = 10;
 const TAG_AUDIO_COMMIT_FORMAT: u8 = 11;
 const TAG_AUDIO_SET_VOLUME: u8 = 12;
+const TAG_DISPLAY_COMMIT_CONFIG: u8 = 13;
+const TAG_DISPLAY_PRESENT: u8 = 14;
+const TAG_DISPLAY_ACQUIRE_OWNERSHIP: u8 = 15;
 
 /// Total VMO bytes for `slot_count` journal slots (header page + ring).
 pub const fn shadow_arena_len(slot_count: usize) -> usize {
@@ -195,6 +198,29 @@ fn encode_payload(op: &ShadowOp, out: &mut [u8]) {
             put_u32(out, 0, volume_pct_x10);
             out[4] = u8::from(mute);
         }
+        ShadowOp::DisplayCommitConfig {
+            width,
+            height,
+            refresh_hz,
+            config_stamp,
+            plane_count,
+        } => {
+            put_u32(out, 0, width);
+            put_u32(out, 4, height);
+            put_u32(out, 8, refresh_hz);
+            put_u64(out, 16, config_stamp);
+            out[24] = plane_count;
+        }
+        ShadowOp::DisplayPresent {
+            surface_id,
+            config_stamp,
+        } => {
+            put_u64(out, 0, surface_id);
+            put_u64(out, 8, config_stamp);
+        }
+        ShadowOp::DisplayAcquireOwnership { surface_id } => {
+            put_u64(out, 0, surface_id);
+        }
     }
 }
 
@@ -257,6 +283,20 @@ fn decode_payload(tag: u8, p: &[u8]) -> Option<ShadowOp> {
         TAG_AUDIO_SET_VOLUME => ShadowOp::AudioSetVolume {
             volume_pct_x10: get_u32(p, 0),
             mute: p[4] != 0,
+        },
+        TAG_DISPLAY_COMMIT_CONFIG => ShadowOp::DisplayCommitConfig {
+            width: get_u32(p, 0),
+            height: get_u32(p, 4),
+            refresh_hz: get_u32(p, 8),
+            config_stamp: get_u64(p, 16),
+            plane_count: p[24],
+        },
+        TAG_DISPLAY_PRESENT => ShadowOp::DisplayPresent {
+            surface_id: get_u64(p, 0),
+            config_stamp: get_u64(p, 8),
+        },
+        TAG_DISPLAY_ACQUIRE_OWNERSHIP => ShadowOp::DisplayAcquireOwnership {
+            surface_id: get_u64(p, 0),
         },
         _ => return None,
     })
@@ -364,6 +404,9 @@ impl<'a> ShadowArena<'a> {
             ShadowOp::WdfBound { .. } => TAG_WDF_BOUND,
             ShadowOp::AudioCommitFormat { .. } => TAG_AUDIO_COMMIT_FORMAT,
             ShadowOp::AudioSetVolume { .. } => TAG_AUDIO_SET_VOLUME,
+            ShadowOp::DisplayCommitConfig { .. } => TAG_DISPLAY_COMMIT_CONFIG,
+            ShadowOp::DisplayPresent { .. } => TAG_DISPLAY_PRESENT,
+            ShadowOp::DisplayAcquireOwnership { .. } => TAG_DISPLAY_ACQUIRE_OWNERSHIP,
         };
         let range = self.slot_range(index);
         let slot = &mut self.arena[range];

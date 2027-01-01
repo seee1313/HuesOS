@@ -66,8 +66,9 @@ pub const INFO_THUNKS_OFFSET: usize = 16;
 /// Number of shim thunk slots every guest must publish (v1 slots
 /// `0..=6` are the synthetic driver's surface; `7..=12` were added with
 /// the bundle-host mode for miniport-shaped drivers; `14..=17` are
-/// the Phase 6 portcls audio surface).
-pub const THUNK_COUNT: usize = 18;
+/// the Phase 6 portcls audio surface; `18..=22` are the Phase 6 GPU
+/// DXGK display-only surface).
+pub const THUNK_COUNT: usize = 23;
 /// Thunk slot: `ExAllocatePool2(flags, size, tag) -> VA`.
 pub const SLOT_EX_ALLOCATE_POOL2: usize = 0;
 /// Thunk slot: `ExFreePool(ptr)`.
@@ -114,6 +115,84 @@ pub const SLOT_PC_SET_STATE: usize = 15;
 pub const SLOT_PC_WRITE_FRAMES: usize = 16;
 /// `PcSetVolume(pct_x10, mute) -> NTSTATUS` (portcls.sys).
 pub const SLOT_PC_SET_VOLUME: usize = 17;
+
+/// `DxgkInitializeDisplayOnlyDriver(obj, reg_path, init_data) -> NTSTATUS`
+/// (dxgkrnl.sys, Phase 6 GPU / HUEKRNL 6a). Reads the `KmdodInitData`
+/// function-pointer table from guest memory, validates it, then drives
+/// the device lifecycle: invokes the miniport's `AddDevice` then
+/// `StartDevice` callbacks synchronously (mirrors
+/// `NdisMRegisterMiniportDriver` → `initialize_ex`).
+pub const SLOT_DXGK_INITIALIZE_DISPLAY_ONLY: usize = 18;
+/// `DxgkCbAcquirePostDisplayOwnership(device, surface_desc) -> NTSTATUS`
+/// (dxgkrnl.sys): the shim grants the miniport the GOP framebuffer.
+/// Journals `DisplayAcquireOwnership`.
+pub const SLOT_DXGK_ACQUIRE_POST_DISPLAY_OWNERSHIP: usize = 19;
+/// `DxgkDdiPresentDisplayOnly(device, surface_desc) -> NTSTATUS`
+/// (dxgkrnl.sys): the shim invokes the miniport's present callback
+/// (the MMIO flip), then accepts + journals the present through the
+/// display sink.
+pub const SLOT_DXGK_PRESENT_DISPLAY_ONLY: usize = 20;
+/// `DxgkDdiEscape(device, code, data) -> NTSTATUS` (dxgkrnl.sys):
+/// allowlist-filtered escape; the miniport callback is invoked only
+/// for accepted codes.
+pub const SLOT_DXGK_ESCAPE: usize = 21;
+/// `DxgkDdiApplyConfig(device, config_desc) -> NTSTATUS`
+/// (dxgkrnl.sys): commits a display config snapshot. Journals
+/// `DisplayCommitConfig`.
+pub const SLOT_DXGK_APPLY_CONFIG: usize = 22;
+
+/// Guest-mapped display present-queue VA (the huekrnl present-queue
+/// VMO ring; loopback-parent-created in tests without the bridge).
+pub const DISPLAY_PRESENT_RING_VA: u64 = SHIM_BASE + 0x50_0000;
+
+/// Shim-layout `KmdodInitData` for `DxgkInitializeDisplayOnlyDriver`,
+/// read by the thunk from guest memory. Mirrors the `dxgk.rs` struct
+/// layout exactly (the guest fills it; the shim validates the version
+/// and records the callback VAs).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct KmdodInitDataHost {
+    pub version: u32,
+    pub _pad: u32,
+    pub add_device: usize,
+    pub start_device: usize,
+    pub stop_device: usize,
+    pub remove_device: usize,
+    pub present_display_only: usize,
+    pub escape: usize,
+    pub query_interface: usize,
+    pub query_adapter_info: usize,
+    pub unload: usize,
+    pub is_supported_vidpn: usize,
+    pub commit_vidpn: usize,
+    pub set_vidpn_source_address: usize,
+}
+
+/// Shim-layout `PresentSurface` for `DxgkDdiPresentDisplayOnly`,
+/// read by the thunk from guest memory.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PresentSurfaceHost {
+    pub surface_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub _pad: u32,
+    pub config_stamp: u64,
+}
+
+/// Shim-layout `DisplayConfig` for `DxgkDdiApplyConfig`, read by the
+/// thunk from guest memory.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayConfigHost {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub config_stamp: u64,
+    pub plane_count: u8,
+    pub _pad: [u8; 7],
+}
 
 /// Guest-mapped audio ring VA (HARB VMO shared with audio-service;
 /// loopback-parent-created in tests without the bridge).
@@ -203,6 +282,10 @@ const NTOS_DLL: &str = "ntoskrnl.exe";
 const HAL_DLL: &str = "hal.dll";
 const NDIS_DLL: &str = "ndis.sys";
 const PORTCLS_DLL: &str = "portcls.sys";
+// DLL name for the clean-room display-only test miniport (see
+// `DXGK_SYMBOLS` above); the synthetic NDIS PE builder does not import it.
+#[allow(dead_code)]
+const DXGK_DLL: &str = "dxgkrnl.sys";
 
 const NTOS_SYMBOLS: [&str; 3] = ["ExAllocatePool2", "ExFreePool", "KeBugCheckEx"];
 const HAL_SYMBOLS: [&str; 2] = ["HalWriteBarU8", "HalReadBarU8"];
@@ -212,6 +295,18 @@ const PORTCLS_SYMBOLS: [&str; 4] = [
     "PcPinSetState",
     "PcWriteFrames",
     "PcSetVolume",
+];
+// DXGK symbols for the clean-room display-only test miniport
+// (`tools/test-drivers/huesos-test-drv-dxgk/`), which imports these
+// via its own `.def` file built through `build_win64_test_bundle`.
+// The synthetic NDIS PE builder does not import from dxgkrnl.
+#[allow(dead_code)]
+const DXGK_SYMBOLS: [&str; 5] = [
+    "DxgkInitializeDisplayOnlyDriver",
+    "DxgkCbAcquirePostDisplayOwnership",
+    "DxgkDdiPresentDisplayOnly",
+    "DxgkDdiEscape",
+    "DxgkDdiApplyConfig",
 ];
 
 /// Shim DLL match by base name (extension-insensitive, case-insensitive):
@@ -273,6 +368,21 @@ pub fn thunk_slot_for(dll: &str, symbol: &str) -> Option<usize> {
     } else if dll_is(dll, "wdfldr") {
         match symbol {
             s if s.eq_ignore_ascii_case("WdfVersionBind") => Some(SLOT_WDF_VERSION_BIND),
+            _ => None,
+        }
+    } else if dll_is(dll, "dxgkrnl") {
+        match symbol {
+            s if s.eq_ignore_ascii_case("DxgkInitializeDisplayOnlyDriver") => {
+                Some(SLOT_DXGK_INITIALIZE_DISPLAY_ONLY)
+            }
+            s if s.eq_ignore_ascii_case("DxgkCbAcquirePostDisplayOwnership") => {
+                Some(SLOT_DXGK_ACQUIRE_POST_DISPLAY_OWNERSHIP)
+            }
+            s if s.eq_ignore_ascii_case("DxgkDdiPresentDisplayOnly") => {
+                Some(SLOT_DXGK_PRESENT_DISPLAY_ONLY)
+            }
+            s if s.eq_ignore_ascii_case("DxgkDdiEscape") => Some(SLOT_DXGK_ESCAPE),
+            s if s.eq_ignore_ascii_case("DxgkDdiApplyConfig") => Some(SLOT_DXGK_APPLY_CONFIG),
             _ => None,
         }
     } else {

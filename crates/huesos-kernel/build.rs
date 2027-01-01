@@ -149,9 +149,11 @@ fn main() {
     // `build_win64_test_bundle`). Its presence in BOOTFS is the only
     // trigger: driver-manager verifies + forwards it at boot.
     // HUESOS_WIN64_WIFI_SMOKE=1 stages the KMDF-shaped Wi-Fi fixture
-    // bundle INSTEAD of the ethernet one (both bind the smoke
+    // bundle INSTEAD of the ethernet one; HUESOS_WIN64_DXGK_SMOKE=1
+    // stages the DXGK display-only fixture (each binds the smoke
     // device; the gated script picks one boot mode per env).
     let win64_wifi_smoke = matches!(env::var("HUESOS_WIN64_WIFI_SMOKE").as_deref(), Ok("1"));
+    let win64_dxgk_smoke = matches!(env::var("HUESOS_WIN64_DXGK_SMOKE").as_deref(), Ok("1"));
     let win64_test_bundle = if win64_smoke {
         match manifest_dir.parent().and_then(|p| p.parent()) {
             Some(repo_root) => Some(if win64_wifi_smoke {
@@ -163,6 +165,16 @@ fn main() {
                     &["ntoskrnl", "ndis", "wdfldr"],
                     "wifi-target",
                     "bundle-wifi",
+                )
+            } else if win64_dxgk_smoke {
+                build_win64_test_bundle(
+                    repo_root,
+                    "huesos-test-dxgk",
+                    "huesos-test-dxgk.sys",
+                    "libhuesos_test_dxgk.rlib",
+                    &["ntoskrnl", "hal", "dxgkrnl"],
+                    "dxgk-target",
+                    "bundle-dxgk",
                 )
             } else {
                 build_win64_test_bundle(
@@ -492,6 +504,7 @@ fn main() {
             driver_host_win64: driver_host_win64.as_deref(),
             win64_test_bundle: win64_test_bundle.as_deref(),
             win64_wifi_smoke,
+            win64_dxgk_smoke,
             hxfs_service: &hxfs_service,
             net_service: &net_service,
             wlan_service: &wlan_service,
@@ -1671,6 +1684,8 @@ struct BootfsInputs<'a> {
     win64_test_bundle: Option<&'a Path>,
     /// Which fixture the staged bundle is (staging paths differ).
     win64_wifi_smoke: bool,
+    /// Whether the DXGK display-only fixture is staged (staging paths).
+    win64_dxgk_smoke: bool,
     hxfs_service: &'a Path,
     net_service: &'a Path,
     wlan_service: &'a Path,
@@ -2171,35 +2186,41 @@ fn build_bootfs_image(manifest_dir: &Path, inputs: BootfsInputs<'_>) -> PathBuf 
         // /drivers/bundles/*/manifest.json at BOOTFS install, verifies
         // the SHA-256 pin, and forwards sys + generated HIVE to the
         // win64 host. Exactly one fixture is staged per build
-        // (HUESOS_WIN64_WIFI_SMOKE selects); paths are literals
-        // because BootFsFile paths are &'static str.
-        let (inf_name, sys_name) = if inputs.win64_wifi_smoke {
-            ("huesos-test-wifi.inf", "huesos-test-wifi.sys")
+        // (HUESOS_WIN64_WIFI_SMOKE / HUESOS_WIN64_DXGK_SMOKE select);
+        // paths are literals because BootFsFile paths are &'static str.
+        let (manifest_path, inf_path, sys_path) = if inputs.win64_wifi_smoke {
+            (
+                "/drivers/bundles/huesostestwifi/manifest.json",
+                "/drivers/bundles/huesostestwifi/huesos-test-wifi.inf",
+                "/drivers/bundles/huesostestwifi/binaries/huesos-test-wifi.sys",
+            )
+        } else if inputs.win64_dxgk_smoke {
+            (
+                "/drivers/bundles/huesostestdxgk/manifest.json",
+                "/drivers/bundles/huesostestdxgk/huesos-test-dxgk.inf",
+                "/drivers/bundles/huesostestdxgk/binaries/huesos-test-dxgk.sys",
+            )
         } else {
-            ("huesos-test-drv.inf", "huesos-test-drv.sys")
+            (
+                "/drivers/bundles/huesostestdrv/manifest.json",
+                "/drivers/bundles/huesostestdrv/huesos-test-drv.inf",
+                "/drivers/bundles/huesostestdrv/binaries/huesos-test-drv.sys",
+            )
         };
         files.push(BootFsFile {
-            path: if inputs.win64_wifi_smoke {
-                "/drivers/bundles/huesostestwifi/manifest.json"
-            } else {
-                "/drivers/bundles/huesostestdrv/manifest.json"
-            },
+            path: manifest_path,
             data: read_build_input(&bundle.join("manifest.json"), "fixture manifest.json"),
         });
+        // File names for the bundle input reads (derived from the
+        // staged paths above; each fixture's `.inf`/`.sys` name matches).
+        let inf_name = inf_path.rsplit('/').next().unwrap_or("huesos-test-drv.inf");
+        let sys_name = sys_path.rsplit('/').next().unwrap_or("huesos-test-drv.sys");
         files.push(BootFsFile {
-            path: if inputs.win64_wifi_smoke {
-                "/drivers/bundles/huesostestwifi/huesos-test-wifi.inf"
-            } else {
-                "/drivers/bundles/huesostestdrv/huesos-test-drv.inf"
-            },
+            path: inf_path,
             data: read_build_input(&bundle.join(inf_name), "fixture inf"),
         });
         files.push(BootFsFile {
-            path: if inputs.win64_wifi_smoke {
-                "/drivers/bundles/huesostestwifi/binaries/huesos-test-wifi.sys"
-            } else {
-                "/drivers/bundles/huesostestdrv/binaries/huesos-test-drv.sys"
-            },
+            path: sys_path,
             data: read_build_input(&bundle.join("binaries").join(sys_name), "fixture sys"),
         });
     }

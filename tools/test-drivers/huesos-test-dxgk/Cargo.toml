@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "huesos-test-dxgk"
+version = "0.1.0"
+edition = "2021"
+
+# Clean-room KMDOD display-only test fixture (Phase 6 GPU / HUEKRNL 6a):
+# compiled to a PE32+ `.sys` by the kernel build.rs (rustc rlib for a
+# generated windows-msvc target spec + rust-lld link with the def/
+# import libraries), never linked as a HuesOS ELF. Lives under tools/
+# because it is a guest test program, not OS surface.
+#
+# Mirrors `huesos-test-drv` (NDIS miniport) but for the DXGK display
+# class: the guest fills a `KmdodInitData` function-pointer table,
+# calls `DxgkInitializeDisplayOnlyDriver`, and the shim synchronously
+# drives AddDevice → StartDevice back into our callbacks. The happy
+# path exercises the full KMDOD lifecycle, post-display ownership,
+# config commit, present, and the escape allowlist.
+
+[lib]
+crate-type = ["lib"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
