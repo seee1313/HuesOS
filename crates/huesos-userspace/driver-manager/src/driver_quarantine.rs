@@ -6,7 +6,9 @@
 //! reboot — host-level selection happily picks the same driver again.
 //!
 //! This module is the persistent mirror, keyed by `(driver_id,
-//! device_key)`. Records are serialized to the ESP boot partition
+//! device_key)`; built-in native hosts use a `host@builtin` key
+//! (see the supervisor's `native_host_quarantine_key`). Records
+//! are serialized to the ESP boot partition
 //! (`/driver-quarantine`, see `esp_state`) so the quarantine survives
 //! reboots. Because the monotonic clock resets every boot, cross-boot
 //! time is expressed in *boot counters* (the ESP `/boot-attempt`

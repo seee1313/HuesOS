@@ -1,8 +1,10 @@
 //! Crash-quarantine circuit breaker extracted from
 //! `supervisor/mod.rs` (mega-stage structural track): per-host
 //! `CrashTracker` bookkeeping (`record_crash` backoff/quarantine,
-//! healthy-history forgiveness) and the availability predicate the
-//! host spawn gates consult before (re)launching a driver host.
+//! healthy-history forgiveness), the availability predicate the
+//! host spawn gates consult before (re)launching a driver host,
+//! and the persistent per-driver store (ESP `/driver-quarantine`)
+//! consumed by win64 bundle selection and the native-host gates.
 
 use super::*;
 
@@ -143,11 +145,12 @@ impl DriverManager {
         }
     }
 
-    /// Record a crash attributed to one driver (`driver_id@device_key`):
-    /// feeds both the in-memory breaker and the persistent store, then
-    /// mirrors the store to the ESP. The host-level breaker remains
-    /// the backstop for the host process itself.
-    #[allow(dead_code)] // consumed by the win64-smoke path
+    /// Record a crash attributed to one driver (`driver_id@device_key`;
+    /// built-in native hosts use `host@builtin`, see
+    /// `native_host_quarantine_key`): feeds both the in-memory breaker
+    /// and the persistent store, then mirrors the store to the ESP.
+    /// The host-level breaker remains the backstop for the host
+    /// process itself.
     pub fn on_driver_crash_persistent(&mut self, key: &str, now_ms: u64) -> RestartDecision {
         let policy = RestartPolicy::default();
         let decision = self.driver_tracker_mut(key).record_crash(now_ms);
@@ -180,7 +183,6 @@ impl DriverManager {
 
     /// A driver generation proved healthy: forgive its in-boot crash
     /// window in both the tracker and the persistent store.
-    #[allow(dead_code)] // consumed by the win64-smoke path
     pub fn on_driver_healthy_persistent(&mut self, key: &str) {
         if let Some(pos) = self
             .driver_crash_trackers
@@ -196,7 +198,6 @@ impl DriverManager {
     /// Selection predicate for bundle choice: true when this driver
     /// must be skipped right now (in-memory breaker or a persistent
     /// park still in budget for this boot).
-    #[allow(dead_code)] // consumed by the win64-smoke path
     pub fn driver_quarantined_now(&self, key: &str, now_ms: u64) -> bool {
         if let Some((_, tracker)) = self.driver_crash_trackers.iter().find(|(k, _)| k == key) {
             if tracker.is_quarantined(now_ms) {
@@ -208,9 +209,9 @@ impl DriverManager {
             .is_some_and(|r| r.is_parked(self.boot_counter, now_ms))
     }
 
-    /// Quarantine-aware availability, consumed by the host spawn
-    /// gates (`try_start_win64_host`, `start_nvme_host`,
-    /// `start_input_host`): a quarantined host parks until its
+    /// Quarantine-aware availability (in-boot breaker only),
+    /// consumed by the win64 host spawn gate
+    /// (`try_start_win64_host`): a quarantined host parks until its
     /// backoff expires, then the next `try_start_pending_hosts`
     /// tick retries. Also the predicate driver-index selection
     /// consults via `ServiceRegistry::select_host_when`.
@@ -219,5 +220,24 @@ impl DriverManager {
             Some((_name, tracker)) => tracker.is_available(now_ms),
             None => true,
         }
+    }
+
+    /// Persistent-quarantine key for a built-in native host.
+    /// Native hosts are not importer bundles, so there is no
+    /// `driver_id@device` pair to key on: the host name plus a
+    /// `@builtin` device suffix is the stable key (win64 bundles
+    /// use `driver_id@vvvv:dddd`, or `@any` when bindless).
+    pub(super) fn native_host_quarantine_key(host: &str) -> String {
+        alloc::format!("{host}@builtin")
+    }
+
+    /// Spawn gate for built-in native hosts (input, NVMe, snd,
+    /// eth): available only when neither the in-boot host breaker
+    /// nor the persistent ESP park for the host's own key is
+    /// tripped. A parked host is retried by the next supervisor
+    /// tick after expiry.
+    pub(super) fn native_host_available(&self, host: &str, now_ms: u64) -> bool {
+        self.driver_host_available(host, now_ms)
+            && !self.driver_quarantined_now(&Self::native_host_quarantine_key(host), now_ms)
     }
 }

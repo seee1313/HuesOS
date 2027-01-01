@@ -32,6 +32,9 @@ huesos-hive = { path = "../../huesos-hive", default-features = false }
 # Phase-4 bundle wiring (win64-smoke): generate private HIVEs from
 # verified importer bundles (DriverHiveSpec -> HCR bytes for the host).
 huesos-win-sys = { path = "../../huesos-win-sys" }
+# Allocation-free executor for the async system-volume attach (the Info
+# exchange must not block the supervisor loop; see volume_service.rs).
+hues-async = { path = "../../hues-async" }
 
 [profile.release]
 opt-level = 1

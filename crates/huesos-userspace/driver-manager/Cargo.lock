@@ -30,6 +30,10 @@ name = "hive-reader"
 version = "0.1.0"
 
 [[package]]
+name = "hues-async"
+version = "0.1.0"
+
+[[package]]
 name = "huesos-abi"
 version = "0.1.0"
 
@@ -41,6 +45,7 @@ version = "0.1.0"
 name = "huesos-driver-manager"
 version = "0.1.0"
 dependencies = [
+ "hues-async",
  "huesos-abi",
  "huesos-blobfs",
  "huesos-fat",
