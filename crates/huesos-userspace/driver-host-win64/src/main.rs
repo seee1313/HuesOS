@@ -508,6 +508,10 @@ impl AudioFrameSink for GuestAudioSink {
 /// (the data plane — presents never touch GOP directly).
 enum GuestDisplaySink {
     Null(DxgkNullSink),
+    /// Future: present-queue ring VMO (huekrnl present queue data
+    /// plane). Not wired up in v1 — the sink is always Null until the
+    /// ring VMO is mapped at runtime.
+    #[allow(dead_code)]
     Ring(MappedRingStore),
 }
 
@@ -1647,7 +1651,7 @@ fn thunk_table() -> [u64; THUNK_COUNT] {
         thunk_dxgk_present_display_only as *const () as usize as u64;
     table[SLOT_DXGK_ESCAPE] = thunk_dxgk_escape as *const () as usize as u64;
     table[SLOT_DXGK_APPLY_CONFIG] = thunk_dxgk_apply_config as *const () as usize as u64;
-    return table;
+    table
 }
 
 type DriverEntryFn = unsafe extern "win64" fn(usize, usize) -> i32;
