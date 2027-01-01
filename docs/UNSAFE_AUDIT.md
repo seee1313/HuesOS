@@ -13,12 +13,15 @@ are intentionally not treated as the versioned project baseline unless they are
 copied into `docs/` in a dedicated review. The versioned baseline remains this
 file plus `safety-budget.json`.
 
-At the current baseline the repository contains 273 first-party Rust files
-and ~109,900 Rust lines. The measured surface (via `tools/audit-safety.py`)
-is **383** unsafe blocks, **76** unsafe functions, **33** unsafe impls, one
-`static mut`, **22** unwrap calls, **62** expect calls, and **15** panic
-macros. `safety-budget.json` stores the *maximums* the CI gate may not
-exceed (currently 383 / 76 / 33 / 1 / 22 / 62 / 15), not an exact snapshot.
+At the current baseline the repository contains 587 first-party Rust files
+and ~341,600 Rust lines. The measured surface (via `tools/audit-safety.py`)
+is **1051** unsafe blocks, **96** unsafe functions, **37** unsafe impls, one
+`static mut`, **68** unwrap calls, **128** expect calls, and **20** panic
+macros (plus one prose `todo` marker). `safety-budget.json` stores the
+*maximums* the CI gate may not exceed (currently
+1051 / 96 / 37 / 1 / 68 / 128 / 20 in that order), not an exact snapshot;
+its `_note_*` keys record the audited rebaselines, including the PR #376 DXGK
+thunks (unsafe_blocks 1046 → 1051).
 Prior baseline values are retained in the changelog sections below so that
 any deviation between historical narrative and the current file is
 auditable.
@@ -298,9 +301,10 @@ change measures 383 (+2 from `irq_probe.rs`), so the baseline is set to 383.
 ## Panicking-surface audit (`unwrap` / `expect` / `panic!`)
 
 Companion to the unsafe audit above, this section categorizes the *panicking*
-surface tracked by the safety budget (`tools/audit-safety.py`). After the
-Ring-3 fix below the total is **52**: 25 `unwrap` calls, 22 `expect` calls, and
-5 `panic!` macros. There are no `todo!()`, `unimplemented!()`, or
+surface tracked by the safety budget (`tools/audit-safety.py`). Historical
+snapshot from that PR (current totals are at the top of this document): after
+the Ring-3 fix below the total was **52**: 25 `unwrap` calls, 22 `expect` calls,
+and 5 `panic!` macros. There are no `todo!()`, `unimplemented!()`, or
 `unreachable!()` calls, and no real `TODO/FIXME/HACK` markers (the single grep
 hit is the word "TODO" inside a prose comment in `libcanvas`).
 

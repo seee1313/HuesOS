@@ -6,7 +6,7 @@ inside the Ed25519-signed **HBI v2.2** image (`tools/hbi-gen`), validated by the
 kernel at boot, and handed to `init` as a read-only VMO (`INIT_BOOTFS_HANDLE`
 with `READ | DUPLICATE | TRANSFER` rights).
 
-While mutable persistent files live on `HxFS v7` (`hxfs-service` over
+While mutable persistent files live on `HxFS v9` (`hxfs-service` over
 `driver-host-nvme`), `BOOTFS` remains the trusted, block-device-independent
 source of core supervisors, drivers, shared libraries, shell utilities, firmware
 blobs, and root certificates — allowing HuesOS to boot cleanly even with
@@ -68,5 +68,5 @@ payload bytes...
 
 - `driver-manager` exposes read-only `BOOTFS` directory/file access and library
   sub-VMOs without copying payloads into per-client heaps.
-- `huesos-std::fs` and `hsh` expose `BOOTFS` seamlessly alongside `HxFS v7` (and
+- `huesos-std::fs` and `hsh` expose `BOOTFS` seamlessly alongside `HxFS v9` (and
   allow `@caps(bootfs=none)` attenuation when spawning untrusted children).

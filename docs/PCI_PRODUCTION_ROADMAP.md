@@ -885,19 +885,24 @@ Exit criterion:
 
 ## N.3 Interrupt remapping
 
-Deferred unless required by the platform/profile. Status is visible separately
-from DMA translation.
+Implemented for Intel VT-d (`IRTA`/`IRTE` codecs in `huesos-iommu::ir`,
+`huesos_arch::x86_64::vtd::{bind_lease_interrupt, bind_lease_interrupt_n,
+teardown_ir}`, lazy `GCMD.IRE` enable, `SID`-validated per-lease handles wired
+through `Syscall::SystemIommuAllocIr` in `huesos-kernel`). AMD-Vi interrupt
+remapping is still a compat-format stub (`alloc_ir` returns `0`), so status is
+tracked separately from DMA translation.
 
 Exit criterion:
 
 - HuesOS does not claim interrupt remapping merely because DMA translation is
-  active.
+  active (AMD-Vi IR remains unwired); Intel VT-d IR is gated by
+  `scripts/ci-qemu-iommu-vtd-smoke.sh` on `intel-iommu`.
 
 ---
 
 # Stage O — Production qualification
 
-Status: **BLOCKED ON A–N**
+Status: **A–N complete (N.3 Intel VT-d IR landed; AMD-Vi IR stub); O.1–O.3 qualification gates remain open (`PCI production-ready = false`)**
 
 ## O.1 CI matrix
 

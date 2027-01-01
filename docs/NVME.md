@@ -1,6 +1,6 @@
 # NVMe Driver (ring-3 DriverHost)
 
-Status: **userspace PCI Manager handoff (`AP-21`/`AP-22`) + `DeviceLease` + MSI-X/MSI + `HxFS v7` active on `main`; legacy kernel PCI scan removed (`tools/check-kernel-no-pci.py`)**.
+Status: **userspace PCI Manager handoff (`AP-21`/`AP-22`) + `DeviceLease` + MSI-X/MSI + `HxFS v9` active on `main`; legacy kernel PCI scan removed (`tools/check-kernel-no-pci.py`)**.
 `pci-manager` enumerates NVMe (`01:08:02`), validates/commits BAR0, programs MSI-X/MSI/INTx, and publishes a `Fixed`-relocation binding; `driver-manager` mints a generation-bound `DeviceLease`, BAR0 `Mmio` `Resource`, IRQ handles, and `DmaPoolGrant` VMO, then launches `/drivers/driver-host-nvme.elf` from BOOTFS. `driver-host-nvme` maps BAR0/DMA, initializes admin and per-CPU I/O queues (Identify Controller/Namespace model/serial/firmware metadata, PRPs up to 1 MiB), and serves the async `BlockDevice` and `VolumeManager` (including GPT partition discovery alongside raw superfloppy volumes) channels.
 
 ## Goal

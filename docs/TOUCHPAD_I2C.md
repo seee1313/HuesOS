@@ -1,7 +1,8 @@
 # I2C-HID touchpad: platform discovery, ring-3 transport, zero-heap decode
 
-Status: implemented on branch `arena/f411f071-huesos` (one PR together with the
-`acpi -b` fix). Applies to any laptop whose touchpad is a `PNP0C50` device on a
+Status: implemented (landed with the `acpi -b` fix; see [STATUS.md](STATUS.md)
+for the bare-metal confirmation boundary). Applies to any laptop whose touchpad
+is a `PNP0C50` device on a
 Synopsys DesignWare I2C controller (`AMDI0010`/`AMDI0011`/`AMDI0019`,
 `80860F41`, `808622C1`), including the Infinix YL51A5.
 

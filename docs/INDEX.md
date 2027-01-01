@@ -15,6 +15,7 @@ treating roadmaps as current feature claims.
 5. [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md) — static ELF64, `/lib/ld-huesos.so` dynamic linking, and native Win64 PE32+ (`/lib/ld-pe.so` + system DLLs).
 6. [TESTING.md](TESTING.md) — host, static-safety, sanitizer, QEMU, and hardware test gates.
 7. [HARDWARE.md](HARDWARE.md) — reported bare-metal smoke results and coverage limits.
+   [DMESG.md](DMESG.md) — kernel ring log and `dmesg` diagnostics without a UART.
 8. [HIVE_FORMAT.md](HIVE_FORMAT.md), [HIVE_HRL.md](HIVE_HRL.md),
    [HIVE_TRANSPORT.md](HIVE_TRANSPORT.md),
    [HIVE_SECURITY_FUTURE.md](HIVE_SECURITY_FUTURE.md) — HIVE compiled
@@ -37,6 +38,8 @@ treating roadmaps as current feature claims.
 
 - [ACPI_RING3.md](ACPI_RING3.md), [UACPI.md](UACPI.md), [IOAPIC_ROUTING.md](IOAPIC_ROUTING.md), [IOMMU_VTD.md](IOMMU_VTD.md).
 - [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md) — the ITE embedded controller of the Infinix YL51A5 (Ryzen 5 7430U): firmware-dump notes, EC logic reconstruction, the v1 EC RAM map, and the shipped `driver-host-ec`/`ecctl` interface (battery via native `_BIF`/`_BST`, fan PWM, chip-ID probe, RAM sweep; brightness/hotkeys deferred).
+- [BATTERY_PNP0C0A.md](BATTERY_PNP0C0A.md) — ACPI `PNP0C0A` battery discovery, optimistic display policy, and broker `EmbeddedControl` region handling.
+- [TOUCHPAD_I2C.md](TOUCHPAD_I2C.md) — platform DesignWare I2C + `PNP0C50` I2C-HID touchpad discovery, Ring-3 MMIO/IRQ transport, and zero-heap precision pointer pipeline.
 - [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md), [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md), [USB_XHCI.md](USB_XHCI.md).
 - [NVME.md](NVME.md), [HXFS_DESIGN.md](HXFS_DESIGN.md), [HXFS_V6.md](HXFS_V6.md),
   [KEY_BROKER.md](KEY_BROKER.md), [VERIFIED_BOOT_TPM.md](VERIFIED_BOOT_TPM.md),

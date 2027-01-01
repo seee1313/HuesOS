@@ -187,12 +187,16 @@ under the process memory lock and copies via recoverable `.ex_table` routines
   [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md),
   [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md),
   [IOMMU_VTD.md](IOMMU_VTD.md).
-- **USB 3.x (`xHCI`) & Storage (`NVMe`, `HxFS v7`):** [USB_XHCI.md](USB_XHCI.md),
+- **USB 3.x (`xHCI`) & Storage (`NVMe`, `HxFS v9`):** [USB_XHCI.md](USB_XHCI.md),
   [NVME.md](NVME.md), [HXFS_DESIGN.md](HXFS_DESIGN.md),
   [KEY_BROKER.md](KEY_BROKER.md), [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md).
 - **Networking, 802.11 Wi-Fi & TLS 1.3:** [NETWORKING.md](NETWORKING.md).
 - **Static/Dynamic ELF & Win64 PE32+ Loaders:** [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md).
 - **Shell (`hsh`), `huesos-std` & Coreutils:** [SHELL_AND_STD.md](SHELL_AND_STD.md).
-- **Framebuffer, Terminal & Games:** [FRAMEBUFFER_POLICY.md](FRAMEBUFFER_POLICY.md),
+- **Framebuffer, GPU, Terminal & Games:** [HUEKRNL.md](HUEKRNL.md) (HDDM/HGFX
+  display kernel, DXGK shim), [FRAMEBUFFER_POLICY.md](FRAMEBUFFER_POLICY.md),
   [TERMINAL_RENDERING.md](TERMINAL_RENDERING.md), [SNAKE.md](SNAKE.md),
   [DOOM.md](DOOM.md), [SHUTDOWN.md](SHUTDOWN.md).
+- **Platform input, EC & diagnostics:** [TOUCHPAD_I2C.md](TOUCHPAD_I2C.md),
+  [BATTERY_PNP0C0A.md](BATTERY_PNP0C0A.md), [EC_INFINIX_YL51A5.md](EC_INFINIX_YL51A5.md),
+  [DMESG.md](DMESG.md).

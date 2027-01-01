@@ -3,7 +3,7 @@
 Status: **not production-ready / not format-frozen**.
 
 This document is the Stage Z gate checklist. It deliberately does **not** mark
-HxFS v7 or the storage stack as production-ready. The current implementation is
+HxFS v9 or the storage stack as production-ready. The current implementation is
 a strong production-oriented foundation, but several runtime gates remain.
 
 ## Required gates before production-ready
@@ -108,18 +108,18 @@ trace must show `[hxfs] bad-gcm-tag-marked` and
 Mandatory release-approval gates still open:
 
 ```text
-real-hardware NVMe HxFS v7 stability proof (read/write, reboot persistence, soak, scrub + fsck clean)
-owner-approved HxFS v7 format freeze
+real-hardware NVMe HxFS v9 stability proof (read/write, reboot persistence, soak, scrub + fsck clean)
+owner-approved HxFS v9 format freeze
 ```
 
-These cannot be closed by QEMU alone; they close once `HxFS v7` demonstrates
+These cannot be closed by QEMU alone; they close once `HxFS v9` demonstrates
 clean, durable operation across sustained read/write/snapshot churn and reboot
 cycles on physical NVMe hardware (`scrub` and `fsck` reporting zero errors).
 
-Explicitly **not** required to declare base `HxFS v7` production-ready:
+Explicitly **not** required to declare base `HxFS v9` production-ready:
 
 * external third-party / independent consultant security review;
-* mandatory multi-vendor NVMe lab certification prior to initial v7 format freeze;
+* mandatory multi-vendor NVMe lab certification prior to initial v9 format freeze;
 * hardware TPM 2.0 on plain/LZ4 deployments (Mode 6 explicitly proves TPM-less
   operation; physical UEFI Secure Boot + TPM 2.0 PCR sealing is tracked as an
   optional **Encrypted-Volume Hardware Profile** in [VERIFIED_BOOT_TPM.md](VERIFIED_BOOT_TPM.md)).
@@ -185,19 +185,22 @@ a snapshot is never handed out while that snapshot lives.
 
 ## Format status
 
-Current format: **HxFS v7**. **HxFS v6** volumes are supported read-only
-and require explicit migration with `hxfs-migrate` before mutation.
-**HxFS v8** and the first-party zero-heap **`HxC`** codec (`crates/huesos-hxc`,
-`COMPRESSION_HXC = 3`) are staged (`docs/design/HXFS_V8_HXC.md`);
-`FORMAT_VERSION` stays `7` until the owner-approved v8 cutover.
+Current format: **HxFS v9** (`FORMAT_VERSION = 9`: universal multi-level
+`BTIN` B+-tree internal nodes and BLAKE3-256 default `Hxblob` hashing, built on
+the v8 `SEK1`/`HXPD`/`HXTL`/`HXCS` format). **HxFS v6, v7, and v8** volumes are
+supported read-only and require explicit migration with
+`tools/hxfs-migrate --commit` before mutation. The first-party zero-heap
+**`HxC`** codec (`crates/huesos-hxc`, `COMPRESSION_HXC = 3`) is linked
+(`docs/design/HXFS_V8_HXC.md`). The GPT root partition type remains
+`GUID_HXFS_V7`.
 
 Freeze status:
 
 ```text
-current linear format: v7
-legacy read-only format: v6
-staged next format: v8 (HxC v1 codec linked behind COMPRESSION_HXC=3)
-v7/v8 production freeze: not approved
+current linear format: v9
+legacy read-only formats: v6, v7, v8
+HxC v1 codec: linked behind COMPRESSION_HXC=3
+v7/v8/v9 production freeze: not approved
 storage production-ready: false
 ```
 

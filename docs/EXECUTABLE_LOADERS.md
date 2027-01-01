@@ -40,7 +40,7 @@ or PE32+ policy in the microkernel:
   capability handles on the bootstrap channel / `auxv`, and starts the initial
   thread with SysV ABI stack alignment.
 - Binaries can be spawned from both the immutable `BOOTFS` VMO and mutable
-  `HxFS v7` files (`hsh` resolves `/bin/*` and relative/absolute VFS paths).
+  `HxFS v9` files (`hsh` resolves `/bin/*` and relative/absolute VFS paths).
 
 ---
 

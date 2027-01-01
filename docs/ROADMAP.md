@@ -1,6 +1,6 @@
 # HuesOS Technical Production Roadmap
 
-**Snapshot baseline:** `main` at `9bb07f5` (2027-01-01; through PR #375).
+**Snapshot baseline:** `main` at `cb4a7bf` (2027-01-01; through PR #377).
 
 Authoritative implementation and evidence boundaries live in [STATUS.md](STATUS.md).
 Subsystem gate details live in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
@@ -30,8 +30,9 @@ Work is split into two concrete layers:
 ### 1. Self-Hosted UEFI + NVMe Installation & Rollback-Safe Boot
 
 HuesOS historically booted only as a Live/RAM image (`BOOTFS`) or by mounting
-an existing `HxFS v7` partition; deploying its own boot chain onto an internal
-drive from userspace was the gap this section closed.
+an existing HxFS partition (`GUID_HXFS_V7` GPT type, currently `HxFS v9` format);
+deploying its own boot chain onto an internal drive from userspace was the gap
+this section closed.
 
 > **Status (2026-12-04):** the full chain is now verified end-to-end by
 > `scripts/ci-qemu-installer-smoke.sh` (release, smp 2): bare-disk GPT layout,
@@ -54,8 +55,9 @@ drive from userspace was the gap this section closed.
 - **Standalone bare-metal installer (`/bin/install.elf`) (done, QEMU-verified
   2026-12-04):** partition/select a
   target GPT range (`GUID_HXFS_V7`) without disturbing coexisting EFI or user
-  data partitions, format `HxFS v7`, and populate the target FAT32 EFI System
-  Partition (`GUID_ESP`) with `BOOTX64.EFI`, `limine.conf`, `huesos-boot`, and
+  data partitions, format the current HxFS linear format (`HxFS v9`), and
+  populate the target FAT32 EFI System Partition (`GUID_ESP`) with
+  `BOOTX64.EFI`, `limine.conf`, `huesos-boot`, and
   the signed `huesos.hbi` image so the machine boots natively without external
   USB media. Bare-metal installation on physical hardware is still to be
   recorded.
@@ -74,16 +76,19 @@ drive from userspace was the gap this section closed.
   the manual serial boot menu (`timeout: 3` + `serial: yes`) — UEFI Boot
   Loader Interface variables remain future work.
 
-### 2. `HxFS v7` Real-Hardware Stability & On-Disk Format Freeze (`STORAGE_PRODUCTION_GATE.md`)
+### 2. `HxFS v9` Real-Hardware Stability & On-Disk Format Freeze (`STORAGE_PRODUCTION_GATE.md`)
 
-Mutable `HxFS v7` (CoW checkpoints, 64-bit AES-GCM extent nonces, LZ4, Hxblob,
+Mutable `HxFS v9` (`FORMAT_VERSION = 9`: universal multi-level `BTIN` B+-tree
+internal nodes, BLAKE3-256 default `Hxblob` hashing, `HxC` v1 codec
+`COMPRESSION_HXC = 3`, CoW checkpoints, 64-bit AES-GCM extent nonces, LZ4,
 random-offset RMW, `truncate`, symlinks, `chmod`, `StatFs`, persistent named
-snapshots, journal replay, online `scrub`/`fsck`, and `v6 → v7` migration) is
-implemented and verified under host crash matrices and QEMU `powerfail` /
-`gcm-inject` / `crc-inject` / `no-tpm` gates.
+snapshots, journal replay, online `scrub`/`fsck`, and `v6`/`v7`/`v8 → v9`
+migration via `tools/hxfs-migrate --commit`) is implemented and verified under
+host crash matrices and QEMU `powerfail` / `gcm-inject` / `crc-inject` /
+`no-tpm` gates. The GPT partition type remains `GUID_HXFS_V7`.
 
 - **Real-hardware NVMe stability proof (replaces external audit gates):** prove
-  sustained, error-free `HxFS v7` operation on physical NVMe silicon — covering
+  sustained, error-free `HxFS v9` operation on physical NVMe silicon — covering
   fresh partition formatting, multi-megabyte read/write/delete/snapshot churn,
   repeated clean `shutdown`/reboot persistence cycles, and post-soak `scrub` +
   `fsck` completing with zero errors. External third-party review is **not**
@@ -91,7 +96,7 @@ implemented and verified under host crash matrices and QEMU `powerfail` /
 - **Long-haul soak & baseline delta check (`Stage E.3`):** run extended
   unattended endurance workloads without memory leaks, descriptor exhaustion, or
   throughput collapse.
-- **Owner-approved `HxFS v7` format freeze:** lock the linear v7 on-disk layout
+- **Owner-approved `HxFS v9` format freeze:** lock the linear v9 on-disk layout
   once physical NVMe stability is recorded (`storage production-ready = true`).
 
 ### 3. Hardware Power State Control (`ACPI S5` Power-Off & `Reboot`)
@@ -137,12 +142,15 @@ exhausting kernel memory or permanently wedging a subsystem.
 ### 5. PCIe / IOMMU Isolation Closure (`PCI_PRODUCTION_ROADMAP.md`)
 
 Ring-3 `acpi-manager`, `pci-manager`, `DeviceLease` revocation, dynamic hotplug
-DMA windows, and Intel VT-d (`DMAR`) / AMD-Vi (`IVRS`) second-stage DMA page
-tables are active (`Stages A–M.1, N.1–N.2`).
+DMA windows, Intel VT-d (`DMAR`) / AMD-Vi (`IVRS`) second-stage DMA page
+tables, and Intel VT-d interrupt remapping (`IRTA`/`IRTE`, `GCMD.IRE`,
+`Syscall::SystemIommuAllocIr = 102`) are active (`Stages A–M.1, N.1–N.3`;
+AMD-Vi IR remains a compat-format stub).
 
-- **Hardware interrupt remapping (`Stage N.3`):** program Intel VT-d IRTE /
-  AMD-Vi IRT tables so untrusted DMA-capable PCIe endpoints cannot spoof arbitrary
-  MSI/MSI-X vectors under the Isolated Profile.
+- **AMD-Vi interrupt remapping (`Stage N.3` remainder):** extend the implemented
+  Intel VT-d IRTE path to AMD-Vi IRT tables so untrusted DMA-capable PCIe
+  endpoints cannot spoof arbitrary MSI/MSI-X vectors on AMD platforms under the
+  Isolated Profile.
 - **Hotplug endurance & bare-metal PCIe validation (`Stages M.2, O.2, O.3`):**
   close 1,000-cycle QMP Root-Port hotplug soak, wire one live `QuiesceRemap`
   driver, and record physical AMD/Intel PCIe + IOMMU (`pci --iommu`) bring-up
@@ -193,13 +201,16 @@ tables are active (`Stages A–M.1, N.1–N.2`).
   HuesOS PE32+ executables directly against HuesOS syscalls via
   `HuesosPeBootInfo` (`extern "sysv64"`, zero Win32 DLLs, zero `PEB`/`TEB`),
   wired into `hsh-bin` and `scripts/ci-qemu-smoke.sh` (`/bin/native-pe-smoke.exe`).
-- **Windows `.sys` Driver Sandbox & Driver Manager v2 ([WINDOWS_DRIVER_SANDBOX_ROADMAP.md](WINDOWS_DRIVER_SANDBOX_ROADMAP.md)) — Planned / Design:**
+- **Windows `.sys` Driver Sandbox & Driver Manager v2 ([WINDOWS_DRIVER_SANDBOX_ROADMAP.md](WINDOWS_DRIVER_SANDBOX_ROADMAP.md)) — Implemented (Phases 1–6 + HueKrnl Phases 1+2 + Phase 6a DXGK; full Phase 6b WDDM remains open):**
   Genode-style Ring-3 `driver-host-win64` isolation (private per-driver HIVE
   control plane + `sDDF`-style SPSC VMO data plane + strict IOMMU
   `DeviceLease`/IRTE + `ShadowProxy` recovery), dynamic Fuchsia DFv2-style
   `driver-index` & Node DAG with `native > win-sys` precedence, and phased
   bring-up for Ethernet/Wi-Fi (`ndis.sys`), Audio (`portcls.sys`), and GPU
-  (`KMDOD` → thin `dxgkrnl.sys` shim).
+  (`KMDOD` → thin `dxgkrnl.sys` shim). Phase 6a DXGK display-only shim landed in
+  PR #376 (`huesos-win-sys/src/dxgk.rs`, host thunks, clean-room
+  `huesos-test-dxgk` `.sys` fixture, QEMU DXGK smoke mode); the native GPU
+  analogue is [HUEKRNL.md](HUEKRNL.md) (HDDM/HGFX, PRs #374/#375).
 
 ---
 
@@ -224,11 +235,12 @@ without altering core kernel invariants:
   Ring-3 ACPI `PNP0C0A` battery (`_BIF`/`_BIX`, `_BST`) and thermal-zone
   (`_TMP`) telemetry. Status on Infinix YL51A5: thermal `_TMP` telemetry works
   (`acpi -t`, `btop`) and the battery works via the broker-mediated EC path
-  (PR #329, below). The touchpad is I2C(-HID) and **not working** (USB
-  mouse today) — it needs an I2C controller + I2C-HID stack and is now the
-  **next hardware item** (the EC work below is complete; acceptance locked
-  2026-12-22: host tests + a synthetic I2C-HID smoke in QEMU on a mock/sim
-  I2C bus, plus a real-laptop check).
+  (PR #329, below). The platform I2C(-HID) touchpad stack is implemented
+  (DesignWare MMIO + `PNP0C50` discovery, IRQ-driven precision pointer pipeline;
+  see [TOUCHPAD_I2C.md](TOUCHPAD_I2C.md)) and is queued for the tester's
+  bare-metal confirmation, with USB HID as the fallback (the EC work below is
+  complete; acceptance was locked 2026-12-22: host tests + a synthetic I2C-HID
+  smoke in QEMU on a mock/sim I2C bus, plus a real-laptop check).
 - **Native ITE EC driver (`driver-host-ec`, EC + battery + fan) — complete
   (PRs #327–#331):** see the
   dedicated machine-specific notes in
@@ -308,7 +320,7 @@ without altering core kernel invariants:
 
 ## Completed Milestones Summary
 
-- **Windows `.sys` Sandbox Phases 1–6 & HueKrnl GPU Phases 1+2 (PRs #367–#375, 2026-12-29–2027-01-01):**
+- **Windows `.sys` Sandbox Phases 1–6, HueKrnl GPU Phases 1+2 & DXGK Phase 6a (PRs #367–#376, 2026-12-29–2027-01-01):**
   Ring-3 `driver-host-win64` parent/guest pair running PE32+ drivers against
   `huesos-win-sys` shims (HAL/NDIS/WDF class stacks, Phase 6 `portcls` audio),
   zero-copy arena shadow journal, ESP-persistent per-driver quarantine, and
@@ -316,8 +328,10 @@ without altering core kernel invariants:
   ([HUEKRNL.md](HUEKRNL.md), PR #374) and Phase 1+2 code (PR #375):
   `huesos-gfx-proto` (HGFX codec + ADR decision cores, host-tested),
   `huekrnl.exe` service, `driver-host-gpu` (VirtIO-GPU KMD), and
-  `huesos-gfx-client` (`huegfx.dll`), embedded in BOOTFS with hives entries.
-  Remaining: GPU 6a/6b adapter phases and the QEMU present gate.
+  `huesos-gfx-client` (`huegfx.dll`), embedded in BOOTFS with hives entries;
+  Phase 6a DXGK display-only shim + clean-room `huesos-test-dxgk` fixture and
+  QEMU smoke mode (PR #376). Remaining: GPU 6b full WDDM adapter and the HueKrnl
+  QEMU present gate.
 - **Native Windows build support (PR #332, 2026-12-22):** the kernel, every
   embedded userspace service, and the PE32+ win64 runtime DLLs compile
   natively on Windows (`windows-build` CI job on `windows-latest`): `clang`/

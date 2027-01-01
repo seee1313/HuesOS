@@ -1,6 +1,7 @@
 # `acpi -b` reports "no PNP0C0A device" on the Infinix YL51A5
 
-Status: diagnostic and fixes on branch `arena/f411f071-huesos`.
+Status: diagnostic and fixes implemented (landed with the platform I2C-HID
+touchpad work; see [TOUCHPAD_I2C.md](TOUCHPAD_I2C.md) and [STATUS.md](STATUS.md)).
 
 ## Symptom
 
