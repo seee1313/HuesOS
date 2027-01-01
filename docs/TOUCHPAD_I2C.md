@@ -24,6 +24,7 @@ effectively dead code.
 | controller | one of `DESIGNWARE_HIDS` | `Memory32Fixed` (`0x86`, len 9) | base non-zero, 4 KiB aligned, `len` non-zero, page multiple, ≤ 64 KiB, `_RNG` bits ≤ 1 |
 | touchpad | one of `I2C_HID_IDS` | `I2cSerialBus` (`0x8E`) | ACPI 6.4 layout, bus type 1, address 1..=0x7F, type data length ≥ 6 |
 | interrupt (optional) | — | `Interrupt` (`0x89`) | count ≥ 1, 32-bit GSI 1..=0xFFFF |
+| GPIO interrupt (optional, reported only) | — | `GpioInt` (`0x8C`) | revision 1, interrupt connection, polarity ≤ 2, pin table before the NUL-terminated source name |
 
 Each search is bounded to `SEARCH_WINDOW` = 4 KiB after the HID string, so a
 stray `0x86`/`0x8E` byte elsewhere in the table cannot fabricate a device. The
@@ -199,10 +200,12 @@ failed`). `driver-manager` logs `received I2C-HID touchpad stream from init`.
 
 ## 9. What is not done
 
-* `GpioInt` (`0x8C`) descriptors are not interpreted: a touchpad whose
-  data-ready line is a GPIO pin (the common laptop layout) has no `0x89`
-  GSI, so init passes no IRQ and the driver stays in `polled mode`. Driving
-  the pin needs a GPIO/pinctrl stack, which does not exist yet.
+* `GpioInt` (`0x8C`) descriptors are now parsed into `GpioIrq` (controller
+  name hash, pin, trigger, polarity) and exported with the device. A touchpad
+  whose data-ready line is a GPIO pin (the common laptop layout) has no `0x89`
+  GSI, so init still passes no IRQ and the driver stays in `polled mode`.
+  Driving the pin needs a GPIO/pinctrl stack, which does not exist yet; this
+  is the next step for that layout.
 * The DesignWare controller's own interrupt line is not used; transfer
   completion is still a bounded FIFO spin inside the driver.
 * Report IDs above 7, array fields, and more than five contacts are outside

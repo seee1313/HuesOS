@@ -1473,6 +1473,9 @@ data-checksum side tree, `HXCS`). Compatible features: none (`0`).
 - `fsck` and `scrub` are report-only. Repair classes are defined in
   `docs/design/HXFS_REPAIR_POLICY.md`.
 - Not in the format: reflinks, writable snapshots, ZNS-specific layout.
+- UI labels and the GPT partition name may still read `HxFS v7` (for example
+  `fdisk`, `btop`, and the partition name `HxFS v7`). They name the partition
+  family and are not the format version; the format version is `FORMAT_VERSION`.
 
 ### 40.8 Tooling
 
@@ -1495,7 +1498,7 @@ open blockers:             real-hardware NVMe stability proof (read/write,
                            owner-approved format freeze,
                            multi-vendor NVMe lab proof
 cross-volume quota:        frame codec + dispatch (`huesos-hxfs-proto`) is
-                           host-tested; live multi-volume enforcement wiring
-                           is not verified by this document
+                           host-tested; no caller exists in `hxfs-service` or
+                           any other runtime crate, so it is not wired
 ```
 

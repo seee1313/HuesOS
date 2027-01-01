@@ -165,12 +165,12 @@ Target v8 additions beyond `HxC` single-block extents:
 | NVMe 2.0 FDP / Write Streams placement hints | **Active (`v8.1` perf)** | `huesos_nvme::cmd::build::write_with_directive` + `io_policy::WriteHint::nvme_directive` |
 | Cross-platform C99 ABI & bindings | **Active (`tools/hxc-ffi`)** | `hxc.h`, `.so/.a/.dll/.lib`, CMake, `pkg-config`, Python `ctypes`, SSE4.2 CRC32C |
 | Multi-level tree rebalancing beyond root-leaf | **Active (`v8.1` no-heap)** | `crates/huesos-hxfs/src/btree.rs` (`BPlusTree`, iterative split/borrow/merge) |
-| Cross-volume quota management ABI | **Active (`v9` no-heap)** | `crates/huesos-hxfs/src/quota.rs` (`CrossVolumeQuotaPool`) + `huesos-hxfs-proto` (`dispatch_cross_volume_quota_frame`) |
+| Cross-volume quota management ABI | **Protocol and dispatcher landed; no runtime caller yet** | `crates/huesos-hxfs/src/quota.rs` (`CrossVolumeQuotaPool`) + `huesos-hxfs-proto` (`dispatch_cross_volume_quota_frame`) |
 | Multi-vendor real-hardware NVMe lab soak & v9 freeze | **Open release gate** | `STORAGE_PRODUCTION_GATE.md` |
 
 ## 6. Migration strategy (`v6 -> v7 -> v8 -> v9`)
 
-- `v9` is the active writable on-disk format (`FORMAT_VERSION = 9`, `TYPE_SYSTEM_VERSION = 9`, `FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE = 1 << 10`). It adds universal on-disk `BTIN` multi-level B+-tree internal nodes (`BLOCK_TYPE_BTREE_INTERNAL = 34`, `height >= 3`), BLAKE3-256 default Hxblob hashing, NVMe 2.0 FDP/Streams directive gating in `Controller::prepare_write_with_directive`, folio `SEK1` read-path decoding (`read_or_decode_hxc_seek_block`), and zero-heap cross-volume quota RPC dispatch (`dispatch_cross_volume_quota_frame`).
+- `v9` is the active writable on-disk format (`FORMAT_VERSION = 9`, `TYPE_SYSTEM_VERSION = 9`, `FEATURE_INCOMPAT_V9_MULTILEVEL_BTREE = 1 << 10`). It adds universal on-disk `BTIN` multi-level B+-tree internal nodes (`BLOCK_TYPE_BTREE_INTERNAL = 34`, `height >= 3`), BLAKE3-256 default Hxblob hashing, NVMe 2.0 FDP/Streams directive gating in `Controller::prepare_write_with_directive`, folio `SEK1` read-path decoding (`read_or_decode_hxc_seek_block`), and a zero-heap cross-volume quota frame dispatcher (`dispatch_cross_volume_quota_frame`, host-tested; no service caller yet).
 - `v8` (`V8_LEGACY_FORMAT_VERSION = 8`), `v7` (`V7_LEGACY_FORMAT_VERSION = 7`, 96-byte Hxblob records), and `v6` (`LEGACY_FORMAT_VERSION = 6`, 92-byte Hxblob records) mount read-only with `LegacyReadOnly` on mutation and migrate explicitly via journaled `tools/hxfs-migrate --commit` (`migrate_legacy_to_v9` / `migrate_legacy_to_v8`; never implicit write-time upgrades).
 - `tools/hxfs-migrate` supports `--check-v8-readiness` and
   `--compression-policy <id>:hxc:<min_bytes>`.

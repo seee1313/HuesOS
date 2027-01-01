@@ -145,7 +145,7 @@ This launches QEMU with:
 - 512 MB RAM
 - a `virtio-net-pci` NIC (user-mode networking) and, when the installed QEMU
   provides `virtio-snd-pci`, a virtual sound device
-- an NVMe disk with a GPT `HxFS v7` partition (`build/nvme.img`, sparse;
+- an NVMe disk with a GPT `HxFS v9` partition (`build/nvme.img`, sparse;
   skip with `HUESOS_NO_NVME=1`)
 - Serial console on stdio (kernel + userspace `init` / driver-manager /
   terminal output)

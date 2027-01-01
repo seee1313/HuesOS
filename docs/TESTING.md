@@ -567,7 +567,7 @@ not a spec:
 | `qemu-ioapic-live` | QMP-injected PS/2 edge IRQ reaches a userspace Port on SMP2 |
 | `qemu-pci-mediation` | AP-10 dedicated ACPI ↔ PCI read mediation on both ECAM and forced-legacy `CF8/CFC` backends |
 | `qemu-acpi-restart` | AP-6 lifecycle gates: injected restart cascade (pre-ready, post-ready, stale heartbeat) and restart-budget exhaustion into degraded mode, both release SMP2 |
-| `qemu-nvme-boot` | base NVMe + GPT-partitioned `HxFS v7` soak, mode 0 |
+| `qemu-nvme-boot` | base NVMe + GPT-partitioned `HxFS v9` soak, mode 0 |
 | `qemu-nvme-gcm-inject` | mode 1 |
 | `qemu-nvme-crc-inject` | mode 2 |
 | `qemu-nvme-no-tpm` | mode 6, debug **and** release |
