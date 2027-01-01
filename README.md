@@ -219,14 +219,17 @@ HuesOS/
 │   ├── huesos-net, huesos-tls, huesos-ieee80211, huesos-wpa, huesos-rtw88,
 │   │   huesos-bt, huesos-audio, huesos-eth, huesos-web
 │   ├── huesos-elf, huesos-pe, huesos-scudo, huesos-hsh, huesos-hive
+│   ├── huesos-gfx-proto, huesos-hexagon, huesos-win-sys, huesos-i2c-hid, huesos-touch
 │   ├── huesos-decoder-fuzz, huesos-scudo-fuzz
 │   └── huesos-userspace/
 │       ├── libcanvas, huesos-std
 │       ├── init, driver-manager, hived, acpi-manager, pci-manager, uacpi-runtime
 │       ├── driver-host-input, driver-host-nvme, driver-host-xhci, driver-host-snd,
-│       │   driver-host-eth, driver-host-ec, ec-sim,
+│       │   driver-host-eth, driver-host-ec, driver-host-gpu, driver-host-win64,
+│       │   driver-host-touchpad, ec-sim,
 │       │   hxfs-service, key-broker, shutdown-broker, pci-hotplug-test
 │       ├── net-service, wlan-service, btl-service, audio-service
+│       ├── huekrnl, huesos-gfx-client (huegfx.dll)
 │       ├── ld-huesos, ld-pe, win64-runtime (ntdll, kernel32, ucrtbase, msvcrt, ws2_32, ...)
 │       └── terminal, hsh-bin, coreutils (54 binaries), fdisk, install, doom, fault-probe
 ├── hive/                  # Standalone zero-dep HIVE subtree (hive-reader, hive-core, hive-host)

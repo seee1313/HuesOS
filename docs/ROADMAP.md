@@ -1,6 +1,6 @@
 # HuesOS Technical Production Roadmap
 
-**Snapshot baseline:** `main` at `a865505` (2026-12-22; through PR #332).
+**Snapshot baseline:** `main` at `9bb07f5` (2027-01-01; through PR #375).
 
 Authoritative implementation and evidence boundaries live in [STATUS.md](STATUS.md).
 Subsystem gate details live in [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md)
@@ -308,6 +308,16 @@ without altering core kernel invariants:
 
 ## Completed Milestones Summary
 
+- **Windows `.sys` Sandbox Phases 1–6 & HueKrnl GPU Phases 1+2 (PRs #367–#375, 2026-12-29–2027-01-01):**
+  Ring-3 `driver-host-win64` parent/guest pair running PE32+ drivers against
+  `huesos-win-sys` shims (HAL/NDIS/WDF class stacks, Phase 6 `portcls` audio),
+  zero-copy arena shadow journal, ESP-persistent per-driver quarantine, and
+  generation-badged escrow re-bind (PR #372); HDDM/HueKrnl design contract
+  ([HUEKRNL.md](HUEKRNL.md), PR #374) and Phase 1+2 code (PR #375):
+  `huesos-gfx-proto` (HGFX codec + ADR decision cores, host-tested),
+  `huekrnl.exe` service, `driver-host-gpu` (VirtIO-GPU KMD), and
+  `huesos-gfx-client` (`huegfx.dll`), embedded in BOOTFS with hives entries.
+  Remaining: GPU 6a/6b adapter phases and the QEMU present gate.
 - **Native Windows build support (PR #332, 2026-12-22):** the kernel, every
   embedded userspace service, and the PE32+ win64 runtime DLLs compile
   natively on Windows (`windows-build` CI job on `windows-latest`): `clang`/

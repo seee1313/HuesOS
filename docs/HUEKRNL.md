@@ -1,6 +1,6 @@
 # HUEKRNL / HDDM — HuesOS Display & Graphics Kernel
 
-Status: **design landed, no code yet** (2027-01-01, project-lead owned).
+Status: **design + Phase 1+2 code landed** (2027-01-01, project-lead owned; PR #374 design, PR #375 code).
 This document is the authority for the GPU/display stack. Where it differs from
 the 2026-12-31 "locked shape" note in
 [WINDOWS_DRIVER_SANDBOX_ROADMAP.md](WINDOWS_DRIVER_SANDBOX_ROADMAP.md) §6, this

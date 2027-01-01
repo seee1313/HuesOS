@@ -59,14 +59,18 @@ net/bt/web:    huesos-net, huesos-tls, huesos-ieee80211,
                huesos-wpa, huesos-rtw88, huesos-bt, huesos-audio,
                huesos-eth, huesos-web
 loaders/shell: huesos-elf, huesos-pe, huesos-scudo, huesos-hsh, huesos-hive
+gfx/win-sys:   huesos-gfx-proto, huesos-hexagon, huesos-win-sys,
+               huesos-i2c-hid, huesos-touch
 subtrees:      hsh/ (shell), hive/ (hive-reader, hive-core, hive-host)
 fuzzing:       huesos-decoder-fuzz, huesos-scudo-fuzz
 userspace:     libcanvas, huesos-std, init, driver-manager, hived,
                acpi-manager, uacpi-runtime, pci-manager, pci-hotplug-test,
                driver-host-input, driver-host-nvme, driver-host-xhci,
-               driver-host-snd, driver-host-eth, driver-host-ec, ec-sim,
+               driver-host-snd, driver-host-eth, driver-host-ec,
+               driver-host-gpu, driver-host-win64, driver-host-touchpad, ec-sim,
                hxfs-service, key-broker, shutdown-broker,
                net-service, wlan-service, btl-service, audio-service,
+               huekrnl, huesos-gfx-client,
                ld-huesos, ld-pe, win64-runtime,
                terminal, hsh-bin, coreutils (54 binaries), fdisk, install,
                doom, fault-probe

@@ -1,13 +1,16 @@
 # HuesOS status and evidence map
 
-Status reviewed against `main` at `d9308428` (2026-12-31; through PR #372),
+Status reviewed against `main` at `9bb07f5` (2027-01-01; through PR #375),
 including the standalone `hive/` subtree extraction, the `ntdll` /
-`huesos_pe::srwlock` deadlock fix, and the Windows `.sys` sandbox branch
+`huesos_pe::srwlock` deadlock fix, the Windows `.sys` sandbox branch
 (PR #372: zero-copy arena journal, ESP-persistent per-driver quarantine,
 generation-badged escrow, Phase 6 `portcls` audio, hsh handshake
-retry-skip fix). This is a versioned snapshot, not a live
-dashboard and not a claim that every current CI job passed. Docs-only follow-ups
-do not change implementation status.
+retry-skip fix), and the HDDM/HueKrnl GPU/display stack
+(PR #374: [HUEKRNL.md](HUEKRNL.md) design contract; PR #375: Phase 1+2 code —
+`huesos-gfx-proto`, `huekrnl.exe`, `driver-host-gpu`, `huesos-gfx-client`,
+BOOTFS + hives wiring, safety-budget rebaseline). This is a versioned snapshot,
+not a live dashboard and not a claim that every current CI job passed.
+Docs-only follow-ups do not change implementation status.
 
 ## Read this first
 
@@ -48,13 +51,13 @@ A checked box in a roadmap is not a release approval.
   [USER_MEMORY.md](USER_MEMORY.md), [OBJECT_LIFECYCLE.md](OBJECT_LIFECYCLE.md),
   [DYNAMIC_PROCESSES.md](DYNAMIC_PROCESSES.md), [TASK_GENERATIONS.md](TASK_GENERATIONS.md),
   [IOAPIC_ROUTING.md](IOAPIC_ROUTING.md), [QUOTAS.md](QUOTAS.md).
-- **ACPI, PCI, IOMMU, USB, storage, audio/BT & networking:** [ACPI_RING3.md](ACPI_RING3.md),
+- **ACPI, PCI, IOMMU, USB, storage, audio/BT, networking & display:** [ACPI_RING3.md](ACPI_RING3.md),
   [UACPI.md](UACPI.md), [PCI_MANAGER_ARCHITECTURE.md](PCI_MANAGER_ARCHITECTURE.md),
   [PCI_PRODUCTION_ROADMAP.md](PCI_PRODUCTION_ROADMAP.md), [IOMMU_VTD.md](IOMMU_VTD.md),
   [USB_XHCI.md](USB_XHCI.md), [NVME.md](NVME.md),
   [HXFS_DESIGN.md](HXFS_DESIGN.md), [STORAGE_PRODUCTION_GATE.md](STORAGE_PRODUCTION_GATE.md),
   [NETWORKING.md](NETWORKING.md), [AUDIO_AND_BTL.md](AUDIO_AND_BTL.md),
-  [SURF_BROWSER.md](SURF_BROWSER.md).
+  [SURF_BROWSER.md](SURF_BROWSER.md), [HUEKRNL.md](HUEKRNL.md).
 - **Userspace, loaders, HIVE & tools:** [USERSPACE.md](USERSPACE.md),
   [SHELL_AND_STD.md](SHELL_AND_STD.md), [EXECUTABLE_LOADERS.md](EXECUTABLE_LOADERS.md),
   [HIVE_FORMAT.md](HIVE_FORMAT.md), [HIVE_HRL.md](HIVE_HRL.md),
