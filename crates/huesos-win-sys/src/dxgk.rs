@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn check_config_rejects_bad_planes() {
-        let mut dx = started();
+        let dx = started();
         let bad = DisplayConfig {
             width: 1920,
             height: 1080,
