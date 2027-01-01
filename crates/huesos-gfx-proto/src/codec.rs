@@ -198,11 +198,13 @@ pub fn encode_message(op: GfxOp, payload: &[u8], out: &mut [u8]) -> Option<usize
 /// Returns the header and the payload slice (borrowed from `bytes`), or
 /// `None` if the framing is malformed.
 pub fn decode_message(bytes: &[u8]) -> Option<(GfxHeader, &[u8])> {
-    let header = decode_header(bytes)?;
     let header_len = huesos_abi::gfx::GFX_HEADER_BYTES;
     if bytes.len() < header_len {
         return None;
     }
+    // decode_header requires exactly header_len bytes; slice the fixed
+    // header off the front of the full message before decoding it.
+    let header = decode_header(&bytes[..header_len])?;
     let payload_len = header.payload_len as usize;
     let payload = bytes.get(header_len..header_len.checked_add(payload_len)?)?;
     Some((header, payload))
@@ -610,6 +612,21 @@ mod tests {
         assert_eq!(header.op, op);
         assert_eq!(header.payload_len as usize, payload.len());
         assert_eq!(got_payload, payload);
+    }
+
+    #[test]
+    fn message_roundtrip_generic() {
+        // Generic framing round-trip across opcodes with varying payload
+        // sizes (including empty), exercising encode_message/decode_message
+        // for the bare message envelope independent of typed codecs.
+        roundtrip(GfxOp::VSync, &[], huesos_abi::gfx::GFX_HEADER_BYTES);
+        roundtrip(
+            GfxOp::AllocVmo,
+            &[1u8, 2, 3, 4, 5],
+            huesos_abi::gfx::GFX_HEADER_BYTES + 5,
+        );
+        let big = [0xABu8; 128];
+        roundtrip(GfxOp::MapGpu, &big, huesos_abi::gfx::GFX_HEADER_BYTES + 128);
     }
 
     #[test]
