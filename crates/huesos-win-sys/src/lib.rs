@@ -44,8 +44,8 @@ use huesos_pe::{PeBackend, PeError, PeImage};
 
 pub use crate::dxgk::{
     DeviceState, DisplayConfig, DisplaySink, DxgkState, KmdodInitData, LoopbackDxgk,
-    NullSink as DxgkNullSink, PresentSurface, KMDOD_INIT_DATA_SIZE,
-    DXGKDDI_INTERFACE_VERSION, DXGK_ESCAPE_QUERY_ADAPTER_INFO, DXGK_ESCAPE_QUERY_DRIVER_INFO,
+    NullSink as DxgkNullSink, PresentSurface, DXGKDDI_INTERFACE_VERSION,
+    DXGK_ESCAPE_QUERY_ADAPTER_INFO, DXGK_ESCAPE_QUERY_DRIVER_INFO, KMDOD_INIT_DATA_SIZE,
     STATUS_DXGK_DEVICE_HUNG, STATUS_DXGK_INVALID_STATE, STATUS_DXGK_NO_OWNERSHIP,
 };
 pub use crate::hal::{

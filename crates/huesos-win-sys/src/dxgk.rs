@@ -518,7 +518,10 @@ mod tests {
         let mut dx = DxgkState::new(NullSink::default());
         let mut bad = init_data();
         bad.add_device = 0;
-        assert_eq!(dx.initialize_display_only(&bad), Err(STATUS_INVALID_PARAMETER));
+        assert_eq!(
+            dx.initialize_display_only(&bad),
+            Err(STATUS_INVALID_PARAMETER)
+        );
     }
 
     #[test]
@@ -544,10 +547,7 @@ mod tests {
         assert_eq!(dx.mark_added(), Ok(()));
         assert_eq!(dx.mark_started(), Ok(()));
         // Not owned yet.
-        assert_eq!(
-            dx.accept_present(&surface()),
-            Err(STATUS_DXGK_NO_OWNERSHIP)
-        );
+        assert_eq!(dx.accept_present(&surface()), Err(STATUS_DXGK_NO_OWNERSHIP));
         assert_eq!(dx.acquire_post_display_ownership(), Ok(()));
         // No config committed yet — present still accepted (config is
         // optional for a bare scanout surface).
@@ -618,14 +618,8 @@ mod tests {
     #[test]
     fn escape_allowlist() {
         let mut dx = started();
-        assert_eq!(
-            dx.escape_allowed(DXGK_ESCAPE_QUERY_ADAPTER_INFO),
-            Ok(())
-        );
-        assert_eq!(
-            dx.escape_allowed(DXGK_ESCAPE_QUERY_DRIVER_INFO),
-            Ok(())
-        );
+        assert_eq!(dx.escape_allowed(DXGK_ESCAPE_QUERY_ADAPTER_INFO), Ok(()));
+        assert_eq!(dx.escape_allowed(DXGK_ESCAPE_QUERY_DRIVER_INFO), Ok(()));
         assert_eq!(dx.escape_allowed(0xFFFF), Err(STATUS_NOT_SUPPORTED));
         assert_eq!(dx.escape_accepted(), 2);
         assert_eq!(dx.escape_rejected(), 1);
