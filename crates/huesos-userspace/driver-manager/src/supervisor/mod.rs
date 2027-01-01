@@ -261,8 +261,6 @@ pub struct DriverManager {
     wlan_relaunches: u8,
     btl_relaunches: u8,
     audio_relaunches: u8,
-    snd_relaunches: u8,
-    eth_relaunches: u8,
     /// Generation-Badged Escrow retained handles/VMOs for re-bind
     /// across restarts (see `supervisor/escrow.rs`).
     escrow: Vec<escrow::EscrowEntry>,
@@ -833,8 +831,6 @@ impl DriverManager {
             wlan_relaunches: 0,
             btl_relaunches: 0,
             audio_relaunches: 0,
-            snd_relaunches: 0,
-            eth_relaunches: 0,
             escrow: Vec::new(),
             escrow_vmos: Vec::new(),
             // usb_inventory_vmo: escrow_vmos (see field note)
@@ -1147,10 +1143,11 @@ impl DriverManager {
 
     /// Launch the input DriverHost and wait until mandatory services are ready.
     pub fn start_input_host(&mut self) {
-        // Quarantine circuit breaker: KEYBOARD_SERVICE_FAILED records
-        // crashes; a failing input host parks here until backoff
+        // Quarantine circuit breaker (in-boot + persistent ESP
+        // park): KEYBOARD_SERVICE_FAILED and launch failures record
+        // crashes; a failing input host parks here until the park
         // expires instead of respawn-looping.
-        if !self.driver_host_available("input-host", self.quarantine_now_ms()) {
+        if !self.native_host_available("input-host", self.quarantine_now_ms()) {
             return;
         }
         self.describe_manifest();
@@ -1243,6 +1240,11 @@ impl DriverManager {
                 );
                 self.registry.mark_failed("keyboard");
                 self.on_driver_host_crash(manifest.name_as_str());
+                let now_ms = self.quarantine_now_ms();
+                let _ = self.on_driver_crash_persistent(
+                    &Self::native_host_quarantine_key("input-host"),
+                    now_ms,
+                );
             }
         }
     }
@@ -1303,11 +1305,12 @@ impl DriverManager {
     }
 
     fn start_nvme_host(&mut self) {
-        // Quarantine circuit breaker: a crash-looping NVMe host
-        // parks here until its backoff expires (launch failures
-        // record crashes via on_driver_host_crash); the pending-hosts
-        // tick retries after expiry.
-        if !self.driver_host_available("driver-host-nvme", self.quarantine_now_ms()) {
+        // Quarantine circuit breaker (in-boot + persistent ESP
+        // park): a crash-looping NVMe host parks here until the
+        // park expires (launch failures record crashes via
+        // on_driver_host_crash/on_driver_crash_persistent); the
+        // pending-hosts tick retries after expiry.
+        if !self.native_host_available("driver-host-nvme", self.quarantine_now_ms()) {
             return;
         }
         let Some(spec) = self.nvme_boot_driver else {
@@ -1373,6 +1376,11 @@ impl DriverManager {
                 );
                 self.registry.mark_failed("block:nvme");
                 self.on_driver_host_crash(manifest.name_as_str());
+                let now_ms = self.quarantine_now_ms();
+                let _ = self.on_driver_crash_persistent(
+                    &Self::native_host_quarantine_key("driver-host-nvme"),
+                    now_ms,
+                );
             }
         }
     }
@@ -2306,6 +2314,12 @@ impl DriverManager {
         {
             return;
         }
+        // Quarantine circuit breaker (in-boot + persistent ESP
+        // park): a crash-looping snd host parks here until the
+        // park expires; the supervisor tick retries after expiry.
+        if !self.native_host_available("driver-host-snd", self.quarantine_now_ms()) {
+            return;
+        }
         let Some(bootfs) = self.fs.bootfs() else {
             return;
         };
@@ -2325,7 +2339,15 @@ impl DriverManager {
             huesos_abi::USER_STACK_HXFS_SIZE,
         ) else {
             println!("[driver-manager] failed to launch driver-host-snd");
-            self.snd_failed = true;
+            // Launch failure counts as a crash for the circuit
+            // breaker (win64/input/nvme pattern); quarantine gates
+            // the retry — no permanent-failed latch for spawn errors.
+            let _ = self.on_driver_host_crash("driver-host-snd");
+            let now_ms = self.quarantine_now_ms();
+            let _ = self.on_driver_crash_persistent(
+                &Self::native_host_quarantine_key("driver-host-snd"),
+                now_ms,
+            );
             return;
         };
         self.snd_generation = self.snd_generation.saturating_add(1);
@@ -2361,6 +2383,12 @@ impl DriverManager {
         {
             return;
         }
+        // Quarantine circuit breaker (in-boot + persistent ESP
+        // park): a crash-looping eth host parks here until the
+        // park expires; the supervisor tick retries after expiry.
+        if !self.native_host_available("driver-host-eth", self.quarantine_now_ms()) {
+            return;
+        }
         let Some(bootfs) = self.fs.bootfs() else {
             return;
         };
@@ -2380,7 +2408,15 @@ impl DriverManager {
             huesos_abi::USER_STACK_HXFS_SIZE,
         ) else {
             println!("[driver-manager] failed to launch driver-host-eth");
-            self.eth_failed = true;
+            // Launch failure counts as a crash for the circuit
+            // breaker (win64/input/nvme pattern); quarantine gates
+            // the retry — no permanent-failed latch for spawn errors.
+            let _ = self.on_driver_host_crash("driver-host-eth");
+            let now_ms = self.quarantine_now_ms();
+            let _ = self.on_driver_crash_persistent(
+                &Self::native_host_quarantine_key("driver-host-eth"),
+                now_ms,
+            );
             return;
         };
         self.eth_generation = self.eth_generation.saturating_add(1);
@@ -6335,6 +6371,10 @@ impl DriverManager {
                     println!("[driver-manager] driver-host-snd reported ready");
                     self.snd_ready = true;
                     self.snd_failed = false;
+                    self.on_driver_host_healthy("driver-host-snd");
+                    self.on_driver_healthy_persistent(&Self::native_host_quarantine_key(
+                        "driver-host-snd",
+                    ));
                     self.registry.mark_online("audio:snd");
                     self.snd_host = Some(host);
                     self.maybe_bridge_snd_and_audio();
@@ -6361,11 +6401,18 @@ impl DriverManager {
                     );
                     self.registry.mark_failed("audio:snd");
                     self.revoke_driver_lease("driver-host-snd");
-                    // Relaunch budget (net/wlan pattern) instead of a
-                    // terminal latch: the RO lease + resources are
-                    // re-bound from escrow on the next spawn.
-                    self.snd_relaunches = self.snd_relaunches.saturating_add(1);
-                    self.snd_failed = self.snd_relaunches > SERVICE_RELAUNCH_LIMIT;
+                    // Crash-loop containment via the circuit breaker
+                    // (win64 pattern) instead of a terminal relaunch
+                    // latch: the RO lease + resources are re-bound
+                    // from escrow on the next spawn, which the
+                    // in-boot/persistent park gates until expiry.
+                    self.snd_failed = false;
+                    let _ = self.on_driver_host_crash("driver-host-snd");
+                    let now_ms = self.quarantine_now_ms();
+                    let _ = self.on_driver_crash_persistent(
+                        &Self::native_host_quarantine_key("driver-host-snd"),
+                        now_ms,
+                    );
                     self.snd_ready = false;
                     self.snd_audio_bridged = false;
                     return;
@@ -6391,6 +6438,10 @@ impl DriverManager {
                     println!("[driver-manager] driver-host-eth reported ready");
                     self.eth_ready = true;
                     self.eth_failed = false;
+                    self.on_driver_host_healthy("driver-host-eth");
+                    self.on_driver_healthy_persistent(&Self::native_host_quarantine_key(
+                        "driver-host-eth",
+                    ));
                     self.registry.mark_online("net:eth0");
                     self.eth_host = Some(host);
                     self.maybe_bridge_net_and_eth();
@@ -6415,8 +6466,18 @@ impl DriverManager {
                     );
                     self.registry.mark_failed("net:eth0");
                     self.revoke_driver_lease("driver-host-eth");
-                    self.eth_relaunches = self.eth_relaunches.saturating_add(1);
-                    self.eth_failed = self.eth_relaunches > SERVICE_RELAUNCH_LIMIT;
+                    // Crash-loop containment via the circuit breaker
+                    // (win64 pattern) instead of a terminal relaunch
+                    // latch: the RO lease + resources are re-bound
+                    // from escrow on the next spawn, which the
+                    // in-boot/persistent park gates until expiry.
+                    self.eth_failed = false;
+                    let _ = self.on_driver_host_crash("driver-host-eth");
+                    let now_ms = self.quarantine_now_ms();
+                    let _ = self.on_driver_crash_persistent(
+                        &Self::native_host_quarantine_key("driver-host-eth"),
+                        now_ms,
+                    );
                     self.eth_ready = false;
                     self.net_eth_bridged = false;
                     return;
@@ -8527,6 +8588,15 @@ impl DriverManager {
             self.registry.mark_failed("block:nvme");
         } else if msg == b"heartbeat:nvme" {
             self.nvme_heartbeat_count = self.nvme_heartbeat_count.wrapping_add(1);
+            if self.nvme_heartbeat_count == 3 {
+                // Three heartbeats prove the host is stably up: forgive
+                // its in-window crash history (quarantine wiring),
+                // mirroring the input host.
+                self.on_driver_host_healthy("driver-host-nvme");
+                self.on_driver_healthy_persistent(&Self::native_host_quarantine_key(
+                    "driver-host-nvme",
+                ));
+            }
         } else {
             println!("[driver-manager] unknown NVMe-host message");
         }
@@ -8548,6 +8618,11 @@ impl DriverManager {
             println!("[driver-manager] keyboard service failed");
             self.registry.mark_failed("keyboard");
             self.on_driver_host_crash("input-host");
+            let now_ms = self.quarantine_now_ms();
+            let _ = self.on_driver_crash_persistent(
+                &Self::native_host_quarantine_key("input-host"),
+                now_ms,
+            );
         } else if msg == protocol::INPUT_HOST_ERROR.as_bytes() {
             println!("[driver-manager] input DriverHost reported error");
         } else if msg == protocol::INPUT_HEARTBEAT.as_bytes() {
@@ -8556,6 +8631,7 @@ impl DriverManager {
                 // Three heartbeats prove the host is stably up: forgive
                 // its in-window crash history (quarantine wiring).
                 self.on_driver_host_healthy("input-host");
+                self.on_driver_healthy_persistent(&Self::native_host_quarantine_key("input-host"));
             }
             if self.heartbeat_count <= 3 || self.heartbeat_count.is_multiple_of(64) {
                 println!("[driver-manager] input heartbeat #{}", self.heartbeat_count);
