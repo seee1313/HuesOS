@@ -258,3 +258,174 @@ fn json_rejects_excessive_nesting() {
     let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
     assert!(compile_json(&deep).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Signed commit graph: trailing signature section (FLAG_SIGNED_COMMITS).
+// ---------------------------------------------------------------------------
+
+use hive_core::format::{
+    CommitSig, FLAG_COMMIT_GRAPH, FLAG_SIGNED_COMMITS, SIG_ENTRY_LEN, SIG_LEN,
+};
+
+fn dummy_sigs(count: usize) -> Vec<CommitSig> {
+    let mut sigs = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut signature = [0u8; SIG_LEN];
+        signature[0] = i as u8;
+        signature[SIG_LEN - 1] = (i as u8).wrapping_add(1);
+        sigs.push(CommitSig {
+            key_id: i as u64 + 1,
+            signature,
+        });
+    }
+    sigs
+}
+
+#[test]
+fn unsigned_image_stays_plain_v1() {
+    let mut f = HiveFile::new();
+    f.commit(sample_tree(), 10, "genesis");
+    let mut t2 = sample_tree();
+    t2.set("/services/wlan/channel", Value::Int(11));
+    f.commit(t2, 20, "second");
+    let bytes = f.to_bytes();
+    let snap_total: usize = f.commits.iter().map(|c| c.snapshot.len()).sum();
+    // No signature section: exactly the historical v1 layout.
+    assert_eq!(bytes.len(), HEADER_LEN + 2 * COMMIT_SIZE + snap_total);
+    let Ok(img) = HiveImage::new(&bytes) else {
+        assert!(false, "unsigned image failed to parse");
+        return;
+    };
+    assert_eq!(img.header().flags & FLAG_SIGNED_COMMITS, 0);
+    assert_eq!(img.header().flags & FLAG_COMMIT_GRAPH, FLAG_COMMIT_GRAPH);
+    assert_eq!(img.sig_count(), 0);
+    assert!(img.signature_section().is_none());
+    let Ok(g) = HiveFile::from_bytes(&bytes) else {
+        assert!(false, "unsigned reload failed");
+        return;
+    };
+    assert!(g.signatures().is_none());
+}
+
+#[test]
+fn signed_image_roundtrips_signature_section() {
+    let mut f = HiveFile::new();
+    f.commit(sample_tree(), 10, "genesis");
+    let mut t2 = sample_tree();
+    t2.set("/services/wlan/channel", Value::Int(11));
+    f.commit(t2, 20, "second");
+    let sigs = dummy_sigs(2);
+    assert_eq!(f.attach_signatures(sigs.clone()), Ok(()));
+    let bytes = f.to_bytes();
+    let Ok(img) = HiveImage::new(&bytes) else {
+        assert!(false, "signed image failed to parse");
+        return;
+    };
+    assert_ne!(img.header().flags & FLAG_SIGNED_COMMITS, 0);
+    assert_eq!(img.sig_count(), 2);
+    match img.signature_section() {
+        Some(section) => assert_eq!(section.len(), 2 * SIG_ENTRY_LEN),
+        None => assert!(false, "signature section missing"),
+    }
+    let Ok(s0) = img.commit_sig(0) else {
+        assert!(false, "commit_sig(0) failed");
+        return;
+    };
+    assert_eq!(s0, sigs[0]);
+    assert!(img.commit_sig(2).is_err());
+
+    let Ok(g) = HiveFile::from_bytes(&bytes) else {
+        assert!(false, "signed reload failed");
+        return;
+    };
+    match g.signatures() {
+        Some(list) => {
+            assert_eq!(list.len(), 2);
+            for (a, b) in list.iter().zip(sigs.iter()) {
+                assert_eq!(a, b);
+            }
+        }
+        None => assert!(false, "signatures lost on reload"),
+    }
+    // Re-serializing the loaded signed file reproduces the same bytes.
+    assert_eq!(g.to_bytes(), bytes);
+}
+
+#[test]
+fn attach_signatures_requires_one_per_commit() {
+    let mut f = HiveFile::new();
+    f.commit(sample_tree(), 10, "genesis");
+    f.commit(sample_tree(), 20, "second");
+    assert_eq!(
+        f.attach_signatures(dummy_sigs(1)),
+        Err(HiveError::CorruptGraph)
+    );
+    assert!(f.signatures().is_none());
+    assert_eq!(
+        f.attach_signatures(dummy_sigs(3)),
+        Err(HiveError::CorruptGraph)
+    );
+    assert!(f.signatures().is_none());
+}
+
+#[test]
+fn commit_and_checkpoint_restore_clear_signatures() {
+    let mut f = HiveFile::new();
+    let h1 = f.commit(sample_tree(), 10, "genesis");
+    assert_eq!(f.attach_signatures(dummy_sigs(1)), Ok(()));
+    let cp = f.checkpoint();
+    f.commit(sample_tree(), 20, "second");
+    // A new commit invalidates the attached section until re-signed.
+    assert!(f.signatures().is_none());
+    assert_eq!(f.attach_signatures(dummy_sigs(2)), Ok(()));
+    // Rollback moves HEAD but keeps the commit list: signatures survive.
+    assert_eq!(f.rollback(&h1), Ok(()));
+    assert!(f.signatures().is_some());
+    // Restoring a checkpoint truncates the commit list: signatures are void.
+    f.restore_checkpoint(cp);
+    assert!(f.signatures().is_none());
+    assert_eq!(f.commits.len(), 1);
+}
+
+#[test]
+fn signed_image_rejects_truncated_or_tampered_section() {
+    let mut f = HiveFile::new();
+    f.commit(sample_tree(), 10, "genesis");
+    f.commit(sample_tree(), 20, "second");
+    assert_eq!(f.attach_signatures(dummy_sigs(2)), Ok(()));
+    let bytes = f.to_bytes();
+
+    let mut truncated = bytes.clone();
+    truncated.pop();
+    assert!(HiveFile::from_bytes(&truncated).is_err());
+
+    let mut short_section = bytes.clone();
+    short_section.truncate(short_section.len() - SIG_ENTRY_LEN);
+    assert!(HiveFile::from_bytes(&short_section).is_err());
+
+    // Tampering a snapshot byte keeps the DAG check authoritative even when
+    // the (opaque) signature section is intact.
+    let mut tampered = bytes.clone();
+    let snap_off = HEADER_LEN + 2 * COMMIT_SIZE;
+    if snap_off < tampered.len() {
+        tampered[snap_off] ^= 0x01;
+    }
+    assert!(HiveFile::from_bytes(&tampered).is_err());
+}
+
+#[test]
+fn empty_signed_hive_roundtrips() {
+    let mut f = HiveFile::new();
+    assert_eq!(f.attach_signatures(Vec::new()), Ok(()));
+    let bytes = f.to_bytes();
+    assert_eq!(bytes.len(), HEADER_LEN);
+    let Ok(g) = HiveFile::from_bytes(&bytes) else {
+        assert!(false, "empty signed hive failed to reload");
+        return;
+    };
+    match g.signatures() {
+        Some(list) => assert_eq!(list.len(), 0),
+        None => assert!(false, "empty signature section lost"),
+    }
+    assert_eq!(g.to_bytes(), bytes);
+}

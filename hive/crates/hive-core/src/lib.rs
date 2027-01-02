@@ -32,7 +32,7 @@ pub mod writer;
 pub use commit::{Commit, DiffEntry, HiveFile};
 pub use error::{HiveError, Result};
 pub use format::Header;
-pub use hive_reader::{for_each_value, ReadError, ValueView};
+pub use hive_reader::{for_each_value, CommitSig, ReadError, ValueView};
 pub use reader::HiveImage;
 pub use server::{RegistryServer, MAX_LINE_BYTES};
 pub use tree::TreeNode;

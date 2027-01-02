@@ -30,6 +30,14 @@ pub const KEY_LEN: usize = 32;
 pub const FLAG_ENCRYPTED: u32 = 1 << 0;
 /// Commit graph present (always set in v1).
 pub const FLAG_COMMIT_GRAPH: u32 = 1 << 1;
+/// Trailing Ed25519 signature section present: one [`CommitSig`] per commit,
+/// appended after the last snapshot. Unsigned v1 images keep this bit clear
+/// and stay byte-identical to the historical layout.
+pub const FLAG_SIGNED_COMMITS: u32 = 1 << 2;
+/// Ed25519 signature length in bytes.
+pub const SIG_LEN: usize = 64;
+/// On-disk size of one signature entry: `key_id: u64 LE || signature: [u8; 64]`.
+pub const SIG_ENTRY_LEN: usize = 8 + SIG_LEN;
 
 /// Node flags.
 pub const NODE_IS_DIR: u16 = 1 << 0;
@@ -206,6 +214,39 @@ impl CommitEntry {
             node_count: read_u32_le(data, 120)?,
             value_count: read_u32_le(data, 124)?,
         })
+    }
+}
+
+/// One Ed25519 signature over a commit hash, bound to a signer key id.
+///
+/// Stored in the trailing signature section of a `.hcr` image when
+/// [`FLAG_SIGNED_COMMITS`] is set. The signed message is domain-separated
+/// (`hive-commit-sig-v1 || key_id_le || commit.hash`; see
+/// `huesos_hive::security`), but this type only carries the wire bytes so the
+/// zero-dependency reader can locate and bounds-check the section without any
+/// crypto dependency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitSig {
+    /// Signer key tag chosen by the signer; the verifier maps it to a public key.
+    pub key_id: u64,
+    /// Raw Ed25519 signature (64 bytes).
+    pub signature: [u8; SIG_LEN],
+}
+
+impl CommitSig {
+    pub fn encode(&self, out: &mut [u8; SIG_ENTRY_LEN]) {
+        out[0..8].copy_from_slice(&self.key_id.to_le_bytes());
+        out[8..SIG_ENTRY_LEN].copy_from_slice(&self.signature);
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, ReadError> {
+        if data.len() < SIG_ENTRY_LEN {
+            return Err(ReadError::OutOfBounds);
+        }
+        let key_id = read_u64_le(data, 0)?;
+        let mut signature = [0u8; SIG_LEN];
+        signature.copy_from_slice(&data[8..SIG_ENTRY_LEN]);
+        Ok(Self { key_id, signature })
     }
 }
 

@@ -322,6 +322,7 @@ version = "0.1.0"
 name = "huesos-decoder-fuzz"
 version = "0.1.0"
 dependencies = [
+ "hive-reader",
  "huesos-abi",
 ]
 
@@ -397,9 +398,12 @@ version = "0.1.0"
 dependencies = [
  "aead",
  "aes-gcm",
+ "ed25519-dalek",
  "hive-core",
  "hive-reader",
+ "hkdf",
  "huesos-blake2",
+ "sha2",
 ]
 
 [[package]]

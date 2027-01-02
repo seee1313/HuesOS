@@ -6,9 +6,9 @@
 //! and strict BFS child indices (`child_idx > parent && child_idx < node_count`).
 
 use crate::format::{
-    fnv1a, CommitEntry, Header, NodeEntry, ReadError, ValueEntry, COMMIT_SIZE, HEADER_LEN,
-    KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_ENCRYPTED, KIND_HANDLE_REF, KIND_INT, KIND_STRING,
-    NODE_SIZE, NONE_U32, VALUE_SIZE,
+    fnv1a, CommitEntry, CommitSig, Header, NodeEntry, ReadError, ValueEntry, COMMIT_SIZE,
+    FLAG_SIGNED_COMMITS, HEADER_LEN, KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_ENCRYPTED,
+    KIND_HANDLE_REF, KIND_INT, KIND_STRING, NODE_SIZE, NONE_U32, SIG_ENTRY_LEN, VALUE_SIZE,
 };
 
 /// Maximum nesting depth accepted by [`for_each_value`] and directory walks.
@@ -72,6 +72,84 @@ fn has_more(rest: &str) -> bool {
     !next_component(rest).0.is_empty()
 }
 
+/// Locate the trailing signature section of a signed image, if any.
+///
+/// When [`FLAG_SIGNED_COMMITS`] is set, the section is exactly
+/// `commit_count * SIG_ENTRY_LEN` bytes at the very end of `data` and must
+/// begin after the highest snapshot end in the commit table. Returns `None`
+/// for unsigned images (the historical v1 layout, which tolerates trailing
+/// bytes). Zero heap allocations; every arithmetic step is checked so hostile
+/// input yields `Err` instead of a panic.
+pub fn locate_signature_section<'a>(
+    data: &'a [u8],
+    header: &Header,
+) -> Result<Option<&'a [u8]>, ReadError> {
+    if header.flags & FLAG_SIGNED_COMMITS == 0 {
+        return Ok(None);
+    }
+    let commit_count = header.commit_count as usize;
+    let sig_len = commit_count
+        .checked_mul(SIG_ENTRY_LEN)
+        .ok_or(ReadError::OutOfBounds)?;
+    let sig_off = data
+        .len()
+        .checked_sub(sig_len)
+        .ok_or(ReadError::OutOfBounds)?;
+    let table_entries = match commit_count.checked_mul(COMMIT_SIZE) {
+        Some(v) => v,
+        None => return Err(ReadError::OutOfBounds),
+    };
+    let table_end = match HEADER_LEN.checked_add(table_entries) {
+        Some(v) => v,
+        None => return Err(ReadError::OutOfBounds),
+    };
+    if sig_off < table_end {
+        return Err(ReadError::CorruptGraph);
+    }
+    let mut max_end = table_end;
+    for i in 0..commit_count {
+        let rel = match i.checked_mul(COMMIT_SIZE) {
+            Some(v) => v,
+            None => return Err(ReadError::OutOfBounds),
+        };
+        let off = match HEADER_LEN.checked_add(rel) {
+            Some(v) => v,
+            None => return Err(ReadError::OutOfBounds),
+        };
+        let end = match off.checked_add(COMMIT_SIZE) {
+            Some(v) => v,
+            None => return Err(ReadError::OutOfBounds),
+        };
+        let bytes = match data.get(off..end) {
+            Some(b) => b,
+            None => return Err(ReadError::OutOfBounds),
+        };
+        let ce = CommitEntry::decode(bytes)?;
+        let s_off = match usize::try_from(ce.snapshot_offset) {
+            Ok(v) => v,
+            Err(_) => return Err(ReadError::OutOfBounds),
+        };
+        let s_len = match usize::try_from(ce.snapshot_len) {
+            Ok(v) => v,
+            Err(_) => return Err(ReadError::OutOfBounds),
+        };
+        let s_end = match s_off.checked_add(s_len) {
+            Some(v) => v,
+            None => return Err(ReadError::OutOfBounds),
+        };
+        if s_end > data.len() {
+            return Err(ReadError::OutOfBounds);
+        }
+        if s_end > max_end {
+            max_end = s_end;
+        }
+    }
+    if sig_off < max_end {
+        return Err(ReadError::CorruptGraph);
+    }
+    Ok(Some(data.get(sig_off..).ok_or(ReadError::OutOfBounds)?))
+}
+
 /// A mapped `.hcr` image (file bytes or read-only `VMO`).
 #[derive(Clone, Copy, Debug)]
 pub struct HiveImage<'a> {
@@ -80,6 +158,7 @@ pub struct HiveImage<'a> {
     node_count: u32,
     value_count: u32,
     nodes_end: usize,
+    sig_section: Option<&'a [u8]>,
 }
 
 impl<'a> HiveImage<'a> {
@@ -136,17 +215,49 @@ impl<'a> HiveImage<'a> {
             return Err(ReadError::OutOfBounds);
         }
 
+        let sig_section = locate_signature_section(data, &header)?;
+
         Ok(Self {
             header,
             snapshot,
             node_count: entry.node_count,
             value_count: entry.value_count,
             nodes_end,
+            sig_section,
         })
     }
 
     pub fn header(&self) -> &Header {
         &self.header
+    }
+
+    /// Trailing signature section bytes, when [`FLAG_SIGNED_COMMITS`] is set.
+    pub fn signature_section(&self) -> Option<&'a [u8]> {
+        self.sig_section
+    }
+
+    /// Number of signature entries in the trailing section (0 when unsigned).
+    pub fn sig_count(&self) -> u32 {
+        match self.sig_section {
+            Some(section) => (section.len() / SIG_ENTRY_LEN) as u32,
+            None => 0,
+        }
+    }
+
+    /// Decode the `idx`-th commit signature from the trailing section.
+    ///
+    /// Returns [`ReadError::NotFound`] for unsigned images and
+    /// [`ReadError::OutOfBounds`] when `idx` is past the section.
+    pub fn commit_sig(&self, idx: u32) -> Result<CommitSig, ReadError> {
+        let section = self.sig_section.ok_or(ReadError::NotFound)?;
+        let start = (idx as usize)
+            .checked_mul(SIG_ENTRY_LEN)
+            .ok_or(ReadError::OutOfBounds)?;
+        let end = start
+            .checked_add(SIG_ENTRY_LEN)
+            .ok_or(ReadError::OutOfBounds)?;
+        let bytes = section.get(start..end).ok_or(ReadError::OutOfBounds)?;
+        CommitSig::decode(bytes)
     }
 
     pub fn generation(&self) -> u64 {

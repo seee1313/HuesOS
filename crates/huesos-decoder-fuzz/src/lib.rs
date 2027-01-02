@@ -156,3 +156,80 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod hive_fuzz {
+    //! Zero-heap fuzz harness for the `.hcr` reader and the trailing signature
+    //! section (`FLAG_SIGNED_COMMITS`). Runs under the AddressSanitizer CI job
+    //! via `cargo test -p huesos-decoder-fuzz`: every entry point must return
+    //! `Ok`/`Err`, never panic, on arbitrary bytes.
+
+    use hive_reader::{CommitSig, Header, HiveImage, COMMIT_SIZE, HEADER_LEN, SIG_ENTRY_LEN};
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Lcg(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 33) as u8
+        }
+    }
+
+    #[test]
+    fn random_hcr_images_never_panic() {
+        let mut rng = Lcg::new(0x48_49_56_45_46_55_5A_5A);
+        for case in 0..8_192u32 {
+            let mut buf = [0u8; 512];
+            let len = (rng.next() % 512) as usize;
+            for b in buf.iter_mut().take(len) {
+                *b = rng.byte();
+            }
+            // A third of the corpus starts from a plausible header so the
+            // deeper commit-table / snapshot / signature-section paths run.
+            if case % 3 == 0 && len >= HEADER_LEN {
+                buf[0..8].copy_from_slice(b"HUESHCR1");
+                buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+                let commit_count = (rng.next() % 8) as u32;
+                buf[28..32].copy_from_slice(&commit_count.to_le_bytes());
+                // Half of those set FLAG_SIGNED_COMMITS (bit 2).
+                let flags: u32 = if case % 2 == 0 { 2 | 4 } else { 2 };
+                buf[12..16].copy_from_slice(&flags.to_le_bytes());
+                // Random snapshot offset/len in the first commit entry.
+                if len >= HEADER_LEN + COMMIT_SIZE {
+                    let off = (rng.next() % 4096) as u64;
+                    let slen = (rng.next() % 1024) as u64;
+                    buf[HEADER_LEN + 104..HEADER_LEN + 112].copy_from_slice(&off.to_le_bytes());
+                    buf[HEADER_LEN + 112..HEADER_LEN + 120].copy_from_slice(&slen.to_le_bytes());
+                }
+            }
+            let data = &buf[..len];
+            let _ = Header::decode(data);
+            let _ = CommitSig::decode(data);
+            match HiveImage::new(data) {
+                Ok(img) => {
+                    let _ = img.signature_section();
+                    let n = img.sig_count();
+                    // Probe in-range and out-of-range signature indices.
+                    for i in 0..(n + 2) {
+                        let _ = img.commit_sig(i);
+                    }
+                    let _ = img.header();
+                }
+                Err(_) => {}
+            }
+        }
+        // Sanity: SIG_ENTRY_LEN is the on-disk size the parser assumes.
+        let _ = SIG_ENTRY_LEN;
+    }
+}

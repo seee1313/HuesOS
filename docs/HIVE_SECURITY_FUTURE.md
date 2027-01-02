@@ -25,20 +25,62 @@ format, not a malware-grade protector. Secrets that must survive a
 hostile reader need a real key boundary (key broker / TPM seal), not
 format tricks.
 
+## Security v2 primitives (landed, library-level)
+
+Implemented in `huesos_hive::security` (behind the `crypto` feature) plus the
+flag-gated `.hcr` signature section; decisions recorded in
+[`docs/design/ADR_HIVE_SECURITY_V2.md`](design/ADR_HIVE_SECURITY_V2.md),
+wire format in [`HIVE_FORMAT.md`](HIVE_FORMAT.md).
+
+- **Ed25519-signed commit graph.** `sign_chain(file, seed, key_id)` signs
+  every `commit.hash` under `hive-commit-sig-v1 || key_id_le || hash`;
+  `verify_chain` / `verify_chain_with_key` verify the attached trailing
+  section (`FLAG_SIGNED_COMMITS`) strictly, stopping at the first bad commit
+  and reporting it (`ChainReport`). Provenance is verifiable without any
+  shared secret; the `key_id` tag allows key rotation without a format
+  change. `hive-core` carries the section as opaque bytes, so the `hive/`
+  subtree stays zero-dependency.
+- **Per-directory DEK wrapping.** `derive_dir_key(master, dir_path)` and
+  `wrap_dek` / `unwrap_dek` derive an independent AES-256-GCM key per
+  directory from a master key via HKDF-SHA256 and wrap a random 32-byte DEK
+  bound to the directory path. On HuesOS the master key comes from the
+  `key-broker`; the wrapping primitives themselves are host-tested and
+  RNG-free.
+- **Nonce discipline + per-generation HKDF.** `generation_key(master,
+  generation, purpose)` derives a key per hive generation; `sequenced_nonce`
+  derives the 96-bit nonce from `(key, path, seq)` and `encrypt_sequenced` /
+  `decrypt_sequenced` bind `path || generation || seq` into the AAD and
+  reject a mismatched nonce prefix. Uniqueness reduces to one caller rule:
+  `seq` strictly increasing per `(key, path)` for the key's lifetime.
+- **Zero-heap DEK cache.** `DirKeyRing<const N>` caches unwrapped
+  `(fnv1a(dir_path), DEK)` pairs in a fixed array for ring-3 consumers.
+- **Fuzz coverage.** `huesos-decoder-fuzz` gained a zero-heap hive harness
+  that hammers `Header`/`CommitSig`/`HiveImage` (including the signature
+  section) with randomized bytes under the AddressSanitizer CI job.
+
+Still open on the live-daemon side (ring-3 service work, QEMU-gated): `hived`
+signing at persist time with a key-broker/TPM-backed key, persisting the
+per-path sequence counter, and unwrapping DEKs into `DirKeyRing` on demand.
+The shipped hives remain unsigned v1 images (flag clear, bytes unchanged).
+
 ## Roadmap (deferred primitives)
 
 1. **Asymmetric AEAD / sealed values**: XChaCha20-Poly1305 or
-   age-style recipient encryption for cross-machine hives.
-2. **Ed25519-signed commit graph**: sign `commit.hash` so readers can
-   verify provenance without a secret key; TPM-backed keys on HuesOS.
-3. **Per-value key wrapping**: master key in key broker wraps
-   per-directory DEKs; `encrypted: true` markers (JSON `.hrl`)
-   already group values for this.
-4. **Nonce discipline**: random 96-bit nonces + sequence in AAD for
-   daemon writes; KDF (HKDF) from master key per generation.
+   age-style recipient encryption for cross-machine hives. **Deferred:** needs
+   new dependencies (`x25519-dalek` + a sealed-box AEAD) and a
+   safety-budget/lock rebaseline; tracked as a follow-up to the v2 ADR.
+2. ~~**Ed25519-signed commit graph**~~ — **landed** (library-level, see above);
+   TPM-backed signing keys on HuesOS remain part of the live-wiring follow-up.
+3. ~~**Per-value key wrapping**~~ — **landed** as per-directory DEK wrapping
+   (`derive_dir_key`/`wrap_dek`/`unwrap_dek`); the `encrypted: true` `.hrl`
+   marker grouping and live `key-broker` handoff remain follow-up work.
+4. ~~**Nonce discipline**~~ — **landed** (`sequenced_nonce` +
+   `encrypt_sequenced`/`decrypt_sequenced` with sequence-in-AAD and
+   per-generation HKDF); CSPRNG nonces for daemon writes stay available via
+   `encrypt_with_nonce`.
 5. **Dynamic keyed node relocation**: keyed permutation of node order
    (the BFS layout is a performance contract, so this would be a v2
-   flagged variant with a reader-side key), never decoys.
+   flagged variant with a reader-side key), never decoys. **Deferred.**
 
-Each item needs its own format-version bump (`FLAG_*` bits are already
-reserved) and a re-audit of the safety budget.
+Each future item still needs its own format-version bump (`FLAG_*` bits are
+already reserved) and a re-audit of the safety budget.
