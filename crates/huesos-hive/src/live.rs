@@ -387,7 +387,7 @@ mod tests {
 
         // Round-trip through the persisted record.
         let bytes = ledger.encode();
-        let restored = match SeqLedger::decode(&bytes) {
+        let mut restored = match SeqLedger::decode(&bytes) {
             Some(l) => l,
             None => {
                 assert!(false, "ledger record must decode");
