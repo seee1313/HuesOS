@@ -375,6 +375,7 @@ mod tests {
     use super::*;
     use crate::tree::TreeNode;
     use crate::Value;
+    use alloc::string::ToString;
 
     fn sample_tree() -> TreeNode {
         let mut t = TreeNode::new("");
