@@ -103,29 +103,18 @@ jobs:
           path: build/storage-bench.json
           if-no-files-found: warn
 
-  build-iso:
-    # Build every ISO variant once and hand it to the QEMU jobs as an
-    # artifact. Variants differ only in HBI/BOOTFS feature env (selftest,
-    # plain, synthetic-key NVMe, EC/touchpad/win64 smokes), so each gate
-    # downloads the exact variant it expects and boots with
-    # HUESOS_SMOKE_SKIP_BUILD=1 (Makefile guard + ci-qemu-smoke.sh skip
-    # path). Every gate still runs; only the redundant rebuilds go away.
+  build-iso-selftest:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        variant:
-          - selftest-debug
-          - selftest-release
-          - plain-debug
-          - plain-release
-          - synth-debug
-          - synth-release
-          - ec-release
-          - touchpad-release
-          - win64-release
-          - win64-wifi-release
+        profile:
+          - debug
+          - release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install system dependencies
@@ -141,34 +130,213 @@ jobs:
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: huesos-ci-iso-${{ matrix.variant }}
-      - name: Build ISO variant (${{ matrix.variant }})
+          shared-key: huesos-ci-iso-selftest
+      - name: Build ISO (${{ matrix.profile }})
+        env:
+          CARGO_BUILD_JOBS: "1"
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          case "$PROFILE" in
+            debug) HUESOS_BOOT_SELFTEST=1 make iso PROFILE=debug ;;
+            release) HUESOS_BOOT_SELFTEST=1 make iso-release ;;
+            *) echo "unsupported profile: $PROFILE" >&2; exit 2 ;;
+          esac
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-selftest-${{ matrix.profile }}
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-synth:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - debug
+          - release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-synth
+      - name: Build ISO (${{ matrix.profile }})
+        env:
+          CARGO_BUILD_JOBS: "1"
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          VOLUME_KEY_HEX="$(python3 -c 'import re,pathlib; src=pathlib.Path("crates/huesos-hxfs/src/synthetic_key.rs").read_text(); body=src.split("pub const VOLUME_KEY: [u8; 32] = [")[1].split("];")[0]; print("".join(f"{int(x,16):02x}" for x in re.findall(r"0x[0-9a-fA-F]{2}", body)))')"
+          SYNTH="HUESOS_BOOT_SELFTEST=1 HUESOS_HXFS_SERVICE_FEATURES=synthetic-key HUESOS_ALLOW_INSECURE_BUILD_KEY=1 HUESOS_VOLUME_KEY_HEX=$VOLUME_KEY_HEX"
+          case "$PROFILE" in
+            debug) HUESOS_EXTRA_CMDLINE="init.timeout.storage=180" $SYNTH make iso PROFILE=debug ;;
+            release) $SYNTH make iso-release ;;
+            *) echo "unsupported profile: $PROFILE" >&2; exit 2 ;;
+          esac
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-synth-${{ matrix.profile }}
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-ec:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-ec
+      - name: Build ISO
         env:
           CARGO_BUILD_JOBS: "1"
         run: |
-          SYNTH_ENV="HUESOS_BOOT_SELFTEST=1 HUESOS_HXFS_SERVICE_FEATURES=synthetic-key HUESOS_ALLOW_INSECURE_BUILD_KEY=1 HUESOS_VOLUME_KEY_HEX=$(bash tools/hxfs-seed.sh --print-volume-key-hex)"
-          case "${{ matrix.variant }}" in
-            selftest-debug) HUESOS_BOOT_SELFTEST=1 make iso PROFILE=debug ;;
-            selftest-release) HUESOS_BOOT_SELFTEST=1 make iso-release ;;
-            plain-debug) make iso PROFILE=debug ;;
-            plain-release) make iso-release ;;
-            synth-debug) HUESOS_EXTRA_CMDLINE="init.timeout.storage=180" $SYNTH_ENV make iso PROFILE=debug ;;
-            synth-release) $SYNTH_ENV make iso-release ;;
-            ec-release) echo "ec_sim=1" > build/cmdline.txt; HUESOS_BOOT_SELFTEST=1 HUESOS_EC_SMOKE=1 make iso-release ;;
-            touchpad-release) HUESOS_BOOT_SELFTEST=1 HUESOS_TOUCHPAD_SMOKE=1 make iso-release ;;
-            win64-release) HUESOS_BOOT_SELFTEST=1 HUESOS_WIN64_SMOKE=1 make iso-release ;;
-            win64-wifi-release) HUESOS_BOOT_SELFTEST=1 HUESOS_WIN64_SMOKE=1 HUESOS_WIFI_SMOKE=1 make iso-release ;;
-            *) echo "unsupported variant: ${{ matrix.variant }}" >&2; exit 2 ;;
-          esac
-      - name: Upload ISO variant
+          mkdir -p build
+          echo "ec_sim=1" > build/cmdline.txt
+          HUESOS_BOOT_SELFTEST=1 HUESOS_EC_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: iso-${{ matrix.variant }}
+          name: iso-ec
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-touchpad:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-touchpad
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          mkdir -p build
+          echo "i2c_sim=1" > build/cmdline.txt
+          HUESOS_BOOT_SELFTEST=1 HUESOS_TOUCHPAD_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-touchpad
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-win64:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-win64
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          HUESOS_BOOT_SELFTEST=1 HUESOS_WIN64_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-win64
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-win64-wifi:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-win64-wifi
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          HUESOS_BOOT_SELFTEST=1 HUESOS_WIN64_SMOKE=1 HUESOS_WIFI_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-win64-wifi
           path: build/huesos.iso
           if-no-files-found: error
 
   qemu-boot:
-    needs: [build-iso]
+    needs: [build-iso-selftest]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -209,12 +377,13 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 20
+    needs: [build-iso-selftest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-selftest-debug
+          name: iso--selftest-debug
           path: build/
       - name: Install system dependencies
         run: |
@@ -248,12 +417,13 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 25
+    needs: [build-iso-selftest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-plain-release
+          name: iso--selftest-release
           path: build/
       - name: Install system dependencies
         run: |
@@ -374,12 +544,13 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-ec]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-ec-release
+          name: iso--ec
           path: build/
       - name: Install system dependencies
         run: |
@@ -401,6 +572,7 @@ jobs:
     # booting the prebuilt win64-release variant.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    needs: [build-iso-win64]
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     steps:
@@ -408,7 +580,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-win64-release
+          name: iso--win64
           path: build/
       - name: Install system dependencies
         run: |
@@ -435,6 +607,7 @@ jobs:
     # Wi-Fi/WDF fixture leg of the win64 host smoke (own ISO variant).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    needs: [build-iso-win64-wifi]
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     steps:
@@ -442,7 +615,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-win64-wifi-release
+          name: iso--win64-wifi
           path: build/
       - name: Install system dependencies
         run: |
@@ -477,12 +650,13 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-touchpad]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-touchpad-release
+          name: iso--touchpad
           path: build/
       - name: Install system dependencies
         run: |
@@ -522,6 +696,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 30
+    needs: [build-iso-selftest]
     strategy:
       fail-fast: false
       matrix:
@@ -532,7 +707,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-selftest-${{ matrix.profile }}
+          name: iso--selftest-${{ matrix.profile }}
           path: build/
       - name: Install system dependencies
         run: |
@@ -580,6 +755,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -590,7 +766,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-synth-release
+          name: iso--synth-release
           path: build/
       - name: Install system dependencies
         run: |
@@ -627,6 +803,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -637,7 +814,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-synth-release
+          name: iso--synth-release
           path: build/
       - name: Install system dependencies
         run: |
@@ -723,6 +900,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -732,7 +910,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-synth-${{ matrix.profile }}
+          name: iso--synth-${{ matrix.profile }}
           path: build/
       - name: Install system dependencies
         run: |
@@ -806,6 +984,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -816,7 +995,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-synth-release
+          name: iso--synth-release
           path: build/
       - name: Install system dependencies
         run: |
@@ -936,6 +1115,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 30
+    needs: [build-iso-selftest]
     strategy:
       fail-fast: false
       matrix:
@@ -945,7 +1125,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-selftest-${{ matrix.profile }}
+          name: iso--selftest-${{ matrix.profile }}
           path: build/
       - name: Install system dependencies
         run: |
@@ -978,6 +1158,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 30
+    needs: [build-iso-selftest]
     strategy:
       fail-fast: false
       matrix:
@@ -987,7 +1168,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-selftest-${{ matrix.profile }}
+          name: iso--selftest-${{ matrix.profile }}
           path: build/
       - name: Install system dependencies
         run: |
@@ -1021,6 +1202,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 35
+    needs: [build-iso-selftest]
     strategy:
       fail-fast: false
       matrix:
@@ -1030,7 +1212,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-selftest-${{ matrix.profile }}
+          name: iso--selftest-${{ matrix.profile }}
           path: build/
       - name: Install system dependencies
         run: |
@@ -1060,6 +1242,7 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 25
+    needs: [build-iso-selftest]
     strategy:
       fail-fast: false
       matrix:
@@ -1069,7 +1252,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-plain-${{ matrix.profile }}
+          name: iso--selftest-${{ matrix.profile }}
           path: build/
       - name: Install system dependencies
         run: |
@@ -1103,12 +1286,13 @@ jobs:
     env:
       HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 25
+    needs: [build-iso-selftest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-selftest-release
+          name: iso--selftest-release
           path: build/
       - name: Install system dependencies
         run: |
