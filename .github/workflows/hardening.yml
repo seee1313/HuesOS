@@ -209,6 +209,91 @@ jobs:
           path: build/huesos.iso
           if-no-files-found: error
 
+  build-iso-synth-shutdown:
+    # Synthetic-key image with HUESOS_TERMINAL_FEATURES=soak-shutdown baked in:
+    # the graceful-shutdown soak mode needs init to auto-trigger an orderly
+    # userspace shutdown, which is a build-time feature of the terminal.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-synth-shutdown
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          export HUESOS_BOOT_SELFTEST=1
+          export HUESOS_HXFS_SERVICE_FEATURES=synthetic-key
+          export HUESOS_TERMINAL_FEATURES=soak-shutdown
+          export HUESOS_ALLOW_INSECURE_BUILD_KEY=1
+          export HUESOS_VOLUME_KEY_HEX="$(python3 -c 'import re,pathlib; src=pathlib.Path("crates/huesos-hxfs/src/synthetic_key.rs").read_text(); body=src.split("pub const VOLUME_KEY: [u8; 32] = [")[1].split("];")[0]; print("".join(f"{int(x,16):02x}" for x in re.findall(r"0x[0-9a-fA-F]{2}", body)))')"
+          make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-synth-shutdown-release
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-synth-nokey:
+    # Synthetic-key service wiring WITHOUT the boot key blob: the no-TPM gate
+    # has to prove a plain volume mounts on a machine that holds no key at all.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - debug
+          - release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-synth-nokey
+      - name: Build ISO (${{ matrix.profile }})
+        env:
+          CARGO_BUILD_JOBS: "1"
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          export HUESOS_BOOT_SELFTEST=1
+          export HUESOS_HXFS_SERVICE_FEATURES=synthetic-key
+          case "$PROFILE" in
+            debug) make iso PROFILE=debug ;;
+            release) make iso-release ;;
+            *) echo "unsupported profile: $PROFILE" >&2; exit 2 ;;
+          esac
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-synth-nokey-${{ matrix.profile }}
+          path: build/huesos.iso
+          if-no-files-found: error
+
   build-iso-ec:
     # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
     # Building once here and downloading the artifact removes a full
@@ -470,6 +555,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-qemu-pci-mediation
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -860,7 +949,10 @@ jobs:
     # one. swtpm IS installed below on purpose: the gate must prove
     # the guest ignores it by configuration, not by its absence.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth-nokey]
     strategy:
       fail-fast: false
       matrix:
@@ -868,6 +960,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-nokey-${{ matrix.profile }}
+          path: build/
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -952,7 +1049,10 @@ jobs:
     # instead of a timeout kill, and requires the full shutdown
     # chain markers.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth-shutdown]
     strategy:
       fail-fast: false
       matrix:
@@ -960,6 +1060,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-shutdown-release
+          path: build/
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1036,7 +1141,10 @@ jobs:
     # 24 h CI job; the full 24 h run is an operator-triggered local
     # gate (scripts/soak-long.sh), documented in the roadmap.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 150
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -1044,6 +1152,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-release
+          path: build/
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

@@ -105,11 +105,22 @@ elif [[ "$inject" == "1" || "$inject" == "2" || "$inject" == "3" || "$inject" ==
     # store (marker: stage-f-wad-ok).
     seed_args+=(--seed-blob-file build/wad-header.bin)
 fi
-case "$profile" in
-    release) HUESOS_BOOT_SELFTEST=1 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" make iso-release >/tmp/huesos-nvme-soak-build.log ;;
-    debug) HUESOS_BOOT_SELFTEST=1 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" make iso PROFILE=debug >/tmp/huesos-nvme-soak-build.log ;;
-    *) echo "[soak] unsupported profile: $profile" >&2; exit 2 ;;
-esac
+# A prebuilt ISO (CI artifact from the matching build-iso variant) can be
+# reused instead of rebuilding here; the image is still required to exist, so
+# a missing artifact fails closed rather than silently booting something else.
+if [[ "${HUESOS_SMOKE_SKIP_BUILD:-0}" == "1" ]]; then
+    if [[ ! -f build/huesos.iso ]]; then
+        echo "HUESOS_SMOKE_SKIP_BUILD=1 but build/huesos.iso is missing" >&2
+        exit 2
+    fi
+    echo "[soak] reusing prebuilt build/huesos.iso (HUESOS_SMOKE_SKIP_BUILD=1)"
+else
+    case "$profile" in
+        release) HUESOS_BOOT_SELFTEST=1 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" make iso-release >/tmp/huesos-nvme-soak-build.log ;;
+        debug) HUESOS_BOOT_SELFTEST=1 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" make iso PROFILE=debug >/tmp/huesos-nvme-soak-build.log ;;
+        *) echo "[soak] unsupported profile: $profile" >&2; exit 2 ;;
+    esac
+fi
 
 # This script is a production-gate harness. It is intentionally conservative:
 # it records the command shape and validates storage markers when QEMU is
