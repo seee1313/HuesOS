@@ -209,6 +209,45 @@ jobs:
           path: build/huesos.iso
           if-no-files-found: error
 
+  build-iso-synth-shutdown:
+    # Synthetic-key image with HUESOS_TERMINAL_FEATURES=soak-shutdown baked in:
+    # the graceful-shutdown soak mode needs init to auto-trigger an orderly
+    # userspace shutdown, which is a build-time feature of the terminal.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-synth-shutdown
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          export HUESOS_BOOT_SELFTEST=1
+          export HUESOS_HXFS_SERVICE_FEATURES=synthetic-key
+          export HUESOS_TERMINAL_FEATURES=soak-shutdown
+          export HUESOS_ALLOW_INSECURE_BUILD_KEY=1
+          export HUESOS_VOLUME_KEY_HEX="$(python3 -c 'import re,pathlib; src=pathlib.Path("crates/huesos-hxfs/src/synthetic_key.rs").read_text(); body=src.split("pub const VOLUME_KEY: [u8; 32] = [")[1].split("];")[0]; print("".join(f"{int(x,16):02x}" for x in re.findall(r"0x[0-9a-fA-F]{2}", body)))')"
+          make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-synth-shutdown-release
+          path: build/huesos.iso
+          if-no-files-found: error
+
   build-iso-ec:
     # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
     # Building once here and downloading the artifact removes a full
@@ -467,9 +506,17 @@ jobs:
     # by DriverManager and a bounded self-test probe issued through the
     # channel by the ACPI manager; neither may publish an inventory.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-selftest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-selftest-release
+          path: build/
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -860,7 +907,10 @@ jobs:
     # one. swtpm IS installed below on purpose: the gate must prove
     # the guest ignores it by configuration, not by its absence.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -868,6 +918,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-${{ matrix.profile }}
+          path: build/
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -952,7 +1007,10 @@ jobs:
     # instead of a timeout kill, and requires the full shutdown
     # chain markers.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth-shutdown]
     strategy:
       fail-fast: false
       matrix:
@@ -960,6 +1018,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-shutdown-release
+          path: build/
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1036,7 +1099,10 @@ jobs:
     # 24 h CI job; the full 24 h run is an operator-triggered local
     # gate (scripts/soak-long.sh), documented in the roadmap.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 150
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -1044,6 +1110,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-release
+          path: build/
       - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1323,7 +1394,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [hbi-signature, smep-smap, key-broker-crash, tpm-sealed-key, secure-boot]
+        gate: [hbi-signature, smep-smap, key-broker-crash, secure-boot]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Cache cargo target
@@ -1358,6 +1429,49 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: verified-boot-${{ matrix.gate }}
+          path: ci-artifacts/
+          if-no-files-found: warn
+
+  verified-boot-tpm-sealed-key:
+    # TPM PCR7+PCR12 sealed-key gate. Its probe leg boots the plain
+    # synthetic-key image, so the prebuilt artifact stands in for that rebuild;
+    # the two sealed legs still build (the sealed module is generated here).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [build-iso-synth]
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-debug
+          path: build/
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-verified-boot-tpm
+      - name: TPM sealed-key success/mismatch smoke
+        env:
+          CARGO_BUILD_JOBS: "1"
+          ARTIFACT_DIR: ci-artifacts
+        run: bash scripts/ci-qemu-tpm-sealed-key-smoke.sh debug 240
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-boot-tpm-sealed-key
           path: ci-artifacts/
           if-no-files-found: warn
 

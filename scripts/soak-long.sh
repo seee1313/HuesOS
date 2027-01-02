@@ -24,6 +24,17 @@ for ((i = 1; i <= CYCLES; i++)); do
   echo "== long-soak pass $i/$CYCLES =="
   for mode in 1 4 3; do
     log="$LOG_DIR/pass${i}-mode${mode}.log"
+    # Modes 1 (GCM tag injection) and 4 (stress) boot the plain synthetic-key
+    # image, so a prebuilt artifact can stand in for the rebuild. Mode 3
+    # (graceful shutdown) needs HUESOS_TERMINAL_FEATURES=soak-shutdown baked in
+    # and therefore still builds its own image.
+    if [[ "$mode" == "3" ]]; then
+        # Mode 3 needs HUESOS_TERMINAL_FEATURES=soak-shutdown baked into the
+        # image, which no prebuilt artifact carries: always rebuild for it.
+        unset HUESOS_SMOKE_SKIP_BUILD
+    fi
+    # Modes 1 and 4 inherit HUESOS_SMOKE_SKIP_BUILD as-is: CI sets it (and
+    # downloads the matching artifact), a local run leaves it unset and builds.
     if bash scripts/ci-qemu-nvme-soak.sh "$PROFILE" 150 "$log" "$mode" >/tmp/long-soak-pass.out 2>&1; then
       echo "  pass $i mode $mode: OK"
       total=$((total + 1))

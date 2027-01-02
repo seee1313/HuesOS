@@ -84,9 +84,16 @@ if [[ "$profile" == "debug" ]]; then
 fi
 rm -f build/cmdline.txt
 printf '%s\n' "$base_cmdline" > build/cmdline.txt
-HUESOS_BOOT_SELFTEST=1 \
-HUESOS_HXFS_SERVICE_FEATURES=synthetic-key CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" \
-    make iso PROFILE="$profile"
+# Probe leg: only the plain synthetic-key image is needed, so a CI artifact
+# from the matching build-iso variant can stand in for a rebuild. The sealed
+# legs below still build (they embed a module generated at runtime).
+if [[ "${HUESOS_SMOKE_SKIP_BUILD:-0}" == "1" && -f build/huesos.iso ]]; then
+    echo "[tpm-smoke] reusing prebuilt build/huesos.iso for the probe leg"
+else
+    HUESOS_BOOT_SELFTEST=1 \
+    HUESOS_HXFS_SERVICE_FEATURES=synthetic-key CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" \
+        make iso PROFILE="$profile"
+fi
 swtpm_setup --tpmstate "$root/$state" --tpm2 >/dev/null
 start_qemu_tpm "$root/$work/probe.ctrl" "$work/probe.pid"
 run_guest "$root/$work/probe.ctrl" "$probe_log"
