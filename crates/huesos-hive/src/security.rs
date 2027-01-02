@@ -294,6 +294,12 @@ pub struct DirKeyRing<const N: usize> {
     len: usize,
 }
 
+impl<const N: usize> Default for DirKeyRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const N: usize> DirKeyRing<N> {
     pub const fn new() -> Self {
         Self {

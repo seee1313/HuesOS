@@ -203,7 +203,7 @@ mod hive_fuzz {
                 let commit_count = (rng.next() % 8) as u32;
                 buf[28..32].copy_from_slice(&commit_count.to_le_bytes());
                 // Half of those set FLAG_SIGNED_COMMITS (bit 2).
-                let flags = if case % 2 == 0 { 2 | 4 } else { 2 };
+                let flags: u32 = if case % 2 == 0 { 2 | 4 } else { 2 };
                 buf[12..16].copy_from_slice(&flags.to_le_bytes());
                 // Random snapshot offset/len in the first commit entry.
                 if len >= HEADER_LEN + COMMIT_SIZE {
