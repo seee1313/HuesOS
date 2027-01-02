@@ -84,6 +84,22 @@ pub fn decrypt(key: &[u8; KEY_LEN], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>> 
         .map_err(|_| HiveError::Crypto)
 }
 
+/// Decrypt `ct||tag` with an explicit 12-byte nonce (the nonce is supplied by
+/// the caller's discipline, not read from the blob — see
+/// `security::decrypt_sequenced`).
+#[cfg(feature = "crypto")]
+pub fn decrypt_with_nonce(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+    nonce: &[u8; NONCE_LEN],
+    blob: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    cipher
+        .decrypt(Nonce::from_slice(nonce), Payload { msg: blob, aad })
+        .map_err(|_| HiveError::Crypto)
+}
+
 /// Without the `crypto` feature, encryption is unavailable (fail closed).
 #[cfg(not(feature = "crypto"))]
 pub fn encrypt(_key: &[u8; KEY_LEN], _aad: &[u8], _plaintext: &[u8]) -> Result<Vec<u8>> {

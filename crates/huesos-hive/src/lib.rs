@@ -15,8 +15,8 @@ extern crate std;
 
 pub use hive_core::{
     blake2b, caps, commit, error, format, hex, reader, tree, unhex, value, writer, Commit,
-    DiffEntry, Header, HiveError, HiveFile, HiveImage, ReadError, Result, TreeNode, Value,
-    ValueView,
+    CommitSig, DiffEntry, Header, HiveError, HiveFile, HiveImage, ReadError, Result, TreeNode,
+    Value, ValueView,
 };
 #[cfg(feature = "compiler")]
 pub use hive_core::{hrl, json};
@@ -24,6 +24,8 @@ pub use hive_core::{hrl, json};
 pub use hive_reader::{for_each_value, MAX_WALK_DEPTH, MAX_WALK_PATH};
 
 pub mod crypto;
+#[cfg(feature = "crypto")]
+pub mod security;
 pub mod server;
 pub mod transport;
 

@@ -11,12 +11,15 @@ pub mod format;
 pub mod image;
 
 pub use format::{
-    fnv1a, CommitEntry, Header, NodeEntry, ReadError, ValueEntry, COMMIT_SIZE, FLAG_COMMIT_GRAPH,
-    FLAG_ENCRYPTED, HASH_LEN, HEADER_LEN, KEY_LEN, KIND_BOOL, KIND_BYTES, KIND_CAPS,
-    KIND_ENCRYPTED, KIND_HANDLE_REF, KIND_INT, KIND_STRING, MAGIC, NODE_ENCRYPTED, NODE_HAS_CAPS,
-    NODE_IS_DIR, NODE_SIZE, NONCE_LEN, NONE_U32, TAG_LEN, VALUE_ENCRYPTED, VALUE_SIZE, VERSION,
+    fnv1a, CommitEntry, CommitSig, Header, NodeEntry, ReadError, ValueEntry, COMMIT_SIZE,
+    FLAG_COMMIT_GRAPH, FLAG_ENCRYPTED, FLAG_SIGNED_COMMITS, HASH_LEN, HEADER_LEN, KEY_LEN,
+    KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_ENCRYPTED, KIND_HANDLE_REF, KIND_INT, KIND_STRING,
+    MAGIC, NODE_ENCRYPTED, NODE_HAS_CAPS, NODE_IS_DIR, NODE_SIZE, NONCE_LEN, NONE_U32,
+    SIG_ENTRY_LEN, SIG_LEN, TAG_LEN, VALUE_ENCRYPTED, VALUE_SIZE, VERSION,
 };
-pub use image::{for_each_value, HiveImage, ValueView, MAX_WALK_DEPTH, MAX_WALK_PATH};
+pub use image::{
+    for_each_value, locate_signature_section, HiveImage, ValueView, MAX_WALK_DEPTH, MAX_WALK_PATH,
+};
 
 #[cfg(test)]
 mod tests {

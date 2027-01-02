@@ -26,10 +26,15 @@ used to regenerate/check the shipped hives.
 | snapshot 1       |
 | ...              |
 +------------------+
+| signature section| OPTIONAL, only when FLAG_SIGNED_COMMITS is set:
+|                  | commit_count * 72 B (see below)
++------------------+
 ```
 
 All integers are little-endian. All offsets inside a snapshot are relative
-to the snapshot start.
+to the snapshot start. The optional trailing signature section is appended
+after the last snapshot; unsigned images are byte-identical to the historical
+v1 layout (see `docs/design/ADR_HIVE_SECURITY_V2.md`).
 
 ### Header (96 bytes)
 
@@ -66,6 +71,32 @@ to the snapshot start.
 timestamp_le64 || snapshot)[..32]`. Readers must verify the full chain and
 every Merkle root before trusting a file (`HiveFile::from_bytes` does;
 malformed files fail closed).
+
+### Signature section (optional, `FLAG_SIGNED_COMMITS`)
+
+Present only when header flag `FLAG_SIGNED_COMMITS` (`1 << 2`) is set. It is
+exactly `commit_count * 72` bytes at the very end of the file and must begin
+after the highest snapshot end in the commit table; truncation, a wrong entry
+count, or overlap with snapshot data is rejected (`CorruptGraph` /
+`OutOfBounds`). One entry (72 bytes):
+
+| Offset | Size | Field |
+|-------:|-----:|-------|
+| 0 | 8 | signer key id (`key_id`, little-endian tag) |
+| 8 | 64 | Ed25519 signature |
+
+The signed message is `hive-commit-sig-v1 || key_id_le64 || commit.hash`
+(58 bytes), domain-separated so a signature cannot be transplanted to another
+commit or another key id. Every commit, genesis included, carries one entry
+in commit order. `hive-reader` locates/decodes the section zero-alloc;
+`hive-core` stores it as opaque bytes (`HiveFile::signatures`,
+`attach_signatures`); the Ed25519 sign/verify itself lives in
+`huesos_hive::security` (`sign_chain`, `verify_chain`,
+`verify_chain_with_key`). Attached signatures are valid only for the exact
+commit list they cover: `commit()`/`restore_checkpoint()` clear them,
+`rollback()` keeps them, and `to_bytes` emits the section only when the
+lengths match. Rationale and lifecycle rules:
+[`docs/design/ADR_HIVE_SECURITY_V2.md`](design/ADR_HIVE_SECURITY_V2.md).
 
 ### Snapshot
 

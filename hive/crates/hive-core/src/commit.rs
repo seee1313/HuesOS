@@ -11,11 +11,33 @@ use alloc::vec::Vec;
 
 use crate::error::{HiveError, Result};
 use crate::format::{
-    CommitEntry, Header, COMMIT_SIZE, FLAG_COMMIT_GRAPH, HASH_LEN, HEADER_LEN, VERSION,
+    CommitEntry, CommitSig, Header, COMMIT_SIZE, FLAG_COMMIT_GRAPH, FLAG_SIGNED_COMMITS, HASH_LEN,
+    HEADER_LEN, SIG_ENTRY_LEN, VERSION,
 };
 use crate::tree::TreeNode;
 use crate::value::Value;
 use crate::writer::{decode_snapshot, encode_snapshot};
+use hive_reader::locate_signature_section;
+
+/// Decode a trailing signature section into per-commit entries.
+///
+/// The section length is a multiple of [`SIG_ENTRY_LEN`] by construction
+/// ([`locate_signature_section`]); every entry is bounds-checked so hostile
+/// input yields `Err` rather than a panic.
+fn decode_signature_section(section: &[u8]) -> Result<Vec<CommitSig>> {
+    if section.len() % SIG_ENTRY_LEN != 0 {
+        return Err(HiveError::CorruptGraph);
+    }
+    let count = section.len() / SIG_ENTRY_LEN;
+    let mut sigs = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = i * SIG_ENTRY_LEN;
+        let end = start + SIG_ENTRY_LEN;
+        let bytes = section.get(start..end).ok_or(HiveError::OutOfBounds)?;
+        sigs.push(CommitSig::decode(bytes)?);
+    }
+    Ok(sigs)
+}
 
 /// Compute a commit's domain-separated Blake2b-512/256 hash:
 /// `Blake2b("hive-commit-v1" || parent_hash || merkle_root || timestamp_le || snapshot)`.
@@ -63,11 +85,19 @@ pub struct HiveCheckpoint {
 }
 
 /// A mutable hive file carrying a validated DAG commit history.
+///
+/// `signatures` holds one Ed25519 [`CommitSig`] per commit, in commit order,
+/// when the file carries a trailing signature section. The invariant is
+/// structural: signatures are only valid for the exact commit list they were
+/// attached to, so every mutation that changes that list (`commit`,
+/// `restore_checkpoint`) clears them. Sign at persist time, verify at load
+/// time (see `huesos_hive::security`).
 #[derive(Debug, Clone)]
 pub struct HiveFile {
     pub commits: Vec<Commit>,
     pub head: usize,
     pub generation: u64,
+    signatures: Option<Vec<CommitSig>>,
 }
 
 impl Default for HiveFile {
@@ -82,6 +112,7 @@ impl HiveFile {
             commits: Vec::new(),
             head: 0,
             generation: 0,
+            signatures: None,
         }
     }
 
@@ -99,6 +130,8 @@ impl HiveFile {
         self.commits.truncate(cp.commit_len);
         self.head = cp.head;
         self.generation = cp.generation;
+        // The commit list shrank; signatures for the removed tail are void.
+        self.signatures = None;
     }
 
     /// Commit `tree` on top of the current `HEAD` (creating a DAG branch if
@@ -135,6 +168,9 @@ impl HiveFile {
         });
         self.head = self.commits.len() - 1;
         self.generation = self.generation.wrapping_add(1);
+        // A fresh commit has no signature yet; attached signatures described
+        // the previous commit list and must be re-applied at persist time.
+        self.signatures = None;
         hash
     }
 
@@ -173,6 +209,30 @@ impl HiveFile {
         }
         let parent_hash = cur.parent_hash;
         self.rollback(&parent_hash)
+    }
+
+    /// Attach one signature per commit, in commit order.
+    ///
+    /// Rejects a length mismatch with [`HiveError::CorruptGraph`]: a signed
+    /// image always carries exactly `commit_count` entries, so a partial set
+    /// would be unverifiable. Signing itself lives in `huesos_hive::security`
+    /// (this crate stays dependency-free and treats signatures as opaque bytes).
+    pub fn attach_signatures(&mut self, sigs: Vec<CommitSig>) -> Result<()> {
+        if sigs.len() != self.commits.len() {
+            return Err(HiveError::CorruptGraph);
+        }
+        self.signatures = Some(sigs);
+        Ok(())
+    }
+
+    /// The attached signature section, if any (empty slice for an empty hive).
+    pub fn signatures(&self) -> Option<&[CommitSig]> {
+        self.signatures.as_deref()
+    }
+
+    /// Drop attached signatures; the next `to_bytes` emits an unsigned image.
+    pub fn clear_signatures(&mut self) {
+        self.signatures = None;
     }
 
     /// Walk ancestors from `HEAD` back to genesis (newest first).
@@ -250,9 +310,18 @@ impl HiveFile {
             total_snap += c.snapshot.len();
         }
         let head = self.head_commit();
+        // Signatures are emitted only when they cover the whole commit list
+        // (the structural invariant from `attach_signatures`); anything else
+        // serializes as a plain unsigned v1 image.
+        let sigs = self.signatures.as_deref().filter(|s| s.len() == self.commits.len());
+        let mut flags = FLAG_COMMIT_GRAPH;
+        if sigs.is_some() {
+            flags |= FLAG_SIGNED_COMMITS;
+        }
+        let sig_bytes = sigs.map_or(0, |s| s.len() * SIG_ENTRY_LEN);
         let hdr = Header {
             version: VERSION,
-            flags: FLAG_COMMIT_GRAPH,
+            flags,
             node_count: head.map(|c| c.node_count).unwrap_or(0),
             value_count: head.map(|c| c.value_count).unwrap_or(0),
             commit_count: self.commits.len() as u32,
@@ -265,7 +334,7 @@ impl HiveFile {
             timestamp: head.map(|c| c.timestamp).unwrap_or(0),
             merkle_root: head.map(|c| c.merkle_root).unwrap_or([0u8; HASH_LEN]),
         };
-        let mut out = Vec::with_capacity(HEADER_LEN + table_len + total_snap);
+        let mut out = Vec::with_capacity(HEADER_LEN + table_len + total_snap + sig_bytes);
         let mut hbuf = [0u8; HEADER_LEN];
         hdr.encode(&mut hbuf);
         out.extend_from_slice(&hbuf);
@@ -276,6 +345,13 @@ impl HiveFile {
         }
         for c in &self.commits {
             out.extend_from_slice(&c.snapshot);
+        }
+        if let Some(sigs) = sigs {
+            for sig in sigs {
+                let mut sbuf = [0u8; SIG_ENTRY_LEN];
+                sig.encode(&mut sbuf);
+                out.extend_from_slice(&sbuf);
+            }
         }
         out
     }
@@ -291,10 +367,15 @@ impl HiveFile {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let hdr = Header::decode(data)?;
         if hdr.commit_count == 0 {
+            let signatures = match locate_signature_section(data, &hdr)? {
+                Some(section) => Some(decode_signature_section(section)?),
+                None => None,
+            };
             return Ok(Self {
                 commits: Vec::new(),
                 head: 0,
                 generation: hdr.generation,
+                signatures,
             });
         }
         if hdr.head_commit >= hdr.commit_count {
@@ -376,10 +457,16 @@ impl HiveFile {
             return Err(HiveError::CorruptGraph);
         }
 
+        let signatures = match locate_signature_section(data, &hdr)? {
+            Some(section) => Some(decode_signature_section(section)?),
+            None => None,
+        };
+
         Ok(Self {
             commits,
             head,
             generation: hdr.generation,
+            signatures,
         })
     }
 }
