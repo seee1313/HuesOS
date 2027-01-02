@@ -88,8 +88,13 @@ pub fn locate_signature_section<'a>(
         return Ok(None);
     }
     let commit_count = header.commit_count as usize;
-    let sig_len = commit_count.checked_mul(SIG_ENTRY_LEN).ok_or(ReadError::OutOfBounds)?;
-    let sig_off = data.len().checked_sub(sig_len).ok_or(ReadError::OutOfBounds)?;
+    let sig_len = commit_count
+        .checked_mul(SIG_ENTRY_LEN)
+        .ok_or(ReadError::OutOfBounds)?;
+    let sig_off = data
+        .len()
+        .checked_sub(sig_len)
+        .ok_or(ReadError::OutOfBounds)?;
     let table_entries = match commit_count.checked_mul(COMMIT_SIZE) {
         Some(v) => v,
         None => return Err(ReadError::OutOfBounds),
@@ -245,8 +250,12 @@ impl<'a> HiveImage<'a> {
     /// [`ReadError::OutOfBounds`] when `idx` is past the section.
     pub fn commit_sig(&self, idx: u32) -> Result<CommitSig, ReadError> {
         let section = self.sig_section.ok_or(ReadError::NotFound)?;
-        let start = (idx as usize).checked_mul(SIG_ENTRY_LEN).ok_or(ReadError::OutOfBounds)?;
-        let end = start.checked_add(SIG_ENTRY_LEN).ok_or(ReadError::OutOfBounds)?;
+        let start = (idx as usize)
+            .checked_mul(SIG_ENTRY_LEN)
+            .ok_or(ReadError::OutOfBounds)?;
+        let end = start
+            .checked_add(SIG_ENTRY_LEN)
+            .ok_or(ReadError::OutOfBounds)?;
         let bytes = section.get(start..end).ok_or(ReadError::OutOfBounds)?;
         CommitSig::decode(bytes)
     }

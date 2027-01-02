@@ -313,7 +313,10 @@ impl HiveFile {
         // Signatures are emitted only when they cover the whole commit list
         // (the structural invariant from `attach_signatures`); anything else
         // serializes as a plain unsigned v1 image.
-        let sigs = self.signatures.as_deref().filter(|s| s.len() == self.commits.len());
+        let sigs = self
+            .signatures
+            .as_deref()
+            .filter(|s| s.len() == self.commits.len());
         let mut flags = FLAG_COMMIT_GRAPH;
         if sigs.is_some() {
             flags |= FLAG_SIGNED_COMMITS;

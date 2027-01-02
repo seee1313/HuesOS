@@ -30,6 +30,14 @@ pub const KEY_LEN: usize = 32;
 pub const FLAG_ENCRYPTED: u32 = 1 << 0;
 /// Commit graph present (always set in v1).
 pub const FLAG_COMMIT_GRAPH: u32 = 1 << 1;
+/// Trailing Ed25519 signature section present: one [`CommitSig`] per commit,
+/// appended after the last snapshot. Unsigned v1 images keep this bit clear
+/// and stay byte-identical to the historical layout.
+pub const FLAG_SIGNED_COMMITS: u32 = 1 << 2;
+/// Ed25519 signature length in bytes.
+pub const SIG_LEN: usize = 64;
+/// On-disk size of one signature entry: `key_id: u64 LE || signature: [u8; 64]`.
+pub const SIG_ENTRY_LEN: usize = 8 + SIG_LEN;
 
 /// Node flags.
 pub const NODE_IS_DIR: u16 = 1 << 0;

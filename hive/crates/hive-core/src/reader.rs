@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::error::{HiveError, Result};
 use crate::format::{
-    Header, KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_ENCRYPTED, KIND_HANDLE_REF, KIND_INT,
+    CommitSig, Header, KIND_BOOL, KIND_BYTES, KIND_CAPS, KIND_ENCRYPTED, KIND_HANDLE_REF, KIND_INT,
     KIND_STRING,
 };
 use crate::value::Value;
@@ -34,6 +34,21 @@ impl<'a> HiveImage<'a> {
 
     pub fn generation(&self) -> u64 {
         self.inner.generation()
+    }
+
+    /// Trailing signature section bytes, when `FLAG_SIGNED_COMMITS` is set.
+    pub fn signature_section(&self) -> Option<&'a [u8]> {
+        self.inner.signature_section()
+    }
+
+    /// Number of signature entries in the trailing section (0 when unsigned).
+    pub fn sig_count(&self) -> u32 {
+        self.inner.sig_count()
+    }
+
+    /// Decode the `idx`-th commit signature from the trailing section.
+    pub fn commit_sig(&self, idx: u32) -> Result<CommitSig> {
+        Ok(self.inner.commit_sig(idx)?)
     }
 
     /// Zero-heap borrowed string lookup.

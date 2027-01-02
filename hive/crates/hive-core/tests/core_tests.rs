@@ -263,7 +263,9 @@ fn json_rejects_excessive_nesting() {
 // Signed commit graph: trailing signature section (FLAG_SIGNED_COMMITS).
 // ---------------------------------------------------------------------------
 
-use hive_core::format::{CommitSig, FLAG_COMMIT_GRAPH, FLAG_SIGNED_COMMITS, SIG_ENTRY_LEN, SIG_LEN};
+use hive_core::format::{
+    CommitSig, FLAG_COMMIT_GRAPH, FLAG_SIGNED_COMMITS, SIG_ENTRY_LEN, SIG_LEN,
+};
 
 fn dummy_sigs(count: usize) -> Vec<CommitSig> {
     let mut sigs = Vec::with_capacity(count);
@@ -354,9 +356,15 @@ fn attach_signatures_requires_one_per_commit() {
     let mut f = HiveFile::new();
     f.commit(sample_tree(), 10, "genesis");
     f.commit(sample_tree(), 20, "second");
-    assert_eq!(f.attach_signatures(dummy_sigs(1)), Err(HiveError::CorruptGraph));
+    assert_eq!(
+        f.attach_signatures(dummy_sigs(1)),
+        Err(HiveError::CorruptGraph)
+    );
     assert!(f.signatures().is_none());
-    assert_eq!(f.attach_signatures(dummy_sigs(3)), Err(HiveError::CorruptGraph));
+    assert_eq!(
+        f.attach_signatures(dummy_sigs(3)),
+        Err(HiveError::CorruptGraph)
+    );
     assert!(f.signatures().is_none());
 }
 
