@@ -13,9 +13,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  static-safety:
+  static-checks:
+    # Split of the former static-safety job: formatting/safety/lock gates,
+    # clippy and the RustSec audit run in parallel with host-tests and
+    # storage-gates so a compile/format error surfaces in minutes instead of
+    # at the end of a serial 20-minute job. All three share the cargo cache.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain
@@ -23,10 +27,10 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,rustfmt,clippy,llvm-tools-preview
           rustup default nightly-2026-03-01
-      - name: Cache cargo target (host tests only)
+      - name: Cache cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: huesos-ci-target-static
+          shared-key: huesos-ci-huesos-ci-static
       - name: Enforce safety, lock, alloc-free and formatting policies
         run: make audit-check
       - name: Clippy
@@ -39,17 +43,44 @@ jobs:
         run: |
           cargo install cargo-audit --locked --version 0.22.2
           cargo audit --deny warnings
+
+  host-tests:
+    # Host unit suites + the uACPI userspace C shims under ASan/UBSan.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,rustfmt,clippy,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-static
       - name: Host tests
         env:
           CARGO_BUILD_JOBS: "2"
         run: make test
-      # Runs the complete AP-3 uACPI userspace C source set plus the shim
-      # (namespace init, EC region handler, battery/thermal collection)
-      # under ASan/UBSan against a synthetic AML corpus. This gate caught
-      # the 2026-12-24 "battery in tables but acpi -b finds nothing" class of
-      # bugs and must stay wired into CI.
       - name: uACPI runtime C shims (ASan/UBSan corpus)
         run: bash scripts/test-uacpi-runtime.sh
+
+  storage-gates:
+    # HxFS feature matrix, image/migration gates and the benchmark regression.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,rustfmt,clippy,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-static
       - name: Hxfs production feature matrix
         env:
           CARGO_BUILD_JOBS: "2"
@@ -62,10 +93,6 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "2"
         run: make migration-check
-      # Stage E.4: the deterministic half of the report must match the
-      # committed baseline byte for byte; the timing half is compared
-      # against a second run in this same job, so runner-to-runner
-      # variance cannot fail the gate.
       - name: Storage benchmark regression gate
         run: make bench-check
       - name: Upload benchmark report
@@ -76,18 +103,18 @@ jobs:
           path: build/storage-bench.json
           if-no-files-found: warn
 
-  build-iso:
-    # Build the plain selftest ISO once per profile and hand it to the
-    # qemu-boot matrix. All 8 boot jobs used to rebuild the identical
-    # image from scratch (~10 min of cargo each); they now download the
-    # artifact and boot it with HUESOS_SMOKE_SKIP_BUILD=1 (the skip path
-    # ci-qemu-smoke.sh already supported). Gates keep running unchanged.
+  build-iso-selftest:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        profile: [debug, release]
+        profile:
+          - debug
+          - release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install system dependencies
@@ -100,24 +127,221 @@ jobs:
           rustup toolchain install nightly-2026-03-01 --profile minimal \
             --component rust-src,llvm-tools-preview
           rustup default nightly-2026-03-01
-      - name: Build selftest ISO (${{ matrix.profile }})
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-selftest
+      - name: Build ISO (${{ matrix.profile }})
+        env:
+          CARGO_BUILD_JOBS: "1"
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          case "$PROFILE" in
+            debug) HUESOS_BOOT_SELFTEST=1 make iso PROFILE=debug ;;
+            release) HUESOS_BOOT_SELFTEST=1 make iso-release ;;
+            *) echo "unsupported profile: $PROFILE" >&2; exit 2 ;;
+          esac
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-selftest-${{ matrix.profile }}
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-synth:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - debug
+          - release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-synth
+      - name: Build ISO (${{ matrix.profile }})
+        env:
+          CARGO_BUILD_JOBS: "1"
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          # Synthetic volume key: same constant the seed tool prints, read
+          # straight from the source so the ISO and the seeded volume agree
+          # without compiling a host tool inside the matrix.
+          export HUESOS_BOOT_SELFTEST=1
+          export HUESOS_HXFS_SERVICE_FEATURES=synthetic-key
+          export HUESOS_ALLOW_INSECURE_BUILD_KEY=1
+          export HUESOS_VOLUME_KEY_HEX="$(python3 -c 'import re,pathlib; src=pathlib.Path("crates/huesos-hxfs/src/synthetic_key.rs").read_text(); body=src.split("pub const VOLUME_KEY: [u8; 32] = [")[1].split("];")[0]; print("".join(f"{int(x,16):02x}" for x in re.findall(r"0x[0-9a-fA-F]{2}", body)))')"
+          case "$PROFILE" in
+            debug) export HUESOS_EXTRA_CMDLINE="init.timeout.storage=180"; make iso PROFILE=debug ;;
+            release) make iso-release ;;
+            *) echo "unsupported profile: $PROFILE" >&2; exit 2 ;;
+          esac
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-synth-${{ matrix.profile }}
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-ec:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-ec
+      - name: Build ISO
         env:
           CARGO_BUILD_JOBS: "1"
         run: |
-          case "${{ matrix.profile }}" in
-            debug) HUESOS_BOOT_SELFTEST=1 make iso PROFILE=debug ;;
-            release) HUESOS_BOOT_SELFTEST=1 make iso-release ;;
-            *) echo "unsupported profile: ${{ matrix.profile }}" >&2; exit 2 ;;
-          esac
-      - name: Upload selftest ISO
+          mkdir -p build
+          echo "ec_sim=1" > build/cmdline.txt
+          HUESOS_BOOT_SELFTEST=1 HUESOS_EC_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: iso-boot-${{ matrix.profile }}
+          name: iso-ec
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-touchpad:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-touchpad
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          mkdir -p build
+          echo "i2c_sim=1" > build/cmdline.txt
+          HUESOS_BOOT_SELFTEST=1 HUESOS_TOUCHPAD_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-touchpad
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-win64:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-win64
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          HUESOS_BOOT_SELFTEST=1 HUESOS_WIN64_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-win64
+          path: build/huesos.iso
+          if-no-files-found: error
+
+  build-iso-win64-wifi:
+    # Prebuilt ISO variant(s) consumed by the QEMU jobs that boot them.
+    # Building once here and downloading the artifact removes a full
+    # `make iso` (~10 min) from every consumer job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-iso-win64-wifi
+      - name: Build ISO
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          HUESOS_BOOT_SELFTEST=1 HUESOS_WIN64_SMOKE=1 HUESOS_WIN64_WIFI_SMOKE=1 make iso-release
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-win64-wifi
           path: build/huesos.iso
           if-no-files-found: error
 
   qemu-boot:
-    needs: [build-iso]
+    needs: [build-iso-selftest]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -135,7 +359,7 @@ jobs:
       - name: Download prebuilt ISO
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: iso-boot-${{ matrix.profile }}
+          name: iso-selftest-${{ matrix.profile }}
           path: build/
       - name: Boot QEMU
         env:
@@ -155,9 +379,17 @@ jobs:
     # Inject an actual PS/2 edge interrupt after route binding and prove that
     # its packet crosses the IOAPIC/IDT/kernel bridge into a userspace Port.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 20
+    needs: [build-iso-selftest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-selftest-debug
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -190,6 +422,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-power-transition
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -225,6 +461,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-pci-mediation
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -264,6 +504,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-acpi-restart
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -298,9 +542,17 @@ jobs:
     # (unauthorized write / read-without-data / unknown command) that
     # must each land in the model's violation ledger.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-ec]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-ec
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -317,17 +569,20 @@ jobs:
         run: bash scripts/ci-qemu-ec-sim.sh release 2 180
 
   qemu-win64-host:
-    # Minimal-real driver-host-win64 smoke: init spawns a loopback parent
-    # and driver-manager spawns a real-bridge parent (pci-manager leases
-    # a dedicated e1000e MMIO window; net-service answers the synthetic
-    # ARP probe over a win64 uplink). The parent/guest process-jump runs
-    # a synthetic clean-room .sys through the win-sys SandboxRuntime and
-    # must report WIN64_HOST_PASS (graceful bugcheck journal extraction
-    # + hard-#PF guest containment) in both modes.
+    # Minimal-real driver-host-win64 smoke (loopback + real-bridge parent),
+    # booting the prebuilt win64-release variant.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    needs: [build-iso-win64]
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-win64
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -342,23 +597,48 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-qemu-win64-host-smoke.sh release 2 240
-      - name: QEMU win64-host Wi-Fi/WDF fixture smoke
-        env:
-          HUESOS_WIFI_SMOKE: "1"
-        run: bash scripts/ci-qemu-win64-host-smoke.sh release 2 240
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: qemu-win64-host-release-smp2
           path: ci-artifacts/
+
+  qemu-win64-wifi:
+    # Wi-Fi/WDF fixture leg of the win64 host smoke (own ISO variant).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [build-iso-win64-wifi]
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-win64-wifi
+          path: build/
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            gcc g++ xorriso qemu-system-x86 swtpm swtpm-tools
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-03-01 --profile minimal \
+            --component rust-src,llvm-tools-preview
+          rustup default nightly-2026-03-01
+      - name: QEMU win64-host Wi-Fi/WDF fixture smoke
+        env:
+          CARGO_BUILD_JOBS: "1"
+          HUESOS_WIFI_SMOKE: "1"
+        run: bash scripts/ci-qemu-win64-host-smoke.sh release 2 240
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: qemu-ec-sim-release-smp2
+          name: qemu-win64-wifi-release-smp2
           path: ci-artifacts/
-          if-no-files-found: warn
 
   qemu-i2c-hid-smoke:
     # Synthetic I2C-HID touchpad boot smoke. The kernel PIO loopback
@@ -368,9 +648,17 @@ jobs:
     # over the IoPort syscalls (descriptor, RESET, SET_POWER, input
     # report) and must observe the synthetic contact at x=512 y=768.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-touchpad]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-touchpad
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -406,7 +694,10 @@ jobs:
     # green. The default 120 s timeout is generous for the bring-up
     # path; the soak variant uses a longer wall clock.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 30
+    needs: [build-iso-selftest]
     strategy:
       fail-fast: false
       matrix:
@@ -414,6 +705,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-selftest-${{ matrix.profile }}
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -457,7 +753,10 @@ jobs:
     # The 4th soak argument switches injection mode; the default
     # qemu-nvme-boot job keeps the plain-volume path.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -465,6 +764,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-release
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -497,7 +801,10 @@ jobs:
     # (not a panic), extent-bad-marked, plus the Stage C reliability
     # probes (scrub complete / fsck clean / quota-enforced-ok).
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 40
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -505,6 +812,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-release
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -547,6 +859,10 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-nvme-notpm
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -582,13 +898,21 @@ jobs:
     # "It booted" is not the pass condition: fsck findings after a
     # power cut mean the committed state was not crash-consistent.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
         profile: [debug, release]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-${{ matrix.profile }}
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -627,6 +951,10 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-nvme-shutdown
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -654,7 +982,10 @@ jobs:
     # Stress soak: encrypted volume, 16 MiB file + repeated
     # write/read cycles for sustained NVMe/page-cache load.
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 45
+    needs: [build-iso-synth]
     strategy:
       fail-fast: false
       matrix:
@@ -662,6 +993,11 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-synth-release
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -699,6 +1035,10 @@ jobs:
         cpus: [2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-soak-long
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -732,6 +1072,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-storage-off
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -776,6 +1120,10 @@ jobs:
         profile: [debug, release]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-extable
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -811,6 +1159,10 @@ jobs:
         profile: [debug, release]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-irq-level
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -847,6 +1199,10 @@ jobs:
         profile: [debug, release]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-qemu-iommu-vtd
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -872,13 +1228,21 @@ jobs:
 
   qemu-usb-xhci:
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 25
+    needs: [build-iso-selftest]
     strategy:
       fail-fast: false
       matrix:
         profile: [debug, release]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-selftest-${{ matrix.profile }}
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -908,9 +1272,17 @@ jobs:
 
   qemu-e1000e-pcid:
     runs-on: ubuntu-24.04
+    env:
+      HUESOS_SMOKE_SKIP_BUILD: "1"
     timeout-minutes: 25
+    needs: [build-iso-selftest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download prebuilt ISO
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: iso-selftest-release
+          path: build/
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -945,6 +1317,10 @@ jobs:
         gate: [hbi-signature, smep-smap, key-broker-crash, tpm-sealed-key, secure-boot]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-verified-boot
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -985,6 +1361,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: huesos-ci-huesos-ci-windows-build
       - name: Install Rust toolchain
         run: |
           rustup toolchain install nightly-2026-03-01 --profile minimal --component rust-src,llvm-tools-preview
