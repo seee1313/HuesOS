@@ -307,8 +307,20 @@ mod tests {
     }
 
     #[test]
-    fn invalid_public_key_is_rejected() {
-        assert!(Ed25519Verifier::new(1, &[0xff; 32]).is_none());
+    fn verifier_from_a_different_key_rejects_signatures() {
+        let signer = Ed25519Signer::from_seed(&seed(0x44), 2);
+        let other = Ed25519Signer::from_seed(&seed(0x45), 2);
+        let msg = commit_sig_message(2, &[9u8; 32]);
+        let Some(sig) = signer.sign(&msg) else {
+            assert!(false, "signer produced no signature");
+            return;
+        };
+        let pubkey = other.verifying_key();
+        let Some(verifier) = Ed25519Verifier::new(2, &pubkey) else {
+            assert!(false, "a valid Ed25519 public key must be accepted");
+            return;
+        };
+        assert!(!verifier.verify(2, &msg, &sig));
     }
 
     #[test]
