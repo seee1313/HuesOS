@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hive_core::server::{RegistryServer, MAX_LINE_BYTES};
+use hive_core::signer::{sign_all, verify_all, ChainReport, CommitSigner, CommitVerifier};
 use hive_core::transport::{is_mutating, Endpoint};
 use hive_core::HiveFile;
 
@@ -186,19 +187,93 @@ fn is_would_block(e: &io::Error) -> bool {
     )
 }
 
+/// Optional signing/verification keys for a daemon.
+///
+/// Passing a `signer` makes every successful mutation persist as a signed
+/// image; passing a `verifier` makes startup fail closed when the stored
+/// image carries a signature section that does not verify.
+pub struct DaemonKeys {
+    signer: Box<dyn CommitSigner + Send>,
+    verifier: Box<dyn CommitVerifier + Send>,
+}
+
+impl DaemonKeys {
+    pub fn new(
+        signer: Box<dyn CommitSigner + Send>,
+        verifier: Box<dyn CommitVerifier + Send>,
+    ) -> Self {
+        Self { signer, verifier }
+    }
+}
+
 /// Shared daemon state protected by a mutex.
 pub struct SharedDaemon {
     server: RegistryServer,
     hive_path: PathBuf,
     senders: Vec<(u64, Sender<String>)>,
+    signer: Option<Box<dyn CommitSigner + Send>>,
+    verifier: Option<Box<dyn CommitVerifier + Send>>,
 }
 
 impl SharedDaemon {
     pub fn new(hive: HiveFile, hive_path: PathBuf) -> Self {
+        Self::new_with_keys(hive, hive_path, None)
+    }
+
+    /// Build a daemon state with optional signing/verification keys.
+    pub fn new_with_keys(hive: HiveFile, hive_path: PathBuf, keys: Option<DaemonKeys>) -> Self {
+        let (signer, verifier) = match keys {
+            Some(k) => (Some(k.signer), Some(k.verifier)),
+            None => (None, None),
+        };
         Self {
             server: RegistryServer::new(hive),
             hive_path,
             senders: Vec::new(),
+            signer,
+            verifier,
+        }
+    }
+
+    /// Verify the loaded image's signature section, when one is attached.
+    ///
+    /// Fail closed: a signed image that does not verify (or that arrives
+    /// without any verifier) is refused rather than served.
+    pub fn verify_loaded(&self) -> core::result::Result<ChainReport, String> {
+        let has_sigs = self.server.hive.signatures().is_some();
+        let Some(verifier) = self.verifier.as_ref() else {
+            return if has_sigs {
+                Err("signed hive image but no verification key configured".to_string())
+            } else {
+                Ok(ChainReport {
+                    total: 0,
+                    verified: 0,
+                    failed_at: None,
+                })
+            };
+        };
+        match verify_all(&self.server.hive, verifier.as_ref()) {
+            Ok(report) => {
+                if report.ok() {
+                    Ok(report)
+                } else {
+                    Err(match report.failed_at {
+                        Some(idx) => format!("signature verification failed at commit {idx}"),
+                        None => "signature section length mismatch".to_string(),
+                    })
+                }
+            }
+            Err(e) => {
+                if !has_sigs {
+                    Ok(ChainReport {
+                        total: 0,
+                        verified: 0,
+                        failed_at: None,
+                    })
+                } else {
+                    Err(format!("signature section unusable: {e}"))
+                }
+            }
         }
     }
 
@@ -225,6 +300,20 @@ impl SharedDaemon {
         };
         let reply = self.server.handle_line(conn_id, line, now_ts());
         if mutating && reply.starts_with("OK ") {
+            // Sign the fresh commit chain before it hits disk: a signed image
+            // is the only thing this daemon ever persists while a signer is
+            // configured, so an unsigned on-disk hive always means "written
+            // before signing was enabled" rather than a partial write.
+            if let Some(signer) = self.signer.as_ref() {
+                if let Err(e) = sign_all(&mut self.server.hive, signer.as_ref()) {
+                    eprintln!("[hived] commit signing failed: {e}");
+                    if let Some(snapshot) = cp.as_ref() {
+                        self.server.hive.restore_checkpoint(snapshot.clone());
+                    }
+                    self.server.clear_notifications();
+                    return "ERR persist-failed".to_string();
+                }
+            }
             let bytes = self.server.hive.to_bytes();
             if let Err(e) = atomic_write(&self.hive_path, &bytes) {
                 eprintln!(
@@ -344,10 +433,33 @@ pub fn serve_unix_path(
     Ok(())
 }
 
-/// Run `hived` for the specified endpoint until terminated.
+/// Run `hived` for the specified endpoint until terminated (unsigned mode).
 pub fn run_daemon(hive_path: &Path, endpoint: &Endpoint, create: bool) -> io::Result<()> {
+    run_daemon_with(hive_path, endpoint, create, None)
+}
+
+/// Run `hived` with optional signing/verification keys.
+///
+/// The loaded image is verified before the listener starts: a signed image
+/// that fails verification (or that arrives without a verifier) is refused
+/// with [`io::ErrorKind::InvalidData`] instead of being served.
+pub fn run_daemon_with(
+    hive_path: &Path,
+    endpoint: &Endpoint,
+    create: bool,
+    keys: Option<DaemonKeys>,
+) -> io::Result<()> {
     let hive = load_or_create_hive(hive_path, create)?;
-    let state = Arc::new(Mutex::new(SharedDaemon::new(hive, hive_path.to_path_buf())));
+    let state = Arc::new(Mutex::new(SharedDaemon::new_with_keys(
+        hive,
+        hive_path.to_path_buf(),
+        keys,
+    )));
+    if let Ok(g) = state.lock() {
+        if let Err(reason) = g.verify_loaded() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        }
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
     match endpoint {
         Endpoint::Tcp(addr) => {

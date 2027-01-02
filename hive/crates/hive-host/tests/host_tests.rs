@@ -11,9 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hive_core::blake2b::blake2b512;
 use hive_core::server::MAX_LINE_BYTES;
+use hive_core::signer::{sign_all, verify_all, CommitSigner, CommitVerifier, SIG_MSG_LEN};
 use hive_core::HiveFile;
-use hive_host::{atomic_write, read_line_bounded, serve_tcp_listener, LineRead, SharedDaemon};
+use hive_host::{
+    atomic_write, read_line_bounded, serve_tcp_listener, DaemonKeys, LineRead, SharedDaemon,
+};
 
 fn unique_tmp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -284,4 +288,199 @@ fn unix_socket_uses_0600_permissions() {
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Test-only signer: a keyed BLAKE2b-512 MAC over the domain-separated
+/// message. The `hive/` subtree has no crypto dependency, so the host tests
+/// exercise the signing plumbing with this instead of Ed25519 (which is
+/// covered in `huesos-hive`).
+struct MacSigner {
+    key: [u8; 32],
+    key_id: u64,
+}
+
+impl MacSigner {
+    fn mac(&self, message: &[u8]) -> [u8; 64] {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&self.key);
+        buf.extend_from_slice(message);
+        blake2b512(&buf)
+    }
+}
+
+impl CommitSigner for MacSigner {
+    fn key_id(&self) -> u64 {
+        self.key_id
+    }
+
+    fn sign(&self, message: &[u8; SIG_MSG_LEN]) -> Option<[u8; 64]> {
+        Some(self.mac(message))
+    }
+}
+
+struct MacVerifier {
+    key: [u8; 32],
+    key_id: u64,
+}
+
+impl MacVerifier {
+    fn mac(&self, message: &[u8]) -> [u8; 64] {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&self.key);
+        buf.extend_from_slice(message);
+        blake2b512(&buf)
+    }
+}
+
+impl CommitVerifier for MacVerifier {
+    fn verify(&self, key_id: u64, message: &[u8; SIG_MSG_LEN], signature: &[u8; 64]) -> bool {
+        key_id == self.key_id && self.mac(message) == *signature
+    }
+}
+
+fn test_keys(key_id: u64) -> DaemonKeys {
+    let key = [0x5au8; 32];
+    DaemonKeys::new(
+        Box::new(MacSigner { key, key_id }),
+        Box::new(MacVerifier { key, key_id }),
+    )
+}
+
+fn signed_image_bytes() -> Vec<u8> {
+    let mut hive = HiveFile::new();
+    hive.commit(
+        {
+            let mut root = hive_core::TreeNode::new("/");
+            root.set("svc/msg", hive_core::Value::Str("hello".to_string()));
+            root
+        },
+        1,
+        "signed",
+    );
+    let signer = MacSigner {
+        key: [0x5au8; 32],
+        key_id: 3,
+    };
+    let _ = sign_all(&mut hive, &signer);
+    hive.to_bytes()
+}
+
+#[test]
+fn signing_daemon_persists_signed_chain() {
+    let dir = unique_tmp_dir("signed");
+    let hive_path = dir.join("signed.hcr");
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => {
+            assert!(false, "bind failed");
+            return;
+        }
+    };
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(_) => {
+            assert!(false, "local_addr failed");
+            return;
+        }
+    };
+    let state = Arc::new(Mutex::new(SharedDaemon::new_with_keys(
+        HiveFile::new(),
+        hive_path.clone(),
+        Some(test_keys(3)),
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let st = Arc::clone(&state);
+    let sd = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || serve_tcp_listener(listener, st, sd));
+
+    let Ok(mut stream) = TcpStream::connect(addr) else {
+        assert!(false, "connect failed");
+        return;
+    };
+    let Ok(clone) = stream.try_clone() else {
+        assert!(false, "clone failed");
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let reply = send_cmd(&mut stream, &mut reader, "SET /svc/msg str=hello");
+    assert!(reply.starts_with("OK "), "{reply}");
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+
+    let Ok(bytes) = fs::read(&hive_path) else {
+        assert!(false, "persisted image missing");
+        return;
+    };
+    let Ok(persisted) = HiveFile::from_bytes(&bytes) else {
+        assert!(false, "persisted image must parse");
+        return;
+    };
+    let verifier = MacVerifier {
+        key: [0x5au8; 32],
+        key_id: 3,
+    };
+    let Ok(report) = verify_all(&persisted, &verifier) else {
+        assert!(false, "persisted image must carry signatures");
+        return;
+    };
+    assert!(report.ok(), "persisted chain must verify: {report:?}");
+    assert_eq!(report.total, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn daemon_refuses_tampered_signed_image() {
+    let bytes = signed_image_bytes();
+    let mut tampered = bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let Ok(file) = HiveFile::from_bytes(&tampered) else {
+        assert!(
+            false,
+            "tampered image must still parse (signature is opaque)"
+        );
+        return;
+    };
+    let state = SharedDaemon::new_with_keys(file, PathBuf::from("/tmp/x.hcr"), Some(test_keys(3)));
+    let reason = match state.verify_loaded() {
+        Ok(_) => {
+            assert!(false, "tampered signed image must not verify");
+            return;
+        }
+        Err(r) => r,
+    };
+    assert!(reason.contains("signature"), "unexpected reason: {reason}");
+}
+
+#[test]
+fn daemon_refuses_signed_image_without_verifier() {
+    let bytes = signed_image_bytes();
+    let Ok(file) = HiveFile::from_bytes(&bytes) else {
+        assert!(false, "signed image must parse");
+        return;
+    };
+    let state = SharedDaemon::new(file, PathBuf::from("/tmp/x.hcr"));
+    let reason = match state.verify_loaded() {
+        Ok(_) => {
+            assert!(false, "signed image without a verifier must be refused");
+            return;
+        }
+        Err(r) => r,
+    };
+    assert!(reason.contains("no verification key"), "{reason}");
+}
+
+#[test]
+fn unsigned_image_serves_without_keys() {
+    let state = SharedDaemon::new(HiveFile::new(), PathBuf::from("/tmp/x.hcr"));
+    let report = match state.verify_loaded() {
+        Ok(r) => r,
+        Err(r) => {
+            assert!(false, "unsigned image must load without keys: {r}");
+            return;
+        }
+    };
+    assert!(report.ok());
+    assert_eq!(report.total, 0);
 }
