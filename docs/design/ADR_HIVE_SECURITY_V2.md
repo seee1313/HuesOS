@@ -96,10 +96,45 @@ without touching the allocator.
 - **Dynamic keyed node relocation:** the BFS layout is a performance contract;
   a keyed permutation would be a v2 flagged variant. Deferred (and never
   decoys).
-- **Live `hived` / `key-broker` wiring + TPM-backed signing keys:** ring-3
-  service work (key handoff, sequence-counter persistence, QEMU gates). The
-  primitives here are what that wiring will call; this change does not touch
-  ring-3 behavior.
+- **Ring-3 `hived` / `key-broker` key handoff:** still open (see D9). The
+  host-side wiring landed; the guest-side grant path (key-broker opcode,
+  init handoff, `hived` signing at persist, sequence-counter sidecar on
+  HxFS, QEMU gate) is the next slice.
+- **TPM-backed signing keys:** signing seeds today come from the volume-key
+  derivation or a host key file; a TPM-sealed signer key is follow-up work.
+
+### D9 — Live wiring: sign at persist, verify at load, monotonic sequence
+
+The primitives in D2–D7 are now wired into a running daemon, on the host
+first, because that is where the plumbing is exercised by an end-to-end test
+instead of a QEMU gate:
+
+- **`hive-core::signer`** (dependency-free) owns the domain separator, the
+  signed-message layout, [`sign_all`] / [`verify_all`] and the
+  [`CommitSigner`] / [`CommitVerifier`] traits. `hive-core` therefore needs
+  no crypto dependency at all: the `hive/` subtree stays zero-dep, and any
+  MAC (the host tests use keyed BLAKE2b-512) or Ed25519 plugs in.
+- **`huesos-hive::security`** now delegates to those helpers and keeps only the
+  Ed25519 code (`sign_chain`, `verify_chain`, `verify_chain_with_key`).
+- **`huesos-hive::live`** supplies the Ed25519 `CommitSigner` /
+  `CommitVerifier` pair plus `SeqLedger`, the persistent monotonic sequence
+  record (`magic || seq || head_hash`).
+- **`hive-host`** signs the fresh chain before every atomic persist and
+  verifies the loaded image before the listener starts. Fail-closed rules:
+  a signed image that does not verify is refused (`InvalidData`), a signed
+  image with no verifier configured is refused, and a signer that cannot sign
+  rolls the mutation back (`ERR persist-failed`) instead of writing an
+  unsigned hive next to a signed one. Unsigned images keep working exactly as
+  before, so existing hives and the QEMU gates are untouched.
+- **`SeqLedger` semantics:** the ledger is persisted *before* the image it
+  guards, so a crash can leave it ahead of the image (one burned sequence
+  number) but never behind it. Any change of guarded image head (restore,
+  rollback, different hive reusing the same ledger) burns an extra slot, so a
+  nonce derived for a previous image cannot come back.
+- **`hive-live`** (host binary, `huesos-hive`'s `std` feature) wires the two
+  together for a standalone daemon: `--key <64-hex|32-byte file> --key-id N`
+  turns on signing and verification; without `--key` it is the historical
+  unsigned daemon.
 
 ## Consequences
 
@@ -114,5 +149,6 @@ without touching the allocator.
   vector, chain verify/tamper/re-bind, DEK path binding, nonce/AAD binding,
   ring capacity), `huesos-decoder-fuzz` hive harness under the AddressSanitizer
   job, plus `make audit-check` (safety budget, lock policy, doc links, fmt).
-- **Not exercised by this change:** QEMU ring-3 path and bare metal — no
-  ring-3 wiring landed here (see D8).
+- **Not exercised by the D9 slice:** QEMU ring-3 path and bare metal — the
+  ring-3 `hived`/`key-broker` grant path is still open (D8), so no guest
+  service signs anything yet.

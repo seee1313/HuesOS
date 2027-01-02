@@ -36,21 +36,13 @@ use crate::crypto::{decrypt, decrypt_with_nonce, encrypt, encrypt_with_nonce};
 use crate::error::{HiveError, Result};
 use crate::format::{CommitSig, KEY_LEN, NONCE_LEN};
 
-/// Domain separator for commit signatures.
-pub const SIG_DOMAIN: &[u8] = b"hive-commit-sig-v1";
-/// Length of the signed message: `SIG_DOMAIN (18) || key_id (8) || hash (32)`.
-pub const SIG_MSG_LEN: usize = 18 + 8 + 32;
-
-/// Build the domain-separated message signed for one commit:
-/// `hive-commit-sig-v1 || key_id_le || commit.hash`.
-pub fn commit_sig_message(key_id: u64, commit_hash: &[u8; 32]) -> [u8; SIG_MSG_LEN] {
-    let mut msg = [0u8; SIG_MSG_LEN];
-    msg[..SIG_DOMAIN.len()].copy_from_slice(SIG_DOMAIN);
-    let kid_off = SIG_DOMAIN.len();
-    msg[kid_off..kid_off + 8].copy_from_slice(&key_id.to_le_bytes());
-    msg[kid_off + 8..].copy_from_slice(commit_hash);
-    msg
-}
+// The domain separator, signed-message layout and chain helpers live in the
+// dependency-free `hive-core::signer` module; this module only supplies the
+// Ed25519 implementation behind them (see `Ed25519Signer` / `Ed25519Verifier`
+// in `crate::live`).
+pub use crate::signer::{
+    commit_sig_message, ChainReport, CommitSigner, CommitVerifier, SIG_DOMAIN, SIG_MSG_LEN,
+};
 
 /// Sign every commit in `file`, in commit order, with the Ed25519 seed.
 ///
@@ -72,33 +64,29 @@ pub fn sign_chain(file: &HiveFile, seed: &[u8; 32], key_id: u64) -> Result<Vec<C
     Ok(sigs)
 }
 
-/// Result of verifying a signed commit chain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChainReport {
-    /// Number of commits in the file.
-    pub total: u32,
-    /// How many leading commits verified before the first failure (or all).
-    pub verified: u32,
-    /// Index of the first commit that failed verification, if any.
-    pub failed_at: Option<u32>,
-}
-
-impl ChainReport {
-    /// True when every commit verified.
-    pub fn ok(&self) -> bool {
-        self.failed_at.is_none() && self.verified == self.total
-    }
-}
-
-fn verify_one(pubkey: &[u8; 32], sig: &CommitSig, commit_hash: &[u8; 32]) -> bool {
+fn verify_one(pubkey: &[u8; 32], message: &[u8; SIG_MSG_LEN], signature: &[u8; 64]) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
         return false;
     };
-    let Ok(ed_sig) = EdSignature::from_slice(&sig.signature) else {
+    let Ok(ed_sig) = EdSignature::from_slice(signature) else {
         return false;
     };
-    let msg = commit_sig_message(sig.key_id, commit_hash);
-    vk.verify_strict(&msg, &ed_sig).is_ok()
+    vk.verify_strict(message, &ed_sig).is_ok()
+}
+
+/// Adapter that turns a `key_id → public key` lookup into a [`CommitVerifier`]
+/// over the core's chain verifier.
+struct KeyLookup<'a> {
+    key_for: &'a dyn Fn(u64) -> Option<[u8; 32]>,
+}
+
+impl CommitVerifier for KeyLookup<'_> {
+    fn verify(&self, key_id: u64, message: &[u8; SIG_MSG_LEN], signature: &[u8; 64]) -> bool {
+        match (self.key_for)(key_id) {
+            Some(pk) => verify_one(&pk, message, signature),
+            None => false,
+        }
+    }
 }
 
 /// Verify the attached signature section against a key lookup.
@@ -111,28 +99,7 @@ pub fn verify_chain(
     file: &HiveFile,
     key_for: &dyn Fn(u64) -> Option<[u8; 32]>,
 ) -> Result<ChainReport> {
-    let sigs = file.signatures().ok_or(HiveError::CorruptGraph)?;
-    if sigs.len() != file.commits.len() {
-        return Err(HiveError::CorruptGraph);
-    }
-    let mut report = ChainReport {
-        total: file.commits.len() as u32,
-        verified: 0,
-        failed_at: None,
-    };
-    for (i, (commit, sig)) in file.commits.iter().zip(sigs.iter()).enumerate() {
-        let ok = match key_for(sig.key_id) {
-            Some(pk) => verify_one(&pk, sig, &commit.hash),
-            None => false,
-        };
-        if ok {
-            report.verified += 1;
-        } else {
-            report.failed_at = Some(i as u32);
-            break;
-        }
-    }
-    Ok(report)
+    crate::signer::verify_all(file, &KeyLookup { key_for })
 }
 
 /// Convenience wrapper for single-signer hives: one `key_id` → one public key.

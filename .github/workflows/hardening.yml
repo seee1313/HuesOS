@@ -43,6 +43,15 @@ jobs:
         run: |
           cargo install cargo-audit --locked --version 0.22.2
           cargo audit --deny warnings
+      - name: Host hive daemon (huesos-hive std feature)
+        # `hive-live` is gated on the non-default `std` feature, so a plain
+        # workspace build never compiles it; build it explicitly here so the
+        # host signing/verification wiring is compile-checked.
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo build -p huesos-hive --features std --bin hive-live \
+            --target x86_64-unknown-linux-gnu
 
   host-tests:
     # Host unit suites + the uACPI userspace C shims under ASan/UBSan.

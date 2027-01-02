@@ -7,7 +7,7 @@ description = "HIVE — HuesOS Compiled Registry (.hcr): thin workspace facade o
 
 [features]
 default = ["crypto", "compiler"]
-std = ["hive-core/std"]
+std = ["hive-core/std", "dep:hive-host"]
 crypto = [
     "dep:aes-gcm",
     "dep:aead",
@@ -21,11 +21,17 @@ compiler = ["hive-core/compiler"]
 [dependencies]
 hive-reader = { path = "../../hive/crates/hive-reader" }
 hive-core = { path = "../../hive/crates/hive-core", default-features = false }
+hive-host = { path = "../../hive/crates/hive-host", optional = true }
 huesos-blake2 = { path = "../huesos-blake2", optional = true }
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"], optional = true }
 aead = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 hkdf = { version = "0.12", default-features = false, optional = true }
 sha2 = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
+
+[[bin]]
+name = "hive-live"
+path = "src/bin/hive-live.rs"
+required-features = ["std"]
 
 [dev-dependencies]

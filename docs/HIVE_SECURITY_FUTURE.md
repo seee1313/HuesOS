@@ -58,10 +58,21 @@ wire format in [`HIVE_FORMAT.md`](HIVE_FORMAT.md).
   that hammers `Header`/`CommitSig`/`HiveImage` (including the signature
   section) with randomized bytes under the AddressSanitizer CI job.
 
-Still open on the live-daemon side (ring-3 service work, QEMU-gated): `hived`
+Live wiring, host side (ADR D9, landed): `hive-core::signer` owns the
+generic `CommitSigner`/`CommitVerifier` traits plus `sign_all`/`verify_all`
+(no crypto dependency in the zero-dep subtree), `huesos-hive::live` supplies
+the Ed25519 pair and the persistent `SeqLedger` (magic `HIVESEQ1` || seq ||
+head hash, written before the image it guards, jumps forward on any guarded
+image change), `hive-host` signs the fresh chain before every atomic persist
+and verifies the loaded image before serving (fail closed: tampered or
+verifier-less signed images are refused, a signer failure rolls the mutation
+back), and the `hive-live` host daemon exposes it via `--key/--key-id`.
+
+Still open on the guest side (ring-3 service work, QEMU-gated): `hived`
 signing at persist time with a key-broker/TPM-backed key, persisting the
-per-path sequence counter, and unwrapping DEKs into `DirKeyRing` on demand.
-The shipped hives remain unsigned v1 images (flag clear, bytes unchanged).
+per-path sequence counter as a sidecar on HxFS, and unwrapping DEKs into
+`DirKeyRing` on demand. The shipped hives remain unsigned v1 images (flag
+clear, bytes unchanged).
 
 ## Roadmap (deferred primitives)
 
