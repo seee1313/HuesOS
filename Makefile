@@ -20,8 +20,17 @@ ISO := build/huesos.iso
 all: build
 
 build:
-	bash scripts/ensure-hbi-signing-key.sh
-	eval "$$(bash scripts/win-tmp-env.sh)"; HUESOS_HBI_VERIFY_KEY_HEX="$$(cat build/hbi-verify-key.hex)" $(CARGO_BUILD)
+	@if [ "$(HUESOS_SMOKE_SKIP_BUILD)" = "1" ]; then \
+		if [ -f $(ISO) ]; then \
+			echo "HUESOS_SMOKE_SKIP_BUILD=1: reusing prebuilt $(ISO)"; \
+		else \
+			echo "HUESOS_SMOKE_SKIP_BUILD=1 but $(ISO) is missing" >&2; exit 1; \
+		fi; \
+	else \
+		bash scripts/ensure-hbi-signing-key.sh; \
+		eval "$$(bash scripts/win-tmp-env.sh)"; \
+		HUESOS_HBI_VERIFY_KEY_HEX="$$(cat build/hbi-verify-key.hex)" $(CARGO_BUILD); \
+	fi
 
 build-release:
 	$(MAKE) build PROFILE=release
@@ -33,10 +42,18 @@ build-test-release:
 	$(MAKE) build PROFILE=release HUESOS_BOOT_SELFTEST=1
 
 iso: build
-	STORAGE_OFF=$(STORAGE_OFF) bash scripts/mkiso.sh $(PROFILE)
+	@if [ "$(HUESOS_SMOKE_SKIP_BUILD)" = "1" ]; then \
+		echo "HUESOS_SMOKE_SKIP_BUILD=1: skipping mkiso (prebuilt ISO)"; \
+	else \
+		STORAGE_OFF=$(STORAGE_OFF) bash scripts/mkiso.sh $(PROFILE); \
+	fi
 
 iso-release: build-release
-	STORAGE_OFF=$(STORAGE_OFF) bash scripts/mkiso.sh release
+	@if [ "$(HUESOS_SMOKE_SKIP_BUILD)" = "1" ]; then \
+		echo "HUESOS_SMOKE_SKIP_BUILD=1: skipping mkiso (prebuilt ISO)"; \
+	else \
+		STORAGE_OFF=$(STORAGE_OFF) bash scripts/mkiso.sh release; \
+	fi
 
 iso-test: build-test
 	STORAGE_OFF=$(STORAGE_OFF) bash scripts/mkiso.sh $(PROFILE)
